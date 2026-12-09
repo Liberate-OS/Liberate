@@ -1,0 +1,8 @@
+[package]
+name = "kernel-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+kernel-hal = { path = "../hal" }
