@@ -1,0 +1,10 @@
+[package]
+name = "kernel-boot-limine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+kernel-hal = { path = "../hal" }
+kernel-core = { path = "../core" }
+limine = { workspace = true }
