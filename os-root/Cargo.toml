@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "abi",
+    "kernel/hal",
+    "kernel/core",
+    "kernel/boot-limine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+abi = { path = "abi" }
+kernel-hal = { path = "kernel/hal" }
+kernel-core = { path = "kernel/core" }
+bitflags = { version = "2.6", default-features = false }
+limine = "0.6.5"
+
+[profile.release]
+opt-level = "z"       # 壓縮核心體積至 250KB 以內
+lto = true
+codegen-units = 1
+panic = "abort"
