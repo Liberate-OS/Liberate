@@ -1036,6 +1036,7 @@ mod aarch64_traps {
         let vbar = core::ptr::addr_of!(aarch64_vbar_el1) as u64;
         unsafe {
             core::arch::asm!(
+                "msr daifset, #0x3",
                 "msr vbar_el1, {vbar}",
                 "isb",
                 vbar = in(reg) vbar,
