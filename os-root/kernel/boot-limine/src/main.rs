@@ -93,6 +93,13 @@ fn collect_framebuffer(hhdm_offset: usize) -> Option<FramebufferInfo> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        let uart = core::ptr::with_exposed_provenance_mut::<u32>(0x0900_0000);
+        for &b in b"[BOOT] _start reached\n" {
+            uart.write_volatile(b as u32);
+        }
+    }
     SelectedHal::early_init();
 
     black_box(&_START_MARKER);
