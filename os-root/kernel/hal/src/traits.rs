@@ -97,5 +97,31 @@ pub trait ArchHal {
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError>;
     fn scrub_crypto_registers();
     fn tee_invoke(req: &TeeInvocation) -> Result<u64, HalError>;
+    /// 讀取當前核心頁表根實體位址（x86_64 CR3 / AArch64 TTBR1_EL1 / RISC-V satp）
+    fn current_kernel_pt_root() -> PhysAddr;
+    /// 探測當前硬體分頁模式（含 AArch64 MAIR_EL1 Device-nGnRnE 屬性索引）
+    fn mmu_mode() -> ArchMmuMode;
+    /// 刷新單一虛擬頁之 TLB 項目並執行必要記憶體/指令同步屏障
+    fn tlb_flush_page(vaddr: u64);
+    /// 註冊經 VMM 以 Device-nGnRnE 映射完成之 PL011 MMIO 虛擬位址（其他架構為 no-op）
+    fn register_pl011_vaddr(_vaddr: u64) {}
+    /// 透過兩個別名虛擬位址驗證硬體 MMU Aliasing（寫入 vaddr_write 並從 vaddr_read 讀回）
+    fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64;
     fn wait_for_interrupt();
+}
+
+
+/// 跨架構硬體分頁模式描述（供 kernel/core 零 unsafe 頁表遍歷器使用）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArchMmuMode {
+    /// x86_64 4 級 (PML4) 或 5 級 (PML5) 4KB 分頁
+    X86_64 { levels: u8, nx_enabled: bool },
+    /// AArch64 4KB 基礎粒度分頁（39-bit 3 級 / 48-bit 4 級，附帶執行期探測之 MAIR 槽位）
+    Aarch64 {
+        levels: u8,
+        normal_attr_idx: u8,
+        device_attr_idx: u8,
+    },
+    /// RISC-V 64 Sv39 (3 級) / Sv48 (4 級) / Sv57 (5 級)
+    Riscv64 { levels: u8 },
 }
