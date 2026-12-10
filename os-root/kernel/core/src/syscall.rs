@@ -9,6 +9,7 @@ use crate::sched::{
 use crate::vmm::{
     FrameAllocator, MapPerms, PageGranule, Vmar, VmarFlags, VmoId, VmoTable, VmmError, PAGE_16K,
 };
+use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, PhysAddr};
 
 pub const MAX_CSPACES: usize = 4;
@@ -140,6 +141,12 @@ impl RuntimeFramePool {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.frames.fill(0);
+        self.used.fill(false);
+        self.total = 0;
+    }
+
     pub fn seed_from<A: FrameAllocator>(&mut self, alloc: &mut A, count: usize) -> usize {
         let target = count.min(RUNTIME_POOL_FRAMES.saturating_sub(self.total));
         let mut added = 0usize;
@@ -201,6 +208,9 @@ impl VmarSlot {
 }
 
 /// 微核心執行期狀態：獨立 CSpace 池 + 多優先級排程器 + VMO/VMAR 池 + 實體頁池
+pub static KERNEL_RUNTIME: SpinLock<KernelRuntime> = SpinLock::new(KernelRuntime::new());
+pub static BOOT_TEST_MUTEX: SpinLock<()> = SpinLock::new(());
+
 pub struct KernelRuntime {
     pub cspaces: [CSpace; MAX_CSPACES],
     pub sched: Scheduler,
@@ -230,6 +240,22 @@ impl KernelRuntime {
         }
     }
 
+    /// 原地重置所有核心執行期表格（零堆疊臨時物件分配）
+    pub fn reset(&mut self) {
+        for (i, cs) in self.cspaces.iter_mut().enumerate() {
+            cs.reset(i as u16);
+        }
+        self.sched.reset();
+        self.vmos.reset();
+        for vm in &mut self.vmars {
+            vm.active = false;
+            vm.pt_root = 0;
+            vm.allow_zero_page = false;
+            vm.vmar.reset(0, 0, VmarFlags::NONE);
+        }
+        self.frame_pool.reset();
+    }
+
     /// 註冊一個進程專屬 VMAR 並於指定 CSpace 鑄造對應之 CapObject::Vmar 控制碼
     pub fn register_vmar(
         &mut self,
@@ -245,12 +271,11 @@ impl KernelRuntime {
             return Err(CapError::WrongCSpace);
         }
         let allow_zero = flags.contains(VmarFlags::ALLOW_ZERO_PAGE);
-        self.vmars[vmar_id] = VmarSlot {
-            active: true,
-            pt_root,
-            allow_zero_page: allow_zero,
-            vmar: Vmar::new(base, size, flags),
-        };
+        let slot = &mut self.vmars[vmar_id];
+        slot.active = true;
+        slot.pt_root = pt_root;
+        slot.allow_zero_page = allow_zero;
+        slot.vmar.reset(base, size, flags);
         self.cspaces[owner_cspace].mint(
             CapObject::Vmar {
                 vmar_id: vmar_id as u16,
@@ -777,8 +802,11 @@ pub struct Step4BootReport {
 }
 
 /// 第 4 步整合自檢：驗證能力降權/級聯撤銷、雙 TLS、多優先級排程、同步 IPC 能力轉移與 17 號派發
+#[inline(never)]
 pub fn run_step4_boot_self_test<H: ArchHal>() -> Result<Step4BootReport, &'static str> {
-    let mut rt = KernelRuntime::new();
+    let _serial = BOOT_TEST_MUTEX.lock();
+    let mut rt = KERNEL_RUNTIME.lock();
+    rt.reset();
     let ep_id = rt.sched.create_endpoint().map_err(|_| "endpoint alloc")?;
 
     let client_ep_cap = rt.cspaces[0]
