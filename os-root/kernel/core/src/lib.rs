@@ -10,6 +10,7 @@ pub mod syscall;
 pub mod usermode;
 pub mod crypto;
 pub mod cowfs;
+pub mod vfs;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -237,6 +238,25 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[PAGER-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match vfs::run_step7_vfs_cow_boot_test::<H, _>(&mut pmm_alloc) {
+                    Ok(vrep) => {
+                        let _ = writeln!(
+                            out,
+                            "[VFS-COW-TEST] PASS | Forks={}(Data+Rsrc+ADS) | SnapZeroCopy={} | CoWSplit={}->{} | KekEpoch={} | TamperBlk={} | Reclaimed={}",
+                            vrep.unified_forks,
+                            vrep.snap_zero_copy,
+                            vrep.frames_before_split,
+                            vrep.frames_after_split,
+                            vrep.rotated_epoch,
+                            vrep.tamper_blocked,
+                            vrep.frames_reclaimed
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[VFS-COW-TEST] FAILED: {}", e);
                     }
                 }
             }
