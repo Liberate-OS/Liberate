@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod pmm;
+pub mod vmm;
+pub mod cspace;
+pub mod sched;
+pub mod syscall;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -26,6 +30,24 @@ impl<H: ArchHal> Write for CoreConsole<H> {
 }
 
 /// 微核心跨架構統一啟動序列（100% 零 unsafe）
+
+struct PmmFrameAlloc<'a, H: ArchHal> {
+    pmm: &'a mut pmm::Pmm,
+    _hal: core::marker::PhantomData<H>,
+}
+
+impl<H: ArchHal> vmm::FrameAllocator for PmmFrameAlloc<'_, H> {
+    fn alloc_frame_4k(&mut self) -> Option<kernel_hal::PhysAddr> {
+        self.pmm
+            .alloc_frames::<H>(pmm::AllocRequest::page_4k(abi::VmoFlags::ANONYMOUS))
+            .ok()
+    }
+
+    fn free_frame_4k(&mut self, paddr: kernel_hal::PhysAddr) {
+        let _ = self.pmm.free_frames::<H>(paddr, 1);
+    }
+}
+
 pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     H::early_init();
 
@@ -93,6 +115,85 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[PMM-TEST] FAILED: {:?}", e);
+                    }
+                }
+
+                let mut pmm_alloc = PmmFrameAlloc::<H> {
+                    pmm: &mut pmm,
+                    _hal: core::marker::PhantomData,
+                };
+                match vmm::run_vmm_boot_self_test::<H, _>(&mut pmm_alloc) {
+                    Ok(vrep) => {
+                        let pl011_tag = if vrep.pl011_mapped_device_ngnrne {
+                            "Device-nGnRnE@0xffffffffc0000000"
+                        } else {
+                            "N/A"
+                        };
+                        let _ = writeln!(
+                            out,
+                            "[VMM-TEST] PASS | ZeroPage(Blk={},Allow={}) | 16K={} | LiveAlias={} | FaultByte=0x{:x} | PL011={}",
+                            vrep.zero_page_blocked_default,
+                            vrep.zero_page_allowed_verified,
+                            vrep.hybrid_16k_verified,
+                            vrep.live_alias_verified,
+                            vrep.fault_byte_offset,
+                            pl011_tag
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[VMM-TEST] FAILED: {:?}", e);
+                    }
+                }
+
+                match syscall::run_step4_boot_self_test::<H>() {
+                    Ok(srep) => {
+                        let _ = writeln!(
+                            out,
+                            "[STEP4-TEST] PASS | CapEscBlk={} | Revoke={} | DualTLS={} | IpcCapXfer={} | Switches={} | Rt={}B",
+                            srep.escalation_blocked,
+                            srep.cascade_revoked_count,
+                            srep.dual_tls_verified,
+                            srep.ipc_cap_transfer_verified,
+                            srep.sched_switches,
+                            srep.runtime_bytes
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[STEP4-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match sched::run_timer_preempt_boot_test::<H, _>(&mut pmm_alloc) {
+                    Ok(trep) if trep.passed => {
+                        let _ = writeln!(
+                            out,
+                            "[TIMER-TEST] PASS | Backend={} | Ticks={} | Preempts={} | Switches={} | T0={} T1={} T2={} -> TID={} ({}ms, {} wfi)",
+                            trep.backend,
+                            trep.ticks,
+                            trep.preempts,
+                            trep.switches,
+                            trep.t0_ticks,
+                            trep.t1_ticks,
+                            trep.t2_ticks,
+                            trep.final_tid,
+                            trep.elapsed_ms,
+                            trep.wfi_loops
+                        );
+                    }
+                    Ok(trep) => {
+                        let _ = writeln!(
+                            out,
+                            "[TIMER-TEST] FAILED | Backend={} | Ticks={} | Preempts={} | WfiLoops={} | Elapsed={}ms | LastIrq={}",
+                            trep.backend,
+                            trep.ticks,
+                            trep.preempts,
+                            trep.wfi_loops,
+                            trep.elapsed_ms,
+                            trep.last_irq
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[TIMER-TEST] FAILED: {}", e);
                     }
                 }
             }
