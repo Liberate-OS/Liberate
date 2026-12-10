@@ -1033,7 +1033,9 @@ impl ArchHal for Aarch64Hal {
     #[allow(unreachable_code)]
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack));
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack));
+        }
     }
 }
 
@@ -1312,7 +1314,9 @@ impl ArchHal for Riscv64Hal {
     #[allow(unreachable_code)]
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack));
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack));
+        }
     }
 }
 
