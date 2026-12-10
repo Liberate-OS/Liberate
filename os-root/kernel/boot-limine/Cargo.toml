@@ -2,9 +2,10 @@
 name = "kernel-boot-limine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
-kernel-hal = { path = "../hal" }
-kernel-core = { path = "../core" }
+kernel-hal = { workspace = true }
+kernel-core = { workspace = true }
 limine = { workspace = true }
