@@ -6,8 +6,8 @@ use core::fmt::{self, Write};
 use core::hint::black_box;
 use core::panic::PanicInfo;
 use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy, PhysMemRegion, PhysRegionKind};
-use limine::memmap::EntryType;
-use limine::request::{FramebufferRequest, HhdmRequest, MemoryMapRequest};
+use limine::memmap;
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -24,7 +24,7 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]
-static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
+static MEMORY_MAP_REQUEST: MemmapRequest = MemmapRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -97,7 +97,7 @@ pub extern "C" fn _start() -> ! {
 
     let mm_resp = MEMORY_MAP_REQUEST
         .response()
-        .expect("Limine MemoryMap response missing");
+        .expect("Limine Memmap response missing");
 
     let mut regions = [PhysMemRegion {
         base: 0,
@@ -110,14 +110,20 @@ pub extern "C" fn _start() -> ! {
         if region_count >= MAX_BOOT_MEM_REGIONS {
             break;
         }
-        let kind = match entry.entry_type {
-            EntryType::USABLE => PhysRegionKind::Usable,
-            EntryType::BOOTLOADER_RECLAIMABLE => PhysRegionKind::BootloaderReclaimable,
-            EntryType::ACPI_RECLAIMABLE => PhysRegionKind::AcpiReclaimable,
-            EntryType::EXECUTABLE_AND_MODULES => PhysRegionKind::KernelAndModules,
-            EntryType::FRAMEBUFFER => PhysRegionKind::Framebuffer,
-            _ => PhysRegionKind::Reserved,
+        let kind = if entry.type_ == memmap::MEMMAP_USABLE {
+            PhysRegionKind::Usable
+        } else if entry.type_ == memmap::MEMMAP_BOOTLOADER_RECLAIMABLE {
+            PhysRegionKind::BootloaderReclaimable
+        } else if entry.type_ == memmap::MEMMAP_ACPI_RECLAIMABLE {
+            PhysRegionKind::AcpiReclaimable
+        } else if entry.type_ == memmap::MEMMAP_EXECUTABLE_AND_MODULES {
+            PhysRegionKind::KernelAndModules
+        } else if entry.type_ == memmap::MEMMAP_FRAMEBUFFER {
+            PhysRegionKind::Framebuffer
+        } else {
+            PhysRegionKind::Reserved
         };
+
         regions[region_count] = PhysMemRegion {
             base: entry.base,
             len: entry.length,
