@@ -89,7 +89,7 @@ impl CapHandle {
 pub enum CapObject {
     Null,
     Vmo { vmo_id: u32, page_count: u32 },
-    Vmar { base: u64, size: u64, allow_zero_page: bool },
+    Vmar { vmar_id: u16, base: u64, size: u64, allow_zero_page: bool },
     Thread { tid: u16 },
     Endpoint { ep_id: u16 },
     Irq { vector: u32 },
