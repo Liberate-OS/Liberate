@@ -133,6 +133,17 @@ impl CSpace {
         }
     }
 
+    pub fn reset(&mut self, cspace_id: u16) {
+        self.cspace_id = cspace_id;
+        for e in &mut self.entries {
+            e.active = false;
+            e.generation = 1;
+            e.parent_slot = None;
+            e.rights = CapRights::NONE;
+            e.object = CapObject::Null;
+        }
+    }
+
     pub const fn id(&self) -> u16 {
         self.cspace_id
     }
