@@ -1731,7 +1731,7 @@ mod mock_ram {
                 if !pool.used[i] {
                     pool.used[i] = true;
                     pool.tags[i] = paddr;
-                    pool.frames[i] = [0xAA; 4096];
+                    pool.frames[i] = if paddr == 0x0010_0000 { [0x00; 4096] } else { [0xAA; 4096] };
                     slot = Some(i);
                     break;
                 }
