@@ -58,6 +58,15 @@ pub struct CowStreamId {
 }
 
 impl CowStreamId {
+    pub const EMPTY: Self = Self {
+        slot: 0,
+        generation: 0,
+    };
+
+    pub const fn from_parts(slot: u16, generation: u32) -> Self {
+        Self { slot, generation }
+    }
+
     pub const fn slot(self) -> usize {
         self.slot as usize
     }
