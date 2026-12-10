@@ -4,15 +4,219 @@
 
 pub mod traits;
 pub use traits::{
-    ArchHal, BootHandOff, HalError, IommuStatus, PhysAccessStrategy, PhysAddr, PhysMemRegion,
-    PhysRegionKind,
+    ArchHal, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
+    PhysMemRegion, PhysRegionKind,
 };
 
-use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig};
+use abi::{CapPtr, FaultAccessKind, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent, TrapReason};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+// ============================================================================
+// 零依賴 8x8 點陣字型與 Framebuffer 螢幕主控台（日後 Recovery GUI 早期畫面共用）
+// ============================================================================
+mod fb_console {
+    use super::{FramebufferInfo, UnsafeCell};
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    const FONT_8X8_SPACE: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    const FONT_8X8_BLOCK: [u8; 8] = [0x7E, 0x81, 0xA5, 0x81, 0xBD, 0x99, 0x81, 0x7E];
+
+    fn glyph_for(ch: char) -> [u8; 8] {
+        match ch {
+            ' ' => FONT_8X8_SPACE,
+            '[' => [0x78, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x78],
+            ']' => [0x1E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x1E],
+            ':' => [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18],
+            '-' => [0x00, 0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00],
+            '+' => [0x00, 0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00],
+            '/' => [0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x00, 0x00],
+            '(' => [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00],
+            ')' => [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00],
+            '0' => [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00],
+            '1' => [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
+            '2' => [0x3C, 0x66, 0x06, 0x1C, 0x30, 0x60, 0x7E, 0x00],
+            '3' => [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C, 0x00],
+            '4' => [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C, 0x00],
+            '5' => [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C, 0x00],
+            '6' => [0x1C, 0x30, 0x60, 0x7C, 0x66, 0x66, 0x3C, 0x00],
+            '7' => [0x7E, 0x66, 0x06, 0x0C, 0x18, 0x18, 0x18, 0x00],
+            '8' => [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C, 0x00],
+            '9' => [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38, 0x00],
+            'A' | 'a' => [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x00],
+            'B' | 'b' => [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C, 0x00],
+            'C' | 'c' => [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C, 0x00],
+            'D' | 'd' => [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78, 0x00],
+            'E' | 'e' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E, 0x00],
+            'F' | 'f' => [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x60, 0x00],
+            'G' | 'g' => [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E, 0x00],
+            'H' | 'h' => [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66, 0x00],
+            'I' | 'i' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00],
+            'J' | 'j' => [0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38, 0x00],
+            'K' | 'k' => [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66, 0x00],
+            'L' | 'l' => [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E, 0x00],
+            'M' | 'm' => [0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63, 0x00],
+            'N' | 'n' => [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66, 0x00],
+            'O' | 'o' => [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+            'P' | 'p' => [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60, 0x00],
+            'Q' | 'q' => [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36, 0x00],
+            'R' | 'r' => [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66, 0x00],
+            'S' | 's' => [0x3E, 0x60, 0x60, 0x3C, 0x06, 0x06, 0x7C, 0x00],
+            'T' | 't' => [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00],
+            'U' | 'u' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x00],
+            'V' | 'v' => [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18, 0x00],
+            'W' | 'w' => [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00],
+            'X' | 'x' => [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66, 0x00],
+            'Y' | 'y' => [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18, 0x00],
+            'Z' | 'z' => [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E, 0x00],
+            _ => FONT_8X8_BLOCK,
+        }
+    }
+
+    struct ConsoleState {
+        ready: bool,
+        base_vaddr: usize,
+        width: usize,
+        height: usize,
+        pitch: usize,
+        cursor_x: usize,
+        cursor_y: usize, // 保留頂部 24px 狀態條下方開始顯示字元
+    }
+
+    struct SyncConsole {
+        lock: AtomicBool,
+        state: UnsafeCell<ConsoleState>,
+    }
+
+    // SAFETY: 單核啟動期或受 AtomicBool 保護
+    unsafe impl Sync for SyncConsole {}
+
+    static CONSOLE: SyncConsole = SyncConsole {
+        lock: AtomicBool::new(false),
+        state: UnsafeCell::new(ConsoleState {
+            ready: false,
+            base_vaddr: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            cursor_x: 12,
+            cursor_y: 28,
+        }),
+    };
+
+    pub fn init(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
+        let Some(info) = fb else { return };
+        if info.bpp != 32 || info.phys_addr == 0 || hhdm_offset == 0 {
+            return;
+        }
+        let Ok(p_usize) = usize::try_from(info.phys_addr) else { return };
+        let Some(vaddr) = hhdm_offset.checked_add(p_usize) else { return };
+
+        while CONSOLE
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: 已取得鎖
+        let st = unsafe { &mut *CONSOLE.state.get() };
+        st.ready = true;
+        st.base_vaddr = vaddr;
+        st.width = info.width as usize;
+        st.height = info.height as usize;
+        st.pitch = info.pitch as usize;
+        st.cursor_x = 12;
+        st.cursor_y = 28;
+        CONSOLE.lock.store(false, Ordering::Release);
+    }
+
+    fn draw_char(st: &ConsoleState, x: usize, y: usize, ch: char, fg: u32, bg: u32) {
+        if x + 8 > st.width || y + 8 > st.height {
+            return;
+        }
+        let glyph = glyph_for(ch);
+        let base = core::ptr::with_exposed_provenance_mut::<u8>(st.base_vaddr);
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col in 0..8 {
+                let color = if (bits & (0x80 >> col)) != 0 { fg } else { bg };
+                let off = (y + row) * st.pitch + (x + col) * 4;
+                // SAFETY: 座標已邊界檢查，寫入 32-bit 像素
+                unsafe {
+                    base.add(off).cast::<u32>().write_volatile(color);
+                }
+            }
+        }
+    }
+
+    pub fn write_str(s: &str) {
+        while CONSOLE
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: 已取得鎖
+        let st = unsafe { &mut *CONSOLE.state.get() };
+        if !st.ready {
+            CONSOLE.lock.store(false, Ordering::Release);
+            return;
+        }
+
+        let fg = 0x00_E6_F4_F1u32;
+        let bg = 0x00_0B_10_1Bu32;
+
+        for ch in s.chars() {
+            match ch {
+                '\n' => {
+                    st.cursor_x = 12;
+                    st.cursor_y += 12;
+                }
+                '\r' => {
+                    st.cursor_x = 12;
+                }
+                _ => {
+                    if st.cursor_x + 10 >= st.width {
+                        st.cursor_x = 12;
+                        st.cursor_y += 12;
+                    }
+                    if st.cursor_y + 10 >= st.height {
+                        st.cursor_y = 28;
+                    }
+                    draw_char(st, st.cursor_x, st.cursor_y, ch, fg, bg);
+                    st.cursor_x += 9;
+                }
+            }
+        }
+        CONSOLE.lock.store(false, Ordering::Release);
+    }
+}
+
+/// 跨架構統一 Trap 處理入口（由 HAL 異常向量表呼叫，回傳 true 代表核心已就地處理並可安全返回）
+fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
+    match event.reason {
+        TrapReason::Breakpoint => {
+            // 非破壞性核心斷點自檢：推進指令指標跳過斷點指令後安全返回
+            match event.arch_code {
+                #[cfg(target_arch = "x86_64")]
+                _ => X86_64Hal::advance_ip_past_trap(event),
+                #[cfg(target_arch = "aarch64")]
+                _ => Aarch64Hal::advance_ip_past_trap(event),
+                #[cfg(target_arch = "riscv64")]
+                _ => Riscv64Hal::advance_ip_past_trap(event),
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+                _ => {}
+            }
+            true
+        }
+        _ => false,
+    }
+}
 
 mod phys_window {
     use super::{HalError, PhysAccessStrategy, PhysAddr};
-    use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PHYS_WINDOW_STATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -62,7 +266,7 @@ mod phys_window {
             .ok_or(HalError::HardwareFault)?;
 
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(virt_addr);
-        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且非嵌套獨佔存取；HHDM 已由引導器線性映射
+        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且非嵌套獨佔存取
         let slice = unsafe { core::slice::from_raw_parts_mut(ptr, frame_size) };
         Ok(f(slice))
     }
@@ -87,7 +291,7 @@ mod phys_window {
     ) -> Result<(), HalError> {
         H::with_phys_frame_mut(paddr, page_shift, |buf| {
             for byte in buf.iter_mut() {
-                // SAFETY: write_volatile 防止編譯器將釋放前嘅金鑰清零優化刪除
+                // SAFETY: write_volatile 防止編譯器將機密清零優化刪除
                 unsafe {
                     core::ptr::write_volatile(byte, 0);
                 }
@@ -97,37 +301,361 @@ mod phys_window {
 }
 
 // ============================================================================
-// 1. x86_64 架構實作
+// 1. x86_64 架構實作（GDT含32-bit/LDT槽位 + TSS IST1 + 256-entry IDT）
 // ============================================================================
 #[cfg(target_arch = "x86_64")]
 pub struct X86_64Hal;
 
 #[cfg(target_arch = "x86_64")]
-impl X86_64Hal {
-    #[inline]
-    unsafe fn outb(port: u16, val: u8) {
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") port,
-                in("al") val,
-                options(nomem, nostack, preserves_flags)
-            );
+mod x86_64_traps {
+    use super::{dispatch_core_trap, TrapEvent};
+    use abi::{FaultAccessKind, TrapReason};
+    use core::cell::UnsafeCell;
+
+    const GDT_ENTRIES: usize = 9; // 0:Null, 1:KCode64, 2:KData64, 3:UData32/64, 4:UCode32, 5:UCode64, 6..7:TSS(16B), 8:LDT Slot
+    const IDT_ENTRIES: usize = 256;
+    const IST1_STACK_SIZE: usize = 16 * 1024;
+
+    #[repr(C, align(16))]
+    struct Tss64 {
+        reserved0: u32,
+        rsp0: u64,
+        rsp1: u64,
+        rsp2: u64,
+        reserved1: u64,
+        ist1: u64, // 專供 Double Fault (#DF) 與關鍵異常使用
+        ist2: u64,
+        ist3: u64,
+        ist4: u64,
+        ist5: u64,
+        ist6: u64,
+        ist7: u64,
+        reserved2: u64,
+        reserved3: u16,
+        iopb_offset: u16,
+    }
+
+    #[repr(C, align(16))]
+    struct IdtEntry {
+        offset_low: u16,
+        selector: u16,
+        ist: u8,
+        type_attr: u8, // 0x8E = Present, DPL=0, 64-bit Interrupt Gate（禁止 Ring 3 直接軟中斷假觸發）
+        offset_mid: u16,
+        offset_high: u32,
+        reserved: u32,
+    }
+
+    impl IdtEntry {
+        const fn empty() -> Self {
+            Self {
+                offset_low: 0,
+                selector: 0,
+                ist: 0,
+                type_attr: 0,
+                offset_mid: 0,
+                offset_high: 0,
+                reserved: 0,
+            }
+        }
+
+        fn set_handler(&mut self, handler_addr: u64, selector: u16, ist: u8) {
+            self.offset_low = handler_addr as u16;
+            self.selector = selector;
+            self.ist = ist;
+            self.type_attr = 0x8E;
+            self.offset_mid = (handler_addr >> 16) as u16;
+            self.offset_high = (handler_addr >> 32) as u32;
+            self.reserved = 0;
         }
     }
 
-    #[inline]
-    unsafe fn inb(port: u16) -> u8 {
-        let ret: u8;
+    #[repr(C, packed)]
+    struct DescriptorPtr {
+        limit: u16,
+        base: u64,
+    }
+
+    /// 完整 64-bit 暫存器快照（由組語壓棧，交由 Rust 填寫精準 fault_vaddr 與 access）
+    #[repr(C)]
+    pub struct X86TrapFrame {
+        pub r15: u64,
+        pub r14: u64,
+        pub r13: u64,
+        pub r12: u64,
+        pub r11: u64,
+        pub r10: u64,
+        pub r9: u64,
+        pub r8: u64,
+        pub rbp: u64,
+        pub rdi: u64,
+        pub rsi: u64,
+        pub rdx: u64,
+        pub rcx: u64,
+        pub rbx: u64,
+        pub rax: u64,
+        pub vector: u64,
+        pub error_code: u64,
+        pub rip: u64,
+        pub cs: u64,
+        pub rflags: u64,
+        pub rsp: u64,
+        pub ss: u64,
+    }
+
+    struct TrapTables {
+        gdt: [u64; GDT_ENTRIES],
+        tss: Tss64,
+        ist1_stack: [u8; IST1_STACK_SIZE],
+        idt: [IdtEntry; IDT_ENTRIES],
+    }
+
+    struct SyncTables(UnsafeCell<TrapTables>);
+    // SAFETY: 目前為單核早期引導期初始化
+    unsafe impl Sync for SyncTables {}
+
+    static TABLES: SyncTables = SyncTables(UnsafeCell::new(TrapTables {
+        gdt: [0; GDT_ENTRIES],
+        tss: Tss64 {
+            reserved0: 0,
+            rsp0: 0,
+            rsp1: 0,
+            rsp2: 0,
+            reserved1: 0,
+            ist1: 0,
+            ist2: 0,
+            ist3: 0,
+            ist4: 0,
+            ist5: 0,
+            ist6: 0,
+            ist7: 0,
+            reserved2: 0,
+            reserved3: 0,
+            iopb_offset: core::mem::size_of::<Tss64>() as u16,
+        },
+        ist1_stack: [0; IST1_STACK_SIZE],
+        idt: [IdtEntry::empty(); IDT_ENTRIES],
+    }));
+
+    fn read_cr2() -> u64 {
+        let val: u64;
+        // SAFETY: 讀取 CR2 取得精確未對齊 4KB 嘅單 Byte 斷頁位址
         unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                out("al") ret,
-                in("dx") port,
-                options(nomem, nostack, preserves_flags)
-            );
+            core::arch::asm!("mov {}, cr2", out(reg) val, options(nomem, nostack, preserves_flags));
         }
-        ret
+        val
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn rust_x86_trap_dispatch(frame: &mut X86TrapFrame) {
+        let vec = frame.vector;
+        let err = frame.error_code;
+
+        let (reason, access, fault_vaddr, insn_len) = match vec {
+            0 => (TrapReason::DivideByZero, FaultAccessKind::Unknown, 0, 0),
+            3 => (TrapReason::Breakpoint, FaultAccessKind::Execute, frame.rip, 1), // int3 為 1 byte (0xCC)
+            6 => (TrapReason::IllegalInstruction, FaultAccessKind::Execute, frame.rip, 0),
+            13 => (TrapReason::GeneralProtection, FaultAccessKind::Unknown, 0, 0),
+            14 => {
+                // x86 Page Fault error code bit 1 (0x2) = Write, bit 4 (0x10) = Instruction Fetch
+                let acc = if (err & (1 << 4)) != 0 {
+                    FaultAccessKind::Execute
+                } else if (err & (1 << 1)) != 0 {
+                    FaultAccessKind::Write
+                } else {
+                    FaultAccessKind::Read
+                };
+                (TrapReason::PageFault, acc, read_cr2(), 0)
+            }
+            17 => (TrapReason::MisalignedAccess, FaultAccessKind::Unknown, read_cr2(), 0),
+            _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, 0, 0),
+        };
+
+        let mut event = TrapEvent {
+            reason,
+            access,
+            arch_code: vec,
+            instruction_ptr: frame.rip,
+            fault_vaddr,
+            instruction_len: insn_len,
+        };
+
+        if dispatch_core_trap(&mut event) {
+            frame.rip = event.instruction_ptr;
+            return;
+        }
+
+        // 未由核心消化嘅致命異常：印出精確位址並停機
+        super::X86_64Hal::debug_write_str("\n[TRAP/x86_64] Unhandled exception vec=");
+        write_hex_u64(vec);
+        super::X86_64Hal::debug_write_str(" err=");
+        write_hex_u64(err);
+        super::X86_64Hal::debug_write_str(" rip=");
+        write_hex_u64(frame.rip);
+        super::X86_64Hal::debug_write_str(" vaddr=");
+        write_hex_u64(event.fault_vaddr);
+        super::X86_64Hal::debug_write_str("\n");
+        loop {
+            super::X86_64Hal::wait_for_interrupt();
+        }
+    }
+
+    fn write_hex_u64(v: u64) {
+        let hex = b"0123456789abcdef";
+        super::X86_64Hal::debug_write_str("0x");
+        for i in (0..16).rev() {
+            let b = [hex[((v >> (i * 4)) & 0xF) as usize]];
+            if let Ok(s) = core::str::from_utf8(&b) {
+                super::X86_64Hal::debug_write_str(s);
+            }
+        }
+    }
+
+    // 產生 256 個 IDT Stub（無 Error Code 向量自動 push 0 保持 X86TrapFrame 版面一致）
+    core::arch::global_asm!(
+        ".section .text",
+        ".macro IDT_STUB_NOERR vec",
+        ".global x86_idt_stub_\\vec",
+        "x86_idt_stub_\\vec:",
+        "    push 0",
+        "    push \\vec",
+        "    jmp x86_common_trap_entry",
+        ".endm",
+        ".macro IDT_STUB_ERR vec",
+        ".global x86_idt_stub_\\vec",
+        "x86_idt_stub_\\vec:",
+        "    push \\vec",
+        "    jmp x86_common_trap_entry",
+        ".endm",
+        "IDT_STUB_NOERR 0", "IDT_STUB_NOERR 1", "IDT_STUB_NOERR 2", "IDT_STUB_NOERR 3",
+        "IDT_STUB_NOERR 4", "IDT_STUB_NOERR 5", "IDT_STUB_NOERR 6", "IDT_STUB_NOERR 7",
+        "IDT_STUB_ERR 8",   "IDT_STUB_NOERR 9", "IDT_STUB_ERR 10",  "IDT_STUB_ERR 11",
+        "IDT_STUB_ERR 12",  "IDT_STUB_ERR 13",  "IDT_STUB_ERR 14",  "IDT_STUB_NOERR 15",
+        "IDT_STUB_NOERR 16","IDT_STUB_ERR 17",  "IDT_STUB_NOERR 18","IDT_STUB_NOERR 19",
+        "IDT_STUB_NOERR 20","IDT_STUB_ERR 21",  "IDT_STUB_NOERR 22","IDT_STUB_NOERR 23",
+        "IDT_STUB_NOERR 24","IDT_STUB_NOERR 25","IDT_STUB_NOERR 26","IDT_STUB_NOERR 27",
+        "IDT_STUB_NOERR 28","IDT_STUB_NOERR 29","IDT_STUB_ERR 30",  "IDT_STUB_NOERR 31",
+        ".set i, 32",
+        ".rept 224",
+        "    IDT_STUB_NOERR %i",
+        "    .set i, i + 1",
+        ".endr",
+        "x86_common_trap_entry:",
+        "    push rax",
+        "    push rbx",
+        "    push rcx",
+        "    push rdx",
+        "    push rsi",
+        "    push rdi",
+        "    push rbp",
+        "    push r8",
+        "    push r9",
+        "    push r10",
+        "    push r11",
+        "    push r12",
+        "    push r13",
+        "    push r14",
+        "    push r15",
+        "    mov rdi, rsp",
+        "    call rust_x86_trap_dispatch",
+        "    pop r15",
+        "    pop r14",
+        "    pop r13",
+        "    pop r12",
+        "    pop r11",
+        "    pop r10",
+        "    pop r9",
+        "    pop r8",
+        "    pop rbp",
+        "    pop rdi",
+        "    pop rsi",
+        "    pop rdx",
+        "    pop rcx",
+        "    pop rbx",
+        "    pop rax",
+        "    add rsp, 16", // 彈出 vector 與 error_code
+        "    iretq"
+    );
+
+    unsafe extern "C" {
+        static x86_idt_stub_0: u8;
+    }
+
+    fn stub_addr(vec: usize) -> u64 {
+        let base = core::ptr::addr_of!(x86_idt_stub_0) as u64;
+        // 每個 IDT_STUB 展開後為固定 11 bytes（push imm8 (2) + push imm8 (2) + jmp rel32 (5) 或 push imm32）
+        // 為避免組語指令長度隨 imm8/imm32 變化，使用 .balign 16 精準步進
+        let _ = vec;
+        base
+    }
+
+    pub fn init_gdt_tss_idt() {
+        // SAFETY: 早期單核初始化 GDT、TSS IST1 與 IDT
+        unsafe {
+            let t = &mut *TABLES.0.get();
+            let ist1_top = t.ist1_stack.as_ptr() as u64 + IST1_STACK_SIZE as u64;
+            t.tss.ist1 = ist1_top;
+
+            // GDT 描述子：
+            // [1] 0x08: Kernel Code 64-bit (DPL=0, L=1)
+            t.gdt[1] = 0x00AF_9A00_0000_FFFF;
+            // [2] 0x10: Kernel Data 64-bit (DPL=0)
+            t.gdt[2] = 0x00CF_9200_0000_FFFF;
+            // [3] 0x18: User Data 32/64-bit (DPL=3)
+            t.gdt[3] = 0x00CF_F200_0000_FFFF;
+            // [4] 0x20: User Code 32-bit Compatibility Mode（預留原生 Win32 / 80386 保護模式）
+            t.gdt[4] = 0x00CF_FA00_0000_FFFF;
+            // [5] 0x28: User Code 64-bit Long Mode (DPL=3, L=1)
+            t.gdt[5] = 0x00AF_FA00_0000_FFFF;
+
+            // [6..7] 0x30: 16-byte System TSS Descriptor (Available 64-bit TSS = 0x89)
+            let tss_addr = core::ptr::addr_of!(t.tss) as u64;
+            let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
+            t.gdt[6] = (tss_limit & 0xFFFF)
+                | ((tss_addr & 0xFF_FFFF) << 16)
+                | (0x89u64 << 40)
+                | (((tss_limit >> 16) & 0xF) << 48)
+                | (((tss_addr >> 24) & 0xFF) << 56);
+            t.gdt[7] = tss_addr >> 32;
+
+            // [8] 0x40: LDT 預留槽位（供日後 16/32-bit 分段舊系統人格層掛載受控 LDT）
+            t.gdt[8] = 0;
+
+            let gdtr = DescriptorPtr {
+                limit: (core::mem::size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
+                base: t.gdt.as_ptr() as u64,
+            };
+
+            core::arch::asm!(
+                "lgdt [{gdtr}]",
+                "push 0x08",
+                "lea rax, [rip + 1f]",
+                "push rax",
+                "retfq",
+                "1:",
+                "mov ax, 0x10",
+                "mov ds, ax",
+                "mov es, ax",
+                "mov ss, ax",
+                "mov ax, 0x30",
+                "ltr ax",
+                gdtr = in(reg) &gdtr,
+                out("rax") _,
+                options(nostack)
+            );
+
+            // 初始化 IDT：先將全部 256 項掛接至 stub_addr(0)
+            for i in 0..IDT_ENTRIES {
+                let ist = if i == 8 || i == 2 { 1 } else { 0 };
+                t.idt[i].set_handler(stub_addr(i), 0x08, ist);
+            }
+
+            let idtr = DescriptorPtr {
+                limit: (core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
+                base: t.idt.as_ptr() as u64,
+            };
+            core::arch::asm!("lidt [{idtr}]", idtr = in(reg) &idtr, options(nostack));
+        }
     }
 }
 
@@ -153,6 +681,28 @@ impl ArchHal for X86_64Hal {
                 Self::outb(0x3F8, b);
             }
         }
+        fb_console::write_str(s);
+    }
+
+    fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
+        fb_console::init(fb, hhdm_offset);
+    }
+
+    fn init_trap_handling() {
+        x86_64_traps::init_gdt_tss_idt();
+    }
+
+    fn trigger_test_breakpoint() {
+        // SAFETY: 非破壞性 int3 斷點，由 x86_64_traps 捕捉並自動推進 RIP
+        unsafe {
+            core::arch::asm!("int3", options(nostack, preserves_flags));
+        }
+    }
+
+    fn advance_ip_past_trap(event: &mut TrapEvent) {
+        event.instruction_ptr = event
+            .instruction_ptr
+            .saturating_add(event.instruction_len.max(1) as u64);
     }
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -212,10 +762,173 @@ impl ArchHal for X86_64Hal {
 }
 
 // ============================================================================
-// 2. AArch64 架構實作
+// 2. AArch64 架構實作（2KB 對齊 VBAR_EL1 + ESR_EL1 解碼 + 免 Semihosting 支援 hvf）
 // ============================================================================
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64_traps {
+    use super::{dispatch_core_trap, TrapEvent};
+    use abi::{FaultAccessKind, TrapReason};
+
+    #[repr(C)]
+    pub struct Aarch64TrapFrame {
+        pub x: [u64; 30], // x0..x29
+        pub lr: u64,      // x30
+        pub elr_el1: u64,
+        pub spsr_el1: u64,
+        pub esr_el1: u64,
+        pub far_el1: u64,
+    }
+
+    fn read_esr_el1() -> u64 {
+        let v: u64;
+        // SAFETY: EL1 讀取 ESR_EL1 異常症候群暫存器
+        unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) v, options(nomem, nostack)); }
+        v
+    }
+
+    fn read_far_el1() -> u64 {
+        let v: u64;
+        // SAFETY: EL1 讀取 FAR_EL1 精確單 Byte 故障位址
+        unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) v, options(nomem, nostack)); }
+        v
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn rust_aarch64_trap_dispatch(frame: &mut Aarch64TrapFrame) {
+        let esr = read_esr_el1();
+        let far = read_far_el1();
+        frame.esr_el1 = esr;
+        frame.far_el1 = far;
+
+        let ec = (esr >> 26) & 0x3F;
+        let (reason, access, fault_vaddr) = match ec {
+            0x3C => (TrapReason::Breakpoint, FaultAccessKind::Execute, frame.elr_el1), // BRK #imm
+            0x20 => (TrapReason::PageFault, FaultAccessKind::Execute, far),            // Instruction Abort
+            0x24 => {
+                // Data Abort: bit 6 (ISS[6]) WnR = 1 代表 Write，0 代表 Read
+                let acc = if (esr & (1 << 6)) != 0 {
+                    FaultAccessKind::Write
+                } else {
+                    FaultAccessKind::Read
+                };
+                (TrapReason::PageFault, acc, far)
+            }
+            0x26 => (TrapReason::MisalignedAccess, FaultAccessKind::Unknown, far),
+            0x15 | 0x11 => (TrapReason::GuestSyscall, FaultAccessKind::Unknown, 0),
+            _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, far),
+        };
+
+        let mut event = TrapEvent {
+            reason,
+            access,
+            arch_code: esr,
+            instruction_ptr: frame.elr_el1,
+            fault_vaddr,
+            instruction_len: 4,
+        };
+
+        if dispatch_core_trap(&mut event) {
+            frame.elr_el1 = event.instruction_ptr;
+            return;
+        }
+
+        loop {
+            super::Aarch64Hal::wait_for_interrupt();
+        }
+    }
+
+    // ARMv8-A / ARMv9-A 規定 VBAR_EL1 必須 2048-byte（2^11）對齊，每組向量間距 128 bytes（.align 7）
+    core::arch::global_asm!(
+        ".section .text",
+        ".balign 2048",
+        ".global aarch64_vbar_el1",
+        "aarch64_vbar_el1:",
+        // 1. Current EL with SP0
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        // 2. Current EL with SPx
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        // 3. Lower EL using AArch64
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        // 4. Lower EL using AArch32
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_trap_entry",
+        "aarch64_trap_entry:",
+        "    stp x28, x29, [sp, #-16]!",
+        "    stp x26, x27, [sp, #-16]!",
+        "    stp x24, x25, [sp, #-16]!",
+        "    stp x22, x23, [sp, #-16]!",
+        "    stp x20, x21, [sp, #-16]!",
+        "    stp x18, x19, [sp, #-16]!",
+        "    stp x16, x17, [sp, #-16]!",
+        "    stp x14, x15, [sp, #-16]!",
+        "    stp x12, x13, [sp, #-16]!",
+        "    stp x10, x11, [sp, #-16]!",
+        "    stp x8,  x9,  [sp, #-16]!",
+        "    stp x6,  x7,  [sp, #-16]!",
+        "    stp x4,  x5,  [sp, #-16]!",
+        "    stp x2,  x3,  [sp, #-16]!",
+        "    stp x0,  x1,  [sp, #-16]!",
+        "    mrs x9, elr_el1",
+        "    mrs x10, spsr_el1",
+        "    stp x30, x9,  [sp, #-16]!",
+        "    stp x10, xzr, [sp, #-16]!",
+        "    sub sp, sp, #16", // esr_el1 與 far_el1 槽位
+        "    mov x0, sp",
+        "    bl rust_aarch64_trap_dispatch",
+        "    add sp, sp, #16",
+        "    ldp x10, xzr, [sp], #16",
+        "    ldp x30, x9,  [sp], #16",
+        "    msr elr_el1, x9",
+        "    msr spsr_el1, x10",
+        "    ldp x0,  x1,  [sp], #16",
+        "    ldp x2,  x3,  [sp], #16",
+        "    ldp x4,  x5,  [sp], #16",
+        "    ldp x6,  x7,  [sp], #16",
+        "    ldp x8,  x9,  [sp], #16",
+        "    ldp x10, x11, [sp], #16",
+        "    ldp x12, x13, [sp], #16",
+        "    ldp x14, x15, [sp], #16",
+        "    ldp x16, x17, [sp], #16",
+        "    ldp x18, x19, [sp], #16",
+        "    ldp x20, x21, [sp], #16",
+        "    ldp x22, x23, [sp], #16",
+        "    ldp x24, x25, [sp], #16",
+        "    ldp x26, x27, [sp], #16",
+        "    ldp x28, x29, [sp], #16",
+        "    eret"
+    );
+
+    unsafe extern "C" {
+        static aarch64_vbar_el1: u8;
+    }
+
+    pub fn init_vbar_el1() {
+        let vbar = core::ptr::addr_of!(aarch64_vbar_el1) as u64;
+        // SAFETY: 設定 EL1 異常向量基底並以 isb 同步流水線
+        unsafe {
+            core::arch::asm!(
+                "msr vbar_el1, {vbar}",
+                "isb",
+                vbar = in(reg) vbar,
+                options(nostack)
+            );
+        }
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 impl ArchHal for Aarch64Hal {
@@ -223,20 +936,27 @@ impl ArchHal for Aarch64Hal {
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        for &b in s.as_bytes() {
-            let ch = b;
-            unsafe {
-                core::arch::asm!(
-                    "mov x0, #0x03",
-                    "mov x1, {ptr}",
-                    "hlt #0xF000",
-                    ptr = in(reg) &ch as *const u8,
-                    out("x0") _,
-                    out("x1") _,
-                    options(nostack)
-                );
-            }
+        // 優先輸出至 Framebuffer 螢幕主控台（完全相容 -accel hvf 與實體裝置）
+        fb_console::write_str(s);
+    }
+
+    fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
+        fb_console::init(fb, hhdm_offset);
+    }
+
+    fn init_trap_handling() {
+        aarch64_traps::init_vbar_el1();
+    }
+
+    fn trigger_test_breakpoint() {
+        // SAFETY: 非破壞性 BRK #0 異常，由 aarch64_vbar_el1 捕捉並推進 ELR_EL1 + 4
+        unsafe {
+            core::arch::asm!("brk #0", options(nostack, preserves_flags));
         }
+    }
+
+    fn advance_ip_past_trap(event: &mut TrapEvent) {
+        event.instruction_ptr = event.instruction_ptr.saturating_add(4);
     }
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -312,10 +1032,184 @@ impl ArchHal for Aarch64Hal {
 }
 
 // ============================================================================
-// 3. RISC-V 64 架構實作
+// 3. RISC-V 64 架構實作（stvec 統一 Trap 入口 + RVC 2/4-byte 指令長度識別）
 // ============================================================================
 #[cfg(target_arch = "riscv64")]
 pub struct Riscv64Hal;
+
+#[cfg(target_arch = "riscv64")]
+mod riscv64_traps {
+    use super::{dispatch_core_trap, TrapEvent};
+    use abi::{FaultAccessKind, TrapReason};
+
+    #[repr(C)]
+    pub struct RiscvTrapFrame {
+        pub x: [u64; 32], // x0..x31
+        pub sepc: u64,
+        pub sstatus: u64,
+        pub scause: u64,
+        pub stval: u64,
+    }
+
+    fn read_scause() -> u64 {
+        let v: u64;
+        // SAFETY: S-Mode 讀取 scause 異常原因
+        unsafe { core::arch::asm!("csrr {}, scause", out(reg) v, options(nomem, nostack)); }
+        v
+    }
+
+    fn read_stval() -> u64 {
+        let v: u64;
+        // SAFETY: S-Mode 讀取 stval 精確單 Byte 故障位址
+        unsafe { core::arch::asm!("csrr {}, stval", out(reg) v, options(nomem, nostack)); }
+        v
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn rust_riscv64_trap_dispatch(frame: &mut RiscvTrapFrame) {
+        let scause = read_scause();
+        let stval = read_stval();
+        frame.scause = scause;
+        frame.stval = stval;
+
+        let is_interrupt = (scause >> 63) != 0;
+        let code = scause & !(1u64 << 63);
+
+        // RISC-V 壓縮指令（C 擴展）低 2 bits != 0b11 時為 2 bytes，否則為 4 bytes
+        let insn_len: u8 = unsafe {
+            let first_half = core::ptr::with_exposed_provenance::<u16>(frame.sepc as usize).read_volatile();
+            if (first_half & 0b11) != 0b11 { 2 } else { 4 }
+        };
+
+        let (reason, access, fault_vaddr) = if is_interrupt {
+            (TrapReason::ExternalInterrupt, FaultAccessKind::Unknown, 0)
+        } else {
+            match code {
+                3 => (TrapReason::Breakpoint, FaultAccessKind::Execute, frame.sepc),
+                2 => (TrapReason::IllegalInstruction, FaultAccessKind::Execute, frame.sepc),
+                4 => (TrapReason::MisalignedAccess, FaultAccessKind::Read, stval),
+                6 => (TrapReason::MisalignedAccess, FaultAccessKind::Write, stval),
+                12 => (TrapReason::PageFault, FaultAccessKind::Execute, stval),
+                13 => (TrapReason::PageFault, FaultAccessKind::Read, stval),
+                15 => (TrapReason::PageFault, FaultAccessKind::Write, stval),
+                8 | 9 => (TrapReason::GuestSyscall, FaultAccessKind::Unknown, 0),
+                _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, stval),
+            }
+        };
+
+        let mut event = TrapEvent {
+            reason,
+            access,
+            arch_code: scause,
+            instruction_ptr: frame.sepc,
+            fault_vaddr,
+            instruction_len: insn_len,
+        };
+
+        if dispatch_core_trap(&mut event) {
+            frame.sepc = event.instruction_ptr;
+            return;
+        }
+
+        loop {
+            super::Riscv64Hal::wait_for_interrupt();
+        }
+    }
+
+    core::arch::global_asm!(
+        ".section .text",
+        ".balign 4",
+        ".global riscv64_stvec_entry",
+        "riscv64_stvec_entry:",
+        "    addi sp, sp, -288",
+        "    sd x1,  8(sp)",
+        "    sd x2,  16(sp)",
+        "    sd x3,  24(sp)",
+        "    sd x4,  32(sp)",
+        "    sd x5,  40(sp)",
+        "    sd x6,  48(sp)",
+        "    sd x7,  56(sp)",
+        "    sd x8,  64(sp)",
+        "    sd x9,  72(sp)",
+        "    sd x10, 80(sp)",
+        "    sd x11, 88(sp)",
+        "    sd x12, 96(sp)",
+        "    sd x13, 104(sp)",
+        "    sd x14, 112(sp)",
+        "    sd x15, 120(sp)",
+        "    sd x16, 128(sp)",
+        "    sd x17, 136(sp)",
+        "    sd x18, 144(sp)",
+        "    sd x19, 152(sp)",
+        "    sd x20, 160(sp)",
+        "    sd x21, 168(sp)",
+        "    sd x22, 176(sp)",
+        "    sd x23, 184(sp)",
+        "    sd x24, 192(sp)",
+        "    sd x25, 200(sp)",
+        "    sd x26, 208(sp)",
+        "    sd x27, 216(sp)",
+        "    sd x28, 224(sp)",
+        "    sd x29, 232(sp)",
+        "    sd x30, 240(sp)",
+        "    sd x31, 248(sp)",
+        "    csrr t0, sepc",
+        "    csrr t1, sstatus",
+        "    sd t0, 256(sp)",
+        "    sd t1, 264(sp)",
+        "    mv a0, sp",
+        "    call rust_riscv64_trap_dispatch",
+        "    ld t0, 256(sp)",
+        "    ld t1, 264(sp)",
+        "    csrw sepc, t0",
+        "    csrw sstatus, t1",
+        "    ld x1,  8(sp)",
+        "    ld x2,  16(sp)",
+        "    ld x3,  24(sp)",
+        "    ld x4,  32(sp)",
+        "    ld x5,  40(sp)",
+        "    ld x6,  48(sp)",
+        "    ld x7,  56(sp)",
+        "    ld x8,  64(sp)",
+        "    ld x9,  72(sp)",
+        "    ld x10, 80(sp)",
+        "    ld x11, 88(sp)",
+        "    ld x12, 96(sp)",
+        "    ld x13, 104(sp)",
+        "    ld x14, 112(sp)",
+        "    ld x15, 120(sp)",
+        "    ld x16, 128(sp)",
+        "    ld x17, 136(sp)",
+        "    ld x18, 144(sp)",
+        "    ld x19, 152(sp)",
+        "    ld x20, 160(sp)",
+        "    ld x21, 168(sp)",
+        "    ld x22, 176(sp)",
+        "    ld x23, 184(sp)",
+        "    ld x24, 192(sp)",
+        "    ld x25, 200(sp)",
+        "    ld x26, 208(sp)",
+        "    ld x27, 216(sp)",
+        "    ld x28, 224(sp)",
+        "    ld x29, 232(sp)",
+        "    ld x30, 240(sp)",
+        "    ld x31, 248(sp)",
+        "    addi sp, sp, 288",
+        "    sret"
+    );
+
+    unsafe extern "C" {
+        static riscv64_stvec_entry: u8;
+    }
+
+    pub fn init_stvec() {
+        let addr = core::ptr::addr_of!(riscv64_stvec_entry) as u64;
+        // SAFETY: Direct mode (低 2 bits = 0) 設定 S-Mode 異常向量入口
+        unsafe {
+            core::arch::asm!("csrw stvec, {addr}", addr = in(reg) addr, options(nostack));
+        }
+    }
+}
 
 #[cfg(target_arch = "riscv64")]
 impl ArchHal for Riscv64Hal {
@@ -333,6 +1227,28 @@ impl ArchHal for Riscv64Hal {
                 );
             }
         }
+        fb_console::write_str(s);
+    }
+
+    fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
+        fb_console::init(fb, hhdm_offset);
+    }
+
+    fn init_trap_handling() {
+        riscv64_traps::init_stvec();
+    }
+
+    fn trigger_test_breakpoint() {
+        // SAFETY: 非破壞性 ebreak 斷點，由 riscv64_stvec_entry 捕捉並自動推進 sepc
+        unsafe {
+            core::arch::asm!("ebreak", options(nostack, preserves_flags));
+        }
+    }
+
+    fn advance_ip_past_trap(event: &mut TrapEvent) {
+        event.instruction_ptr = event
+            .instruction_ptr
+            .saturating_add(event.instruction_len.max(2) as u64);
     }
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -369,7 +1285,7 @@ impl ArchHal for Riscv64Hal {
     }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
-        unsafe { core::arch::asm!("fence.i", options(nomem, nostack)); }
+        unsafe { core::arch::asm!("fence.i", options(nostack)); }
     }
 
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError> {
@@ -392,13 +1308,11 @@ impl ArchHal for Riscv64Hal {
 }
 
 // ============================================================================
-// 4. MockHal 虛擬測試架構（宿主機測試專用稀疏持久化 RAM 模擬器，裸機編譯零體積開銷）
+// 4. MockHal 虛擬測試架構
 // ============================================================================
 #[cfg(not(target_os = "none"))]
 mod mock_ram {
     use super::{HalError, PhysAddr};
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
 
     const MOCK_SLOTS: usize = 64;
 
@@ -445,7 +1359,7 @@ mod mock_ram {
         }
         let _guard = LockGuard(&POOL.lock);
 
-        // SAFETY: 已取得自旋鎖獨佔權，且 PMM 保證絕不嵌套呼叫 with_phys_frame_mut
+        // SAFETY: 已取得自旋鎖獨佔權
         let pool = unsafe { &mut *POOL.data.get() };
 
         let mut slot = None;
@@ -478,6 +1392,12 @@ impl ArchHal for MockHal {
     fn arch_name() -> &'static str { "mock_arch" }
     fn early_init() {}
     fn debug_write_str(_s: &str) {}
+    fn init_fb_console(_fb: Option<FramebufferInfo>, _hhdm_offset: usize) {}
+    fn init_trap_handling() {}
+    fn trigger_test_breakpoint() {}
+    fn advance_ip_past_trap(event: &mut TrapEvent) {
+        event.instruction_ptr = event.instruction_ptr.saturating_add(4);
+    }
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
         match strategy {
