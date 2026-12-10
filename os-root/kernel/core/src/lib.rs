@@ -2,17 +2,41 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod pmm;
+
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
+use core::fmt::{self, Write};
+use core::marker::PhantomData;
 use kernel_hal::{ArchHal, BootHandOff, IommuStatus, PhysAccessStrategy};
+use pmm::{PAGE_SIZE_4K, Pmm};
 
-/// 微核心跨架構統一啟動序列（零 unsafe、零位元寬度耦合，通吃 32-bit / 64-bit / 128-bit）
-pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff) {
+struct CoreConsole<H: ArchHal>(PhantomData<H>);
+
+impl<H: ArchHal> CoreConsole<H> {
+    const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<H: ArchHal> Write for CoreConsole<H> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        H::debug_write_str(s);
+        Ok(())
+    }
+}
+
+/// 微核心跨架構統一啟動序列（100% 零 unsafe）
+pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     H::early_init();
-    H::debug_write_str("\n[KERNEL] Microkernel v0.1 booting on arch: ");
-    H::debug_write_str(H::arch_name());
-    H::debug_write_str("\n");
+    let mut out = CoreConsole::<H>::new();
 
-    // 1. 初始化實體頁存取窗口（自動分流 64-bit HHDM 與 32-bit Per-CPU Fixmap）
+    let _ = writeln!(
+        out,
+        "\n[KERNEL] Microkernel v0.1 booting on arch: {}",
+        H::arch_name()
+    );
+
+    // 1. 初始化實體頁存取窗口（64-bit HHDM / 32-bit Per-CPU Fixmap）
     match H::init_phys_access(handoff.phys_strategy) {
         Ok(()) => match handoff.phys_strategy {
             PhysAccessStrategy::LinearHhdm { .. } => {
@@ -24,10 +48,52 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff) {
         },
         Err(_) => {
             H::debug_write_str("[PMM] Physical frame window init FAILED\n");
+            return;
         }
     }
 
-    // 2. 鎖定或排程 IOMMU，保護 VMO_SECRET_LOCKED 金鑰記憶體免受物理 DMA 竊取
+    // 2. 初始化稀疏分塊 PMM 並執行多粒度與機密頁清零自檢
+    if !handoff.memory_map.is_empty() {
+        match Pmm::init::<H>(handoff.memory_map) {
+            Ok(mut pmm) => {
+                let st = pmm.stats();
+                let usable_mib = (st.total_usable_frames * PAGE_SIZE_4K) / (1024 * 1024);
+                let free_mib = (st.free_frames * PAGE_SIZE_4K) / (1024 * 1024);
+                let reclaim_kib = st.reclaimable_bytes / 1024;
+                let kern_kib = st.kernel_and_modules_bytes / 1024;
+                let meta_kib = (st.metadata_frames * PAGE_SIZE_4K) / 1024;
+
+                let _ = writeln!(
+                    out,
+                    "[PMM] Map entries: {} | Active 128MiB chunks: {} | Metadata overhead: {} KiB",
+                    st.parsed_regions, st.active_chunks, meta_kib
+                );
+                let _ = writeln!(
+                    out,
+                    "[PMM] Usable RAM: {} MiB ({} free frames, {} MiB) | Reclaimable: {} KiB | Kernel: {} KiB",
+                    usable_mib, st.free_frames, free_mib, reclaim_kib, kern_kib
+                );
+
+                match pmm.run_boot_self_test::<H>() {
+                    Ok(rep) => {
+                        let _ = writeln!(
+                            out,
+                            "[PMM-TEST] PASS | 4K=0x{:x} | 16K(Apple)=0x{:x} | 64K(DMA)=0x{:x} | SecretZeroize=OK",
+                            rep.frame_4k, rep.frame_16k, rep.dma_64k
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[PMM-TEST] FAILED: {:?}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
+            }
+        }
+    }
+
+    // 3. 鎖定或排程早期 IOMMU
     match H::iommu_lockdown_early(handoff) {
         Ok(IommuStatus::LockedDownStrict) => {
             H::debug_write_str("[SEC] Early IOMMU DMA protection: STRICT LOCKED\n");
@@ -40,7 +106,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff) {
         }
     }
 
-    // 3. 清理加密/向量暫存器並驗證 4KB / 16KB 分頁與硬體 TSO 探測管線
+    // 4. 清理加密/向量暫存器並探測分頁粒度與硬體 TSO
     H::scrub_crypto_registers();
     let gran = H::supported_page_granularities();
     if gran.contains(PageGranularityMask::PAGE_16K) {
@@ -64,10 +130,10 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff) {
         }
     }
 
-    H::debug_write_str("[READY] 17 orthogonal syscalls & Capability table initialized.\n");
+    H::debug_write_str("[READY] 17 orthogonal syscalls & PMM initialized.\n");
 }
 
-pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff) -> ! {
+pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     kernel_bootstrap_once::<H>(handoff);
     loop {
         H::wait_for_interrupt();
@@ -77,7 +143,9 @@ pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kernel_hal::MockHal;
+    use abi::VmoFlags;
+    use kernel_hal::{MockHal, PhysMemRegion, PhysRegionKind};
+    use pmm::{AllocRequest, Pmm, PmmError};
 
     #[test]
     fn verify_both_64bit_hhdm_and_32bit_fixmap_contracts() {
@@ -85,15 +153,16 @@ mod tests {
             phys_strategy: PhysAccessStrategy::LinearHhdm {
                 base_offset: 0xffff_8000_0000_0000,
             },
+            memory_map: &[],
             acpi_rsdp_phys: None,
             dtb_phys: None,
             framebuffer_ready: true,
         };
         kernel_bootstrap_once::<MockHal>(&hhdm_boot);
 
-        // 模擬 32-bit PAE/LPAE 系統（無 HHDM，使用 4 個 Per-CPU Fixmap 槽位存取高於 4GB 嘅 64-bit 實體位址）
         let fixmap_boot = BootHandOff {
             phys_strategy: PhysAccessStrategy::ScopedFixmap { slots_per_cpu: 4 },
+            memory_map: &[],
             acpi_rsdp_phys: None,
             dtb_phys: None,
             framebuffer_ready: false,
@@ -107,5 +176,46 @@ mod tests {
         })
         .expect("Fixmap closure access should succeed");
         assert!(all_zero);
+    }
+
+    #[test]
+    fn verify_pmm_alignments_dma_ceiling_and_secret_zeroize() {
+        // 模擬跨越低 4GiB (0x4000_0000 ARM64 起點) 與高於 4GiB (0x2_0000_0000) 嘅稀疏實體記憶體地圖
+        let regions = [
+            PhysMemRegion {
+                base: 0x0000_0000,
+                len: 0x0010_0000,
+                kind: PhysRegionKind::Reserved,
+            },
+            PhysMemRegion {
+                base: 0x4000_0000,
+                len: 256 * 4096, // 1 MiB Usable (< 4GiB)
+                kind: PhysRegionKind::Usable,
+            },
+            PhysMemRegion {
+                base: 0x2_0000_0000,
+                len: 256 * 4096, // 1 MiB Usable (> 4GiB)
+                kind: PhysRegionKind::Usable,
+            },
+        ];
+
+        let mut pmm = Pmm::init::<MockHal>(&regions).expect("PMM init should succeed");
+        assert_eq!(pmm.stats().active_chunks, 2);
+        // 512 頁扣減 2 個分塊各 2 頁位圖 = 508 個可用頁
+        assert_eq!(pmm.stats().free_frames, 508);
+
+        // 執行完整自檢（4K + 16K Apple 對齊 + 64K <4GB DMA + SecretLocked 清零）
+        let rep = pmm.run_boot_self_test::<MockHal>().expect("Self-test must pass");
+        assert_eq!(rep.frame_16k & 0x3FFF, 0);
+        assert_eq!(rep.dma_64k & 0xFFFF, 0);
+        assert!(rep.dma_64k < 0x1_0000_0000);
+        assert_eq!(pmm.stats().free_frames, 508);
+
+        // 額外驗證 Double Free 攔截
+        let p = pmm
+            .alloc_frames::<MockHal>(AllocRequest::page_4k(VmoFlags::SECRET_LOCKED))
+            .unwrap();
+        assert_eq!(pmm.free_frames::<MockHal>(p, 1), Ok(1));
+        assert_eq!(pmm.free_frames::<MockHal>(p, 1), Err(PmmError::DoubleFree));
     }
 }
