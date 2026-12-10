@@ -181,7 +181,7 @@ fn hardware_syscall_bridge<H: ArchHal>(nr: u64, args: [u64; 6]) -> UserSyscallAc
     let after_tid = rt.sched.current_tid();
     if is_exit {
         UserSyscallAction::Exit(args[0] as i64)
-    } else if after_tid != before_tid || ret == crate::syscall::E_BLOCKED {
+    } else if after_tid != before_tid {
         UserSyscallAction::Yielded(ret)
     } else {
         UserSyscallAction::Resume(ret)
@@ -395,6 +395,552 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
     })
 }
 
+
+pub const USER_PAGER_CLIENT_VADDR: u64 = 0x0000_0000_0040_3000;
+pub const USER_PAGER_SERVER_VADDR: u64 = 0x0000_0000_0040_4000;
+pub const PAGER_SCRATCH_VADDR: u64 = 0x0000_0000_0050_0000;
+pub const ZERO_PAGE_FAULT_VADDR: u64 = 0x0000_0000_0000_0042;
+pub const EXPECTED_STEP6C_EXIT: i64 = 0x6502_5BA5;
+
+/// x86_64 Ring-3 Retro Client：綁定 FaultHandlerBind(13) -> 觸發 0x42 零頁斷頁 -> 重入讀回 0xA5 並讀寫 0x0 (0x5B) -> ThreadExit(0x65025BA5)
+const X86_64_RETRO_CLIENT: &[u8] = &[
+    0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1
+    0x48, 0xC1, 0xE7, 0x20,       // shl rdi, 32          (client_fault_ep = 0x1_0000_0000)
+    0x31, 0xF6,                   // xor esi, esi         (self thread)
+    0xB8, 0x0D, 0x00, 0x00, 0x00, // mov eax, 13          (SyscallId::FaultHandlerBind)
+    0xCD, 0x80,                   // int 0x80
+    0xBB, 0x02, 0x65, 0x00, 0x00, // mov ebx, 0x6502      (跨斷頁暫存器保存哨兵)
+    0xB9, 0x42, 0x00, 0x00, 0x00, // mov ecx, 0x42        (單 Byte 零頁目標 0x0000_0042)
+    0x0F, 0xB6, 0x11,             // movzx edx, byte [rcx] -> 首次觸發 #PF，Pager 補頁後重入讀出 0xA5
+    0x31, 0xC9,                   // xor ecx, ecx         (rcx = 0x0000_0000)
+    0xC6, 0x01, 0x5B,             // mov byte [rcx], 0x5B (直接寫入真實 0x0 零位址)
+    0x0F, 0xB6, 0x01,             // movzx eax, byte [rcx] (由 0x0 讀回 0x5B)
+    0xC1, 0xE3, 0x10,             // shl ebx, 16
+    0xC1, 0xE0, 0x08,             // shl eax, 8
+    0x09, 0xC3,                   // or  ebx, eax
+    0x09, 0xD3,                   // or  ebx, edx         (ebx = 0x6502_5BA5)
+    0x89, 0xDF,                   // mov edi, ebx
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2           (SyscallId::ThreadExit)
+    0xCD, 0x80,                   // int 0x80
+    0xEB, 0xFE,                   // jmp $
+];
+
+/// x86_64 Ring-3 User-Mode Pager：IpcRecv(8) -> VmoCreate(10) -> VmarMap(11) 寫入 0xA5 -> VmarMap(11) Client 0x0 -> VmarUnmap(12) -> IpcCall(9)
+const X86_64_USER_PAGER: &[u8] = &[
+    0x49, 0xBF, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, // movabs r15, 0x1_0001_0000 (pager_ep_cap)
+    0x4C, 0x89, 0xFF,             // mov rdi, r15
+    0xBE, 0x01, 0x00, 0x00, 0x00, // mov esi, 1           (mode_sel=1: 回傳單 Byte fault_vaddr)
+    0xB8, 0x08, 0x00, 0x00, 0x00, // mov eax, 8           (SyscallId::IpcRecv)
+    0xCD, 0x80,                   // int 0x80
+    0x49, 0x89, 0xC4,             // mov r12, rax         (r12 = fault_vaddr = 0x42)
+    0xBF, 0x01, 0x00, 0x00, 0x00, // mov edi, 1           (1 頁 4KB VMO)
+    0x31, 0xF6,                   // xor esi, esi
+    0xB8, 0x0A, 0x00, 0x00, 0x00, // mov eax, 10          (SyscallId::VmoCreate)
+    0xCD, 0x80,                   // int 0x80
+    0x49, 0x89, 0xC5,             // mov r13, rax         (r13 = vmo_cap)
+    0x49, 0x8D, 0x7F, 0x01,       // lea rdi, [r15 + 1]   (pager_own_vmar_cap)
+    0x4C, 0x89, 0xEE,             // mov rsi, r13
+    0xBA, 0x00, 0x00, 0x50, 0x00, // mov edx, 0x00500000
+    0x41, 0xBA, 0x00, 0x10, 0x00, 0x00, // mov r10d, 0x1000
+    0x41, 0xB8, 0x03, 0x00, 0x00, 0x00, // mov r8d, 3     (READ | WRITE)
+    0x45, 0x31, 0xC9,             // xor r9d, r9d
+    0xB8, 0x0B, 0x00, 0x00, 0x00, // mov eax, 11          (SyscallId::VmarMap)
+    0xCD, 0x80,                   // int 0x80
+    0x44, 0x89, 0xE0,             // mov eax, r12d
+    0x25, 0xFF, 0x0F, 0x00, 0x00, // and eax, 0x0fff
+    0x05, 0x00, 0x00, 0x50, 0x00, // add eax, 0x00500000
+    0xC6, 0x00, 0xA5,             // mov byte [rax], 0xA5 (精準寫入單 Byte 斷頁偏移)
+    0x49, 0x8D, 0x7F, 0x02,       // lea rdi, [r15 + 2]   (client_retro_vmar_cap: ALLOW_ZERO_PAGE)
+    0x4C, 0x89, 0xEE,             // mov rsi, r13
+    0x4C, 0x89, 0xE2,             // mov rdx, r12
+    0x48, 0x81, 0xE2, 0x00, 0xF0, 0xFF, 0xFF, // and rdx, -4096 (fault_page = 0x0)
+    0x41, 0xBA, 0x00, 0x10, 0x00, 0x00, // mov r10d, 0x1000
+    0x41, 0xB8, 0x03, 0x00, 0x00, 0x00, // mov r8d, 3
+    0x45, 0x31, 0xC9,             // xor r9d, r9d
+    0xB8, 0x0B, 0x00, 0x00, 0x00, // mov eax, 11          (SyscallId::VmarMap)
+    0xCD, 0x80,                   // int 0x80
+    0x49, 0x8D, 0x7F, 0x01,       // lea rdi, [r15 + 1]
+    0xBE, 0x00, 0x00, 0x50, 0x00, // mov esi, 0x00500000
+    0xB8, 0x0C, 0x00, 0x00, 0x00, // mov eax, 12          (SyscallId::VmarUnmap)
+    0xCD, 0x80,                   // int 0x80
+    0x4C, 0x89, 0xFF,             // mov rdi, r15
+    0x31, 0xF6,                   // xor esi, esi         (status = 0 -> 喚醒 Client)
+    0xB8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9           (SyscallId::IpcCall / ReplyRecv)
+    0xCD, 0x80,                   // int 0x80
+    0xEB, 0xFE,                   // jmp $
+];
+
+/// AArch64 EL0 Retro Client
+const AARCH64_RETRO_CLIENT_WORDS: &[u32] = &[
+    0xD2C0_0020, // movz x0, #0x1, lsl #32    (client_fault_ep = 0x1_0000_0000)
+    0xD280_0001, // movz x1, #0
+    0xD280_01A8, // movz x8, #13              (SyscallId::FaultHandlerBind)
+    0xD400_0001, // svc  #0
+    0xD28C_A053, // movz x19, #0x6502         (跨斷頁哨兵暫存器)
+    0xD280_0854, // movz x20, #0x42           (單 Byte 零頁位址 0x0000_0042)
+    0x3940_0295, // ldrb w21, [x20]           -> 首次觸發 EL0 Data Abort，補頁重入讀出 0xA5
+    0xD280_0016, // movz x22, #0              (x22 = 0x0000_0000)
+    0xD280_0B77, // movz x23, #0x5b
+    0x3900_02D7, // strb w23, [x22]           (寫入真實 0x0 零位址)
+    0x3940_02D8, // ldrb w24, [x22]           (由 0x0 讀回 0x5B)
+    0xAA18_22A0, // orr  x0, x21, x24, lsl #8
+    0xAA13_4000, // orr  x0, x0, x19, lsl #16 (x0 = 0x6502_5BA5)
+    0xD280_0048, // movz x8, #2               (SyscallId::ThreadExit)
+    0xD400_0001, // svc  #0
+    0x1400_0000, // b    .
+];
+
+/// AArch64 EL0 User-Mode Pager
+const AARCH64_USER_PAGER_WORDS: &[u32] = &[
+    0xD2A0_0033, // movz x19, #0x1, lsl #16
+    0xF2C0_0033, // movk x19, #0x1, lsl #32   (x19 = pager_ep_cap = 0x1_0001_0000)
+    0xAA13_03E0, // mov  x0, x19
+    0xD280_0021, // movz x1, #1               (mode_sel=1)
+    0xD280_0108, // movz x8, #8               (SyscallId::IpcRecv)
+    0xD400_0001, // svc  #0
+    0xAA00_03F4, // mov  x20, x0              (x20 = fault_vaddr = 0x42)
+    0xD340_2E95, // ubfx x21, x20, #0, #12    (x21 = byte_offset = 0x42)
+    0xCB15_0296, // sub  x22, x20, x21        (x22 = fault_page  = 0x0)
+    0xD280_0020, // movz x0, #1
+    0xD280_0001, // movz x1, #0
+    0xD280_0148, // movz x8, #10              (SyscallId::VmoCreate)
+    0xD400_0001, // svc  #0
+    0xAA00_03F7, // mov  x23, x0              (x23 = vmo_cap)
+    0xD2A0_0A18, // movz x24, #0x50, lsl #16  (x24 = 0x0050_0000)
+    0x9100_0660, // add  x0, x19, #1          (pager_own_vmar_cap)
+    0xAA17_03E1, // mov  x1, x23
+    0xAA18_03E2, // mov  x2, x24
+    0xD282_0003, // movz x3, #0x1000
+    0xD280_0064, // movz x4, #3               (READ | WRITE)
+    0xD280_0005, // movz x5, #0
+    0xD280_0168, // movz x8, #11              (SyscallId::VmarMap)
+    0xD400_0001, // svc  #0
+    0x8B15_0309, // add  x9, x24, x21         (x9 = 0x0050_0042)
+    0xD280_14AA, // movz x10, #0xa5
+    0x3900_012A, // strb w10, [x9]            (寫入 0xA5)
+    0x9100_0A60, // add  x0, x19, #2          (client_retro_vmar_cap: ALLOW_ZERO_PAGE)
+    0xAA17_03E1, // mov  x1, x23
+    0xAA16_03E2, // mov  x2, x22              (0x0000_0000)
+    0xD282_0003, // movz x3, #0x1000
+    0xD280_0064, // movz x4, #3
+    0xD280_0005, // movz x5, #0
+    0xD280_0168, // movz x8, #11              (SyscallId::VmarMap)
+    0xD400_0001, // svc  #0
+    0x9100_0660, // add  x0, x19, #1
+    0xAA18_03E1, // mov  x1, x24
+    0xD280_0188, // movz x8, #12              (SyscallId::VmarUnmap)
+    0xD400_0001, // svc  #0
+    0xAA13_03E0, // mov  x0, x19
+    0xD280_0001, // movz x1, #0
+    0xD280_0128, // movz x8, #9               (SyscallId::IpcCall / ReplyRecv)
+    0xD400_0001, // svc  #0
+    0x1400_0000, // b    .
+];
+
+/// RISC-V 64 U-Mode Retro Client
+const RISCV64_RETRO_CLIENT_WORDS: &[u32] = &[
+    0x0010_0513, // addi a0, zero, 1
+    0x0205_1513, // slli a0, a0, 32           (client_fault_ep = 0x1_0000_0000)
+    0x0000_0593, // addi a1, zero, 0
+    0x00D0_0893, // addi a7, zero, 13         (SyscallId::FaultHandlerBind)
+    0x0000_0073, // ecall
+    0x0000_6437, // lui  s0, 0x6
+    0x5024_0413, // addi s0, s0, 0x502        (s0 = 0x6502 哨兵)
+    0x0420_0493, // addi s1, zero, 0x42       (s1 = 0x0000_0042)
+    0x0004_C903, // lbu  s2, 0(s1)            -> 首次觸發 U-Mode Load Page Fault，補頁重入讀出 0xA5
+    0x05B0_0293, // addi t0, zero, 0x5b
+    0x0050_0023, // sb   t0, 0(zero)          (寫入真實 0x0 零位址)
+    0x0000_4983, // lbu  s3, 0(zero)          (由 0x0 讀回 0x5B)
+    0x0104_1413, // slli s0, s0, 16
+    0x0089_9993, // slli s3, s3, 8
+    0x0134_6533, // or   a0, s0, s3
+    0x0125_6533, // or   a0, a0, s2           (a0 = 0x6502_5BA5)
+    0x0020_0893, // addi a7, zero, 2          (SyscallId::ThreadExit)
+    0x0000_0073, // ecall
+    0x0000_006F, // j    .
+];
+
+/// RISC-V 64 U-Mode Pager
+const RISCV64_USER_PAGER_WORDS: &[u32] = &[
+    0x0010_0413, // addi s0, zero, 1
+    0x0104_1413, // slli s0, s0, 16
+    0x0010_0293, // addi t0, zero, 1
+    0x0202_9293, // slli t0, t0, 32
+    0x0054_6433, // or   s0, s0, t0           (s0 = pager_ep_cap = 0x1_0001_0000)
+    0x0004_0513, // addi a0, s0, 0
+    0x0010_0593, // addi a1, zero, 1          (mode_sel=1)
+    0x0080_0893, // addi a7, zero, 8          (SyscallId::IpcRecv)
+    0x0000_0073, // ecall
+    0x00C5_5493, // srli s1, a0, 12
+    0x00C4_9493, // slli s1, s1, 12           (s1 = fault_page = 0x0)
+    0x4095_0933, // sub  s2, a0, s1           (s2 = byte_offset = 0x42)
+    0x0010_0513, // addi a0, zero, 1
+    0x0000_0593, // addi a1, zero, 0
+    0x00A0_0893, // addi a7, zero, 10         (SyscallId::VmoCreate)
+    0x0000_0073, // ecall
+    0x0005_0993, // addi s3, a0, 0            (s3 = vmo_cap)
+    0x0050_0A37, // lui  s4, 0x500            (s4 = 0x0050_0000)
+    0x0014_0513, // addi a0, s0, 1            (pager_own_vmar_cap)
+    0x0009_8593, // addi a1, s3, 0
+    0x000A_0613, // addi a2, s4, 0
+    0x0000_16B7, // lui  a3, 0x1              (0x1000)
+    0x0030_0713, // addi a4, zero, 3          (READ | WRITE)
+    0x0000_0793, // addi a5, zero, 0
+    0x00B0_0893, // addi a7, zero, 11         (SyscallId::VmarMap)
+    0x0000_0073, // ecall
+    0x012A_02B3, // add  t0, s4, s2           (t0 = 0x0050_0042)
+    0x0A50_0313, // addi t1, zero, 0xa5
+    0x0062_8023, // sb   t1, 0(t0)            (寫入 0xA5)
+    0x0024_0513, // addi a0, s0, 2            (client_retro_vmar_cap: ALLOW_ZERO_PAGE)
+    0x0009_8593, // addi a1, s3, 0
+    0x0004_8613, // addi a2, s1, 0            (0x0000_0000)
+    0x0000_16B7, // lui  a3, 0x1
+    0x0030_0713, // addi a4, zero, 3
+    0x0000_0793, // addi a5, zero, 0
+    0x00B0_0893, // addi a7, zero, 11         (SyscallId::VmarMap)
+    0x0000_0073, // ecall
+    0x0014_0513, // addi a0, s0, 1
+    0x000A_0593, // addi a1, s4, 0
+    0x00C0_0893, // addi a7, zero, 12         (SyscallId::VmarUnmap)
+    0x0000_0073, // ecall
+    0x0004_0513, // addi a0, s0, 0
+    0x0000_0593, // addi a1, zero, 0
+    0x0090_0893, // addi a7, zero, 9          (SyscallId::IpcCall / ReplyRecv)
+    0x0000_0073, // ecall
+    0x0000_006F, // j    .
+];
+
+fn load_step6c_payloads<H: ArchHal>(
+    client_code_paddr: PhysAddr,
+    pager_code_paddr: PhysAddr,
+) -> Result<(), VmmError> {
+    let arch_id = H::user_code_arch_id();
+    H::with_phys_frame_mut(client_code_paddr, 12, |buf| {
+        buf.fill(0);
+        match arch_id {
+            1 => buf[..X86_64_RETRO_CLIENT.len()].copy_from_slice(X86_64_RETRO_CLIENT),
+            2 => write_words_le(buf, AARCH64_RETRO_CLIENT_WORDS),
+            3 => write_words_le(buf, RISCV64_RETRO_CLIENT_WORDS),
+            _ => {}
+        }
+    })?;
+    H::with_phys_frame_mut(pager_code_paddr, 12, |buf| {
+        buf.fill(0);
+        match arch_id {
+            1 => buf[..X86_64_USER_PAGER.len()].copy_from_slice(X86_64_USER_PAGER),
+            2 => write_words_le(buf, AARCH64_USER_PAGER_WORDS),
+            3 => write_words_le(buf, RISCV64_USER_PAGER_WORDS),
+            _ => {}
+        }
+    })?;
+    H::sync_user_code_frame(client_code_paddr);
+    H::sync_user_code_frame(pager_code_paddr);
+    Ok(())
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Step6PagerReport {
+    pub faults_handled: u32,
+    pub fault_vaddr: u64,
+    pub zero_page_paddr: PhysAddr,
+    pub client_exit_code: i64,
+    pub scratch_unmapped: bool,
+    pub pager_parked: bool,
+}
+
+/// 第 6C 步開機實戰驗證：真實雙 User-Mode 執行緒（Retro Client + Pager）單 Byte 零頁按需映射與原指令重入
+pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
+    alloc: &mut A,
+) -> Result<Step6PagerReport, &'static str> {
+    let mode = H::mmu_mode();
+    let client_pt_root =
+        create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc client_pt_root failed")?;
+    let pager_pt_root =
+        create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc pager_pt_root failed")?;
+
+    let client_code_frame = alloc.alloc_frame_4k().ok_or("alloc client_code failed")?;
+    let client_stack_frame = alloc.alloc_frame_4k().ok_or("alloc client_stack failed")?;
+    let pager_code_frame = alloc.alloc_frame_4k().ok_or("alloc pager_code failed")?;
+    let pager_stack_frame = alloc.alloc_frame_4k().ok_or("alloc pager_stack failed")?;
+
+    H::with_phys_frame_mut(client_stack_frame, 12, |b| b.fill(0))
+        .map_err(|_| "zero client stack")?;
+    H::with_phys_frame_mut(pager_stack_frame, 12, |b| b.fill(0))
+        .map_err(|_| "zero pager stack")?;
+    load_step6c_payloads::<H>(client_code_frame, pager_code_frame)
+        .map_err(|_| "load step6c payloads")?;
+
+    let (client_tid, pager_tid) = {
+        let mut rt = USER_RUNTIME.lock();
+        *rt = KernelRuntime::new();
+        if rt.frame_pool.seed_from(alloc, 12) < 8 {
+            return Err("seed runtime frame_pool failed");
+        }
+
+        let ep_id = rt.sched.create_endpoint().map_err(|_| "create fault ep")?;
+
+        // CSpace 0 (Client): Slot 0 = client_fault_ep (0x1_0000_0000)
+        let c_ep = rt.cspaces[0]
+            .mint(CapObject::Endpoint { ep_id }, CapRights::SEND)
+            .map_err(|_| "mint client_fault_ep")?;
+        if c_ep.raw() != 0x0000_0001_0000_0000 {
+            return Err("unexpected client_fault_ep handle");
+        }
+
+        // CSpace 1 (Pager): Slot 0 = pager_ep, Slot 1 = pager_own_vmar, Slot 2 = client_retro_vmar
+        let p_ep = rt.cspaces[1]
+            .mint(
+                CapObject::Endpoint { ep_id },
+                CapRights::RECV.union(CapRights::SEND),
+            )
+            .map_err(|_| "mint pager_ep")?;
+        let p_vmar = rt
+            .register_vmar(
+                1,
+                1,
+                USER_SPACE_BASE,
+                USER_SPACE_SIZE,
+                VmarFlags::NONE,
+                pager_pt_root,
+                CapRights::MAP,
+            )
+            .map_err(|_| "register pager vmar")?;
+        let c_vmar = rt
+            .register_vmar(
+                0,
+                1,
+                USER_SPACE_BASE,
+                USER_SPACE_SIZE,
+                VmarFlags::ALLOW_ZERO_PAGE,
+                client_pt_root,
+                CapRights::MAP,
+            )
+            .map_err(|_| "register client retro vmar")?;
+
+        if p_ep.raw() != 0x0000_0001_0001_0000
+            || p_vmar.raw() != 0x0000_0001_0001_0001
+            || c_vmar.raw() != 0x0000_0001_0001_0002
+        {
+            return Err("unexpected pager capability handle layout");
+        }
+
+        let vmo_c_code = rt
+            .vmos
+            .create_from_frames(&[client_code_frame])
+            .map_err(|_| "vmo client code")?;
+        let vmo_c_stack = rt
+            .vmos
+            .create_from_frames(&[client_stack_frame])
+            .map_err(|_| "vmo client stack")?;
+        let vmo_p_code = rt
+            .vmos
+            .create_from_frames(&[pager_code_frame])
+            .map_err(|_| "vmo pager code")?;
+        let vmo_p_stack = rt
+            .vmos
+            .create_from_frames(&[pager_stack_frame])
+            .map_err(|_| "vmo pager stack")?;
+
+        let user_rx = MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC);
+        let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
+
+        // 映射 Client 程式碼與堆疊（故意保留 0x0000_0000 零頁未映射，交由 User-Mode Pager 按需補頁）
+        let KernelRuntime {
+            ref vmos,
+            ref mut vmars,
+            ..
+        } = *rt;
+
+        vmars[0]
+            .vmar
+            .map_vmo::<H, A>(
+                vmos,
+                vmo_c_code,
+                0,
+                USER_PAGER_CLIENT_VADDR,
+                PAGE_4K,
+                PageGranule::Page4K,
+                user_rx,
+                client_pt_root,
+                mode,
+                alloc,
+            )
+            .map_err(|_| "map client code")?;
+        vmars[0]
+            .vmar
+            .map_vmo::<H, A>(
+                vmos,
+                vmo_c_stack,
+                0,
+                USER_STACK_VADDR,
+                PAGE_4K,
+                PageGranule::Page4K,
+                user_rw,
+                client_pt_root,
+                mode,
+                alloc,
+            )
+            .map_err(|_| "map client stack")?;
+
+        vmars[1]
+            .vmar
+            .map_vmo::<H, A>(
+                vmos,
+                vmo_p_code,
+                0,
+                USER_PAGER_SERVER_VADDR,
+                PAGE_4K,
+                PageGranule::Page4K,
+                user_rx,
+                pager_pt_root,
+                mode,
+                alloc,
+            )
+            .map_err(|_| "map pager code")?;
+        vmars[1]
+            .vmar
+            .map_vmo::<H, A>(
+                vmos,
+                vmo_p_stack,
+                0,
+                USER_STACK_VADDR,
+                PAGE_4K,
+                PageGranule::Page4K,
+                user_rw,
+                pager_pt_root,
+                mode,
+                alloc,
+            )
+            .map_err(|_| "map pager stack")?;
+
+        let c_arch =
+            ThreadArchState::with_entry(USER_PAGER_CLIENT_VADDR, USER_STACK_TOP, client_pt_root);
+        let p_arch =
+            ThreadArchState::with_entry(USER_PAGER_SERVER_VADDR, USER_STACK_TOP, pager_pt_root);
+
+        let c_tid = rt
+            .sched
+            .spawn(0, 5, PersonalityKind::Retro6502, c_arch)
+            .map_err(|_| "spawn retro client")?;
+        let p_tid = rt
+            .sched
+            .spawn(1, 5, PersonalityKind::MicrokernelNative, p_arch)
+            .map_err(|_| "spawn user pager")?;
+        if rt.sched.schedule_next() != Some(c_tid) {
+            return Err("initial schedule client failed");
+        }
+        (c_tid, p_tid)
+    };
+
+    H::register_syscall_hook(hardware_syscall_bridge::<H>);
+
+    let mut faults_handled = 0u32;
+    let mut observed_fault_vaddr = 0u64;
+    let mut client_exit: Option<i64> = None;
+
+    for _ in 0..16 {
+        let (cur_tid, mut ctx, pt_root) = {
+            let mut rt = USER_RUNTIME.lock();
+            if let Some(t) = rt.sched.thread(client_tid) {
+                if let ThreadState::Exited(code) = t.state {
+                    client_exit = Some(code);
+                    break;
+                }
+            }
+            let tid = match rt.sched.current_tid() {
+                Some(t) => t,
+                None => match rt.sched.schedule_next() {
+                    Some(t) => t,
+                    None => break,
+                },
+            };
+            let tcb = rt.sched.thread(tid).ok_or("missing active tcb")?;
+            (tid, tcb.arch.regs, tcb.arch.pt_root)
+        };
+
+        let outcome = H::run_user_context(&mut ctx, pt_root)
+            .map_err(|_| "run_user_context failed in step6c")?;
+
+        let mut rt = USER_RUNTIME.lock();
+        if let Some(tcb) = rt.sched.thread_mut(cur_tid) {
+            tcb.arch.regs = ctx;
+            tcb.arch.pc = ctx.pc;
+            tcb.arch.sp = ctx.sp;
+        }
+
+        match outcome {
+            UserRunOutcome::Yielded => {}
+            UserRunOutcome::Exited(code) => {
+                if cur_tid == client_tid {
+                    client_exit = Some(code);
+                    break;
+                }
+            }
+            UserRunOutcome::Faulted {
+                reason: TrapReason::PageFault,
+                access,
+                fault_vaddr,
+                ip,
+            } => {
+                let access_code = match access {
+                    abi::FaultAccessKind::Read => 1,
+                    abi::FaultAccessKind::Write => 2,
+                    abi::FaultAccessKind::Execute => 4,
+                    abi::FaultAccessKind::Unknown => 0,
+                };
+                faults_handled += 1;
+                observed_fault_vaddr = fault_vaddr;
+                if !rt.handle_user_page_fault(fault_vaddr, ip, access_code) {
+                    return Err("user fault had no bound pager endpoint");
+                }
+            }
+            UserRunOutcome::Faulted { .. } => {
+                return Err("unexpected non-page-fault in step6c");
+            }
+        }
+    }
+
+    let exit_code = client_exit.ok_or("retro client did not finish")?;
+    if exit_code != EXPECTED_STEP6C_EXIT || faults_handled != 1 || observed_fault_vaddr != ZERO_PAGE_FAULT_VADDR {
+        return Err("step6c exit code or fault_vaddr mismatch");
+    }
+
+    let zero_tr = PageTableWalker::translate::<H>(client_pt_root, mode, ZERO_PAGE_FAULT_VADDR)
+        .map_err(|_| "zero page not mapped in client_pt_root")?;
+    let scratch_unmapped =
+        PageTableWalker::translate::<H>(pager_pt_root, mode, PAGER_SCRATCH_VADDR).is_err();
+
+    if H::user_code_arch_id() != 0 {
+        let zero_frame = zero_tr.paddr & !(PAGE_4K - 1);
+        let (b0, b42) = H::with_phys_frame_mut(zero_frame, 12, |buf| (buf[0x0], buf[0x42]))
+            .map_err(|_| "inspect mapped zero frame failed")?;
+        if b0 != 0x5B || b42 != 0xA5 {
+            return Err("zero page physical RAM contents mismatch");
+        }
+    }
+
+    let pager_parked = {
+        let rt = USER_RUNTIME.lock();
+        matches!(
+            rt.sched.thread(pager_tid).map(|t| t.state),
+            Some(ThreadState::BlockedIpcRecv(_))
+        )
+    };
+
+    if !scratch_unmapped || !pager_parked {
+        return Err("pager scratch cleanup or ReplyRecv state mismatch");
+    }
+
+    Ok(Step6PagerReport {
+        faults_handled,
+        fault_vaddr: observed_fault_vaddr,
+        zero_page_paddr: zero_tr.paddr & !(PAGE_4K - 1),
+        client_exit_code: exit_code,
+        scratch_unmapped,
+        pager_parked,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,6 +966,18 @@ mod tests {
         assert_eq!(rep.guest_tls, 0x496D);
         assert!(rep.isolation_fault_caught);
         assert_eq!(rep.caught_fault_vaddr, 0x00C0_0042);
+    }
+
+    #[test]
+    fn verify_step6c_dual_thread_user_pager_zero_page() {
+        let mut alloc = BumpAlloc(0x00B0_0000);
+        let rep = run_step6c_pager_self_test::<MockHal, _>(&mut alloc)
+            .expect("Step 6C dual-thread user pager test failed");
+        assert_eq!(rep.faults_handled, 1);
+        assert_eq!(rep.fault_vaddr, 0x0000_0042);
+        assert_eq!(rep.client_exit_code, 0x6502_5BA5);
+        assert!(rep.scratch_unmapped);
+        assert!(rep.pager_parked);
     }
 
     #[test]
