@@ -107,6 +107,8 @@ pub trait ArchHal {
     fn register_pl011_vaddr(_vaddr: u64) {}
     /// 透過兩個別名虛擬位址驗證硬體 MMU Aliasing（寫入 vaddr_write 並從 vaddr_read 讀回）
     fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64;
+    /// 全核心指令快取同步（供 IR JIT 系統呼叫使用）
+    fn sync_icache_all() {}
     fn wait_for_interrupt();
 }
 
