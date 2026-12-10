@@ -194,6 +194,7 @@ mod fb_console {
 }
 
 /// 跨架構統一 Trap 處理入口（由 HAL 異常向量表呼叫，回傳 true 代表核心已就地處理並可安全返回）
+#[allow(dead_code)]
 fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
     match event.reason {
         TrapReason::Breakpoint => {
@@ -307,8 +308,37 @@ mod phys_window {
 pub struct X86_64Hal;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+impl X86_64Hal {
+    #[inline]
+    unsafe fn outb(port: u16, val: u8) {
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") port,
+                in("al") val,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline]
+    unsafe fn inb(port: u16) -> u8 {
+        let ret: u8;
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                out("al") ret,
+                in("dx") port,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        ret
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod x86_64_traps {
-    use super::{dispatch_core_trap, TrapEvent};
+    use super::{dispatch_core_trap, ArchHal, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
     use core::cell::UnsafeCell;
 
@@ -335,6 +365,7 @@ mod x86_64_traps {
         iopb_offset: u16,
     }
 
+    #[derive(Copy, Clone)]
     #[repr(C, align(16))]
     struct IdtEntry {
         offset_low: u16,
