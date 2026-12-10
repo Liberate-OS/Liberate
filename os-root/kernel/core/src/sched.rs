@@ -1,0 +1,357 @@
+// kernel/core/src/sched.rs
+// 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
+
+use crate::cspace::{CapHandle, CapRights};
+
+pub const MAX_THREADS: usize = 8;
+pub const MAX_ENDPOINTS: usize = 4;
+pub const DEFAULT_QUANTUM: u32 = 4;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SchedError {
+    ThreadTableFull,
+    EndpointTableFull,
+    InvalidThread,
+    InvalidEndpoint,
+    EndpointBusy,
+    NoCurrentThread,
+}
+
+/// 外掛式 OS 人格層標記（供排程器、雙 TLS 與斷頁路由辨識執行環境）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PersonalityKind {
+    MicrokernelNative,
+    LinuxElf,
+    WindowsPe,
+    DosReal16,
+    Retro6502,
+    RetroM68k,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ThreadState {
+    Empty,
+    Ready,
+    Running,
+    BlockedIpcSend(u16),
+    BlockedIpcRecv(u16),
+    Exited(i64),
+}
+
+/// 與硬體解耦之執行緒上下文快照（供第 5 步切換至 Ring-3 / EL0 / U-Mode 使用）
+#[derive(Copy, Clone, Debug)]
+pub struct ThreadArchState {
+    pub pc: u64,
+    pub sp: u64,
+    pub pt_root: u64,
+    pub host_tls: u64,
+    pub guest_tls: u64,
+}
+
+impl ThreadArchState {
+    pub const fn empty() -> Self {
+        Self {
+            pc: 0,
+            sp: 0,
+            pt_root: 0,
+            host_tls: 0,
+            guest_tls: 0,
+        }
+    }
+}
+
+/// 零拷貝短訊息同步 IPC 載荷（4 個 64-bit 暫存器 + 可選附帶能力控制碼）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IpcMessage {
+    pub badge: u64,
+    pub regs: [u64; 4],
+    pub attached_cap: Option<CapHandle>,
+    pub cap_mask: CapRights,
+}
+
+impl IpcMessage {
+    pub const fn empty() -> Self {
+        Self {
+            badge: 0,
+            regs: [0; 4],
+            attached_cap: None,
+            cap_mask: CapRights::NONE,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct ThreadControlBlock {
+    pub tid: u16,
+    pub cspace_id: u16,
+    pub priority: u8,
+    pub quantum: u32,
+    pub ticks_executed: u64,
+    pub personality: PersonalityKind,
+    pub state: ThreadState,
+    pub arch: ThreadArchState,
+    pub ipc_buf: IpcMessage,
+}
+
+impl ThreadControlBlock {
+    const fn empty(tid: u16) -> Self {
+        Self {
+            tid,
+            cspace_id: 0,
+            priority: 0,
+            quantum: DEFAULT_QUANTUM,
+            ticks_executed: 0,
+            personality: PersonalityKind::MicrokernelNative,
+            state: ThreadState::Empty,
+            arch: ThreadArchState::empty(),
+            ipc_buf: IpcMessage::empty(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Endpoint {
+    active: bool,
+    waiting_sender: Option<u16>,
+    waiting_receiver: Option<u16>,
+}
+
+impl Endpoint {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            waiting_sender: None,
+            waiting_receiver: None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IpcSendOutcome {
+    Delivered { receiver_tid: u16 },
+    Blocked,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IpcRecvOutcome {
+    Received { sender_tid: u16, msg: IpcMessage },
+    Blocked,
+}
+
+pub struct Scheduler {
+    threads: [ThreadControlBlock; MAX_THREADS],
+    endpoints: [Endpoint; MAX_ENDPOINTS],
+    current: Option<u16>,
+    total_switches: u64,
+    total_ipc_ops: u64,
+}
+
+impl Scheduler {
+    pub const fn new() -> Self {
+        Self {
+            threads: [
+                ThreadControlBlock::empty(0),
+                ThreadControlBlock::empty(1),
+                ThreadControlBlock::empty(2),
+                ThreadControlBlock::empty(3),
+                ThreadControlBlock::empty(4),
+                ThreadControlBlock::empty(5),
+                ThreadControlBlock::empty(6),
+                ThreadControlBlock::empty(7),
+            ],
+            endpoints: [Endpoint::empty(); MAX_ENDPOINTS],
+            current: None,
+            total_switches: 0,
+            total_ipc_ops: 0,
+        }
+    }
+
+    pub fn spawn(
+        &mut self,
+        cspace_id: u16,
+        priority: u8,
+        personality: PersonalityKind,
+        arch: ThreadArchState,
+    ) -> Result<u16, SchedError> {
+        let slot = self
+            .threads
+            .iter()
+            .position(|t| t.state == ThreadState::Empty)
+            .ok_or(SchedError::ThreadTableFull)?;
+        let tid = slot as u16;
+        self.threads[slot] = ThreadControlBlock {
+            tid,
+            cspace_id,
+            priority: priority.min(7),
+            quantum: DEFAULT_QUANTUM,
+            ticks_executed: 0,
+            personality,
+            state: ThreadState::Ready,
+            arch,
+            ipc_buf: IpcMessage::empty(),
+        };
+        Ok(tid)
+    }
+
+    pub fn create_endpoint(&mut self) -> Result<u16, SchedError> {
+        let idx = self
+            .endpoints
+            .iter()
+            .position(|e| !e.active)
+            .ok_or(SchedError::EndpointTableFull)?;
+        self.endpoints[idx] = Endpoint {
+            active: true,
+            waiting_sender: None,
+            waiting_receiver: None,
+        };
+        Ok(idx as u16)
+    }
+
+    pub fn current_tid(&self) -> Option<u16> {
+        self.current
+    }
+
+    pub fn thread(&self, tid: u16) -> Option<&ThreadControlBlock> {
+        self.threads.get(tid as usize).filter(|t| t.state != ThreadState::Empty)
+    }
+
+    pub fn thread_mut(&mut self, tid: u16) -> Option<&mut ThreadControlBlock> {
+        self.threads
+            .get_mut(tid as usize)
+            .filter(|t| t.state != ThreadState::Empty)
+    }
+
+    pub fn total_switches(&self) -> u64 {
+        self.total_switches
+    }
+
+    pub fn total_ipc_ops(&self) -> u64 {
+        self.total_ipc_ops
+    }
+
+    /// 優先級 Round-Robin 排程：最高優先級優先；同優先級依循環順序輪替
+    pub fn schedule_next(&mut self) -> Option<u16> {
+        let prev = self.current;
+        if let Some(cur) = prev {
+            if self.threads[cur as usize].state == ThreadState::Running {
+                self.threads[cur as usize].state = ThreadState::Ready;
+            }
+        }
+
+        let start = prev.map(|c| (c as usize + 1) % MAX_THREADS).unwrap_or(0);
+        let mut best: Option<(usize, u8)> = None;
+
+        for offset in 0..MAX_THREADS {
+            let idx = (start + offset) % MAX_THREADS;
+            let t = &self.threads[idx];
+            if t.state == ThreadState::Ready {
+                match best {
+                    None => best = Some((idx, t.priority)),
+                    Some((_, best_prio)) if t.priority > best_prio => {
+                        best = Some((idx, t.priority));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some((next_idx, _)) = best {
+            let next_tid = next_idx as u16;
+            self.threads[next_idx].state = ThreadState::Running;
+            self.threads[next_idx].quantum = DEFAULT_QUANTUM;
+            if prev != Some(next_tid) {
+                self.total_switches += 1;
+            }
+            self.current = Some(next_tid);
+            Some(next_tid)
+        } else {
+            self.current = None;
+            None
+        }
+    }
+
+    /// 硬體計時器滴答回呼：耗盡時間片時回傳 true 觸發搶佔排程
+    pub fn on_timer_tick(&mut self) -> bool {
+        let Some(cur) = self.current else {
+            return self.schedule_next().is_some();
+        };
+        let t = &mut self.threads[cur as usize];
+        if t.state != ThreadState::Running {
+            return self.schedule_next().is_some();
+        }
+        t.ticks_executed += 1;
+        if t.quantum > 1 {
+            t.quantum -= 1;
+            false
+        } else {
+            self.schedule_next();
+            true
+        }
+    }
+
+    pub fn yield_current(&mut self) -> Option<u16> {
+        self.schedule_next()
+    }
+
+    pub fn exit_current(&mut self, code: i64) -> Option<u16> {
+        if let Some(cur) = self.current {
+            self.threads[cur as usize].state = ThreadState::Exited(code);
+        }
+        self.schedule_next()
+    }
+
+    /// 同步會合傳送：接收方已在等候則即時零拷貝交接並喚醒；否則阻塞並讓出 CPU
+    pub fn ipc_send(&mut self, ep_id: u16, msg: IpcMessage) -> Result<IpcSendOutcome, SchedError> {
+        let sender_tid = self.current.ok_or(SchedError::NoCurrentThread)?;
+        let ep = self
+            .endpoints
+            .get_mut(ep_id as usize)
+            .filter(|e| e.active)
+            .ok_or(SchedError::InvalidEndpoint)?;
+
+        if let Some(recv_tid) = ep.waiting_receiver.take() {
+            self.threads[recv_tid as usize].ipc_buf = msg;
+            self.threads[recv_tid as usize].state = ThreadState::Ready;
+            self.total_ipc_ops += 1;
+            Ok(IpcSendOutcome::Delivered {
+                receiver_tid: recv_tid,
+            })
+        } else {
+            if ep.waiting_sender.is_some() {
+                return Err(SchedError::EndpointBusy);
+            }
+            self.threads[sender_tid as usize].ipc_buf = msg;
+            self.threads[sender_tid as usize].state = ThreadState::BlockedIpcSend(ep_id);
+            ep.waiting_sender = Some(sender_tid);
+            self.schedule_next();
+            Ok(IpcSendOutcome::Blocked)
+        }
+    }
+
+    /// 同步會合接收：傳送方已在等候則即時取走訊息並喚醒對方；否則阻塞並讓出 CPU
+    pub fn ipc_recv(&mut self, ep_id: u16) -> Result<IpcRecvOutcome, SchedError> {
+        let recv_tid = self.current.ok_or(SchedError::NoCurrentThread)?;
+        let ep = self
+            .endpoints
+            .get_mut(ep_id as usize)
+            .filter(|e| e.active)
+            .ok_or(SchedError::InvalidEndpoint)?;
+
+        if let Some(sender_tid) = ep.waiting_sender.take() {
+            let msg = self.threads[sender_tid as usize].ipc_buf;
+            self.threads[recv_tid as usize].ipc_buf = msg;
+            self.threads[sender_tid as usize].state = ThreadState::Ready;
+            self.total_ipc_ops += 1;
+            Ok(IpcRecvOutcome::Received { sender_tid, msg })
+        } else {
+            if ep.waiting_receiver.is_some() {
+                return Err(SchedError::EndpointBusy);
+            }
+            self.threads[recv_tid as usize].state = ThreadState::BlockedIpcRecv(ep_id);
+            ep.waiting_receiver = Some(recv_tid);
+            self.schedule_next();
+            Ok(IpcRecvOutcome::Blocked)
+        }
+    }
+}
