@@ -306,7 +306,7 @@ mod phys_window {
 #[cfg(target_arch = "x86_64")]
 pub struct X86_64Hal;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod x86_64_traps {
     use super::{dispatch_core_trap, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
@@ -689,11 +689,12 @@ impl ArchHal for X86_64Hal {
     }
 
     fn init_trap_handling() {
+        #[cfg(target_os = "none")]
         x86_64_traps::init_gdt_tss_idt();
     }
 
     fn trigger_test_breakpoint() {
-        // SAFETY: 非破壞性 int3 斷點，由 x86_64_traps 捕捉並自動推進 RIP
+        #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!("int3", options(nostack, preserves_flags));
         }
@@ -767,7 +768,7 @@ impl ArchHal for X86_64Hal {
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod aarch64_traps {
     use super::{dispatch_core_trap, ArchHal, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
@@ -945,11 +946,12 @@ impl ArchHal for Aarch64Hal {
     }
 
     fn init_trap_handling() {
+        #[cfg(target_os = "none")]
         aarch64_traps::init_vbar_el1();
     }
 
     fn trigger_test_breakpoint() {
-        // SAFETY: 非破壞性 BRK #0 異常，由 aarch64_vbar_el1 捕捉並推進 ELR_EL1 + 4
+        #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!("brk #0", options(nostack, preserves_flags));
         }
@@ -1007,6 +1009,7 @@ impl ArchHal for Aarch64Hal {
     }
 
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError> {
+        #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!(
                 "msr tpidr_el0, {guest}",
@@ -1014,6 +1017,7 @@ impl ArchHal for Aarch64Hal {
                 options(nomem, nostack)
             );
         }
+        let _ = cfg;
         Ok(false)
     }
 
@@ -1026,8 +1030,10 @@ impl ArchHal for Aarch64Hal {
         }
     }
 
+    #[allow(unreachable_code)]
     fn wait_for_interrupt() {
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
+        #[cfg(target_os = "none")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack));
     }
 }
 
@@ -1037,7 +1043,7 @@ impl ArchHal for Aarch64Hal {
 #[cfg(target_arch = "riscv64")]
 pub struct Riscv64Hal;
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
 mod riscv64_traps {
     use super::{dispatch_core_trap, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
@@ -1235,11 +1241,12 @@ impl ArchHal for Riscv64Hal {
     }
 
     fn init_trap_handling() {
+        #[cfg(target_os = "none")]
         riscv64_traps::init_stvec();
     }
 
     fn trigger_test_breakpoint() {
-        // SAFETY: 非破壞性 ebreak 斷點，由 riscv64_stvec_entry 捕捉並自動推進 sepc
+        #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!("ebreak", options(nostack, preserves_flags));
         }
@@ -1302,8 +1309,10 @@ impl ArchHal for Riscv64Hal {
         }
     }
 
+    #[allow(unreachable_code)]
     fn wait_for_interrupt() {
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
+        #[cfg(target_os = "none")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack));
     }
 }
 
