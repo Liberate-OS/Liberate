@@ -355,3 +355,159 @@ impl Scheduler {
         }
     }
 }
+
+// ============================================================================
+// 真實硬體計時器中斷驅動搶佔排程（100% 零 unsafe，由 kernel_hal::sync::SpinLock 保護）
+// ============================================================================
+use crate::vmm::{FrameAllocator, MapPerms, PageTableWalker, PAGE_4K};
+use core::sync::atomic::{AtomicU64, Ordering};
+use kernel_hal::sync::SpinLock;
+use kernel_hal::ArchHal;
+
+const TIMER_MMIO_VADDR_BASE: u64 = 0xFFFF_FFFF_C000_2000;
+
+static PREEMPT_SCHED: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
+static HW_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static HW_TIMER_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+
+/// 由三大架構硬體計時器中斷直接呼叫之核心排程滴答處理器
+fn kernel_timer_irq_handler() {
+    HW_TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    if let Some(mut sched) = PREEMPT_SCHED.try_lock() {
+        if sched.on_timer_tick() {
+            HW_TIMER_PREEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct TimerPreemptReport {
+    pub backend: &'static str,
+    pub ticks: u64,
+    pub preempts: u64,
+    pub switches: u64,
+    pub t0_ticks: u64,
+    pub t1_ticks: u64,
+    pub t2_ticks: u64,
+    pub final_tid: u16,
+}
+
+/// 映射硬體計時器 MMIO、啟動 100Hz 中斷並驗證真實跨執行緒搶佔輪替 (T0 -> T1 -> T2)
+pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
+    alloc: &mut A,
+) -> Result<TimerPreemptReport, &'static str> {
+    let spec = H::timer_mmio_spec();
+    let kernel_root = H::current_kernel_pt_root();
+    let mode = H::mmu_mode();
+    let mut mapped_vaddrs = [0u64; 4];
+
+    if spec.count > 0 && kernel_root != 0 {
+        let mmio_perms = MapPerms::READ
+            .union(MapPerms::WRITE)
+            .union(MapPerms::DEVICE_MMIO);
+        for i in 0..spec.count.min(4) {
+            let va = TIMER_MMIO_VADDR_BASE + (i as u64) * PAGE_4K;
+            PageTableWalker::map_4k::<H, A>(
+                kernel_root,
+                mode,
+                va,
+                spec.phys_addrs[i],
+                mmio_perms,
+                alloc,
+            )
+            .map_err(|_| "map timer mmio failed")?;
+            mapped_vaddrs[i] = va;
+        }
+    }
+
+    HW_TIMER_TICKS.store(0, Ordering::Release);
+    HW_TIMER_PREEMPTS.store(0, Ordering::Release);
+
+    let (t0, t1, t2) = {
+        let mut sched = PREEMPT_SCHED.lock();
+        *sched = Scheduler::new();
+        let a = sched
+            .spawn(0, 5, PersonalityKind::LinuxElf, ThreadArchState::empty())
+            .map_err(|_| "spawn t0")?;
+        let b = sched
+            .spawn(1, 5, PersonalityKind::WindowsPe, ThreadArchState::empty())
+            .map_err(|_| "spawn t1")?;
+        let c = sched
+            .spawn(2, 5, PersonalityKind::Retro6502, ThreadArchState::empty())
+            .map_err(|_| "spawn t2")?;
+        if sched.schedule_next() != Some(a) {
+            return Err("initial schedule failed");
+        }
+        (a, b, c)
+    };
+
+    H::register_timer_hook(kernel_timer_irq_handler);
+    H::timer_init(&mapped_vaddrs[..spec.count.min(4)], 100)
+        .map_err(|_| "hal timer_init failed")?;
+    H::enable_irq();
+
+    // 待機接收真實硬體中斷，直至觸發至少 2 次時間片耗盡搶佔 (T0 -> T1 -> T2)
+    let mut guard = 0usize;
+    while HW_TIMER_PREEMPTS.load(Ordering::Acquire) < 2 && guard < 2_000 {
+        H::wait_for_interrupt();
+        guard += 1;
+    }
+
+    H::timer_stop();
+    H::disable_irq();
+
+    let ticks = HW_TIMER_TICKS.load(Ordering::Acquire);
+    let preempts = HW_TIMER_PREEMPTS.load(Ordering::Acquire);
+
+    let sched = PREEMPT_SCHED.lock();
+    let t0_ticks = sched.thread(t0).map(|t| t.ticks_executed).unwrap_or(0);
+    let t1_ticks = sched.thread(t1).map(|t| t.ticks_executed).unwrap_or(0);
+    let t2_ticks = sched.thread(t2).map(|t| t.ticks_executed).unwrap_or(0);
+    let final_tid = sched.current_tid().unwrap_or(u16::MAX);
+    let switches = sched.total_switches();
+
+    if preempts < 2 || ticks < 8 || t0_ticks < 4 || t1_ticks < 4 || final_tid != t2 {
+        return Err("timer preemption threshold not met");
+    }
+
+    Ok(TimerPreemptReport {
+        backend: H::timer_backend_name(),
+        ticks,
+        preempts,
+        switches,
+        t0_ticks,
+        t1_ticks,
+        t2_ticks,
+        final_tid,
+    })
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use kernel_hal::{MockHal, PhysAddr};
+
+    struct DummyAlloc(PhysAddr);
+    impl FrameAllocator for DummyAlloc {
+        fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+            let p = self.0;
+            self.0 += PAGE_4K;
+            Some(p)
+        }
+        fn free_frame_4k(&mut self, _paddr: PhysAddr) {}
+    }
+
+    #[test]
+    fn verify_hardware_timer_irq_driven_preemption_rotation() {
+        let mut alloc = DummyAlloc(0x0060_0000);
+        let rep = run_timer_preempt_boot_test::<MockHal, _>(&mut alloc)
+            .expect("Timer preemption test failed");
+        assert_eq!(rep.backend, "MockTimer");
+        assert!(rep.ticks >= 8);
+        assert!(rep.preempts >= 2);
+        assert!(rep.switches >= 3);
+        assert_eq!(rep.t0_ticks, 4);
+        assert_eq!(rep.t1_ticks, 4);
+        assert_eq!(rep.final_tid, 2);
+    }
+}
