@@ -1176,6 +1176,10 @@ static AARCH64_GICC_VADDR: core::sync::atomic::AtomicUsize =
 static AARCH64_GICD_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+static AARCH64_GICR_SGI_VADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
 static AARCH64_GIC_VERSION: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 #[cfg(target_arch = "aarch64")]
@@ -1806,12 +1810,14 @@ impl ArchHal for Aarch64Hal {
                 return Err(HalError::InvalidAlignment);
             }
             let gicd = mmio_vaddrs[0] as usize;
-            AARCH64_GICD_VADDR.store(gicd, core::sync::atomic::Ordering::Release);
             let gicc = mmio_vaddrs[1] as usize;
             let gicr_rd = mmio_vaddrs[2] as usize;
             let gicr_sgi = mmio_vaddrs[3] as usize;
 
-            // 先屏蔽物理與虛擬計時器，防止 UEFI 殘留中斷干擾
+            AARCH64_GICD_VADDR.store(gicd, core::sync::atomic::Ordering::Release);
+            AARCH64_GICR_SGI_VADDR.store(gicr_sgi, core::sync::atomic::Ordering::Release);
+
+            // 先屏蔽物理與虛擬計時器，避免初始化 GIC 期間搶先觸發
             core::arch::asm!(
                 "msr cntp_ctl_el0, {ctl}",
                 "msr cntv_ctl_el0, {ctl}",
@@ -1821,23 +1827,20 @@ impl ArchHal for Aarch64Hal {
             );
             AARCH64_LAST_IRQ_ID.store(0xFFFF, core::sync::atomic::Ordering::Release);
 
-            let pidr2 = core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile();
-            let gicv2_rev = (pidr2 >> 4) & 0xF;
-            let pfr0: u64;
-            core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
-            let has_gicv3_sysreg = ((pfr0 >> 24) & 0xF) >= 1;
+            // GICv2 (4KB GICD) 於 +0xFE8 必回報 ArchRev=1/2；GICv3 (64KB GICD，含 HVF hv_gic) 於 +0xFE8 為 0
+            let pidr2_v2 = core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile();
+            let gicv2_rev = (pidr2_v2 >> 4) & 0xF;
 
-            if gicv2_rev == 2 || !has_gicv3_sysreg {
+            if gicv2_rev == 1 || gicv2_rev == 2 {
                 AARCH64_GICC_VADDR.store(gicc, core::sync::atomic::Ordering::Release);
                 AARCH64_GIC_VERSION.store(2, core::sync::atomic::Ordering::Release);
 
-                // 徹底清除 UEFI 遺留之 SGI/PPI Enable、Pending 與 Active 狀態
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x0);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x180).write_volatile(0xFFFF_FFFF);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x280).write_volatile(0xFFFF_FFFF);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x380).write_volatile(0xFFFF_FFFF);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x080).write_volatile(0x0000_0000);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0x0000_0000);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0x8080_8080);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x100).write_volatile(1 << 27);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x3);
 
@@ -1846,7 +1849,6 @@ impl ArchHal for Aarch64Hal {
                 core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x000).write_volatile(0x3);
                 core::arch::asm!("dsb sy", "isb", options(nostack));
 
-                // 排空可能殘留於 GICC 佇列之舊中斷
                 for _ in 0..16 {
                     let stale = core::ptr::with_exposed_provenance::<u32>(gicc + 0x00C).read_volatile();
                     if (stale & 0x3FF) >= 1020 {
@@ -1857,43 +1859,102 @@ impl ArchHal for Aarch64Hal {
             } else {
                 AARCH64_GIC_VERSION.store(3, core::sync::atomic::Ordering::Release);
 
-                let waker_ptr = core::ptr::with_exposed_provenance_mut::<u32>(gicr_rd + 0x014);
-                let mut waker = waker_ptr.read_volatile();
-                waker &= !(1 << 1);
-                waker_ptr.write_volatile(waker);
+                // 1. 啟用 GICD Affinity Routing (ARE) 與 Group 0/1
+                let gicd_ctlr = core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000);
+                gicd_ctlr.write_volatile(gicd_ctlr.read_volatile() | (1 << 4));
                 for _ in 0..100_000 {
-                    if (waker_ptr.read_volatile() & (1 << 2)) == 0 {
+                    if (gicd_ctlr.read_volatile() & (1 << 31)) == 0 {
+                        break;
+                    }
+                }
+                gicd_ctlr.write_volatile(gicd_ctlr.read_volatile() | 0x13);
+                for _ in 0..100_000 {
+                    if (gicd_ctlr.read_volatile() & (1 << 31)) == 0 {
                         break;
                     }
                 }
 
-                let igroup = core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x080);
-                igroup.write_volatile(igroup.read_volatile() | (1 << 27));
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x180).write_volatile(0xFFFF_FFFF);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x280).write_volatile(0xFFFF_FFFF);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x380).write_volatile(0xFFFF_FFFF);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x418).write_volatile(0x0000_0000);
+                // 2. 喚醒 CPU 0 Redistributor (GICR_WAKER)
+                let waker_ptr = core::ptr::with_exposed_provenance_mut::<u32>(gicr_rd + 0x014);
+                let waker = waker_ptr.read_volatile();
+                if (waker & (1 << 1)) != 0 {
+                    waker_ptr.write_volatile(waker & !(1 << 1));
+                    for _ in 0..100_000 {
+                        if (waker_ptr.read_volatile() & (1 << 2)) == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                // 3. 在 GICR_SGI 清理殘留 PPI (16..31)，將 PPI 27 設為 Group 1 並啟用
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x180).write_volatile(0xFFFF_0000);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x280).write_volatile(0xFFFF_0000);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x380).write_volatile(0xFFFF_0000);
+                let igrp0 = core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x080);
+                igrp0.write_volatile(igrp0.read_volatile() | (1 << 27));
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x418).write_volatile(0x8080_8080);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x100).write_volatile(1 << 27);
 
-                let gicd_ctlr = core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000);
-                gicd_ctlr.write_volatile(gicd_ctlr.read_volatile() | 0x12);
+                let gicr_ctlr = core::ptr::with_exposed_provenance::<u32>(gicr_rd + 0x000);
+                for _ in 0..100_000 {
+                    if (gicr_ctlr.read_volatile() & (1 << 3)) == 0 {
+                        break;
+                    }
+                }
+                core::arch::asm!("dsb sy", "isb", options(nostack));
 
-                let mut sre: u64;
+                // 4. 配置 GICv3 ICC 系統暫存器：SRE=1、EOImode=0、清空殘留 Active 優先級、開啟 Group 1
+                let sre: u64;
                 core::arch::asm!("mrs {}, S3_0_C12_C12_5", out(reg) sre, options(nomem, nostack));
-                sre |= 1;
+                if (sre & 1) == 0 {
+                    core::arch::asm!(
+                        "msr S3_0_C12_C12_5, {sre}",
+                        "isb",
+                        sre = in(reg) (sre | 1),
+                        options(nostack)
+                    );
+                }
+
+                let icc_ctlr: u64;
+                core::arch::asm!("mrs {}, S3_0_C12_C12_4", out(reg) icc_ctlr, options(nomem, nostack));
+                if (icc_ctlr & (1 << 1)) != 0 {
+                    core::arch::asm!(
+                        "msr S3_0_C12_C12_4, {ctlr}",
+                        "isb",
+                        ctlr = in(reg) (icc_ctlr & !(1u64 << 1)),
+                        options(nostack)
+                    );
+                }
+
+                let ap1r0: u64;
+                core::arch::asm!("mrs {}, S3_0_C12_C9_0", out(reg) ap1r0, options(nomem, nostack));
+                if ap1r0 != 0 {
+                    core::arch::asm!("msr S3_0_C12_C9_0, xzr", options(nostack));
+                }
+
                 core::arch::asm!(
-                    "msr S3_0_C12_C12_5, {sre}",
-                    "isb",
                     "msr S3_0_C4_C6_0, {pmr}",
-                    "msr S3_0_C12_C12_3, {bpr}",
+                    "msr S3_0_C12_C12_3, xzr",
                     "msr S3_0_C12_C12_7, {en}",
                     "isb",
-                    sre = in(reg) sre,
                     pmr = in(reg) 0xFFu64,
-                    bpr = in(reg) 0u64,
                     en = in(reg) 1u64,
                     options(nostack)
                 );
+
+                for _ in 0..16 {
+                    let iar: u64;
+                    core::arch::asm!("mrs {}, S3_0_C12_C12_0", out(reg) iar, options(nostack));
+                    if (iar & 0x00FF_FFFF) >= 1020 {
+                        break;
+                    }
+                    core::arch::asm!(
+                        "msr S3_0_C12_C12_1, {iar}",
+                        "isb",
+                        iar = in(reg) iar,
+                        options(nostack)
+                    );
+                }
             }
 
             let cntfrq: u64;
@@ -1988,27 +2049,43 @@ impl ArchHal for Aarch64Hal {
             core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
             core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
 
+            let ver = AARCH64_GIC_VERSION.load(core::sync::atomic::Ordering::Acquire);
             let gicd = AARCH64_GICD_VADDR.load(core::sync::atomic::Ordering::Acquire);
-            let gicc = AARCH64_GICC_VADDR.load(core::sync::atomic::Ordering::Acquire);
             let pidr2 = if gicd != 0 {
                 core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile() as u64
             } else { 0 };
-            let isenabler0 = if gicd != 0 {
-                core::ptr::with_exposed_provenance::<u32>(gicd + 0x100).read_volatile() as u64
-            } else { 0 };
-            let ispendr0 = if gicd != 0 {
-                core::ptr::with_exposed_provenance::<u32>(gicd + 0x200).read_volatile() as u64
-            } else { 0 };
-            let hppir = if gicc != 0 {
-                core::ptr::with_exposed_provenance::<u32>(gicc + 0x018).read_volatile() as u64
-            } else { 0xFFFF };
+
+            let (en0, pend0, hppir) = if ver == 3 {
+                let sgi = AARCH64_GICR_SGI_VADDR.load(core::sync::atomic::Ordering::Acquire);
+                let e = if sgi != 0 {
+                    core::ptr::with_exposed_provenance::<u32>(sgi + 0x100).read_volatile() as u64
+                } else { 0 };
+                let p = if sgi != 0 {
+                    core::ptr::with_exposed_provenance::<u32>(sgi + 0x200).read_volatile() as u64
+                } else { 0 };
+                let h: u64;
+                core::arch::asm!("mrs {}, S3_0_C12_C12_2", out(reg) h, options(nomem, nostack));
+                (e, p, h)
+            } else {
+                let gicc = AARCH64_GICC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+                let e = if gicd != 0 {
+                    core::ptr::with_exposed_provenance::<u32>(gicd + 0x100).read_volatile() as u64
+                } else { 0 };
+                let p = if gicd != 0 {
+                    core::ptr::with_exposed_provenance::<u32>(gicd + 0x200).read_volatile() as u64
+                } else { 0 };
+                let h = if gicc != 0 {
+                    core::ptr::with_exposed_provenance::<u32>(gicc + 0x018).read_volatile() as u64
+                } else { 0xFFFF };
+                (e, p, h)
+            };
 
             [
                 cntv_ctl,
                 daif,
                 (((pfr0 >> 24) & 0xF) << 32) | pidr2,
-                isenabler0,
-                ispendr0,
+                en0,
+                pend0,
                 hppir,
             ]
         }
