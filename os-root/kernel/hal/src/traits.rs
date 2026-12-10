@@ -1,21 +1,18 @@
 // kernel/hal/src/traits.rs
-use abi::{CapPtr, PageGranularityMask, TeeInvocation, ThreadArchConfig};
+use abi::{CapPtr, PageGranularityMask, TeeInvocation, ThreadArchConfig, TrapEvent};
 
-/// 統一 64-bit 實體位址（令未來的 32-bit 核心亦原生支援 PAE / LPAE / Sv32 超過 4GB RAM）
 pub type PhysAddr = u64;
 
-/// 與特定 Bootloader 解耦嘅實體記憶體區段類型
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PhysRegionKind {
-    Usable,                // 可立即自由分配嘅乾淨 RAM
-    BootloaderReclaimable, // 引導器頁表與堆疊（VMM 接管自訂頁表後可回收）
-    KernelAndModules,      // 微核心本體與早期模組佔用
-    Framebuffer,           // 顯示緩衝區
-    AcpiReclaimable,       // ACPI 表格區
-    Reserved,              // 硬體 / 韌體保留區或壞塊
+    Usable,
+    BootloaderReclaimable,
+    KernelAndModules,
+    Framebuffer,
+    AcpiReclaimable,
+    Reserved,
 }
 
-/// 標準化實體記憶體區段描述子
 #[derive(Copy, Clone, Debug)]
 pub struct PhysMemRegion {
     pub base: PhysAddr,
@@ -23,21 +20,29 @@ pub struct PhysMemRegion {
     pub kind: PhysRegionKind,
 }
 
-/// 實體記憶體存取策略（解耦 64-bit 全量直映 HHDM 與 32-bit Per-CPU 臨時窗口 Fixmap）
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PhysAccessStrategy {
     LinearHhdm { base_offset: usize },
     ScopedFixmap { slots_per_cpu: u8 },
 }
 
-/// 引導層交給微核心嘅標準化硬體摘要
+/// 引導層傳入嘅 Framebuffer 顯示參數（供螢幕文字主控台與日後 Recovery GUI 使用）
+#[derive(Copy, Clone, Debug)]
+pub struct FramebufferInfo {
+    pub phys_addr: PhysAddr,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u16,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct BootHandOff<'a> {
     pub phys_strategy: PhysAccessStrategy,
     pub memory_map: &'a [PhysMemRegion],
+    pub framebuffer: Option<FramebufferInfo>,
     pub acpi_rsdp_phys: Option<PhysAddr>,
     pub dtb_phys: Option<PhysAddr>,
-    pub framebuffer_ready: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -59,6 +64,18 @@ pub trait ArchHal {
     fn arch_name() -> &'static str;
     fn early_init();
     fn debug_write_str(s: &str);
+
+    /// 綁定 Framebuffer 螢幕文字輸出（支援 HHDM 映射；無 Framebuffer 時自動退化為純序列埠）
+    fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize);
+
+    /// 接管架構原生中斷/異常向量表（x86_64 GDT+TSS+IDT / ARM64 VBAR_EL1 / RISC-V stvec）
+    fn init_trap_handling();
+
+    /// 觸發一條非破壞性硬體斷點（供啟動自檢驗證 Trap 入口與返回管線）
+    fn trigger_test_breakpoint();
+
+    /// 推進指令指標跳過已處理嘅 Trap 指令（x86 依 instruction_len、ARM64 +4、RISC-V 2/4 bytes）
+    fn advance_ip_past_trap(event: &mut TrapEvent);
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError>;
 
