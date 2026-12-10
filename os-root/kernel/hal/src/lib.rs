@@ -3,16 +3,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod traits;
-pub use traits::{ArchHal, BootHandOff, HalError, IommuStatus, PhysAccessStrategy, PhysAddr};
+pub use traits::{
+    ArchHal, BootHandOff, HalError, IommuStatus, PhysAccessStrategy, PhysAddr, PhysMemRegion,
+    PhysRegionKind,
+};
 
 use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig};
 
-/// 跨位元寬度實體頁存取引擎（64-bit 走 HHDM 線性窗口；32-bit 預留 Per-CPU Fixmap 動態掛載）
 mod phys_window {
     use super::{HalError, PhysAccessStrategy, PhysAddr};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    // 64-bit 模式儲存 HHDM 基底；32-bit 模式儲存已啟用嘅 Per-CPU Fixmap 槽位數
     static PHYS_WINDOW_STATE: AtomicUsize = AtomicUsize::new(0);
 
     pub fn init(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -61,7 +62,7 @@ mod phys_window {
             .ok_or(HalError::HardwareFault)?;
 
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(virt_addr);
-        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且擁有獨佔存取權；HHDM 已由引導器線性映射
+        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且非嵌套獨佔存取；HHDM 已由引導器線性映射
         let slice = unsafe { core::slice::from_raw_parts_mut(ptr, frame_size) };
         Ok(f(slice))
     }
@@ -77,18 +78,16 @@ mod phys_window {
         if PHYS_WINDOW_STATE.load(Ordering::Acquire) == 0 {
             return Err(HalError::HardwareFault);
         }
-        // 32-bit 目標（i686 / ARMv7 / RV32）將於 VMM 階段在此掛載 Per-CPU Fixmap PTE + invlpg，執行 _f 後即時卸載
         Err(HalError::UnsupportedFeature)
     }
 
-    /// 防編譯器優化刪除嘅機密頁強制覆寫清零（服務 VMO_SECRET_LOCKED 金鑰銷毀）
     pub fn zeroize_frame_volatile<H: super::ArchHal>(
         paddr: PhysAddr,
         page_shift: u8,
     ) -> Result<(), HalError> {
         H::with_phys_frame_mut(paddr, page_shift, |buf| {
             for byte in buf.iter_mut() {
-                // SAFETY: write_volatile 確保 LLVM 唔會因隨即釋放記憶體而將清零動作當成 Dead Store 優化刪走
+                // SAFETY: write_volatile 防止編譯器將釋放前嘅金鑰清零優化刪除
                 unsafe {
                     core::ptr::write_volatile(byte, 0);
                 }
@@ -167,7 +166,7 @@ impl ArchHal for X86_64Hal {
         phys_window::with_frame_mut(paddr, page_shift, f)
     }
 
-    fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
+    fn iommu_lockdown_early(handoff: &BootHandOff<'_>) -> Result<IommuStatus, HalError> {
         let _ = handoff.acpi_rsdp_phys;
         Ok(IommuStatus::DeferredToBusScan)
     }
@@ -251,7 +250,7 @@ impl ArchHal for Aarch64Hal {
         phys_window::with_frame_mut(paddr, page_shift, f)
     }
 
-    fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
+    fn iommu_lockdown_early(handoff: &BootHandOff<'_>) -> Result<IommuStatus, HalError> {
         let _ = (handoff.acpi_rsdp_phys, handoff.dtb_phys);
         Ok(IommuStatus::DeferredToBusScan)
     }
@@ -347,7 +346,7 @@ impl ArchHal for Riscv64Hal {
         phys_window::with_frame_mut(paddr, page_shift, f)
     }
 
-    fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
+    fn iommu_lockdown_early(handoff: &BootHandOff<'_>) -> Result<IommuStatus, HalError> {
         let _ = handoff.dtb_phys;
         Ok(IommuStatus::DeferredToBusScan)
     }
@@ -393,8 +392,86 @@ impl ArchHal for Riscv64Hal {
 }
 
 // ============================================================================
-// 4. MockHal 虛擬測試架構（供宿主機同時驗證 32-bit Fixmap 與 64-bit HHDM 契約）
+// 4. MockHal 虛擬測試架構（宿主機測試專用稀疏持久化 RAM 模擬器，裸機編譯零體積開銷）
 // ============================================================================
+#[cfg(not(target_os = "none"))]
+mod mock_ram {
+    use super::{HalError, PhysAddr};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    const MOCK_SLOTS: usize = 64;
+
+    struct MockRamPool {
+        tags: [u64; MOCK_SLOTS],
+        used: [bool; MOCK_SLOTS],
+        frames: [[u8; 4096]; MOCK_SLOTS],
+    }
+
+    struct SyncPool {
+        lock: AtomicBool,
+        data: UnsafeCell<MockRamPool>,
+    }
+
+    // SAFETY: 所有訪問均受 AtomicBool 自旋鎖序列化保護
+    unsafe impl Sync for SyncPool {}
+
+    static POOL: SyncPool = SyncPool {
+        lock: AtomicBool::new(false),
+        data: UnsafeCell::new(MockRamPool {
+            tags: [0; MOCK_SLOTS],
+            used: [false; MOCK_SLOTS],
+            frames: [[0xAA; 4096]; MOCK_SLOTS],
+        }),
+    };
+
+    struct LockGuard<'a>(&'a AtomicBool);
+    impl Drop for LockGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn with_frame<R, F>(paddr: PhysAddr, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        while POOL
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _guard = LockGuard(&POOL.lock);
+
+        // SAFETY: 已取得自旋鎖獨佔權，且 PMM 保證絕不嵌套呼叫 with_phys_frame_mut
+        let pool = unsafe { &mut *POOL.data.get() };
+
+        let mut slot = None;
+        for i in 0..MOCK_SLOTS {
+            if pool.used[i] && pool.tags[i] == paddr {
+                slot = Some(i);
+                break;
+            }
+        }
+        if slot.is_none() {
+            for i in 0..MOCK_SLOTS {
+                if !pool.used[i] {
+                    pool.used[i] = true;
+                    pool.tags[i] = paddr;
+                    pool.frames[i] = [0xAA; 4096];
+                    slot = Some(i);
+                    break;
+                }
+            }
+        }
+
+        let idx = slot.ok_or(HalError::HardwareFault)?;
+        Ok(f(&mut pool.frames[idx]))
+    }
+}
+
 pub struct MockHal;
 
 impl ArchHal for MockHal {
@@ -421,11 +498,18 @@ impl ArchHal for MockHal {
         if page_shift != 12 || (paddr & 0xFFF) != 0 {
             return Err(HalError::InvalidAlignment);
         }
-        let mut simulated_frame = [0xAAu8; 4096];
-        Ok(f(&mut simulated_frame))
+        #[cfg(not(target_os = "none"))]
+        {
+            mock_ram::with_frame(paddr, f)
+        }
+        #[cfg(target_os = "none")]
+        {
+            let mut dummy = [0u8; 4096];
+            Ok(f(&mut dummy))
+        }
     }
 
-    fn iommu_lockdown_early(_h: &BootHandOff) -> Result<IommuStatus, HalError> {
+    fn iommu_lockdown_early(_h: &BootHandOff<'_>) -> Result<IommuStatus, HalError> {
         Ok(IommuStatus::LockedDownStrict)
     }
 
