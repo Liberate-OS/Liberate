@@ -5,8 +5,9 @@
 use core::fmt::{self, Write};
 use core::hint::black_box;
 use core::panic::PanicInfo;
-use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy};
-use limine::request::{FramebufferRequest, HhdmRequest};
+use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy, PhysMemRegion, PhysRegionKind};
+use limine::memmap::EntryType;
+use limine::request::{FramebufferRequest, HhdmRequest, MemoryMapRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
@@ -23,6 +24,10 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]
+static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 
 #[used]
@@ -35,6 +40,8 @@ type SelectedHal = kernel_hal::X86_64Hal;
 type SelectedHal = kernel_hal::Aarch64Hal;
 #[cfg(target_arch = "riscv64")]
 type SelectedHal = kernel_hal::Riscv64Hal;
+
+const MAX_BOOT_MEM_REGIONS: usize = 128;
 
 struct HalDebugWriter;
 
@@ -70,14 +77,11 @@ fn draw_boot_banner() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    // 1. 最優先初始化序列埠，確保任何早期診斷都能輸出
     SelectedHal::early_init();
 
-    // 2. 防止 Fat LTO (lto = true) 將未直接引用嘅首尾標記優化刪除
     black_box(&_START_MARKER);
     black_box(&_END_MARKER);
 
-    // 3. 兼容 Limine v10 ~ v12+（Base Revision 2..=6 均完整支援 HHDM 與 Framebuffer）
     let rev_ok = BASE_REVISION.is_supported()
         || matches!(BASE_REVISION.actual_revision(), Some(2..=6));
     assert!(
@@ -91,12 +95,44 @@ pub extern "C" fn _start() -> ! {
         .expect("Limine HHDM response missing")
         .offset as usize;
 
+    let mm_resp = MEMORY_MAP_REQUEST
+        .response()
+        .expect("Limine MemoryMap response missing");
+
+    let mut regions = [PhysMemRegion {
+        base: 0,
+        len: 0,
+        kind: PhysRegionKind::Reserved,
+    }; MAX_BOOT_MEM_REGIONS];
+    let mut region_count = 0usize;
+
+    for entry in mm_resp.entries() {
+        if region_count >= MAX_BOOT_MEM_REGIONS {
+            break;
+        }
+        let kind = match entry.entry_type {
+            EntryType::USABLE => PhysRegionKind::Usable,
+            EntryType::BOOTLOADER_RECLAIMABLE => PhysRegionKind::BootloaderReclaimable,
+            EntryType::ACPI_RECLAIMABLE => PhysRegionKind::AcpiReclaimable,
+            EntryType::EXECUTABLE_AND_MODULES => PhysRegionKind::KernelAndModules,
+            EntryType::FRAMEBUFFER => PhysRegionKind::Framebuffer,
+            _ => PhysRegionKind::Reserved,
+        };
+        regions[region_count] = PhysMemRegion {
+            base: entry.base,
+            len: entry.length,
+            kind,
+        };
+        region_count += 1;
+    }
+
     let fb_ok = draw_boot_banner();
 
     let handoff = BootHandOff {
         phys_strategy: PhysAccessStrategy::LinearHhdm {
             base_offset: hhdm_offset,
         },
+        memory_map: &regions[..region_count],
         acpi_rsdp_phys: None,
         dtb_phys: None,
         framebuffer_ready: fb_ok,
