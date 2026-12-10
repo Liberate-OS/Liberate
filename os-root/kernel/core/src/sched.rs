@@ -394,6 +394,7 @@ pub struct TimerPreemptReport {
     pub wfi_loops: u64,
     pub elapsed_ms: u64,
     pub last_irq: u32,
+    pub dbg: [u64; 6],
 }
 
 /// 映射硬體計時器 MMIO、啟動 100Hz 中斷並驗證真實跨執行緒搶佔輪替 (T0 -> T1 -> T2)
@@ -474,6 +475,7 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
         0
     };
 
+    let dbg = H::timer_debug_snapshot();
     H::timer_stop();
     H::disable_irq();
 
@@ -502,6 +504,7 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
         wfi_loops,
         elapsed_ms,
         last_irq: H::last_timer_irq_id(),
+        dbg,
     })
 }
 
