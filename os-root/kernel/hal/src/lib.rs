@@ -5,7 +5,7 @@
 pub mod traits;
 pub use traits::{
     ArchHal, ArchMmuMode, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
-    PhysMemRegion, PhysRegionKind,
+    PhysMemRegion, PhysRegionKind, TimerMmioSpec,
 };
 
 use abi::{
@@ -200,6 +200,100 @@ mod fb_console {
     }
 }
 
+// ============================================================================
+// 供 kernel/core (#![forbid(unsafe_code)]) 使用之零依賴自旋鎖與計時器回呼槽
+// ============================================================================
+pub mod sync {
+    use core::cell::UnsafeCell;
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    pub struct SpinLock<T> {
+        locked: AtomicBool,
+        data: UnsafeCell<T>,
+    }
+
+    // SAFETY: 同一時間僅允許單一持鎖者存取內部資料
+    unsafe impl<T: Send> Sync for SpinLock<T> {}
+    unsafe impl<T: Send> Send for SpinLock<T> {}
+
+    pub struct SpinLockGuard<'a, T> {
+        lock: &'a SpinLock<T>,
+    }
+
+    impl<T> SpinLock<T> {
+        pub const fn new(val: T) -> Self {
+            Self {
+                locked: AtomicBool::new(false),
+                data: UnsafeCell::new(val),
+            }
+        }
+
+        pub fn lock(&self) -> SpinLockGuard<'_, T> {
+            while self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            SpinLockGuard { lock: self }
+        }
+
+        /// 供硬體中斷處理器呼叫：避免與被中斷之臨界區產生單核死鎖
+        pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+            if self
+                .locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                Some(SpinLockGuard { lock: self })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<T> Deref for SpinLockGuard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: 已取得自旋鎖獨佔權
+            unsafe { &*self.lock.data.get() }
+        }
+    }
+
+    impl<T> DerefMut for SpinLockGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            // SAFETY: 已取得自旋鎖獨佔權
+            unsafe { &mut *self.lock.data.get() }
+        }
+    }
+
+    impl<T> Drop for SpinLockGuard<'_, T> {
+        fn drop(&mut self) {
+            self.lock.locked.store(false, Ordering::Release);
+        }
+    }
+}
+
+static GLOBAL_TIMER_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[allow(dead_code)]
+fn register_global_timer_hook(hook: fn()) {
+    GLOBAL_TIMER_HOOK.store(hook as *mut (), core::sync::atomic::Ordering::Release);
+}
+
+#[allow(dead_code)]
+fn dispatch_timer_irq() {
+    let ptr = GLOBAL_TIMER_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: 僅能由 register_global_timer_hook 存入合法 fn() 函式指標
+        let hook: fn() = unsafe { core::mem::transmute(ptr) };
+        hook();
+    }
+}
+
 /// 跨架構統一 Trap 處理入口（回傳 true 代表核心已就地消化並可安全返回）
 #[allow(dead_code)]
 fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
@@ -312,6 +406,13 @@ mod phys_window {
 // 1. x86_64 架構實作（純 .text W^X 安全 IDT Stubs + GDT 32-bit/LDT 槽位 + TSS IST1）
 // ============================================================================
 #[cfg(target_arch = "x86_64")]
+static X86_LAPIC_VADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+static X86_USE_X2APIC: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
 pub struct X86_64Hal;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -340,6 +441,51 @@ impl X86_64Hal {
             );
         }
         ret
+    }
+
+    #[inline]
+    unsafe fn rdmsr(msr: u32) -> u64 {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") msr,
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+
+    #[inline]
+    unsafe fn wrmsr(msr: u32, val: u64) {
+        let lo = val as u32;
+        let hi = (val >> 32) as u32;
+        unsafe {
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") msr,
+                in("eax") lo,
+                in("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    #[inline]
+    fn lapic_eoi() {
+        if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
+            unsafe { Self::wrmsr(0x80B, 0); }
+        } else {
+            let base = X86_LAPIC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+            if base != 0 {
+                unsafe {
+                    core::ptr::with_exposed_provenance_mut::<u32>(base + 0x0B0).write_volatile(0);
+                }
+            }
+        }
     }
 }
 
@@ -505,6 +651,16 @@ mod x86_64_traps {
         let vec = frame.vector;
         let err = frame.error_code;
 
+        if vec == 32 {
+            super::dispatch_timer_irq();
+            super::X86_64Hal::lapic_eoi();
+            return;
+        }
+        if vec >= 33 && vec != 0x80 {
+            // Spurious 或其他已屏蔽外部中斷直接安全返回
+            return;
+        }
+
         let (reason, access, fault_vaddr, insn_len) = match vec {
             0 => (TrapReason::DivideByZero, FaultAccessKind::Unknown, 0, 0),
             // x86_64 int3 (#BP) 為硬體 Trap，CPU 壓棧嘅 RIP 已經指向 int3 之後嘅指令，故 insn_len = 0
@@ -593,6 +749,12 @@ mod x86_64_traps {
         "    push 128",
         "    jmp x86_common_trap_entry",
         ".balign 16",
+        ".global x86_idt_stub_timer",
+        "x86_idt_stub_timer:",
+        "    push 0",
+        "    push 32",
+        "    jmp x86_common_trap_entry",
+        ".balign 16",
         "x86_common_trap_entry:",
         "    push rax",
         "    push rbx",
@@ -641,6 +803,7 @@ mod x86_64_traps {
         fn x86_idt_stub_28(); fn x86_idt_stub_29(); fn x86_idt_stub_30(); fn x86_idt_stub_31();
         fn x86_idt_stub_irq();
         fn x86_idt_stub_syscall();
+        fn x86_idt_stub_timer();
     }
 
     pub fn init_gdt_tss_idt() {
@@ -708,6 +871,7 @@ mod x86_64_traps {
             for i in 32..IDT_ENTRIES {
                 t.idt[i].set_handler(irq_addr, 0x08, 0);
             }
+            t.idt[32].set_handler(x86_idt_stub_timer as usize as u64, 0x08, 0);
             t.idt[0x80].set_user_handler(x86_idt_stub_syscall as usize as u64, 0x08, 0);
 
             let idtr = DescriptorPtr {
@@ -885,6 +1049,114 @@ impl ArchHal for X86_64Hal {
         }
     }
 
+    fn timer_mmio_spec() -> TimerMmioSpec {
+        #[cfg(target_os = "none")]
+        {
+            let msr = unsafe { Self::rdmsr(0x1B) };
+            if (msr & (1 << 10)) != 0 {
+                TimerMmioSpec { phys_addrs: [0; 4], count: 0 }
+            } else {
+                let base = msr & 0x000F_FFFF_FFFF_F000;
+                TimerMmioSpec {
+                    phys_addrs: [base, 0, 0, 0],
+                    count: 1,
+                }
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        { TimerMmioSpec { phys_addrs: [0; 4], count: 0 } }
+    }
+
+    fn timer_backend_name() -> &'static str {
+        if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
+            "x2APIC-Timer"
+        } else {
+            "xAPIC-Timer"
+        }
+    }
+
+    fn register_timer_hook(hook: fn()) {
+        register_global_timer_hook(hook);
+    }
+
+    fn timer_init(mmio_vaddrs: &[u64], hz: u32) -> Result<(), HalError> {
+        #[cfg(target_os = "none")]
+        unsafe {
+            // 徹底屏蔽舊式 8259 PIC，由 Local APIC 獨立掌管計時器中斷
+            Self::outb(0x21, 0xFF);
+            Self::outb(0xA1, 0xFF);
+
+            let mut msr = Self::rdmsr(0x1B);
+            if (msr & (1 << 11)) == 0 {
+                msr |= 1 << 11;
+                Self::wrmsr(0x1B, msr);
+            }
+
+            // QEMU LAPIC 基準時脈約 1GHz，除頻 16 => 62.5MHz
+            let initial_count = (62_500_000u32 / hz.max(1)).max(10_000);
+            let lvt_periodic: u32 = (1 << 17) | 32;
+
+            if (msr & (1 << 10)) != 0 {
+                X86_USE_X2APIC.store(true, core::sync::atomic::Ordering::Release);
+                Self::wrmsr(0x80F, 0x1FF); // SVR: Enable + Spurious 0xFF
+                Self::wrmsr(0x808, 0);     // TPR: Accept all
+                Self::wrmsr(0x83E, 0x3);   // Divide by 16
+                Self::wrmsr(0x832, lvt_periodic as u64);
+                Self::wrmsr(0x838, initial_count as u64);
+            } else {
+                let vaddr = *mmio_vaddrs.first().ok_or(HalError::InvalidAlignment)? as usize;
+                if vaddr == 0 {
+                    return Err(HalError::InvalidAlignment);
+                }
+                X86_USE_X2APIC.store(false, core::sync::atomic::Ordering::Release);
+                X86_LAPIC_VADDR.store(vaddr, core::sync::atomic::Ordering::Release);
+
+                let wr = |off: usize, val: u32| {
+                    core::ptr::with_exposed_provenance_mut::<u32>(vaddr + off).write_volatile(val);
+                };
+                wr(0x0F0, 0x1FF); // SVR
+                wr(0x080, 0);     // TPR
+                wr(0x3E0, 0x3);   // Divide by 16
+                wr(0x320, lvt_periodic);
+                wr(0x380, initial_count);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (mmio_vaddrs, hz);
+            Ok(())
+        }
+    }
+
+    fn timer_stop() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("cli", options(nomem, nostack));
+            let masked: u32 = (1 << 16) | 32;
+            if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
+                Self::wrmsr(0x832, masked as u64);
+                Self::wrmsr(0x838, 0);
+            } else {
+                let base = X86_LAPIC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+                if base != 0 {
+                    core::ptr::with_exposed_provenance_mut::<u32>(base + 0x320).write_volatile(masked);
+                    core::ptr::with_exposed_provenance_mut::<u32>(base + 0x380).write_volatile(0);
+                }
+            }
+        }
+    }
+
+    fn enable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)); }
+    }
+
+    fn disable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
@@ -897,6 +1169,18 @@ impl ArchHal for X86_64Hal {
 #[cfg(target_arch = "aarch64")]
 static AARCH64_PL011_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static AARCH64_GICC_VADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
+static AARCH64_GIC_VERSION: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+#[cfg(target_arch = "aarch64")]
+static AARCH64_TIMER_INTERVAL: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "aarch64")]
+static AARCH64_TIMER_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
@@ -938,6 +1222,93 @@ impl Aarch64Hal {
                 }
                 dr_ptr.write_volatile(b as u32);
                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+        }
+    }
+
+    pub(crate) fn handle_gic_irq() {
+        let ver = AARCH64_GIC_VERSION.load(core::sync::atomic::Ordering::Acquire);
+        if ver == 2 {
+            let gicc = AARCH64_GICC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+            if gicc == 0 {
+                return;
+            }
+            let iar = unsafe {
+                core::ptr::with_exposed_provenance::<u32>(gicc + 0x00C).read_volatile()
+            };
+            let intid = iar & 0x3FF;
+            if intid == 27 {
+                if AARCH64_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+                    let interval = AARCH64_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
+                    unsafe {
+                        core::arch::asm!(
+                            "msr cntv_tval_el0, {ival}",
+                            "isb",
+                            ival = in(reg) interval,
+                            options(nostack)
+                        );
+                    }
+                } else {
+                    unsafe {
+                        core::arch::asm!(
+                            "msr cntv_ctl_el0, {ctl}",
+                            "isb",
+                            ctl = in(reg) 2u64,
+                            options(nostack)
+                        );
+                    }
+                }
+                dispatch_timer_irq();
+            }
+            if intid < 1020 {
+                unsafe {
+                    core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x010).write_volatile(iar);
+                    core::arch::asm!("dsb sy", options(nostack));
+                }
+            }
+        } else if ver == 3 {
+            let iar: u64;
+            unsafe {
+                core::arch::asm!(
+                    "mrs {iar}, S3_0_C12_C12_0",
+                    "dsb sy",
+                    iar = out(reg) iar,
+                    options(nostack)
+                );
+            }
+            let intid = (iar & 0x00FF_FFFF) as u32;
+            if intid == 27 {
+                if AARCH64_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+                    let interval = AARCH64_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
+                    unsafe {
+                        core::arch::asm!(
+                            "msr cntv_tval_el0, {ival}",
+                            "isb",
+                            ival = in(reg) interval,
+                            options(nostack)
+                        );
+                    }
+                } else {
+                    unsafe {
+                        core::arch::asm!(
+                            "msr cntv_ctl_el0, {ctl}",
+                            "isb",
+                            ctl = in(reg) 2u64,
+                            options(nostack)
+                        );
+                    }
+                }
+                dispatch_timer_irq();
+            }
+            if intid < 1020 {
+                unsafe {
+                    core::arch::asm!(
+                        "msr S3_0_C12_C12_1, {iar}",
+                        "isb",
+                        iar = in(reg) iar,
+                        options(nostack)
+                    );
+                }
             }
         }
     }
@@ -1040,25 +1411,25 @@ mod aarch64_traps {
         ".balign 2048",
         ".global aarch64_vbar_el1",
         "aarch64_vbar_el1:",
-        // 1. Current EL with SP0
+        // 1. Current EL with SP0 (Sync / IRQ / FIQ / SError)
         ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_irq_entry",
+        ".balign 128", "b aarch64_irq_entry",
         ".balign 128", "b aarch64_trap_entry",
+        // 2. Current EL with SPx (Sync / IRQ / FIQ / SError)
         ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_irq_entry",
+        ".balign 128", "b aarch64_irq_entry",
         ".balign 128", "b aarch64_trap_entry",
-        // 2. Current EL with SPx
+        // 3. Lower EL using AArch64 (Sync / IRQ / FIQ / SError)
         ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_irq_entry",
+        ".balign 128", "b aarch64_irq_entry",
         ".balign 128", "b aarch64_trap_entry",
+        // 4. Lower EL using AArch32 (Sync / IRQ / FIQ / SError)
         ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
-        // 3. Lower EL using AArch64
-        ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
-        // 4. Lower EL using AArch32
-        ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
-        ".balign 128", "b aarch64_trap_entry",
+        ".balign 128", "b aarch64_irq_entry",
+        ".balign 128", "b aarch64_irq_entry",
         ".balign 128", "b aarch64_trap_entry",
         "aarch64_trap_entry:",
         "    stp x28, x29, [sp, #-16]!",
@@ -1103,8 +1474,54 @@ mod aarch64_traps {
         "    ldp x24, x25, [sp], #16",
         "    ldp x26, x27, [sp], #16",
         "    ldp x28, x29, [sp], #16",
+        "    eret",
+        "aarch64_irq_entry:",
+        "    stp x28, x29, [sp, #-16]!",
+        "    stp x26, x27, [sp, #-16]!",
+        "    stp x24, x25, [sp, #-16]!",
+        "    stp x22, x23, [sp, #-16]!",
+        "    stp x20, x21, [sp, #-16]!",
+        "    stp x18, x19, [sp, #-16]!",
+        "    stp x16, x17, [sp, #-16]!",
+        "    stp x14, x15, [sp, #-16]!",
+        "    stp x12, x13, [sp, #-16]!",
+        "    stp x10, x11, [sp, #-16]!",
+        "    stp x8,  x9,  [sp, #-16]!",
+        "    stp x6,  x7,  [sp, #-16]!",
+        "    stp x4,  x5,  [sp, #-16]!",
+        "    stp x2,  x3,  [sp, #-16]!",
+        "    stp x0,  x1,  [sp, #-16]!",
+        "    mrs x9, elr_el1",
+        "    mrs x10, spsr_el1",
+        "    stp x30, x9,  [sp, #-16]!",
+        "    stp x10, xzr, [sp, #-16]!",
+        "    bl rust_aarch64_irq_dispatch",
+        "    ldp x10, x11, [sp], #16",
+        "    ldp x30, x9,  [sp], #16",
+        "    msr elr_el1, x9",
+        "    msr spsr_el1, x10",
+        "    ldp x0,  x1,  [sp], #16",
+        "    ldp x2,  x3,  [sp], #16",
+        "    ldp x4,  x5,  [sp], #16",
+        "    ldp x6,  x7,  [sp], #16",
+        "    ldp x8,  x9,  [sp], #16",
+        "    ldp x10, x11, [sp], #16",
+        "    ldp x12, x13, [sp], #16",
+        "    ldp x14, x15, [sp], #16",
+        "    ldp x16, x17, [sp], #16",
+        "    ldp x18, x19, [sp], #16",
+        "    ldp x20, x21, [sp], #16",
+        "    ldp x22, x23, [sp], #16",
+        "    ldp x24, x25, [sp], #16",
+        "    ldp x26, x27, [sp], #16",
+        "    ldp x28, x29, [sp], #16",
         "    eret"
     );
+
+    #[unsafe(no_mangle)]
+    extern "C" fn rust_aarch64_irq_dispatch() {
+        super::Aarch64Hal::handle_gic_irq();
+    }
 
     unsafe extern "C" {
         static aarch64_vbar_el1: u8;
@@ -1348,6 +1765,161 @@ impl ArchHal for Aarch64Hal {
         }
     }
 
+    fn timer_mmio_spec() -> TimerMmioSpec {
+        // QEMU virt: GICD (0x0800_0000), GICC (0x0801_0000), GICR_RD (0x080A_0000), GICR_SGI (0x080B_0000)
+        TimerMmioSpec {
+            phys_addrs: [0x0800_0000, 0x0801_0000, 0x080A_0000, 0x080B_0000],
+            count: 4,
+        }
+    }
+
+    fn timer_backend_name() -> &'static str {
+        match AARCH64_GIC_VERSION.load(core::sync::atomic::Ordering::Acquire) {
+            2 => "GICv2+CNTV",
+            3 => "GICv3+CNTV",
+            _ => "ARM-CNTV",
+        }
+    }
+
+    fn register_timer_hook(hook: fn()) {
+        register_global_timer_hook(hook);
+    }
+
+    fn timer_init(mmio_vaddrs: &[u64], hz: u32) -> Result<(), HalError> {
+        #[cfg(target_os = "none")]
+        unsafe {
+            if mmio_vaddrs.len() < 4 || mmio_vaddrs[0] == 0 || mmio_vaddrs[1] == 0 {
+                return Err(HalError::InvalidAlignment);
+            }
+            let gicd = mmio_vaddrs[0] as usize;
+            let gicc = mmio_vaddrs[1] as usize;
+            let gicr_rd = mmio_vaddrs[2] as usize;
+            let gicr_sgi = mmio_vaddrs[3] as usize;
+
+            // 先屏蔽虛擬計時器避免配置期間搶先觸發
+            core::arch::asm!(
+                "msr cntv_ctl_el0, {ctl}",
+                "isb",
+                ctl = in(reg) 2u64,
+                options(nostack)
+            );
+
+            let pidr2 = core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile();
+            let gicv2_rev = (pidr2 >> 4) & 0xF;
+            let pfr0: u64;
+            core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
+            let has_gicv3_sysreg = ((pfr0 >> 24) & 0xF) >= 1;
+
+            if gicv2_rev == 2 || !has_gicv3_sysreg {
+                AARCH64_GICC_VADDR.store(gicc, core::sync::atomic::Ordering::Release);
+                AARCH64_GIC_VERSION.store(2, core::sync::atomic::Ordering::Release);
+
+                // 屏蔽 UEFI 可能遺留之 PPI 30，啟用 Virtual Timer PPI 27
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x180).write_volatile(1 << 30);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0xA0A0_A0A0);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x100).write_volatile(1 << 27);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x3);
+
+                core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x004).write_volatile(0xFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x008).write_volatile(0x0);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x000).write_volatile(0x3);
+                core::arch::asm!("dsb sy", "isb", options(nostack));
+            } else {
+                AARCH64_GIC_VERSION.store(3, core::sync::atomic::Ordering::Release);
+
+                // 喚醒 CPU 0 Redistributor
+                let waker_ptr = core::ptr::with_exposed_provenance_mut::<u32>(gicr_rd + 0x014);
+                let mut waker = waker_ptr.read_volatile();
+                waker &= !(1 << 1);
+                waker_ptr.write_volatile(waker);
+                for _ in 0..100_000 {
+                    if (waker_ptr.read_volatile() & (1 << 2)) == 0 {
+                        break;
+                    }
+                }
+
+                // 設定 Redistributor SGI/PPI：Group 1 NS、屏蔽 PPI 30、啟用 PPI 27
+                let igroup = core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x080);
+                igroup.write_volatile(igroup.read_volatile() | (1 << 27));
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x180).write_volatile(1 << 30);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x418).write_volatile(0xA0A0_A0A0);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x100).write_volatile(1 << 27);
+
+                let gicd_ctlr = core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000);
+                gicd_ctlr.write_volatile(gicd_ctlr.read_volatile() | 0x12);
+
+                // 啟用 GICv3 CPU System Register Interface (ICC_SRE / PMR / BPR1 / IGRPEN1)
+                let mut sre: u64;
+                core::arch::asm!("mrs {}, S3_0_C12_C12_5", out(reg) sre, options(nomem, nostack));
+                sre |= 1;
+                core::arch::asm!(
+                    "msr S3_0_C12_C12_5, {sre}",
+                    "isb",
+                    "msr S3_0_C4_C6_0, {pmr}",
+                    "msr S3_0_C12_C12_3, {bpr}",
+                    "msr S3_0_C12_C12_7, {en}",
+                    "isb",
+                    sre = in(reg) sre,
+                    pmr = in(reg) 0xFFu64,
+                    bpr = in(reg) 0u64,
+                    en = in(reg) 1u64,
+                    options(nostack)
+                );
+            }
+
+            let cntfrq: u64;
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nomem, nostack));
+            let freq = if cntfrq == 0 { 62_500_000 } else { cntfrq };
+            let interval = (freq / hz.max(1) as u64).max(10_000);
+
+            AARCH64_TIMER_INTERVAL.store(interval, core::sync::atomic::Ordering::Release);
+            AARCH64_TIMER_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+
+            core::arch::asm!(
+                "msr cntv_tval_el0, {ival}",
+                "msr cntv_ctl_el0, {ctl}",
+                "isb",
+                ival = in(reg) interval,
+                ctl = in(reg) 1u64,
+                options(nostack)
+            );
+            Ok(())
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (mmio_vaddrs, hz);
+            Ok(())
+        }
+    }
+
+    fn timer_stop() {
+        AARCH64_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!(
+                "msr daifset, #0x2",
+                "msr cntv_ctl_el0, {ctl}",
+                "isb",
+                ctl = in(reg) 2u64,
+                options(nostack)
+            );
+        }
+    }
+
+    fn enable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("msr daifclr, #0x2", "isb", options(nomem, nostack));
+        }
+    }
+
+    fn disable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("msr daifset, #0x2", "isb", options(nomem, nostack));
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe {
@@ -1360,7 +1932,58 @@ impl ArchHal for Aarch64Hal {
 // 3. RISC-V 64 架構實作（已通過驗證）
 // ============================================================================
 #[cfg(target_arch = "riscv64")]
+static RISCV_TIMER_INTERVAL: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "riscv64")]
+static RISCV_TIMER_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "riscv64")]
 pub struct Riscv64Hal;
+
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+impl Riscv64Hal {
+    #[inline]
+    fn rdtime() -> u64 {
+        let t: u64;
+        unsafe {
+            core::arch::asm!("csrr {}, time", out(reg) t, options(nomem, nostack));
+        }
+        t
+    }
+
+    #[inline]
+    fn sbi_set_timer(stime: u64) {
+        let err: isize;
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                inout("a0") stime as usize => err,
+                in("a6") 0usize,
+                in("a7") 0x54494D45usize, // SBI TIME extension
+                options(nomem, nostack)
+            );
+            if err != 0 {
+                core::arch::asm!(
+                    "ecall",
+                    inout("a0") stime as usize => _,
+                    in("a7") 0x00usize, // Legacy SBI set_timer fallback
+                    options(nomem, nostack)
+                );
+            }
+        }
+    }
+
+    pub(crate) fn handle_timer_irq() {
+        if RISCV_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            let interval = RISCV_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
+            Self::sbi_set_timer(Self::rdtime().wrapping_add(interval));
+        } else {
+            Self::sbi_set_timer(u64::MAX);
+        }
+        dispatch_timer_irq();
+    }
+}
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 mod riscv64_traps {
@@ -1397,6 +2020,13 @@ mod riscv64_traps {
 
         let is_interrupt = (scause >> 63) != 0;
         let code = scause & !(1u64 << 63);
+
+        if is_interrupt {
+            if code == 5 {
+                super::Riscv64Hal::handle_timer_irq();
+            }
+            return;
+        }
 
         let insn_len: u8 = unsafe {
             let first_half =
@@ -1687,6 +2317,55 @@ impl ArchHal for Riscv64Hal {
         }
     }
 
+    fn timer_backend_name() -> &'static str {
+        "SBI-TIME"
+    }
+
+    fn register_timer_hook(hook: fn()) {
+        register_global_timer_hook(hook);
+    }
+
+    fn timer_init(_mmio_vaddrs: &[u64], hz: u32) -> Result<(), HalError> {
+        #[cfg(target_os = "none")]
+        {
+            // QEMU virt timebase = 10 MHz
+            let interval = (10_000_000u64 / hz.max(1) as u64).max(10_000);
+            RISCV_TIMER_INTERVAL.store(interval, core::sync::atomic::Ordering::Release);
+            RISCV_TIMER_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+            Self::sbi_set_timer(Self::rdtime().wrapping_add(interval));
+            unsafe {
+                core::arch::asm!("csrs sie, {}", in(reg) (1usize << 5), options(nomem, nostack));
+            }
+        }
+        let _ = hz;
+        Ok(())
+    }
+
+    fn timer_stop() {
+        RISCV_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "none")]
+        {
+            Self::disable_irq();
+            Self::sbi_set_timer(u64::MAX);
+        }
+    }
+
+    fn enable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("csrs sie, {}", in(reg) (1usize << 5), options(nomem, nostack));
+            core::arch::asm!("csrs sstatus, {}", in(reg) (1usize << 1), options(nomem, nostack));
+        }
+    }
+
+    fn disable_irq() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("csrc sstatus, {}", in(reg) (1usize << 1), options(nomem, nostack));
+            core::arch::asm!("csrc sie, {}", in(reg) (1usize << 5), options(nomem, nostack));
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
@@ -1772,6 +2451,9 @@ mod mock_ram {
     }
 }
 
+static MOCK_TIMER_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub struct MockHal;
 
 impl ArchHal for MockHal {
@@ -1847,5 +2529,20 @@ impl ArchHal for MockHal {
     }
     fn tlb_flush_page(_vaddr: u64) {}
     fn probe_alias_u64(_vaddr_write: u64, _vaddr_read: u64, pattern: u64) -> u64 { pattern }
-    fn wait_for_interrupt() {}
+    fn timer_backend_name() -> &'static str { "MockTimer" }
+    fn register_timer_hook(hook: fn()) { register_global_timer_hook(hook); }
+    fn timer_init(_mmio_vaddrs: &[u64], _hz: u32) -> Result<(), HalError> {
+        MOCK_TIMER_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    fn timer_stop() {
+        MOCK_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+    }
+    fn enable_irq() {}
+    fn disable_irq() {}
+    fn wait_for_interrupt() {
+        if MOCK_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            dispatch_timer_irq();
+        }
+    }
 }
