@@ -622,13 +622,6 @@ fn stub_addr(vec: usize) -> u64 {
     base + (vec as u64) * 16
 }
 
-    fn stub_addr(vec: usize) -> u64 {
-        let base = core::ptr::addr_of!(x86_idt_stub_0) as u64;
-        // 每個 IDT_STUB 展開後為固定 11 bytes（push imm8 (2) + push imm8 (2) + jmp rel32 (5) 或 push imm32）
-        // 為避免組語指令長度隨 imm8/imm32 變化，使用 .balign 16 精準步進
-        let _ = vec;
-        base
-    }
 
     pub fn init_gdt_tss_idt() {
         // SAFETY: 早期單核初始化 GDT、TSS IST1 與 IDT
@@ -1088,7 +1081,7 @@ pub struct Riscv64Hal;
 
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 mod riscv64_traps {
-    use super::{dispatch_core_trap, TrapEvent};
+    use super::{dispatch_core_trap, ArchHal, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
 
     #[repr(C)]
