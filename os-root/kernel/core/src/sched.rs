@@ -382,6 +382,7 @@ fn kernel_timer_irq_handler() {
 
 #[derive(Copy, Clone, Debug)]
 pub struct TimerPreemptReport {
+    pub passed: bool,
     pub backend: &'static str,
     pub ticks: u64,
     pub preempts: u64,
@@ -390,6 +391,9 @@ pub struct TimerPreemptReport {
     pub t1_ticks: u64,
     pub t2_ticks: u64,
     pub final_tid: u16,
+    pub wfi_loops: u64,
+    pub elapsed_ms: u64,
+    pub last_irq: u32,
 }
 
 /// 映射硬體計時器 MMIO、啟動 100Hz 中斷並驗證真實跨執行緒搶佔輪替 (T0 -> T1 -> T2)
@@ -446,12 +450,29 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
         .map_err(|_| "hal timer_init failed")?;
     H::enable_irq();
 
-    // 待機接收真實硬體中斷，直至觸發至少 2 次時間片耗盡搶佔 (T0 -> T1 -> T2)
-    let mut guard = 0usize;
-    while HW_TIMER_PREEMPTS.load(Ordering::Acquire) < 2 && guard < 2_000 {
+    // 優先使用真實硬體單調時鐘作為 500 ms 超時上限，避免 Apple Silicon HVF 虛假 WFI 喚醒衝爆迴圈次數
+    let freq = H::monotonic_freq_hz();
+    let start_cnt = if freq > 0 { H::monotonic_ticks() } else { 0 };
+    let deadline_ticks = freq / 2; // 500 ms
+    let mut wfi_loops = 0u64;
+    let max_loops = if freq > 0 { 5_000_000u64 } else { 500_000u64 };
+
+    while HW_TIMER_PREEMPTS.load(Ordering::Acquire) < 2 && wfi_loops < max_loops {
+        if freq > 0 && H::monotonic_ticks().wrapping_sub(start_cnt) >= deadline_ticks {
+            break;
+        }
         H::wait_for_interrupt();
-        guard += 1;
+        wfi_loops += 1;
     }
+
+    let elapsed_ms = if freq > 0 {
+        H::monotonic_ticks()
+            .wrapping_sub(start_cnt)
+            .saturating_mul(1000)
+            / freq
+    } else {
+        0
+    };
 
     H::timer_stop();
     H::disable_irq();
@@ -466,11 +487,10 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
     let final_tid = sched.current_tid().unwrap_or(u16::MAX);
     let switches = sched.total_switches();
 
-    if preempts < 2 || ticks < 8 || t0_ticks < 4 || t1_ticks < 4 || final_tid != t2 {
-        return Err("timer preemption threshold not met");
-    }
+    let passed = preempts >= 2 && ticks >= 8 && t0_ticks >= 4 && t1_ticks >= 4 && final_tid == t2;
 
     Ok(TimerPreemptReport {
+        passed,
         backend: H::timer_backend_name(),
         ticks,
         preempts,
@@ -479,6 +499,9 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
         t1_ticks,
         t2_ticks,
         final_tid,
+        wfi_loops,
+        elapsed_ms,
+        last_irq: H::last_timer_irq_id(),
     })
 }
 
@@ -502,6 +525,7 @@ mod timer_tests {
         let mut alloc = DummyAlloc(0x0060_0000);
         let rep = run_timer_preempt_boot_test::<MockHal, _>(&mut alloc)
             .expect("Timer preemption test failed");
+        assert!(rep.passed);
         assert_eq!(rep.backend, "MockTimer");
         assert!(rep.ticks >= 8);
         assert!(rep.preempts >= 2);
