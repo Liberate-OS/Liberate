@@ -842,10 +842,10 @@ impl Aarch64Hal {
     fn try_write_pl011(s: &str) {
         const PL011_PHYS: usize = 0x0900_0000;
         let hhdm = phys_window::hhdm_offset();
-        let uart_base = if hhdm != 0 && Self::is_mapped_el1_write(hhdm.wrapping_add(PL011_PHYS)) {
-            hhdm.wrapping_add(PL011_PHYS)
-        } else if Self::is_mapped_el1_write(PL011_PHYS) {
+        let uart_base = if Self::is_mapped_el1_write(PL011_PHYS) {
             PL011_PHYS
+        } else if hhdm != 0 && Self::is_mapped_el1_write(hhdm.wrapping_add(PL011_PHYS)) {
+            hhdm.wrapping_add(PL011_PHYS)
         } else {
             return;
         };
@@ -861,6 +861,7 @@ impl Aarch64Hal {
                     guard += 1;
                 }
                 dr_ptr.write_volatile(b as u32);
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
             }
         }
     }
@@ -897,11 +898,11 @@ mod aarch64_traps {
 
     fn write_hex_u64(v: u64) {
         let hex = b"0123456789abcdef";
-        super::Aarch64Hal::debug_write_str("0x");
+        super::Aarch64Hal::try_write_pl011("0x");
         for i in (0..16).rev() {
             let b = [hex[((v >> (i * 4)) & 0xF) as usize]];
             if let Ok(s) = core::str::from_utf8(&b) {
-                super::Aarch64Hal::debug_write_str(s);
+                super::Aarch64Hal::try_write_pl011(s);
             }
         }
     }
@@ -944,13 +945,13 @@ mod aarch64_traps {
             return;
         }
 
-        super::Aarch64Hal::debug_write_str("\n[TRAP/aarch64] esr=");
+        super::Aarch64Hal::try_write_pl011("\n[TRAP/aarch64] esr=");
         write_hex_u64(esr);
-        super::Aarch64Hal::debug_write_str(" elr=");
+        super::Aarch64Hal::try_write_pl011(" elr=");
         write_hex_u64(frame.elr_el1);
-        super::Aarch64Hal::debug_write_str(" far=");
+        super::Aarch64Hal::try_write_pl011(" far=");
         write_hex_u64(far);
-        super::Aarch64Hal::debug_write_str("\n");
+        super::Aarch64Hal::try_write_pl011("\n");
 
         loop {
             super::Aarch64Hal::wait_for_interrupt();
@@ -1036,7 +1037,7 @@ mod aarch64_traps {
         let vbar = core::ptr::addr_of!(aarch64_vbar_el1) as u64;
         unsafe {
             core::arch::asm!(
-                "msr daifset, #0x3",
+                "msr daifset, #0x7",
                 "msr vbar_el1, {vbar}",
                 "isb",
                 vbar = in(reg) vbar,
@@ -1052,9 +1053,9 @@ impl ArchHal for Aarch64Hal {
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        fb_console::write_str(s);
         #[cfg(target_os = "none")]
         Self::try_write_pl011(s);
+        fb_console::write_str(s);
     }
 
     fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
