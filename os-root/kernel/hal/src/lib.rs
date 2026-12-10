@@ -520,23 +520,41 @@ mod x86_64_traps {
     const IDT_ENTRIES: usize = 256;
     const IST1_STACK_SIZE: usize = 16 * 1024;
 
-    #[repr(C, align(16))]
+    #[repr(C)]
     struct Tss64 {
-        reserved0: u32,
-        rsp0: u64,
-        rsp1: u64,
-        rsp2: u64,
-        reserved1: u64,
-        ist1: u64,
-        ist2: u64,
-        ist3: u64,
-        ist4: u64,
-        ist5: u64,
-        ist6: u64,
-        ist7: u64,
-        reserved2: u64,
-        reserved3: u16,
-        iopb_offset: u16,
+        reserved0: u32,        // 0x00
+        rsp: [[u32; 2]; 3],    // 0x04..0x1C (RSP0 @ 0x04, RSP1 @ 0x0C, RSP2 @ 0x14)
+        reserved1: [u32; 2],   // 0x1C..0x24
+        ist: [[u32; 2]; 7],    // 0x24..0x5C (IST1 @ 0x24 .. IST7 @ 0x54)
+        reserved2: [u32; 2],   // 0x5C..0x64
+        reserved3: u16,        // 0x64..0x66
+        iopb_offset: u16,      // 0x66..0x68 (total = 104 bytes)
+    }
+
+    const _: () = assert!(core::mem::size_of::<Tss64>() == 104);
+
+    impl Tss64 {
+        const fn empty() -> Self {
+            Self {
+                reserved0: 0,
+                rsp: [[0; 2]; 3],
+                reserved1: [0; 2],
+                ist: [[0; 2]; 7],
+                reserved2: [0; 2],
+                reserved3: 0,
+                iopb_offset: core::mem::size_of::<Tss64>() as u16,
+            }
+        }
+
+        #[inline]
+        fn set_rsp0(&mut self, val: u64) {
+            self.rsp[0] = [val as u32, (val >> 32) as u32];
+        }
+
+        #[inline]
+        fn set_ist1(&mut self, val: u64) {
+            self.ist[0] = [val as u32, (val >> 32) as u32];
+        }
     }
 
     #[derive(Copy, Clone)]
@@ -625,23 +643,7 @@ mod x86_64_traps {
 
     static TABLES: SyncTables = SyncTables(UnsafeCell::new(TrapTables {
         gdt: [0; GDT_ENTRIES],
-        tss: Tss64 {
-            reserved0: 0,
-            rsp0: 0,
-            rsp1: 0,
-            rsp2: 0,
-            reserved1: 0,
-            ist1: 0,
-            ist2: 0,
-            ist3: 0,
-            ist4: 0,
-            ist5: 0,
-            ist6: 0,
-            ist7: 0,
-            reserved2: 0,
-            reserved3: 0,
-            iopb_offset: core::mem::size_of::<Tss64>() as u16,
-        },
+        tss: Tss64::empty(),
         ist1_stack: [0; IST1_STACK_SIZE],
         idt: [IdtEntry::empty(); IDT_ENTRIES],
     }));
@@ -866,7 +868,7 @@ mod x86_64_traps {
         // SAFETY: 單核早期初始化 GDT、TSS IST1 與 IDT
         unsafe {
             let t = &mut *TABLES.0.get();
-            t.tss.ist1 = t.ist1_stack.as_ptr() as u64 + IST1_STACK_SIZE as u64;
+            t.tss.set_ist1(t.ist1_stack.as_ptr() as u64 + IST1_STACK_SIZE as u64);
 
             t.gdt[1] = 0x00AF_9A00_0000_FFFF; // 0x08: Kernel Code 64-bit
             t.gdt[2] = 0x00CF_9200_0000_FFFF; // 0x10: Kernel Data 64-bit
@@ -912,12 +914,12 @@ mod x86_64_traps {
                 let ist = if i == 8 || i == 2 { 1 } else { 0 };
                 t.idt[i].set_handler(exc_stubs[i] as usize as u64, 0x08, ist);
             }
-            let irq_addr = x86_idt_stub_irq as usize as u64;
+            let irq_addr = x86_idt_stub_irq as *const () as usize as u64;
             for i in 32..IDT_ENTRIES {
                 t.idt[i].set_handler(irq_addr, 0x08, 0);
             }
-            t.idt[32].set_handler(x86_idt_stub_timer as usize as u64, 0x08, 0);
-            t.idt[0x80].set_user_handler(x86_idt_stub_syscall as usize as u64, 0x08, 0);
+            t.idt[32].set_handler(x86_idt_stub_timer as *const () as usize as u64, 0x08, 0);
+            t.idt[0x80].set_user_handler(x86_idt_stub_syscall as *const () as usize as u64, 0x08, 0);
 
             let idtr = DescriptorPtr {
                 limit: (core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
@@ -980,6 +982,7 @@ mod x86_64_traps {
         "    mov ax, 0x10",
         "    mov ds, ax",
         "    mov es, ax",
+        "    mov ss, ax",
         "    mov rsp, rdi",
         "    pop r15",
         "    pop r14",
@@ -1006,7 +1009,7 @@ mod x86_64_traps {
         let saved_rsp = X86_SAVED_KERNEL_RSP.load(core::sync::atomic::Ordering::Acquire);
         let k_cr3 = X86_SAVED_KERNEL_CR3.load(core::sync::atomic::Ordering::Acquire);
         unsafe {
-            (*TABLES.0.get()).tss.rsp0 = 0;
+            (*TABLES.0.get()).tss.set_rsp0(0);
             x86_exit_user(saved_rsp, k_cr3)
         }
     }
@@ -1021,7 +1024,7 @@ mod x86_64_traps {
         unsafe {
             let trap_top =
                 core::ptr::addr_of!(X86_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
-            (*TABLES.0.get()).tss.rsp0 = trap_top;
+            (*TABLES.0.get()).tss.set_rsp0(trap_top);
             x86_enter_user(
                 user_pc,
                 user_sp,
