@@ -175,10 +175,14 @@ pub fn create_isolated_user_pt<H: ArchHal, A: FrameAllocator>(
 /// 由 HAL 硬體系統呼叫入口直接觸發之純安全派發函式
 fn hardware_syscall_bridge<H: ArchHal>(nr: u64, args: [u64; 6]) -> UserSyscallAction {
     let mut rt = USER_RUNTIME.lock();
+    let before_tid = rt.sched.current_tid();
     let is_exit = matches!(SyscallId::from_raw(nr), Some(SyscallId::ThreadExit));
     let ret = rt.dispatch_syscall::<H>(SyscallFrame { nr, args });
+    let after_tid = rt.sched.current_tid();
     if is_exit {
         UserSyscallAction::Exit(args[0] as i64)
+    } else if after_tid != before_tid || ret == crate::syscall::E_BLOCKED {
+        UserSyscallAction::Yielded(ret)
     } else {
         UserSyscallAction::Resume(ret)
     }
@@ -329,7 +333,7 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
 
     let exit_code = match outcome_a {
         UserRunOutcome::Exited(code) => code,
-        UserRunOutcome::Faulted { .. } => return Err("prog A unexpectedly faulted in user mode"),
+        _ => return Err("prog A unexpectedly faulted or yielded in user mode"),
     };
 
     let (host_tls, guest_tls, t0_exited_ok) = {
@@ -416,5 +420,39 @@ mod tests {
         assert_eq!(rep.guest_tls, 0x496D);
         assert!(rep.isolation_fault_caught);
         assert_eq!(rep.caught_fault_vaddr, 0x00C0_0042);
+    }
+
+    #[test]
+    fn verify_step6b_user_context_fault_resume() {
+        let mut alloc = BumpAlloc(0x0090_0000);
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+
+        {
+            let mut rt = USER_RUNTIME.lock();
+            *rt = KernelRuntime::new();
+            let arch = ThreadArchState::with_entry(0x0040_2000, USER_STACK_TOP, pt_root);
+            let tid = rt.sched.spawn(0, 5, PersonalityKind::Retro6502, arch).unwrap();
+            assert_eq!(rt.sched.schedule_next(), Some(tid));
+        }
+        MockHal::register_syscall_hook(hardware_syscall_bridge::<MockHal>);
+
+        let mut ctx = kernel_hal::UserContext::new_entry(0x0040_2000, USER_STACK_TOP);
+        // 首次執行：於 0x0040_2008 觸發單 Byte 零頁斷頁 0x42，且暫存器快照已完整封存
+        let first = MockHal::run_user_context(&mut ctx, pt_root).unwrap();
+        assert!(matches!(
+            first,
+            UserRunOutcome::Faulted {
+                reason: TrapReason::PageFault,
+                fault_vaddr: 0x42,
+                ip: 0x0040_2008,
+                ..
+            }
+        ));
+        assert_eq!(ctx.pc, 0x0040_2008);
+        assert_eq!(ctx.gpr[2], 0xCAFE_1234_5678_9ABC);
+
+        // 模擬 Pager 補頁完成後直接以原 UserContext 重入：由 0x0040_2008 繼續執行並正常退出
+        let second = MockHal::run_user_context(&mut ctx, pt_root).unwrap();
+        assert_eq!(second, UserRunOutcome::Exited(0x6B00));
     }
 }
