@@ -100,3 +100,40 @@ pub struct TeeInvocation {
     pub secret_vmo: Handle,
     pub payload_len: u32,
 }
+
+/// 記憶體違規或模擬硬體存取方向（精準支援 6502/68000 MMIO 讀寫與 JIT 自修改代碼偵測）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FaultAccessKind {
+    Unknown = 0,
+    Read    = 1,
+    Write   = 2,
+    Execute = 3,
+}
+
+/// 跨架構統一異常原因（供微核心分發或經 sys_restricted_enter 彈回外來 OS 人格層）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TrapReason {
+    Breakpoint          = 1,
+    IllegalInstruction  = 2,
+    DivideByZero        = 3,
+    PageFault           = 4,
+    GeneralProtection   = 5, // x86 Ring 3 執行 INT 21h/10h 或 IN/OUT 時統一彈回人格層
+    MisalignedAccess    = 6, // 支援 8086 / 68000 / 6502 未對齊記憶體存取模擬
+    GuestSyscall        = 7,
+    ExternalInterrupt   = 8,
+    OtherFault          = 9,
+}
+
+/// 異常快照（保留未對齊 4KB 嘅精確單 Byte 虛擬位址 fault_vaddr）
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct TrapEvent {
+    pub reason: TrapReason,
+    pub access: FaultAccessKind,
+    pub arch_code: u64,
+    pub instruction_ptr: u64,
+    pub fault_vaddr: u64,
+    pub instruction_len: u8,
+}
