@@ -3,13 +3,12 @@
 
 use crate::cspace::{CapObject, CapRights};
 use crate::sched::{PersonalityKind, ThreadArchState, ThreadState};
-use crate::syscall::{KernelRuntime, SyscallFrame, SyscallId};
+use crate::syscall::{SyscallFrame, SyscallId, BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::{
     FrameAllocator, MapPerms, PageGranule, PageTableWalker, Vmar, VmarFlags, VmoTable, VmmError,
     PAGE_4K,
 };
 use abi::TrapReason;
-use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, PhysAddr, UserRunOutcome, UserSyscallAction};
 
 pub const USER_SPACE_BASE: u64 = 0x0000_0000_0000_0000;
@@ -21,7 +20,6 @@ pub const USER_STACK_TOP: u64 = USER_STACK_VADDR + PAGE_4K;
 pub const SUPERVISOR_ONLY_VADDR: u64 = 0x0000_0000_00C0_0000;
 pub const ROGUE_FAULT_TARGET: u64 = SUPERVISOR_ONLY_VADDR + 0x42;
 
-static USER_RUNTIME: SpinLock<KernelRuntime> = SpinLock::new(KernelRuntime::new());
 
 // ============================================================================
 // 三大架構原生 User-Mode 測試機器碼（純位元組陣列，零 unsafe）
@@ -174,7 +172,7 @@ pub fn create_isolated_user_pt<H: ArchHal, A: FrameAllocator>(
 
 /// 由 HAL 硬體系統呼叫入口直接觸發之純安全派發函式
 fn hardware_syscall_bridge<H: ArchHal>(nr: u64, args: [u64; 6]) -> UserSyscallAction {
-    let mut rt = USER_RUNTIME.lock();
+    let mut rt = KERNEL_RUNTIME.lock();
     let before_tid = rt.sched.current_tid();
     let is_exit = matches!(SyscallId::from_raw(nr), Some(SyscallId::ThreadExit));
     let ret = rt.dispatch_syscall::<H>(SyscallFrame { nr, args });
@@ -199,9 +197,11 @@ pub struct Step5UserReport {
 }
 
 /// 第 5 步開機實戰驗證：真實 User-Mode 降權、多輪硬體 Syscall 往返與越權記憶體保護攔截
+#[inline(never)]
 pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<Step5UserReport, &'static str> {
+    let _serial = BOOT_TEST_MUTEX.lock();
     let mode = H::mmu_mode();
     let user_pt_root =
         create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc user_pt_root failed")?;
@@ -303,8 +303,8 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
 
     // 初始化獨立 CSpace 0 並鑄造首張 Console DEBUG 能力 (Handle = 0x0000_0001_0000_0000)
     let t0_tid = {
-        let mut rt = USER_RUNTIME.lock();
-        *rt = KernelRuntime::new();
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
         let cap = rt.cspaces[0]
             .mint(CapObject::Console, CapRights::DEBUG)
             .map_err(|_| "mint console cap")?;
@@ -337,7 +337,7 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
     };
 
     let (host_tls, guest_tls, t0_exited_ok) = {
-        let rt = USER_RUNTIME.lock();
+        let rt = KERNEL_RUNTIME.lock();
         let tcb = rt.sched.thread(t0_tid).ok_or("missing user t0 tcb")?;
         (
             tcb.arch.host_tls,
@@ -352,7 +352,7 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
 
     // 2. 啟動第二條低權限執行緒執行 Program B：驗證越權讀取 Supervisor 頁 0x00c00042 必被硬體攔截
     {
-        let mut rt = USER_RUNTIME.lock();
+        let mut rt = KERNEL_RUNTIME.lock();
         let mut arch = ThreadArchState::empty();
         arch.pc = USER_PROG_B_VADDR;
         arch.sp = USER_STACK_TOP;
@@ -375,7 +375,7 @@ pub fn run_step5_usermode_self_test<H: ArchHal, A: FrameAllocator>(
             fault_vaddr,
             ..
         } => {
-            USER_RUNTIME.lock().sched.exit_current(-14);
+            KERNEL_RUNTIME.lock().sched.exit_current(-14);
             (fault_vaddr == ROGUE_FAULT_TARGET, fault_vaddr)
         }
         _ => return Err("rogue user read was not blocked by MMU"),
@@ -649,9 +649,11 @@ pub struct Step6PagerReport {
 }
 
 /// 第 6C 步開機實戰驗證：真實雙 User-Mode 執行緒（Retro Client + Pager）單 Byte 零頁按需映射與原指令重入
+#[inline(never)]
 pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<Step6PagerReport, &'static str> {
+    let _serial = BOOT_TEST_MUTEX.lock();
     let mode = H::mmu_mode();
     let client_pt_root =
         create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc client_pt_root failed")?;
@@ -671,8 +673,8 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
         .map_err(|_| "load step6c payloads")?;
 
     let (client_tid, pager_tid) = {
-        let mut rt = USER_RUNTIME.lock();
-        *rt = KernelRuntime::new();
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
         if rt.frame_pool.seed_from(alloc, 12) < 8 {
             return Err("seed runtime frame_pool failed");
         }
@@ -840,7 +842,7 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
 
     for _ in 0..16 {
         let (cur_tid, mut ctx, pt_root) = {
-            let mut rt = USER_RUNTIME.lock();
+            let mut rt = KERNEL_RUNTIME.lock();
             if let Some(t) = rt.sched.thread(client_tid) {
                 if let ThreadState::Exited(code) = t.state {
                     client_exit = Some(code);
@@ -861,7 +863,7 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
         let outcome = H::run_user_context(&mut ctx, pt_root)
             .map_err(|_| "run_user_context failed in step6c")?;
 
-        let mut rt = USER_RUNTIME.lock();
+        let mut rt = KERNEL_RUNTIME.lock();
         if let Some(tcb) = rt.sched.thread_mut(cur_tid) {
             tcb.arch.regs = ctx;
             tcb.arch.pc = ctx.pc;
@@ -920,7 +922,7 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
     }
 
     let pager_parked = {
-        let rt = USER_RUNTIME.lock();
+        let rt = KERNEL_RUNTIME.lock();
         matches!(
             rt.sched.thread(pager_tid).map(|t| t.state),
             Some(ThreadState::BlockedIpcRecv(_))
@@ -982,12 +984,13 @@ mod tests {
 
     #[test]
     fn verify_step6b_user_context_fault_resume() {
+        let _serial = BOOT_TEST_MUTEX.lock();
         let mut alloc = BumpAlloc(0x0090_0000);
         let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
 
         {
-            let mut rt = USER_RUNTIME.lock();
-            *rt = KernelRuntime::new();
+            let mut rt = KERNEL_RUNTIME.lock();
+            rt.reset();
             let arch = ThreadArchState::with_entry(0x0040_2000, USER_STACK_TOP, pt_root);
             let tid = rt.sched.spawn(0, 5, PersonalityKind::Retro6502, arch).unwrap();
             assert_eq!(rt.sched.schedule_next(), Some(tid));
