@@ -149,12 +149,21 @@ pub trait ArchHal {
     /// 註冊由硬體系統呼叫入口 (int 0x80 / svc #0 / ecall) 觸發之純安全核心派發回呼
     fn register_syscall_hook(_hook: fn(u64, [u64; 6]) -> UserSyscallAction) {}
     /// 切換至獨立使用者頁表並降權進入 Ring-3 / EL0 / U-Mode，直至 ThreadExit 或硬體保護異常返回核心
-    fn run_user_mode(
-        _user_pc: u64,
-        _user_sp: u64,
+    /// 以完整 UserContext 切換至獨立使用者頁表並進入 Ring-3 / EL0 / U-Mode；返回時自動寫回最新暫存器快照
+    fn run_user_context(
+        _ctx: &mut UserContext,
         _user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
         Err(HalError::UnsupportedFeature)
+    }
+    /// 向下相容單次入口：建立全新 UserContext 並委派予 run_user_context
+    fn run_user_mode(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        let mut ctx = UserContext::new_entry(user_pc, user_sp);
+        Self::run_user_context(&mut ctx, user_pt_root)
     }
     fn wait_for_interrupt();
 }
@@ -184,23 +193,60 @@ pub struct TimerMmioSpec {
 }
 
 
+/// 跨架構完整使用者態暫存器上下文（280 Bytes，支援阻塞排程切換與單 Byte 斷頁原指令重入）
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UserContext {
+    pub pc: u64,
+    pub sp: u64,
+    pub flags: u64,
+    pub gpr: [u64; 32],
+}
+
+const _: () = assert!(core::mem::size_of::<UserContext>() == 280);
+
+impl UserContext {
+    pub const fn empty() -> Self {
+        Self {
+            pc: 0,
+            sp: 0,
+            flags: 0,
+            gpr: [0; 32],
+        }
+    }
+
+    pub const fn new_entry(pc: u64, sp: u64) -> Self {
+        Self {
+            pc,
+            sp,
+            flags: 0,
+            gpr: [0; 32],
+        }
+    }
+}
+
 /// 使用者態系統呼叫攔截動作（由 kernel/core 純安全派發器回傳予 HAL Trap 層）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UserSyscallAction {
-    /// 將回傳值寫入使用者態暫存器 (rax / x0 / a0) 並返回 Ring-3 / EL0 / U-Mode 繼續執行
+    /// 將回傳值寫入 rax / x0 / a0 並直接返回 User-Mode 繼續執行
     Resume(i64),
-    /// 使用者執行緒呼叫 ThreadExit，立即切回核心頁表並返回核心呼叫點
+    /// 執行緒因 IPC 阻塞或主動 Yield 讓出 CPU：保存完整 UserContext 並返回核心排程器
+    Yielded(i64),
+    /// 使用者執行緒呼叫 ThreadExit，切回核心頁表並結束執行緒
     Exit(i64),
 }
 
-/// 單次進入 User-Mode 執行直至正常退出或觸發硬體保護異常之結果
+/// 單次進入 User-Mode 執行直至讓出、正常退出或觸發硬體斷頁之結果
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UserRunOutcome {
-    /// 經硬體系統呼叫 ThreadExit 正常結束並帶回狀態碼
+    /// 經硬體系統呼叫 ThreadExit 正常結束
     Exited(i64),
-    /// 使用者態觸發越權存取或異常，由核心安全攔截並終止該執行緒
+    /// 因同步 IPC 阻塞或 Yield 已保存上下文並讓出 CPU
+    Yielded,
+    /// 使用者態觸發斷頁或保護異常（UserContext 已停留在原斷頁指令，可供 Pager 補頁後重入）
     Faulted {
         reason: abi::TrapReason,
+        access: abi::FaultAccessKind,
         fault_vaddr: u64,
         ip: u64,
     },
