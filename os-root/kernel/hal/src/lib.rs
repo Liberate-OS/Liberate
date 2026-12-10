@@ -5,7 +5,7 @@
 pub mod traits;
 pub use traits::{
     ArchHal, ArchMmuMode, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
-    PhysMemRegion, PhysRegionKind, TimerMmioSpec, UserRunOutcome, UserSyscallAction,
+    PhysMemRegion, PhysRegionKind, TimerMmioSpec, UserContext, UserRunOutcome, UserSyscallAction,
 };
 
 use abi::{
@@ -694,7 +694,14 @@ mod x86_64_traps {
                     frame.rax = ret as u64;
                     return;
                 }
+                super::UserSyscallAction::Yielded(ret) => {
+                    frame.rax = ret as u64;
+                    save_x86_user_ctx(frame);
+                    user_abort_or_exit(super::UserRunOutcome::Yielded);
+                }
                 super::UserSyscallAction::Exit(code) => {
+                    frame.rax = 0;
+                    save_x86_user_ctx(frame);
                     user_abort_or_exit(super::UserRunOutcome::Exited(code));
                 }
             }
@@ -736,8 +743,10 @@ mod x86_64_traps {
         }
 
         if from_user {
+            save_x86_user_ctx(frame);
             user_abort_or_exit(super::UserRunOutcome::Faulted {
                 reason: event.reason,
+                access: event.access,
                 fault_vaddr: event.fault_vaddr,
                 ip: frame.rip,
             });
@@ -939,41 +948,68 @@ mod x86_64_traps {
         core::sync::atomic::AtomicU64::new(0);
     static X86_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
         super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
+    static X86_ACTIVE_USER_CTX: super::sync::SpinLock<super::UserContext> =
+        super::sync::SpinLock::new(super::UserContext::empty());
+
+    fn save_x86_user_ctx(frame: &X86TrapFrame) {
+        let mut ctx = X86_ACTIVE_USER_CTX.lock();
+        ctx.pc = frame.rip;
+        ctx.sp = frame.rsp;
+        ctx.flags = frame.rflags;
+        ctx.gpr[0] = frame.rax;
+        ctx.gpr[1] = frame.rbx;
+        ctx.gpr[2] = frame.rcx;
+        ctx.gpr[3] = frame.rdx;
+        ctx.gpr[4] = frame.rsi;
+        ctx.gpr[5] = frame.rdi;
+        ctx.gpr[6] = frame.rbp;
+        ctx.gpr[7] = frame.r8;
+        ctx.gpr[8] = frame.r9;
+        ctx.gpr[9] = frame.r10;
+        ctx.gpr[10] = frame.r11;
+        ctx.gpr[11] = frame.r12;
+        ctx.gpr[12] = frame.r13;
+        ctx.gpr[13] = frame.r14;
+        ctx.gpr[14] = frame.r15;
+    }
 
     core::arch::global_asm!(
         ".section .text",
         ".balign 16",
-        ".global x86_enter_user",
-        "x86_enter_user:",
+        ".global x86_enter_user_ctx",
+        "x86_enter_user_ctx:",
         "    push rbp",
         "    push rbx",
         "    push r12",
         "    push r13",
         "    push r14",
         "    push r15",
-        "    mov qword ptr [rdx], rsp",
-        "    mov rsp, rcx",
-        "    mov cr3, r8",
+        "    mov qword ptr [rsi], rsp",
+        "    mov rsp, rdx",
+        "    mov cr3, rcx",
         "    push 0x1b",
-        "    push rsi",
-        "    push 0x002",
+        "    push qword ptr [rdi + 8]",
+        "    mov rax, qword ptr [rdi + 16]",
+        "    and rax, 0xcd5",
+        "    or rax, 0x002",
+        "    push rax",
         "    push 0x2b",
-        "    push rdi",
-        "    xor rax, rax",
-        "    xor rbx, rbx",
-        "    xor rcx, rcx",
-        "    xor rdx, rdx",
-        "    xor rsi, rsi",
-        "    xor rdi, rdi",
-        "    xor rbp, rbp",
-        "    xor r8, r8",
-        "    xor r9, r9",
-        "    xor r10, r10",
-        "    xor r11, r11",
-        "    xor r12, r12",
-        "    xor r13, r13",
-        "    xor r14, r14",
-        "    xor r15, r15",
+        "    push qword ptr [rdi]",
+        "    mov rax, qword ptr [rdi + 24]",
+        "    mov rbx, qword ptr [rdi + 32]",
+        "    mov rcx, qword ptr [rdi + 40]",
+        "    mov rdx, qword ptr [rdi + 48]",
+        "    mov rsi, qword ptr [rdi + 56]",
+        "    mov rbp, qword ptr [rdi + 72]",
+        "    mov r8,  qword ptr [rdi + 80]",
+        "    mov r9,  qword ptr [rdi + 88]",
+        "    mov r10, qword ptr [rdi + 96]",
+        "    mov r11, qword ptr [rdi + 104]",
+        "    mov r12, qword ptr [rdi + 112]",
+        "    mov r13, qword ptr [rdi + 120]",
+        "    mov r14, qword ptr [rdi + 128]",
+        "    mov r15, qword ptr [rdi + 136]",
+        "    mov rdi, qword ptr [rdi + 64]",
         "    iretq",
         ".balign 16",
         ".global x86_exit_user",
@@ -994,9 +1030,8 @@ mod x86_64_traps {
     );
 
     unsafe extern "C" {
-        fn x86_enter_user(
-            user_pc: u64,
-            user_sp: u64,
+        fn x86_enter_user_ctx(
+            ctx_ptr: *const super::UserContext,
             saved_rsp_slot: *mut u64,
             trap_stack_top: u64,
             user_cr3: u64,
@@ -1014,25 +1049,26 @@ mod x86_64_traps {
         }
     }
 
-    pub fn run_user(
-        user_pc: u64,
-        user_sp: u64,
+    pub fn run_user_ctx(
+        ctx: &mut super::UserContext,
         user_pt_root: super::PhysAddr,
     ) -> super::UserRunOutcome {
         let k_cr3 = super::X86_64Hal::current_kernel_pt_root();
         X86_SAVED_KERNEL_CR3.store(k_cr3, core::sync::atomic::Ordering::Release);
+        let entry_snapshot = *ctx;
+        *X86_ACTIVE_USER_CTX.lock() = entry_snapshot;
         unsafe {
             let trap_top =
                 core::ptr::addr_of!(X86_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
             (*TABLES.0.get()).tss.set_rsp0(trap_top);
-            x86_enter_user(
-                user_pc,
-                user_sp,
+            x86_enter_user_ctx(
+                &raw const entry_snapshot,
                 X86_SAVED_KERNEL_RSP.as_ptr(),
                 trap_top,
                 user_pt_root,
             );
         }
+        *ctx = *X86_ACTIVE_USER_CTX.lock();
         let res = *X86_USER_OUTCOME.lock();
         res
     }
@@ -1320,18 +1356,17 @@ impl ArchHal for X86_64Hal {
     fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
         register_global_syscall_hook(hook);
     }
-    fn run_user_mode(
-        user_pc: u64,
-        user_sp: u64,
+    fn run_user_context(
+        ctx: &mut UserContext,
         user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
         #[cfg(target_os = "none")]
         {
-            Ok(x86_64_traps::run_user(user_pc, user_sp, user_pt_root))
+            Ok(x86_64_traps::run_user_ctx(ctx, user_pt_root))
         }
         #[cfg(not(target_os = "none"))]
         {
-            let _ = (user_pc, user_sp, user_pt_root);
+            let _ = (ctx, user_pt_root);
             Err(HalError::UnsupportedFeature)
         }
     }
@@ -1596,7 +1631,14 @@ mod aarch64_traps {
                     frame.x[0] = ret as u64;
                     return;
                 }
+                super::UserSyscallAction::Yielded(ret) => {
+                    frame.x[0] = ret as u64;
+                    save_arm64_user_ctx(frame);
+                    user_abort_or_exit(super::UserRunOutcome::Yielded);
+                }
                 super::UserSyscallAction::Exit(code) => {
+                    frame.x[0] = 0;
+                    save_arm64_user_ctx(frame);
                     user_abort_or_exit(super::UserRunOutcome::Exited(code));
                 }
             }
@@ -1608,8 +1650,10 @@ mod aarch64_traps {
         }
 
         if from_user {
+            save_arm64_user_ctx(frame);
             user_abort_or_exit(super::UserRunOutcome::Faulted {
                 reason: event.reason,
+                access: event.access,
                 fault_vaddr: event.fault_vaddr,
                 ip: frame.elr_el1,
             });
@@ -1779,12 +1823,27 @@ mod aarch64_traps {
         core::sync::atomic::AtomicU64::new(0);
     static ARM64_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
         super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
+    static ARM64_ACTIVE_USER_CTX: super::sync::SpinLock<super::UserContext> =
+        super::sync::SpinLock::new(super::UserContext::empty());
+
+    fn save_arm64_user_ctx(frame: &Aarch64TrapFrame) {
+        let user_sp: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, sp_el0", out(reg) user_sp, options(nomem, nostack));
+        }
+        let mut ctx = ARM64_ACTIVE_USER_CTX.lock();
+        ctx.pc = frame.elr_el1;
+        ctx.sp = user_sp;
+        ctx.flags = frame.spsr_el1;
+        ctx.gpr[..30].copy_from_slice(&frame.x[..30]);
+        ctx.gpr[30] = frame.lr;
+    }
 
     core::arch::global_asm!(
         ".section .text",
         ".balign 16",
-        ".global aarch64_enter_user",
-        "aarch64_enter_user:",
+        ".global aarch64_enter_user_ctx",
+        "aarch64_enter_user_ctx:",
         "    stp x29, x30, [sp, #-16]!",
         "    stp x27, x28, [sp, #-16]!",
         "    stp x25, x26, [sp, #-16]!",
@@ -1792,42 +1851,33 @@ mod aarch64_traps {
         "    stp x21, x22, [sp, #-16]!",
         "    stp x19, x20, [sp, #-16]!",
         "    mov x9, sp",
-        "    str x9, [x2]",
-        "    msr sp_el0, x1",
-        "    msr elr_el1, x0",
-        "    mov x9, #0x3c0",
+        "    str x9, [x1]",
+        "    ldr x9, [x0]",
+        "    msr elr_el1, x9",
+        "    ldr x9, [x0, #8]",
+        "    msr sp_el0, x9",
+        "    ldr x9, [x0, #16]",
+        "    and x9, x9, #0xf0000000",
+        "    mov x10, #0x3c0",
+        "    orr x9, x9, x10",
         "    msr spsr_el1, x9",
-        "    mov x0, xzr",
-        "    mov x1, xzr",
-        "    mov x2, xzr",
-        "    mov x3, xzr",
-        "    mov x4, xzr",
-        "    mov x5, xzr",
-        "    mov x6, xzr",
-        "    mov x7, xzr",
-        "    mov x8, xzr",
-        "    mov x9, xzr",
-        "    mov x10, xzr",
-        "    mov x11, xzr",
-        "    mov x12, xzr",
-        "    mov x13, xzr",
-        "    mov x14, xzr",
-        "    mov x15, xzr",
-        "    mov x16, xzr",
-        "    mov x17, xzr",
-        "    mov x18, xzr",
-        "    mov x19, xzr",
-        "    mov x20, xzr",
-        "    mov x21, xzr",
-        "    mov x22, xzr",
-        "    mov x23, xzr",
-        "    mov x24, xzr",
-        "    mov x25, xzr",
-        "    mov x26, xzr",
-        "    mov x27, xzr",
-        "    mov x28, xzr",
-        "    mov x29, xzr",
-        "    mov x30, xzr",
+        "    ldp x2,  x3,  [x0, #40]",
+        "    ldp x4,  x5,  [x0, #56]",
+        "    ldp x6,  x7,  [x0, #72]",
+        "    ldp x8,  x9,  [x0, #88]",
+        "    ldp x10, x11, [x0, #104]",
+        "    ldp x12, x13, [x0, #120]",
+        "    ldp x14, x15, [x0, #136]",
+        "    ldp x16, x17, [x0, #152]",
+        "    ldp x18, x19, [x0, #168]",
+        "    ldp x20, x21, [x0, #184]",
+        "    ldp x22, x23, [x0, #200]",
+        "    ldp x24, x25, [x0, #216]",
+        "    ldp x26, x27, [x0, #232]",
+        "    ldp x28, x29, [x0, #248]",
+        "    ldr x30,      [x0, #264]",
+        "    ldr x1,       [x0, #32]",
+        "    ldr x0,       [x0, #24]",
         "    isb",
         "    eret",
         ".balign 16",
@@ -1844,7 +1894,7 @@ mod aarch64_traps {
     );
 
     unsafe extern "C" {
-        fn aarch64_enter_user(user_pc: u64, user_sp: u64, saved_sp_slot: *mut u64);
+        fn aarch64_enter_user_ctx(ctx_ptr: *const super::UserContext, saved_sp_slot: *mut u64);
         fn aarch64_exit_user(saved_sp: u64) -> !;
     }
 
@@ -1872,11 +1922,12 @@ mod aarch64_traps {
         }
     }
 
-    pub fn run_user(
-        user_pc: u64,
-        user_sp: u64,
+    pub fn run_user_ctx(
+        ctx: &mut super::UserContext,
         user_pt_root: super::PhysAddr,
     ) -> super::UserRunOutcome {
+        let entry_snapshot = *ctx;
+        *ARM64_ACTIVE_USER_CTX.lock() = entry_snapshot;
         unsafe {
             let old_ttbr0: u64;
             let old_tcr: u64;
@@ -1889,7 +1940,6 @@ mod aarch64_traps {
             ARM64_SAVED_TCR.store(old_tcr, core::sync::atomic::Ordering::Release);
             ARM64_SAVED_DAIF.store(old_daif, core::sync::atomic::Ordering::Release);
 
-            // 對齊 TTBR1 分頁級數 (T0SZ = T1SZ)，設定 TG0=00(4KB), SH0=11, ORGN0=01, IRGN0=01, EPD0=0
             let t1sz = (old_tcr >> 16) & 0x3F;
             let new_tcr = (old_tcr & !0xFFFFu64) | t1sz | 0x3500;
 
@@ -1907,8 +1957,9 @@ mod aarch64_traps {
                 options(nostack)
             );
 
-            aarch64_enter_user(user_pc, user_sp, ARM64_SAVED_KERNEL_SP.as_ptr());
+            aarch64_enter_user_ctx(&raw const entry_snapshot, ARM64_SAVED_KERNEL_SP.as_ptr());
         }
+        *ctx = *ARM64_ACTIVE_USER_CTX.lock();
         let res = *ARM64_USER_OUTCOME.lock();
         res
     }
@@ -2471,18 +2522,17 @@ impl ArchHal for Aarch64Hal {
     fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
         register_global_syscall_hook(hook);
     }
-    fn run_user_mode(
-        user_pc: u64,
-        user_sp: u64,
+    fn run_user_context(
+        ctx: &mut UserContext,
         user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
         #[cfg(target_os = "none")]
         {
-            Ok(aarch64_traps::run_user(user_pc, user_sp, user_pt_root))
+            Ok(aarch64_traps::run_user_ctx(ctx, user_pt_root))
         }
         #[cfg(not(target_os = "none"))]
         {
-            let _ = (user_pc, user_sp, user_pt_root);
+            let _ = (ctx, user_pt_root);
             Err(HalError::UnsupportedFeature)
         }
     }
@@ -2620,7 +2670,16 @@ mod riscv64_traps {
                     frame.sepc = frame.sepc.wrapping_add(4);
                     return;
                 }
+                super::UserSyscallAction::Yielded(ret) => {
+                    frame.x[10] = ret as u64;
+                    frame.sepc = frame.sepc.wrapping_add(4);
+                    save_rv64_user_ctx(frame);
+                    user_abort_or_exit(super::UserRunOutcome::Yielded);
+                }
                 super::UserSyscallAction::Exit(code) => {
+                    frame.x[10] = 0;
+                    frame.sepc = frame.sepc.wrapping_add(4);
+                    save_rv64_user_ctx(frame);
                     user_abort_or_exit(super::UserRunOutcome::Exited(code));
                 }
             }
@@ -2652,8 +2711,10 @@ mod riscv64_traps {
         }
 
         if from_user {
+            save_rv64_user_ctx(frame);
             user_abort_or_exit(super::UserRunOutcome::Faulted {
                 reason: event.reason,
+                access: event.access,
                 fault_vaddr: event.fault_vaddr,
                 ip: frame.sepc,
             });
@@ -2677,6 +2738,16 @@ mod riscv64_traps {
         core::sync::atomic::AtomicU64::new(0);
     static RV64_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
         super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
+    static RV64_ACTIVE_USER_CTX: super::sync::SpinLock<super::UserContext> =
+        super::sync::SpinLock::new(super::UserContext::empty());
+
+    fn save_rv64_user_ctx(frame: &Riscv64TrapFrame) {
+        let mut ctx = RV64_ACTIVE_USER_CTX.lock();
+        ctx.pc = frame.sepc;
+        ctx.sp = frame.x[2];
+        ctx.flags = frame.sstatus;
+        ctx.gpr = frame.x;
+    }
 
     core::arch::global_asm!(
         ".section .text",
@@ -2775,8 +2846,8 @@ mod riscv64_traps {
         "    ld x2,  16(sp)",
         "    sret",
         ".balign 4",
-        ".global riscv64_enter_user",
-        "riscv64_enter_user:",
+        ".global riscv64_enter_user_ctx",
+        "riscv64_enter_user_ctx:",
         "    addi sp, sp, -128",
         "    sd ra,  0(sp)",
         "    sd s0,  8(sp)",
@@ -2793,44 +2864,45 @@ mod riscv64_traps {
         "    sd s11, 96(sp)",
         "    sd gp,  104(sp)",
         "    sd tp,  112(sp)",
-        "    sd sp,  0(a2)",
-        "    csrw sscratch, a3",
-        "    csrw satp, a4",
+        "    sd sp,  0(a1)",
+        "    csrw sscratch, a2",
+        "    csrw satp, a3",
         "    sfence.vma zero, zero",
-        "    csrw sepc, a0",
+        "    ld t0, 0(a0)",
+        "    csrw sepc, t0",
         "    li t0, 0x40122",
         "    csrc sstatus, t0",
-        "    mv sp, a1",
-        "    li x1, 0",
-        "    li x3, 0",
-        "    li x4, 0",
-        "    li x5, 0",
-        "    li x6, 0",
-        "    li x7, 0",
-        "    li x8, 0",
-        "    li x9, 0",
-        "    li x10, 0",
-        "    li x11, 0",
-        "    li x12, 0",
-        "    li x13, 0",
-        "    li x14, 0",
-        "    li x15, 0",
-        "    li x16, 0",
-        "    li x17, 0",
-        "    li x18, 0",
-        "    li x19, 0",
-        "    li x20, 0",
-        "    li x21, 0",
-        "    li x22, 0",
-        "    li x23, 0",
-        "    li x24, 0",
-        "    li x25, 0",
-        "    li x26, 0",
-        "    li x27, 0",
-        "    li x28, 0",
-        "    li x29, 0",
-        "    li x30, 0",
-        "    li x31, 0",
+        "    ld x1,  32(a0)",
+        "    ld x2,  8(a0)",
+        "    ld x3,  48(a0)",
+        "    ld x4,  56(a0)",
+        "    ld x5,  64(a0)",
+        "    ld x6,  72(a0)",
+        "    ld x7,  80(a0)",
+        "    ld x8,  88(a0)",
+        "    ld x9,  96(a0)",
+        "    ld x11, 112(a0)",
+        "    ld x12, 120(a0)",
+        "    ld x13, 128(a0)",
+        "    ld x14, 136(a0)",
+        "    ld x15, 144(a0)",
+        "    ld x16, 152(a0)",
+        "    ld x17, 160(a0)",
+        "    ld x18, 168(a0)",
+        "    ld x19, 176(a0)",
+        "    ld x20, 184(a0)",
+        "    ld x21, 192(a0)",
+        "    ld x22, 200(a0)",
+        "    ld x23, 208(a0)",
+        "    ld x24, 216(a0)",
+        "    ld x25, 224(a0)",
+        "    ld x26, 232(a0)",
+        "    ld x27, 240(a0)",
+        "    ld x28, 248(a0)",
+        "    ld x29, 256(a0)",
+        "    ld x30, 264(a0)",
+        "    ld x31, 272(a0)",
+        "    ld x10, 104(a0)",
         "    sret",
         ".balign 4",
         ".global riscv64_exit_user",
@@ -2860,9 +2932,8 @@ mod riscv64_traps {
 
     unsafe extern "C" {
         static riscv64_stvec_entry: u8;
-        fn riscv64_enter_user(
-            user_pc: u64,
-            user_sp: u64,
+        fn riscv64_enter_user_ctx(
+            ctx_ptr: *const super::UserContext,
             saved_sp_slot: *mut u64,
             trap_stack_top: u64,
             user_satp: u64,
@@ -2877,11 +2948,13 @@ mod riscv64_traps {
         unsafe { riscv64_exit_user(saved_sp, k_satp) }
     }
 
-    pub fn run_user(
-        user_pc: u64,
-        user_sp: u64,
+    pub fn run_user_ctx(
+        ctx: &mut super::UserContext,
         user_pt_root: super::PhysAddr,
     ) -> super::UserRunOutcome {
+        let mut entry_snapshot = *ctx;
+        entry_snapshot.gpr[2] = entry_snapshot.sp;
+        *RV64_ACTIVE_USER_CTX.lock() = entry_snapshot;
         unsafe {
             let k_satp: u64;
             core::arch::asm!("csrr {}, satp", out(reg) k_satp, options(nomem, nostack));
@@ -2890,14 +2963,14 @@ mod riscv64_traps {
             let user_satp = mode_asid | ((user_pt_root >> 12) & 0x0000_0FFF_FFFF_FFFF);
             let trap_top =
                 core::ptr::addr_of!(RV64_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
-            riscv64_enter_user(
-                user_pc,
-                user_sp,
+            riscv64_enter_user_ctx(
+                &raw const entry_snapshot,
                 RV64_SAVED_KERNEL_SP.as_ptr(),
                 trap_top,
                 user_satp,
             );
         }
+        *ctx = *RV64_ACTIVE_USER_CTX.lock();
         let res = *RV64_USER_OUTCOME.lock();
         res
     }
@@ -3146,18 +3219,17 @@ impl ArchHal for Riscv64Hal {
     fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
         register_global_syscall_hook(hook);
     }
-    fn run_user_mode(
-        user_pc: u64,
-        user_sp: u64,
+    fn run_user_context(
+        ctx: &mut UserContext,
         user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
         #[cfg(target_os = "none")]
         {
-            Ok(riscv64_traps::run_user(user_pc, user_sp, user_pt_root))
+            Ok(riscv64_traps::run_user_ctx(ctx, user_pt_root))
         }
         #[cfg(not(target_os = "none"))]
         {
-            let _ = (user_pc, user_sp, user_pt_root);
+            let _ = (ctx, user_pt_root);
             Err(HalError::UnsupportedFeature)
         }
     }
@@ -3337,26 +3409,56 @@ impl ArchHal for MockHal {
     fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
         register_global_syscall_hook(hook);
     }
-    fn run_user_mode(
-        user_pc: u64,
-        _user_sp: u64,
+    fn run_user_context(
+        ctx: &mut UserContext,
         _user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
-        if user_pc == 0x0040_1000 {
+        if ctx.pc == 0x0040_1000 {
             return Ok(UserRunOutcome::Faulted {
                 reason: TrapReason::PageFault,
+                access: FaultAccessKind::Read,
                 fault_vaddr: 0x00C0_0042,
-                ip: user_pc,
+                ip: ctx.pc,
             });
+        }
+        // Step 6B 模擬：0x0040_2000 首次執行至 0x0040_2008 觸發 0x42 零頁斷頁；補頁重入後驗證 gpr 完整保留
+        if ctx.pc == 0x0040_2000 {
+            ctx.pc = 0x0040_2008;
+            ctx.gpr[1] = 0x0000_0042;
+            ctx.gpr[2] = 0xCAFE_1234_5678_9ABC;
+            return Ok(UserRunOutcome::Faulted {
+                reason: TrapReason::PageFault,
+                access: FaultAccessKind::Read,
+                fault_vaddr: 0x0000_0042,
+                ip: 0x0040_2008,
+            });
+        }
+        if ctx.pc == 0x0040_2008 {
+            if ctx.gpr[1] != 0x0000_0042 || ctx.gpr[2] != 0xCAFE_1234_5678_9ABC {
+                return Err(HalError::InvalidAlignment);
+            }
+            ctx.pc = 0x0040_2010;
+            return match dispatch_user_syscall(2, [0x6B00, 0, 0, 0, 0, 0]) {
+                UserSyscallAction::Exit(code) => Ok(UserRunOutcome::Exited(code)),
+                UserSyscallAction::Resume(v) | UserSyscallAction::Yielded(v) => {
+                    Ok(UserRunOutcome::Exited(v))
+                }
+            };
         }
         let r1 = match dispatch_user_syscall(16, [0x0000_0001_0000_0000, 0x1337, 0, 0, 0, 0]) {
             UserSyscallAction::Resume(v) => v,
+            UserSyscallAction::Yielded(v) => {
+                ctx.gpr[0] = v as u64;
+                return Ok(UserRunOutcome::Yielded);
+            }
             UserSyscallAction::Exit(c) => return Ok(UserRunOutcome::Exited(c)),
         };
         let _ = dispatch_user_syscall(3, [0x7788, r1 as u64, 0, 0, 0, 0]);
         match dispatch_user_syscall(2, [r1 as u64, 0, 0, 0, 0, 0]) {
             UserSyscallAction::Exit(code) => Ok(UserRunOutcome::Exited(code)),
-            UserSyscallAction::Resume(v) => Ok(UserRunOutcome::Exited(v)),
+            UserSyscallAction::Resume(v) | UserSyscallAction::Yielded(v) => {
+                Ok(UserRunOutcome::Exited(v))
+            }
         }
     }
     fn enable_irq() {}
