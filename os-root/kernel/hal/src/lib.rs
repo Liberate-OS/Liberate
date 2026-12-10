@@ -857,7 +857,7 @@ impl Aarch64Hal {
             // SAFETY: 已透過 AT S1E1W 驗證該頁可寫
             unsafe {
                 let mut guard = 0usize;
-                while (fr_ptr.read_volatile() & UART_FR_TXFF) != 0 && guard < 100_000 {
+                while (fr_ptr.read_volatile() & UART_FR_TXFF) != 0 && guard < 2_000 {
                     guard += 1;
                 }
                 dr_ptr.write_volatile(b as u32);
