@@ -1,0 +1,1569 @@
+// kernel/core/src/jit_codegen.rs
+// 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
+
+use crate::crypto::zeroize_bytes;
+use crate::jit_ir::{
+    BlockExitReason, FenceKind, GuestIsa, HostMemoryModel, IrBlock, IrOp, IrReg, JitError,
+    SmcTranslationCache, TranslationBlockMeta, translate_guest_block,
+};
+use crate::vmm::{
+    FrameAllocator, MapPerms, PageGranule, PageTableWalker, Vmar, VmoId, VmoTable, VmmError,
+    PAGE_4K,
+};
+use kernel_hal::sync::SpinLock;
+use kernel_hal::{ArchHal, PhysAddr, UserContext};
+
+pub const JIT_SLOT_STRIDE: usize = 1024;
+pub const SLOTS_PER_PAGE: usize = (PAGE_4K as usize) / JIT_SLOT_STRIDE; // 每頁 4 個 1KB 槽位
+pub const MAX_JIT_CODE_PAGES: usize = 2;
+pub const MAX_JIT_SLOTS: usize = SLOTS_PER_PAGE * MAX_JIT_CODE_PAGES;
+
+/// GuestCpuState 固定 #[repr(C)] 欄位偏移（與 jit_ir::GuestCpuState 96-Byte 版面嚴格對齊）
+const OFF_PC: u32 = 64;
+const OFF_FLAGS: u32 = 72;
+const OFF_RETIRED: u32 = 80;
+const OFF_FENCES: u32 = 88;
+
+/// 全域共用 W^X JIT 原生代碼快取管理器（約 1.1 KiB .bss，零大結構體堆疊分配）
+pub static JIT_CODE_CACHE: SpinLock<WxJitCodeCache> = SpinLock::new(WxJitCodeCache::new());
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JitCodegenError {
+    UnsupportedHostArch,
+    CodeBufferOverflow,
+    WxViolation,
+    ArenaNotInitialized,
+    InvalidArenaConfig,
+    CodeCacheFull,
+    AliasMismatch,
+    Ir(JitError),
+    Vmm(VmmError),
+}
+
+impl From<JitError> for JitCodegenError {
+    fn from(e: JitError) -> Self {
+        Self::Ir(e)
+    }
+}
+
+impl From<VmmError> for JitCodegenError {
+    fn from(e: VmmError) -> Self {
+        Self::Vmm(e)
+    }
+}
+
+/// 原生機器碼生成目標架構
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JitTargetArch {
+    X86_64,
+    Aarch64,
+    Riscv64,
+}
+
+impl JitTargetArch {
+    pub fn from_hal<H: ArchHal>() -> Option<Self> {
+        match H::user_code_arch_id() {
+            1 => Some(Self::X86_64),
+            2 => Some(Self::Aarch64),
+            3 => Some(Self::Riscv64),
+            _ => None,
+        }
+    }
+
+    pub const fn memory_model(self) -> HostMemoryModel {
+        match self {
+            Self::X86_64 => HostMemoryModel::StrongTso,
+            Self::Aarch64 | Self::Riscv64 => HostMemoryModel::WeaklyOrdered,
+        }
+    }
+}
+
+/// 編譯區塊結尾模式
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JitEpilogueKind {
+    /// 以原生 `ret` 返回 User-Mode 調度迴圈（回傳值 = BlockExitReason 編號）
+    ReturnToDispatcher,
+    /// 直接觸發微核心 `SyscallId::ThreadExit (2)` 帶回 `(reason << 32) | next_pc`
+    SyscallExit,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompiledNativeInfo {
+    pub arch: JitTargetArch,
+    pub native_len: usize,
+    pub fences_emitted: u16,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompiledTbHandle {
+    pub arch: JitTargetArch,
+    pub exec_entry_vaddr: u64,
+    pub slot_index: usize,
+    pub native_len: usize,
+    pub fences_emitted: u16,
+    pub meta: TranslationBlockMeta,
+}
+
+#[inline]
+const fn reason_to_u32(reason: BlockExitReason) -> u32 {
+    match reason {
+        BlockExitReason::StepLimit => 0,
+        BlockExitReason::GuestReturn => 1,
+        BlockExitReason::GuestTrap => 2,
+    }
+}
+
+#[inline]
+pub const fn pack_jit_exit_tag(reason: BlockExitReason, next_pc: u64) -> u64 {
+    ((reason_to_u32(reason) as u64) << 32) | (next_pc & 0xFFFF_FFFF)
+}
+
+/// 依目標架構設定 UserContext 進入 JIT 原生區塊所需之基底指標暫存器 (`state_vaddr`, `guest_mem_vaddr`)
+pub fn prepare_jit_user_context(
+    arch_id: u8,
+    entry_pc: u64,
+    user_sp: u64,
+    state_vaddr: u64,
+    guest_mem_vaddr: u64,
+) -> UserContext {
+    let mut ctx = UserContext::new_entry(entry_pc, user_sp);
+    match arch_id {
+        1 => {
+            // x86_64 SysV64: rdi (gpr[5]) = state_ptr, rsi (gpr[4]) = guest_mem_base
+            ctx.gpr[5] = state_vaddr;
+            ctx.gpr[4] = guest_mem_vaddr;
+        }
+        2 => {
+            // AArch64 AAPCS64: x0 (gpr[0]) = state_ptr, x1 (gpr[1]) = guest_mem_base
+            ctx.gpr[0] = state_vaddr;
+            ctx.gpr[1] = guest_mem_vaddr;
+        }
+        3 => {
+            // RISC-V LP64: a0/x10 (gpr[10]) = state_ptr, a1/x11 (gpr[11]) = guest_mem_base
+            ctx.gpr[10] = state_vaddr;
+            ctx.gpr[11] = guest_mem_vaddr;
+        }
+        _ => {
+            ctx.gpr[0] = state_vaddr;
+            ctx.gpr[1] = guest_mem_vaddr;
+        }
+    }
+    ctx
+}
+
+/// 強制檢查頁表映射權限遵守 W^X（嚴禁同時具備 WRITE 與 EXEC）
+pub const fn validate_wx_perms(perms: MapPerms) -> Result<(), JitCodegenError> {
+    if perms.contains(MapPerms::WRITE) && perms.contains(MapPerms::EXEC) {
+        Err(JitCodegenError::WxViolation)
+    } else {
+        Ok(())
+    }
+}
+
+/// 以目標架構硬體斷點／陷阱指令填充未使用之代碼快取空間（防止滑板指令執行）
+pub fn fill_arch_trap_padding(arch: JitTargetArch, dst: &mut [u8]) {
+    match arch {
+        JitTargetArch::X86_64 => dst.fill(0xCC), // int3
+        JitTargetArch::Aarch64 => {
+            let brk = 0xD420_0000u32.to_le_bytes(); // brk #0
+            for chunk in dst.chunks_mut(4) {
+                chunk.copy_from_slice(&brk[..chunk.len()]);
+            }
+        }
+        JitTargetArch::Riscv64 => {
+            let ebreak = 0x0010_0073u32.to_le_bytes(); // ebreak
+            for chunk in dst.chunks_mut(4) {
+                chunk.copy_from_slice(&ebreak[..chunk.len()]);
+            }
+        }
+    }
+}
+
+struct CodeEmitter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+    fences_emitted: u16,
+}
+
+impl<'a> CodeEmitter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self {
+            buf,
+            pos: 0,
+            fences_emitted: 0,
+        }
+    }
+
+    fn emit_bytes(&mut self, bytes: &[u8]) -> Result<(), JitCodegenError> {
+        let end = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or(JitCodegenError::CodeBufferOverflow)?;
+        if end > self.buf.len() {
+            return Err(JitCodegenError::CodeBufferOverflow);
+        }
+        self.buf[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+        Ok(())
+    }
+
+    fn emit_u32_le(&mut self, word: u32) -> Result<(), JitCodegenError> {
+        self.emit_bytes(&word.to_le_bytes())
+    }
+}
+
+// ============================================================================
+// 後端 1：x86_64 原生無分支機器碼生成器（rdi = state_ptr, rsi = guest_mem_base）
+// ============================================================================
+
+#[inline]
+fn x86_reg_off(reg: IrReg) -> u8 {
+    (reg.idx() * 8) as u8
+}
+
+fn x86_ld_rax(em: &mut CodeEmitter<'_>, reg: IrReg) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0x48, 0x8B, 0x47, x86_reg_off(reg)]) // mov rax, [rdi + off]
+}
+
+fn x86_ld_rcx(em: &mut CodeEmitter<'_>, reg: IrReg) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0x48, 0x8B, 0x4F, x86_reg_off(reg)]) // mov rcx, [rdi + off]
+}
+
+fn x86_st_rax(em: &mut CodeEmitter<'_>, reg: IrReg) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0x48, 0x89, 0x47, x86_reg_off(reg)]) // mov [rdi + off], rax
+}
+
+fn x86_mov_eax_u32(em: &mut CodeEmitter<'_>, val: u32) -> Result<(), JitCodegenError> {
+    let b = val.to_le_bytes();
+    em.emit_bytes(&[0xB8, b[0], b[1], b[2], b[3]])
+}
+
+fn x86_mov_ecx_u32(em: &mut CodeEmitter<'_>, val: u32) -> Result<(), JitCodegenError> {
+    let b = val.to_le_bytes();
+    em.emit_bytes(&[0xB9, b[0], b[1], b[2], b[3]])
+}
+
+fn x86_update_zn_from_rax(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0x48, 0x8B, 0x57, OFF_FLAGS as u8])?; // mov rdx, [rdi + 0x48]
+    em.emit_bytes(&[0x48, 0x83, 0xE2, 0xFC])?;            // and rdx, -4 (!3)
+    em.emit_bytes(&[0x85, 0xC0])?;                        // test eax, eax
+    em.emit_bytes(&[0x0F, 0x94, 0xC1])?;                  // sete cl
+    em.emit_bytes(&[0x0F, 0xB6, 0xC9])?;                  // movzx ecx, cl
+    em.emit_bytes(&[0x48, 0x09, 0xCA])?;                  // or rdx, rcx
+    em.emit_bytes(&[0x89, 0xC1])?;                        // mov ecx, eax
+    em.emit_bytes(&[0xC1, 0xE9, 0x06])?;                  // shr ecx, 6
+    em.emit_bytes(&[0x83, 0xE1, 0x02])?;                  // and ecx, 2 (FLAG_NEG)
+    em.emit_bytes(&[0x48, 0x09, 0xCA])?;                  // or rdx, rcx
+    em.emit_bytes(&[0x48, 0x89, 0x57, OFF_FLAGS as u8])   // mov [rdi + 0x48], rdx
+}
+
+fn x86_update_zn_carry_from_raw_rax(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0x48, 0x89, 0xC1])?;                  // mov rcx, rax
+    em.emit_bytes(&[0x48, 0xC1, 0xE9, 0x06])?;            // shr rcx, 6
+    em.emit_bytes(&[0x83, 0xE1, 0x06])?;                  // and ecx, 6 (FLAG_NEG | raw_carry)
+    if invert_carry {
+        em.emit_bytes(&[0x83, 0xF1, 0x04])?;              // xor ecx, 4 (6502 borrow -> carry)
+    }
+    em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;      // and eax, 0xFF
+    em.emit_bytes(&[0x48, 0x8B, 0x57, OFF_FLAGS as u8])?; // mov rdx, [rdi + 0x48]
+    em.emit_bytes(&[0x48, 0x83, 0xE2, 0xF8])?;            // and rdx, -8 (!7)
+    em.emit_bytes(&[0x48, 0x09, 0xCA])?;                  // or rdx, rcx
+    em.emit_bytes(&[0x85, 0xC0])?;                        // test eax, eax
+    em.emit_bytes(&[0x0F, 0x94, 0xC1])?;                  // sete cl
+    em.emit_bytes(&[0x0F, 0xB6, 0xC9])?;                  // movzx ecx, cl
+    em.emit_bytes(&[0x48, 0x09, 0xCA])?;                  // or rdx, rcx
+    em.emit_bytes(&[0x48, 0x89, 0x57, OFF_FLAGS as u8])   // mov [rdi + 0x48], rdx
+}
+
+fn emit_x86_64_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as u8;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_bytes(&[0x90])?,
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                x86_mov_eax_u32(em, imm as u32)?;
+                x86_st_rax(em, dst)?;
+                if update_zn {
+                    x86_update_zn_from_rax(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                x86_ld_rax(em, src)?;
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                x86_st_rax(em, dst)?;
+                if update_zn {
+                    x86_update_zn_from_rax(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                x86_ld_rax(em, lhs)?;
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                x86_ld_rcx(em, rhs)?;
+                em.emit_bytes(&[0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00])?;
+                em.emit_bytes(&[0x48, 0x01, 0xC8])?; // add rax, rcx
+                if update_flags {
+                    x86_update_zn_carry_from_raw_rax(em, false)?;
+                } else {
+                    em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                }
+                x86_st_rax(em, dst)?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                x86_ld_rax(em, src)?;
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                em.emit_bytes(&[0x05, imm, 0x00, 0x00, 0x00])?; // add eax, imm8
+                if update_flags {
+                    x86_update_zn_carry_from_raw_rax(em, false)?;
+                } else {
+                    em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                }
+                x86_st_rax(em, dst)?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                x86_ld_rax(em, src)?;
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                x86_mov_ecx_u32(em, imm as u32)?;
+                em.emit_bytes(&[0x48, 0x29, 0xC8])?; // sub rax, rcx
+                if update_flags {
+                    x86_update_zn_carry_from_raw_rax(em, true)?;
+                } else {
+                    em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                }
+                x86_st_rax(em, dst)?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                x86_ld_rax(em, src)?;
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                em.emit_bytes(&[0x35, imm, 0x00, 0x00, 0x00])?; // xor eax, imm8
+                em.emit_bytes(&[0x25, 0xFF, 0x00, 0x00, 0x00])?;
+                x86_st_rax(em, dst)?;
+                if update_zn {
+                    x86_update_zn_from_rax(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                x86_mov_ecx_u32(em, guest_addr)?;
+                em.emit_bytes(&[0x0F, 0xB6, 0x04, 0x0E])?; // movzx eax, byte ptr [rsi + rcx]
+                x86_st_rax(em, dst)?;
+                if update_zn {
+                    x86_update_zn_from_rax(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                x86_ld_rcx(em, index)?;
+                em.emit_bytes(&[0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00])?; // and ecx, 0xFF
+                let b = base_addr.to_le_bytes();
+                em.emit_bytes(&[0x81, 0xC1, b[0], b[1], b[2], b[3]])?; // add ecx, base_addr
+                em.emit_bytes(&[0x0F, 0xB6, 0x04, 0x0E])?;             // movzx eax, byte ptr [rsi + rcx]
+                x86_st_rax(em, dst)?;
+                if update_zn {
+                    x86_update_zn_from_rax(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                x86_ld_rax(em, src)?;
+                x86_mov_ecx_u32(em, guest_addr)?;
+                em.emit_bytes(&[0x88, 0x04, 0x0E])?; // mov byte ptr [rsi + rcx], al
+            }
+            IrOp::Fence { kind } => {
+                match kind {
+                    FenceKind::LoadAcquire => em.emit_bytes(&[0x0F, 0xAE, 0xE8])?, // lfence
+                    FenceKind::StoreRelease => em.emit_bytes(&[0x0F, 0xAE, 0xF8])?, // sfence
+                    FenceKind::SeqCst => em.emit_bytes(&[0x0F, 0xAE, 0xF0])?,      // mfence
+                }
+                em.emit_bytes(&[0x48, 0x83, 0x47, OFF_FENCES as u8, 0x01])?; // add qword [rdi+0x58], 1
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_bytes(&[0x48, 0x83, 0x47, OFF_RETIRED as u8, total_ops])?;
+                em.emit_bytes(&[0x48, 0xB8])?; // movabs rax, next_pc
+                em.emit_bytes(&next_pc.to_le_bytes())?;
+                em.emit_bytes(&[0x48, 0x89, 0x47, OFF_PC as u8])?; // mov [rdi + 0x40], rax
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        x86_mov_eax_u32(em, reason_to_u32(reason))?;
+                        em.emit_bytes(&[0xC3])?; // ret
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        let tag = pack_jit_exit_tag(reason, next_pc);
+                        em.emit_bytes(&[0x48, 0xBF])?; // movabs rdi, tag
+                        em.emit_bytes(&tag.to_le_bytes())?;
+                        x86_mov_eax_u32(em, 2)?;       // SyscallId::ThreadExit = 2
+                        em.emit_bytes(&[0xCD, 0x80])?; // int 0x80
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 後端 2：AArch64 原生無分支機器碼生成器（x0 = state_ptr, x1 = guest_mem_base）
+// ============================================================================
+
+#[inline]
+const fn arm64_ldr_state(rt: u32, byte_off: u32) -> u32 {
+    0xF940_0000 | (((byte_off / 8) & 0xFFF) << 10) | (rt & 0x1F)
+}
+
+#[inline]
+const fn arm64_str_state(rt: u32, byte_off: u32) -> u32 {
+    0xF900_0000 | (((byte_off / 8) & 0xFFF) << 10) | (rt & 0x1F)
+}
+
+#[inline]
+const fn arm64_movz(rd: u32, imm16: u16, shift: u32) -> u32 {
+    0xD280_0000 | (((shift / 16) & 0x3) << 21) | ((imm16 as u32) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_movk(rd: u32, imm16: u16, shift: u32) -> u32 {
+    0xF280_0000 | (((shift / 16) & 0x3) << 21) | ((imm16 as u32) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_add_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B00_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_sub_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB00_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_and_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8A00_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_bic_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8A20_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_orr_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xAA00_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_eor_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCA00_0000 | ((rm & 0x1F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_lsr_x(rd: u32, rn: u32, shift: u32) -> u32 {
+    0xD340_FC00 | ((shift & 0x3F) << 16) | ((rn & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn arm64_ldrb_zero_off(rt: u32, rn: u32) -> u32 {
+    0x3940_0000 | ((rn & 0x1F) << 5) | (rt & 0x1F)
+}
+
+#[inline]
+const fn arm64_strb_zero_off(rt: u32, rn: u32) -> u32 {
+    0x3900_0000 | ((rn & 0x1F) << 5) | (rt & 0x1F)
+}
+
+fn arm64_load_u64(em: &mut CodeEmitter<'_>, rd: u32, val: u64) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(arm64_movz(rd, (val & 0xFFFF) as u16, 0))?;
+    if ((val >> 16) & 0xFFFF) != 0 {
+        em.emit_u32_le(arm64_movk(rd, ((val >> 16) & 0xFFFF) as u16, 16))?;
+    }
+    if ((val >> 32) & 0xFFFF) != 0 {
+        em.emit_u32_le(arm64_movk(rd, ((val >> 32) & 0xFFFF) as u16, 32))?;
+    }
+    if ((val >> 48) & 0xFFFF) != 0 {
+        em.emit_u32_le(arm64_movk(rd, ((val >> 48) & 0xFFFF) as u16, 48))?;
+    }
+    Ok(())
+}
+
+fn arm64_update_zn_from_x9(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(arm64_ldr_state(11, OFF_FLAGS))?; // ldr  x11, [x0, #72]
+    em.emit_u32_le(arm64_movz(12, 3, 0))?;           // movz x12, #3
+    em.emit_u32_le(arm64_bic_x(11, 11, 12))?;        // bic  x11, x11, x12
+    em.emit_u32_le(0xF100_001F | (9 << 5))?;         // cmp  x9, #0
+    em.emit_u32_le(0x9A9F_17E0 | 10)?;               // cset x10, eq
+    em.emit_u32_le(arm64_orr_x(11, 11, 10))?;        // orr  x11, x11, x10
+    em.emit_u32_le(arm64_lsr_x(10, 9, 6))?;          // lsr  x10, x9, #6
+    em.emit_u32_le(arm64_movz(12, 2, 0))?;           // movz x12, #2
+    em.emit_u32_le(arm64_and_x(10, 10, 12))?;        // and  x10, x10, x12
+    em.emit_u32_le(arm64_orr_x(11, 11, 10))?;        // orr  x11, x11, x10
+    em.emit_u32_le(arm64_str_state(11, OFF_FLAGS))   // str  x11, [x0, #72]
+}
+
+fn arm64_update_zn_carry_from_raw_x9(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(arm64_lsr_x(10, 9, 6))?;          // lsr  x10, x9, #6
+    em.emit_u32_le(arm64_movz(12, 6, 0))?;           // movz x12, #6
+    em.emit_u32_le(arm64_and_x(10, 10, 12))?;        // and  x10, x10, x12
+    if invert_carry {
+        em.emit_u32_le(arm64_movz(12, 4, 0))?;       // movz x12, #4
+        em.emit_u32_le(arm64_eor_x(10, 10, 12))?;    // eor  x10, x10, x12
+    }
+    em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;        // movz x12, #0xff
+    em.emit_u32_le(arm64_and_x(9, 9, 12))?;          // and  x9, x9, x12
+    em.emit_u32_le(arm64_ldr_state(11, OFF_FLAGS))?; // ldr  x11, [x0, #72]
+    em.emit_u32_le(arm64_movz(12, 7, 0))?;           // movz x12, #7
+    em.emit_u32_le(arm64_bic_x(11, 11, 12))?;        // bic  x11, x11, x12
+    em.emit_u32_le(arm64_orr_x(11, 11, 10))?;        // orr  x11, x11, x10
+    em.emit_u32_le(0xF100_001F | (9 << 5))?;         // cmp  x9, #0
+    em.emit_u32_le(0x9A9F_17E0 | 10)?;               // cset x10, eq
+    em.emit_u32_le(arm64_orr_x(11, 11, 10))?;        // orr  x11, x11, x10
+    em.emit_u32_le(arm64_str_state(11, OFF_FLAGS))   // str  x11, [x0, #72]
+}
+
+fn emit_aarch64_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as u16;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_u32_le(0xD503_201F)?, // nop
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(arm64_movz(9, imm as u16, 0))?;
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+                if update_zn {
+                    arm64_update_zn_from_x9(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(9, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+                if update_zn {
+                    arm64_update_zn_from_x9(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(9, (lhs.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_ldr_state(10, (rhs.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                em.emit_u32_le(arm64_and_x(10, 10, 12))?;
+                em.emit_u32_le(arm64_add_x(9, 9, 10))?;
+                if update_flags {
+                    arm64_update_zn_carry_from_raw_x9(em, false)?;
+                } else {
+                    em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                }
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(9, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                em.emit_u32_le(arm64_movz(10, imm as u16, 0))?;
+                em.emit_u32_le(arm64_add_x(9, 9, 10))?;
+                if update_flags {
+                    arm64_update_zn_carry_from_raw_x9(em, false)?;
+                } else {
+                    em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                }
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(9, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                em.emit_u32_le(arm64_movz(10, imm as u16, 0))?;
+                em.emit_u32_le(arm64_sub_x(9, 9, 10))?;
+                if update_flags {
+                    arm64_update_zn_carry_from_raw_x9(em, true)?;
+                } else {
+                    em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                }
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(9, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(10, imm as u16, 0))?;
+                em.emit_u32_le(arm64_eor_x(9, 9, 10))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(9, 9, 12))?;
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+                if update_zn {
+                    arm64_update_zn_from_x9(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                arm64_load_u64(em, 10, guest_addr as u64)?;
+                em.emit_u32_le(arm64_add_x(10, 1, 10))?;    // add  x10, x1, x10
+                em.emit_u32_le(arm64_ldrb_zero_off(9, 10))?; // ldrb w9, [x10]
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+                if update_zn {
+                    arm64_update_zn_from_x9(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                em.emit_u32_le(arm64_ldr_state(10, (index.idx() * 8) as u32))?;
+                em.emit_u32_le(arm64_movz(12, 0xFF, 0))?;
+                em.emit_u32_le(arm64_and_x(10, 10, 12))?;
+                arm64_load_u64(em, 12, base_addr as u64)?;
+                em.emit_u32_le(arm64_add_x(10, 10, 12))?;
+                em.emit_u32_le(arm64_add_x(10, 1, 10))?;
+                em.emit_u32_le(arm64_ldrb_zero_off(9, 10))?;
+                em.emit_u32_le(arm64_str_state(9, (dst.idx() * 8) as u32))?;
+                if update_zn {
+                    arm64_update_zn_from_x9(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                em.emit_u32_le(arm64_ldr_state(9, (src.idx() * 8) as u32))?;
+                arm64_load_u64(em, 10, guest_addr as u64)?;
+                em.emit_u32_le(arm64_add_x(10, 1, 10))?;     // add  x10, x1, x10
+                em.emit_u32_le(arm64_strb_zero_off(9, 10))?; // strb w9, [x10]
+            }
+            IrOp::Fence { kind } => {
+                let dmb_word = match kind {
+                    FenceKind::LoadAcquire => 0xD503_39BF,  // dmb ishld
+                    FenceKind::StoreRelease => 0xD503_3ABF, // dmb ishst
+                    FenceKind::SeqCst => 0xD503_3BBF,       // dmb ish
+                };
+                em.emit_u32_le(dmb_word)?;
+                em.emit_u32_le(arm64_ldr_state(11, OFF_FENCES))?;
+                em.emit_u32_le(arm64_movz(12, 1, 0))?;
+                em.emit_u32_le(arm64_add_x(11, 11, 12))?;
+                em.emit_u32_le(arm64_str_state(11, OFF_FENCES))?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_u32_le(arm64_ldr_state(11, OFF_RETIRED))?;
+                em.emit_u32_le(arm64_movz(12, total_ops, 0))?;
+                em.emit_u32_le(arm64_add_x(11, 11, 12))?;
+                em.emit_u32_le(arm64_str_state(11, OFF_RETIRED))?;
+
+                arm64_load_u64(em, 9, next_pc)?;
+                em.emit_u32_le(arm64_str_state(9, OFF_PC))?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        em.emit_u32_le(arm64_movz(0, reason_to_u32(reason) as u16, 0))?;
+                        em.emit_u32_le(0xD65F_03C0)?; // ret
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        let tag = pack_jit_exit_tag(reason, next_pc);
+                        arm64_load_u64(em, 0, tag)?;
+                        em.emit_u32_le(arm64_movz(8, 2, 0))?; // x8 = SyscallId::ThreadExit (2)
+                        em.emit_u32_le(0xD400_0001)?;         // svc #0
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 後端 3：RISC-V 64 (RV64I) 原生無分支機器碼生成器（a0 = state_ptr, a1 = guest_mem_base）
+// ============================================================================
+
+const RV_T0: u32 = 5;
+const RV_T1: u32 = 6;
+const RV_T2: u32 = 7;
+const RV_A0: u32 = 10;
+const RV_A1: u32 = 11;
+const RV_A7: u32 = 17;
+const RV_T3: u32 = 28;
+
+#[inline]
+const fn rv_i(imm12: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((rd & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+
+#[inline]
+const fn rv_s(imm12: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
+    let imm = (imm12 as u32) & 0xFFF;
+    ((imm >> 5) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((imm & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+
+#[inline]
+const fn rv_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    ((funct7 & 0x7F) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((rd & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+
+/// 免符號擴展陷阱之 RV64I 64-bit 常數載入器（所有立即數皆嚴格介於 0..=0x7FF 正區間）
+fn rv64_load_u64(em: &mut CodeEmitter<'_>, rd: u32, val: u64) -> Result<(), JitCodegenError> {
+    if val <= 0x7FF {
+        return em.emit_u32_le(rv_i(val as i32, 0, 0x0, rd, 0x13)); // addi rd, zero, val
+    }
+    let bytes = val.to_le_bytes();
+    let mut top = 7usize;
+    while top > 0 && bytes[top] == 0 {
+        top -= 1;
+    }
+    em.emit_u32_le(rv_i(bytes[top] as i32, 0, 0x0, rd, 0x13))?;
+    let mut pending_shift = 0u32;
+    let mut idx = top;
+    while idx > 0 {
+        idx -= 1;
+        pending_shift += 8;
+        let b = bytes[idx];
+        if b != 0 {
+            em.emit_u32_le(rv_i(pending_shift as i32, rd, 0x1, rd, 0x13))?; // slli
+            em.emit_u32_le(rv_i(b as i32, rd, 0x6, rd, 0x13))?;             // ori
+            pending_shift = 0;
+        }
+    }
+    if pending_shift > 0 {
+        em.emit_u32_le(rv_i(pending_shift as i32, rd, 0x1, rd, 0x13))?;
+    }
+    Ok(())
+}
+
+fn rv64_update_zn_from_t0(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(rv_i(OFF_FLAGS as i32, RV_A0, 0x3, RV_T2, 0x03))?; // ld    t2, 72(a0)
+    em.emit_u32_le(rv_i(-4, RV_T2, 0x7, RV_T2, 0x13))?;               // andi  t2, t2, -4
+    em.emit_u32_le(rv_i(1, RV_T0, 0x3, RV_T1, 0x13))?;                // sltiu t1, t0, 1 (seqz)
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_i(6, RV_T0, 0x5, RV_T1, 0x13))?;                // srli  t1, t0, 6
+    em.emit_u32_le(rv_i(2, RV_T1, 0x7, RV_T1, 0x13))?;                // andi  t1, t1, 2
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_s(OFF_FLAGS as i32, RV_T2, RV_A0, 0x3, 0x23))   // sd    t2, 72(a0)
+}
+
+fn rv64_update_zn_carry_from_raw_t0(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(rv_i(6, RV_T0, 0x5, RV_T1, 0x13))?;                // srli  t1, t0, 6
+    em.emit_u32_le(rv_i(6, RV_T1, 0x7, RV_T1, 0x13))?;                // andi  t1, t1, 6
+    if invert_carry {
+        em.emit_u32_le(rv_i(4, RV_T1, 0x4, RV_T1, 0x13))?;            // xori  t1, t1, 4
+    }
+    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;             // andi  t0, t0, 0xff
+    em.emit_u32_le(rv_i(OFF_FLAGS as i32, RV_A0, 0x3, RV_T2, 0x03))?; // ld    t2, 72(a0)
+    em.emit_u32_le(rv_i(-8, RV_T2, 0x7, RV_T2, 0x13))?;               // andi  t2, t2, -8
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_i(1, RV_T0, 0x3, RV_T1, 0x13))?;                // sltiu t1, t0, 1
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_s(OFF_FLAGS as i32, RV_T2, RV_A0, 0x3, 0x23))   // sd    t2, 72(a0)
+}
+
+fn emit_riscv64_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as i32;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_u32_le(0x0000_0013)?, // nop (addi x0, x0, 0)
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i(imm as i32, 0, 0x0, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+                if update_zn {
+                    rv64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+                if update_zn {
+                    rv64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((lhs.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i((rhs.idx() * 8) as i32, RV_A0, 0x3, RV_T1, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T1, 0x7, RV_T1, 0x13))?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_T0, 0x0, RV_T0, 0x33))?; // add t0, t0, t1
+                if update_flags {
+                    rv64_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i(imm as i32, RV_T0, 0x0, RV_T0, 0x13))?; // addi t0, t0, imm
+                if update_flags {
+                    rv64_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i(imm as i32, 0, 0x0, RV_T1, 0x13))?;
+                em.emit_u32_le(rv_r(0x20, RV_T1, RV_T0, 0x0, RV_T0, 0x33))?; // sub t0, t0, t1
+                if update_flags {
+                    rv64_update_zn_carry_from_raw_t0(em, true)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(imm as i32, RV_T0, 0x4, RV_T0, 0x13))?; // xori t0, t0, imm
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+                if update_zn {
+                    rv64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                rv64_load_u64(em, RV_T1, guest_addr as u64)?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?; // add t1, a1, t1
+                em.emit_u32_le(rv_i(0, RV_T1, 0x4, RV_T0, 0x03))?;           // lbu t0, 0(t1)
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+                if update_zn {
+                    rv64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((index.idx() * 8) as i32, RV_A0, 0x3, RV_T1, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T1, 0x7, RV_T1, 0x13))?;
+                rv64_load_u64(em, RV_T3, base_addr as u64)?;
+                em.emit_u32_le(rv_r(0x00, RV_T3, RV_T1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_i(0, RV_T1, 0x4, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_s((dst.idx() * 8) as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+                if update_zn {
+                    rv64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x3, RV_T0, 0x03))?;
+                rv64_load_u64(em, RV_T1, guest_addr as u64)?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?; // add t1, a1, t1
+                em.emit_u32_le(rv_s(0, RV_T0, RV_T1, 0x0, 0x23))?;           // sb  t0, 0(t1)
+            }
+            IrOp::Fence { kind } => {
+                let fence_word = match kind {
+                    FenceKind::LoadAcquire => 0x0230_000F,  // fence r, rw
+                    FenceKind::StoreRelease => 0x0310_000F, // fence rw, w
+                    FenceKind::SeqCst => 0x0FF0_000F,       // fence iorw, iorw
+                };
+                em.emit_u32_le(fence_word)?;
+                em.emit_u32_le(rv_i(OFF_FENCES as i32, RV_A0, 0x3, RV_T2, 0x03))?;
+                em.emit_u32_le(rv_i(1, RV_T2, 0x0, RV_T2, 0x13))?;
+                em.emit_u32_le(rv_s(OFF_FENCES as i32, RV_T2, RV_A0, 0x3, 0x23))?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_u32_le(rv_i(OFF_RETIRED as i32, RV_A0, 0x3, RV_T2, 0x03))?;
+                em.emit_u32_le(rv_i(total_ops, RV_T2, 0x0, RV_T2, 0x13))?;
+                em.emit_u32_le(rv_s(OFF_RETIRED as i32, RV_T2, RV_A0, 0x3, 0x23))?;
+
+                rv64_load_u64(em, RV_T0, next_pc)?;
+                em.emit_u32_le(rv_s(OFF_PC as i32, RV_T0, RV_A0, 0x3, 0x23))?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        em.emit_u32_le(rv_i(reason_to_u32(reason) as i32, 0, 0x0, RV_A0, 0x13))?;
+                        em.emit_u32_le(0x0000_8067)?; // ret (jalr zero, 0(ra))
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        let tag = pack_jit_exit_tag(reason, next_pc);
+                        rv64_load_u64(em, RV_A0, tag)?;
+                        em.emit_u32_le(rv_i(2, 0, 0x0, RV_A7, 0x13))?; // a7 = SyscallId::ThreadExit (2)
+                        em.emit_u32_le(0x0000_0073)?;                  // ecall
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 統一跨架構 IR 後端編譯入口：將 `IrBlock` 直接編譯為指定目標架構之原生機器碼
+pub fn compile_ir_block(
+    arch: JitTargetArch,
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    out_buf: &mut [u8],
+) -> Result<CompiledNativeInfo, JitCodegenError> {
+    fill_arch_trap_padding(arch, out_buf);
+    let mut em = CodeEmitter::new(out_buf);
+    match arch {
+        JitTargetArch::X86_64 => emit_x86_64_block(ir, epilogue, &mut em)?,
+        JitTargetArch::Aarch64 => emit_aarch64_block(ir, epilogue, &mut em)?,
+        JitTargetArch::Riscv64 => emit_riscv64_block(ir, epilogue, &mut em)?,
+    }
+    Ok(CompiledNativeInfo {
+        arch,
+        native_len: em.pos,
+        fences_emitted: em.fences_emitted,
+    })
+}
+
+// ============================================================================
+// W^X VMO 雙視窗原生代碼快取封裝器（短暫 RW 寫入 + 即時卸載 + 恆定 RX 執行）
+// ============================================================================
+
+pub struct WxJitCodeCache {
+    initialized: bool,
+    arch: JitTargetArch,
+    vmo_id: VmoId,
+    page_count: usize,
+    code_frames: [PhysAddr; MAX_JIT_CODE_PAGES],
+    exec_rx_base: u64,
+    stage_rw_vaddr: u64,
+    slot_allocated: [bool; MAX_JIT_SLOTS],
+    total_seals: u64,
+    total_icache_flushes: u64,
+    scratch: [u8; JIT_SLOT_STRIDE],
+}
+
+impl Default for WxJitCodeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WxJitCodeCache {
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            arch: JitTargetArch::X86_64,
+            vmo_id: VmoId(0),
+            page_count: 0,
+            code_frames: [0; MAX_JIT_CODE_PAGES],
+            exec_rx_base: 0,
+            stage_rw_vaddr: 0,
+            slot_allocated: [false; MAX_JIT_SLOTS],
+            total_seals: 0,
+            total_icache_flushes: 0,
+            scratch: [0; JIT_SLOT_STRIDE],
+        }
+    }
+
+    /// 原地重置快取管理器並清除暫存緩衝區（0 Bytes 堆疊分配）
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.vmo_id = VmoId(0);
+        self.page_count = 0;
+        self.code_frames.fill(0);
+        self.exec_rx_base = 0;
+        self.stage_rw_vaddr = 0;
+        self.slot_allocated.fill(false);
+        self.total_seals = 0;
+        self.total_icache_flushes = 0;
+        zeroize_bytes(&mut self.scratch);
+    }
+
+    pub const fn total_seals(&self) -> u64 {
+        self.total_seals
+    }
+
+    pub const fn total_icache_flushes(&self) -> u64 {
+        self.total_icache_flushes
+    }
+
+    pub const fn exec_rx_base(&self) -> u64 {
+        self.exec_rx_base
+    }
+
+    /// 建立由 VMO 承載之 W^X JIT 執行區（僅掛載 `USER | READ | EXEC` 唯讀執行視窗，不保留任何可寫映射）
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_wx_arena<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        arch: JitTargetArch,
+        vmos: &mut VmoTable,
+        vmar: &mut Vmar,
+        pt_root: PhysAddr,
+        exec_rx_base: u64,
+        stage_rw_vaddr: u64,
+        page_count: usize,
+        alloc: &mut A,
+    ) -> Result<(), JitCodegenError> {
+        self.reset();
+        if page_count == 0
+            || page_count > MAX_JIT_CODE_PAGES
+            || (exec_rx_base & (PAGE_4K - 1)) != 0
+            || (stage_rw_vaddr & (PAGE_4K - 1)) != 0
+        {
+            return Err(JitCodegenError::InvalidArenaConfig);
+        }
+        let exec_len = (page_count as u64) * PAGE_4K;
+        let exec_end = exec_rx_base
+            .checked_add(exec_len)
+            .ok_or(JitCodegenError::InvalidArenaConfig)?;
+        let stage_end = stage_rw_vaddr
+            .checked_add(PAGE_4K)
+            .ok_or(JitCodegenError::InvalidArenaConfig)?;
+        if stage_rw_vaddr < exec_end && exec_rx_base < stage_end {
+            return Err(JitCodegenError::InvalidArenaConfig);
+        }
+
+        let exec_perms = MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC);
+        validate_wx_perms(exec_perms)?;
+
+        for i in 0..page_count {
+            let frame = alloc
+                .alloc_frame_4k()
+                .ok_or(JitCodegenError::Vmm(VmmError::OutOfMemory))?;
+            H::with_phys_frame_mut(frame, 12, |buf| fill_arch_trap_padding(arch, buf))
+                .map_err(VmmError::Hal)?;
+            H::sync_user_code_frame(frame);
+            self.code_frames[i] = frame;
+        }
+
+        let vmo_id = vmos.create_from_frames(&self.code_frames[..page_count])?;
+        vmar.map_vmo::<H, A>(
+            vmos,
+            vmo_id,
+            0,
+            exec_rx_base,
+            exec_len,
+            PageGranule::Page4K,
+            exec_perms,
+            pt_root,
+            H::mmu_mode(),
+            alloc,
+        )?;
+
+        self.initialized = true;
+        self.arch = arch;
+        self.vmo_id = vmo_id;
+        self.page_count = page_count;
+        self.exec_rx_base = exec_rx_base;
+        self.stage_rw_vaddr = stage_rw_vaddr;
+        Ok(())
+    }
+
+    fn alloc_slot(&mut self, smc_cache: &SmcTranslationCache) -> Result<usize, JitCodegenError> {
+        let limit = self.page_count * SLOTS_PER_PAGE;
+        for idx in 0..limit {
+            let slot_off = (idx * JIT_SLOT_STRIDE) as u32;
+            if !self.slot_allocated[idx] || !smc_cache.is_code_slot_active(slot_off) {
+                self.slot_allocated[idx] = true;
+                return Ok(idx);
+            }
+        }
+        Err(JitCodegenError::CodeCacheFull)
+    }
+
+    /// 編譯 `IrBlock` -> 短暫掛載核心態 `RW+NX` 臨時視窗寫入 VMO -> 立即卸載可寫視窗 -> 同步 I-Cache -> 註冊 SMC 快取
+    pub fn compile_and_seal_block<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        ir: &IrBlock,
+        epilogue: JitEpilogueKind,
+        smc_cache: &mut SmcTranslationCache,
+        vmos: &VmoTable,
+        vmar: &mut Vmar,
+        pt_root: PhysAddr,
+        alloc: &mut A,
+    ) -> Result<CompiledTbHandle, JitCodegenError> {
+        if !self.initialized {
+            return Err(JitCodegenError::ArenaNotInitialized);
+        }
+
+        let arch = self.arch;
+        let info = compile_ir_block(arch, ir, epilogue, &mut self.scratch)?;
+        let slot_index = self.alloc_slot(smc_cache)?;
+        let page_idx = slot_index / SLOTS_PER_PAGE;
+        let in_page_off = (slot_index % SLOTS_PER_PAGE) * JIT_SLOT_STRIDE;
+        let slot_byte_offset = slot_index * JIT_SLOT_STRIDE;
+        let vmo_page_offset = (page_idx as u64) * PAGE_4K;
+
+        // 1. 短暫掛載無 USER、無 EXEC 之純讀寫臨時視窗（嚴守 W^X）
+        let stage_perms = MapPerms::READ.union(MapPerms::WRITE);
+        validate_wx_perms(stage_perms)?;
+        let mode = H::mmu_mode();
+        vmar.map_vmo::<H, A>(
+            vmos,
+            self.vmo_id,
+            vmo_page_offset,
+            self.stage_rw_vaddr,
+            PAGE_4K,
+            PageGranule::Page4K,
+            stage_perms,
+            pt_root,
+            mode,
+            alloc,
+        )?;
+
+        // 2. 驗證臨時 RW 視窗與恆定 RX 執行視窗指向同一 VMO 實體頁
+        let stage_paddr = PageTableWalker::translate::<H>(pt_root, mode, self.stage_rw_vaddr)
+            .map(|t| t.paddr)
+            .unwrap_or(0);
+        let exec_page_vaddr = self.exec_rx_base + vmo_page_offset;
+        let exec_paddr = PageTableWalker::translate::<H>(pt_root, mode, exec_page_vaddr)
+            .map(|t| t.paddr)
+            .unwrap_or(1);
+        let expected_paddr = self.code_frames[page_idx];
+
+        if stage_paddr != expected_paddr || exec_paddr != expected_paddr {
+            let _ = vmar.unmap::<H>(self.stage_rw_vaddr, pt_root, mode);
+            zeroize_bytes(&mut self.scratch);
+            return Err(JitCodegenError::AliasMismatch);
+        }
+
+        // 3. 將完整 1KB 槽位（原生機器碼 + 架構陷阱填充尾端）寫入實體頁，並即刻卸載 RW 視窗
+        let scratch_copy = &self.scratch;
+        let write_res = H::with_phys_frame_mut(expected_paddr, 12, |frame_buf| {
+            frame_buf[in_page_off..in_page_off + JIT_SLOT_STRIDE].copy_from_slice(scratch_copy);
+        });
+        let unmap_res = vmar.unmap::<H>(self.stage_rw_vaddr, pt_root, mode);
+        zeroize_bytes(&mut self.scratch);
+
+        write_res.map_err(VmmError::Hal)?;
+        unmap_res?;
+
+        // 4. 強制執行 D-Cache Clean to PoU 與全核 I-Cache Invalidate（支援 Apple Silicon HVF 與 RISC-V）
+        H::sync_user_code_frame(expected_paddr);
+        self.total_seals = self.total_seals.wrapping_add(1);
+        self.total_icache_flushes = self.total_icache_flushes.wrapping_add(1);
+
+        // 5. 註冊至單 Byte 區間精準比對之 SMC 轉譯區塊快取
+        let meta = smc_cache.install_block(ir, slot_byte_offset as u32, info.native_len as u16)?;
+
+        Ok(CompiledTbHandle {
+            arch,
+            exec_entry_vaddr: self.exec_rx_base + (slot_byte_offset as u64),
+            slot_index,
+            native_len: info.native_len,
+            fences_emitted: info.fences_emitted,
+            meta,
+        })
+    }
+
+    /// 一步完成「客體機器碼解碼 -> 弱記憶體屏障插入 -> 原生碼生成 -> W^X VMO 封裝 -> SMC 監控註冊」
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_guest_and_seal<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        isa: GuestIsa,
+        guest_pc: u64,
+        guest_window: &[u8],
+        enforce_guest_tso: bool,
+        epilogue: JitEpilogueKind,
+        smc_cache: &mut SmcTranslationCache,
+        vmos: &VmoTable,
+        vmar: &mut Vmar,
+        pt_root: PhysAddr,
+        alloc: &mut A,
+    ) -> Result<CompiledTbHandle, JitCodegenError> {
+        let ir = translate_guest_block(
+            isa,
+            guest_pc,
+            guest_window,
+            self.arch.memory_model(),
+            enforce_guest_tso,
+        )?;
+        self.compile_and_seal_block::<H, A>(ir_ref(&ir), epilogue, smc_cache, vmos, vmar, pt_root, alloc)
+    }
+}
+
+#[inline]
+const fn ir_ref(ir: &IrBlock) -> &IrBlock {
+    ir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jit_ir::{JIT_SMC_CACHE, JIT_TEST_MUTEX};
+    use crate::vmm::VmarFlags;
+    use kernel_hal::MockHal;
+
+    struct BumpAlloc(PhysAddr);
+    impl FrameAllocator for BumpAlloc {
+        fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+            let p = self.0;
+            self.0 += PAGE_4K;
+            Some(p)
+        }
+        fn free_frame_4k(&mut self, _paddr: PhysAddr) {}
+    }
+
+    fn contains_u32_word(code: &[u8], target_word: u32) -> bool {
+        code.chunks_exact(4)
+            .any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == target_word)
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn verify_step8b_all_three_native_backends_barriers_and_epilogues() {
+        // 以 x86 Legacy TSO 讀寫區塊測試三大原生後端：MOV AL,0x55 -> MOV [0x0120],AL -> MOV AL,[0x0120] -> RET
+        let x86_guest: [u8; 9] = [0xB0, 0x55, 0xA2, 0x20, 0x01, 0xA0, 0x20, 0x01, 0xC3];
+        let mut buf = [0u8; JIT_SLOT_STRIDE];
+
+        // 1. x86_64 原生後端：強 TSO 宿主無需額外屏障，驗證 SIB 記憶體定址與 ret / int 0x80 結尾
+        let ir_x64 = translate_guest_block(
+            GuestIsa::X86Legacy,
+            0x0180,
+            &x86_guest,
+            JitTargetArch::X86_64.memory_model(),
+            true,
+        )
+        .unwrap();
+        let info_x64_ret = compile_ir_block(
+            JitTargetArch::X86_64,
+            &ir_x64,
+            JitEpilogueKind::ReturnToDispatcher,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(info_x64_ret.fences_emitted, 0);
+        assert!(contains_subslice(&buf[..info_x64_ret.native_len], &[0x88, 0x04, 0x0E])); // mov [rsi+rcx], al
+        assert!(contains_subslice(&buf[..info_x64_ret.native_len], &[0x0F, 0xB6, 0x04, 0x0E])); // movzx eax, byte [rsi+rcx]
+        assert_eq!(buf[info_x64_ret.native_len - 1], 0xC3); // ret
+        assert_eq!(buf[info_x64_ret.native_len], 0xCC);     // W^X int3 trap padding
+
+        let info_x64_sys = compile_ir_block(
+            JitTargetArch::X86_64,
+            &ir_x64,
+            JitEpilogueKind::SyscallExit,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            &buf[info_x64_sys.native_len - 2..info_x64_sys.native_len],
+            &[0xCD, 0x80]
+        );
+
+        // 2. AArch64 原生後端：弱記憶體序自動生成 `dmb ishst` (StoreRelease) 與 `dmb ishld` (LoadAcquire)
+        let ir_arm = translate_guest_block(
+            GuestIsa::X86Legacy,
+            0x0180,
+            &x86_guest,
+            JitTargetArch::Aarch64.memory_model(),
+            true,
+        )
+        .unwrap();
+        let info_arm = compile_ir_block(
+            JitTargetArch::Aarch64,
+            &ir_arm,
+            JitEpilogueKind::ReturnToDispatcher,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(info_arm.native_len % 4, 0);
+        assert_eq!(info_arm.fences_emitted, 2);
+        assert!(contains_u32_word(&buf[..info_arm.native_len], 0xD503_3ABF)); // dmb ishst
+        assert!(contains_u32_word(&buf[..info_arm.native_len], 0xD503_39BF)); // dmb ishld
+        assert!(contains_u32_word(&buf[..info_arm.native_len], 0xD65F_03C0)); // ret
+
+        let info_arm_sys = compile_ir_block(
+            JitTargetArch::Aarch64,
+            &ir_arm,
+            JitEpilogueKind::SyscallExit,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(contains_u32_word(&buf[..info_arm_sys.native_len], 0xD400_0001)); // svc #0
+
+        // 3. RISC-V 64 原生後端：弱記憶體序自動生成 `fence rw, w` 與 `fence r, rw`
+        let ir_rv = translate_guest_block(
+            GuestIsa::X86Legacy,
+            0x0180,
+            &x86_guest,
+            JitTargetArch::Riscv64.memory_model(),
+            true,
+        )
+        .unwrap();
+        let info_rv = compile_ir_block(
+            JitTargetArch::Riscv64,
+            &ir_rv,
+            JitEpilogueKind::ReturnToDispatcher,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(info_rv.native_len % 4, 0);
+        assert_eq!(info_rv.fences_emitted, 2);
+        assert!(contains_u32_word(&buf[..info_rv.native_len], 0x0310_000F)); // fence rw, w
+        assert!(contains_u32_word(&buf[..info_rv.native_len], 0x0230_000F)); // fence r, rw
+        assert!(contains_u32_word(&buf[..info_rv.native_len], 0x0000_8067)); // jalr zero, 0(ra)
+
+        let info_rv_sys = compile_ir_block(
+            JitTargetArch::Riscv64,
+            &ir_rv,
+            JitEpilogueKind::SyscallExit,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(contains_u32_word(&buf[..info_rv_sys.native_len], 0x0000_0073)); // ecall
+    }
+
+    #[test]
+    fn verify_step8b_wx_vmo_dual_view_sealing_and_smc_slot_recompilation() {
+        let _guard = JIT_TEST_MUTEX.lock();
+        let mut alloc = BumpAlloc(0x00E0_0000);
+        let pt_root = alloc.alloc_frame_4k().unwrap();
+        MockHal::with_phys_frame_mut(pt_root, 12, |b| b.fill(0)).unwrap();
+
+        // 1. 驗證 W^X 鐵律：任何同時開啟 WRITE | EXEC 之權限組合必遭拒絕
+        assert_eq!(
+            validate_wx_perms(MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE).union(MapPerms::EXEC)),
+            Err(JitCodegenError::WxViolation)
+        );
+
+        let mut vmos = VmoTable::new();
+        let mut vmar = Vmar::new(0x0000_0000, 0x0200_0000, VmarFlags::NONE);
+        let mut smc_cache = JIT_SMC_CACHE.lock();
+        smc_cache.reset();
+        let mut code_cache = JIT_CODE_CACHE.lock();
+        code_cache.reset();
+
+        const EXEC_RX_BASE: u64 = 0x0060_0000;
+        const STAGE_RW_VADDR: u64 = 0x0070_0000;
+
+        code_cache
+            .init_wx_arena::<MockHal, _>(
+                JitTargetArch::Aarch64,
+                &mut vmos,
+                &mut vmar,
+                pt_root,
+                EXEC_RX_BASE,
+                STAGE_RW_VADDR,
+                1,
+                &mut alloc,
+            )
+            .expect("init_wx_arena failed");
+
+        // 2. 同一 4KB 客體頁編譯並封裝 TB0 (6502 SMC) 與 TB1 (相鄰常規區塊)
+        let mut guest_page = [0u8; 4096];
+        guest_page[0x0200..0x020A].copy_from_slice(&[
+            0xA9, 0x10, 0xAA, 0xA9, 0x77, 0x8D, 0x01, 0x02, 0x8A, 0x60,
+        ]);
+        guest_page[0x0240..0x0245].copy_from_slice(&[0xA9, 0x42, 0xE8, 0x8A, 0x60]);
+
+        let tb0_v1 = code_cache
+            .compile_guest_and_seal::<MockHal, _>(
+                GuestIsa::Mos6502,
+                0x0200,
+                &guest_page[0x0200..0x0210],
+                false,
+                JitEpilogueKind::SyscallExit,
+                &mut smc_cache,
+                &vmos,
+                &mut vmar,
+                pt_root,
+                &mut alloc,
+            )
+            .expect("compile_guest_and_seal tb0_v1 failed");
+        let tb1 = code_cache
+            .compile_guest_and_seal::<MockHal, _>(
+                GuestIsa::Mos6502,
+                0x0240,
+                &guest_page[0x0240..0x0250],
+                false,
+                JitEpilogueKind::SyscallExit,
+                &mut smc_cache,
+                &vmos,
+                &mut vmar,
+                pt_root,
+                &mut alloc,
+            )
+            .expect("compile_guest_and_seal tb1 failed");
+
+        assert_eq!(tb0_v1.exec_entry_vaddr, EXEC_RX_BASE);
+        assert_eq!(tb1.exec_entry_vaddr, EXEC_RX_BASE + (JIT_SLOT_STRIDE as u64));
+        assert_eq!(code_cache.total_seals(), 2);
+        assert_eq!(code_cache.total_icache_flushes(), 2);
+
+        // 3. 確認臨時 RW 寫入視窗已徹底卸載（位址空間內僅存唯讀 RX 執行視窗）
+        assert!(
+            PageTableWalker::translate::<MockHal>(pt_root, MockHal::mmu_mode(), STAGE_RW_VADDR)
+                .is_err(),
+            "ephemeral RW staging view must remain unmapped after sealing"
+        );
+        let rx_paddr =
+            PageTableWalker::translate::<MockHal>(pt_root, MockHal::mmu_mode(), EXEC_RX_BASE)
+                .unwrap()
+                .paddr;
+
+        // 確認 VMO 實體頁內確實已寫入 AArch64 `svc #0` 指令與尾端 `brk #0` 保護填充
+        let (has_svc, has_brk_pad) = MockHal::with_phys_frame_mut(rx_paddr, 12, |raw| {
+            let code_slice = &raw[..tb0_v1.native_len];
+            let pad_word = u32::from_le_bytes([
+                raw[JIT_SLOT_STRIDE - 4],
+                raw[JIT_SLOT_STRIDE - 3],
+                raw[JIT_SLOT_STRIDE - 2],
+                raw[JIT_SLOT_STRIDE - 1],
+            ]);
+            (contains_u32_word(code_slice, 0xD400_0001), pad_word == 0xD420_0000)
+        })
+        .unwrap();
+        assert!(has_svc && has_brk_pad);
+
+        // 4. 模擬單 Byte 自修改代碼寫入 0x0201 -> TB0 失效並回收槽位 0，同頁 TB1 完整保留！
+        guest_page[0x0201] = 0x77;
+        let fault_res = smc_cache.on_guest_write_fault(0x0201, 1);
+        assert_eq!(fault_res.invalidated_tbs, 1);
+        assert_eq!(fault_res.preserved_tbs_on_page, 1);
+        assert!(!smc_cache.is_code_slot_active(0));
+        assert!(smc_cache.is_code_slot_active(JIT_SLOT_STRIDE as u32));
+
+        // 重編譯修改後之 0x0200：自動回收已失效之槽位 0 並將 tb_epoch 升至 2
+        let tb0_v2 = code_cache
+            .compile_guest_and_seal::<MockHal, _>(
+                GuestIsa::Mos6502,
+                0x0200,
+                &guest_page[0x0200..0x0210],
+                false,
+                JitEpilogueKind::SyscallExit,
+                &mut smc_cache,
+                &vmos,
+                &mut vmar,
+                pt_root,
+                &mut alloc,
+            )
+            .expect("recompile tb0_v2 failed");
+        assert_eq!(tb0_v2.slot_index, 0);
+        assert_eq!(tb0_v2.meta.tb_epoch, 2);
+        assert_ne!(tb0_v1.meta.guest_digest_b3, tb0_v2.meta.guest_digest_b3);
+
+        code_cache.reset();
+        smc_cache.reset();
+    }
+}
