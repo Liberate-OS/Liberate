@@ -465,7 +465,14 @@ const X86_64_USER_PAGER: &[u8] = &[
     0xCD, 0x80,                   // int 0x80
     0x4C, 0x89, 0xFF,             // mov rdi, r15
     0x31, 0xF6,                   // xor esi, esi         (status = 0 -> 喚醒 Client)
+    0x31, 0xD2,                   // xor edx, edx         (arg2 = 0)
+    0x45, 0x31, 0xD2,             // xor r10d, r10d       (arg3 = 0)
+    0x45, 0x31, 0xC0,             // xor r8d, r8d         (arg4 = attached_cap = 0)
+    0x45, 0x31, 0xC9,             // xor r9d, r9d         (arg5 = cap_mask = 0)
     0xB8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9           (SyscallId::IpcCall / ReplyRecv)
+    0xCD, 0x80,                   // int 0x80
+    0x48, 0x89, 0xC7,             // mov rdi, rax         (Fail-fast: 若未阻塞則帶錯誤碼退出)
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2           (SyscallId::ThreadExit)
     0xCD, 0x80,                   // int 0x80
     0xEB, 0xFE,                   // jmp $
 ];
@@ -532,7 +539,13 @@ const AARCH64_USER_PAGER_WORDS: &[u32] = &[
     0xD400_0001, // svc  #0
     0xAA13_03E0, // mov  x0, x19
     0xD280_0001, // movz x1, #0
+    0xD280_0002, // movz x2, #0               (arg2 = 0)
+    0xD280_0003, // movz x3, #0               (arg3 = 0)
+    0xD280_0004, // movz x4, #0               (arg4 = attached_cap = 0)
+    0xD280_0005, // movz x5, #0               (arg5 = cap_mask = 0)
     0xD280_0128, // movz x8, #9               (SyscallId::IpcCall / ReplyRecv)
+    0xD400_0001, // svc  #0
+    0xD280_0048, // movz x8, #2               (Fail-fast: SyscallId::ThreadExit)
     0xD400_0001, // svc  #0
     0x1400_0000, // b    .
 ];
@@ -605,7 +618,13 @@ const RISCV64_USER_PAGER_WORDS: &[u32] = &[
     0x0000_0073, // ecall
     0x0004_0513, // addi a0, s0, 0
     0x0000_0593, // addi a1, zero, 0
+    0x0000_0613, // addi a2, zero, 0          (arg2 = 0)
+    0x0000_0693, // addi a3, zero, 0          (arg3 = 0)
+    0x0000_0713, // addi a4, zero, 0          (arg4 = attached_cap = 0)
+    0x0000_0793, // addi a5, zero, 0          (arg5 = cap_mask = 0)
     0x0090_0893, // addi a7, zero, 9          (SyscallId::IpcCall / ReplyRecv)
+    0x0000_0073, // ecall
+    0x0020_0893, // addi a7, zero, 2          (Fail-fast: SyscallId::ThreadExit)
     0x0000_0073, // ecall
     0x0000_006F, // j    .
 ];
@@ -877,6 +896,7 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
                     client_exit = Some(code);
                     break;
                 }
+                return Err("user pager unexpectedly exited instead of parking in ReplyRecv");
             }
             UserRunOutcome::Faulted {
                 reason: TrapReason::PageFault,
