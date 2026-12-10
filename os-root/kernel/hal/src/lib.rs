@@ -5,7 +5,7 @@
 pub mod traits;
 pub use traits::{
     ArchHal, ArchMmuMode, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
-    PhysMemRegion, PhysRegionKind, TimerMmioSpec,
+    PhysMemRegion, PhysRegionKind, TimerMmioSpec, UserRunOutcome, UserSyscallAction,
 };
 
 use abi::{
@@ -273,6 +273,26 @@ pub mod sync {
         fn drop(&mut self) {
             self.lock.locked.store(false, Ordering::Release);
         }
+    }
+}
+
+static GLOBAL_SYSCALL_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[allow(dead_code)]
+fn register_global_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
+    GLOBAL_SYSCALL_HOOK.store(hook as *mut (), core::sync::atomic::Ordering::Release);
+}
+
+#[allow(dead_code)]
+fn dispatch_user_syscall(nr: u64, args: [u64; 6]) -> UserSyscallAction {
+    let ptr = GLOBAL_SYSCALL_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: 僅由 register_global_syscall_hook 寫入合法 fn(u64, [u64; 6]) -> UserSyscallAction
+        let hook: fn(u64, [u64; 6]) -> UserSyscallAction = unsafe { core::mem::transmute(ptr) };
+        hook(nr, args)
+    } else {
+        UserSyscallAction::Resume(-1)
     }
 }
 
@@ -661,6 +681,23 @@ mod x86_64_traps {
             return;
         }
 
+        let from_user = (frame.cs & 3) == 3;
+        if from_user && vec == 0x80 {
+            let args = [
+                frame.rdi, frame.rsi, frame.rdx,
+                frame.r10, frame.r8,  frame.r9,
+            ];
+            match super::dispatch_user_syscall(frame.rax, args) {
+                super::UserSyscallAction::Resume(ret) => {
+                    frame.rax = ret as u64;
+                    return;
+                }
+                super::UserSyscallAction::Exit(code) => {
+                    user_abort_or_exit(super::UserRunOutcome::Exited(code));
+                }
+            }
+        }
+
         let (reason, access, fault_vaddr, insn_len) = match vec {
             0 => (TrapReason::DivideByZero, FaultAccessKind::Unknown, 0, 0),
             // x86_64 int3 (#BP) 為硬體 Trap，CPU 壓棧嘅 RIP 已經指向 int3 之後嘅指令，故 insn_len = 0
@@ -694,6 +731,14 @@ mod x86_64_traps {
         if dispatch_core_trap(&mut event) {
             frame.rip = event.instruction_ptr;
             return;
+        }
+
+        if from_user {
+            user_abort_or_exit(super::UserRunOutcome::Faulted {
+                reason: event.reason,
+                fault_vaddr: event.fault_vaddr,
+                ip: frame.rip,
+            });
         }
 
         super::X86_64Hal::debug_write_str("\n[TRAP/x86_64] Unhandled exception vec=");
@@ -880,6 +925,113 @@ mod x86_64_traps {
             };
             core::arch::asm!("lidt [{idtr}]", idtr = in(reg) &idtr, options(nostack));
         }
+    }
+
+    const USER_TRAP_STACK_SIZE: usize = 8192;
+    #[repr(C, align(16))]
+    struct AlignedTrapStack([u8; USER_TRAP_STACK_SIZE]);
+    static mut X86_USER_TRAP_STACK: AlignedTrapStack = AlignedTrapStack([0; USER_TRAP_STACK_SIZE]);
+    static X86_SAVED_KERNEL_RSP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static X86_SAVED_KERNEL_CR3: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static X86_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
+        super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
+
+    core::arch::global_asm!(
+        ".section .text",
+        ".balign 16",
+        ".global x86_enter_user",
+        "x86_enter_user:",
+        "    push rbp",
+        "    push rbx",
+        "    push r12",
+        "    push r13",
+        "    push r14",
+        "    push r15",
+        "    mov qword ptr [rdx], rsp",
+        "    mov rsp, rcx",
+        "    mov cr3, r8",
+        "    push 0x1b",
+        "    push rsi",
+        "    push 0x002",
+        "    push 0x2b",
+        "    push rdi",
+        "    xor rax, rax",
+        "    xor rbx, rbx",
+        "    xor rcx, rcx",
+        "    xor rdx, rdx",
+        "    xor rsi, rsi",
+        "    xor rdi, rdi",
+        "    xor rbp, rbp",
+        "    xor r8, r8",
+        "    xor r9, r9",
+        "    xor r10, r10",
+        "    xor r11, r11",
+        "    xor r12, r12",
+        "    xor r13, r13",
+        "    xor r14, r14",
+        "    xor r15, r15",
+        "    iretq",
+        ".balign 16",
+        ".global x86_exit_user",
+        "x86_exit_user:",
+        "    mov cr3, rsi",
+        "    mov ax, 0x10",
+        "    mov ds, ax",
+        "    mov es, ax",
+        "    mov rsp, rdi",
+        "    pop r15",
+        "    pop r14",
+        "    pop r13",
+        "    pop r12",
+        "    pop rbx",
+        "    pop rbp",
+        "    ret"
+    );
+
+    unsafe extern "C" {
+        fn x86_enter_user(
+            user_pc: u64,
+            user_sp: u64,
+            saved_rsp_slot: *mut u64,
+            trap_stack_top: u64,
+            user_cr3: u64,
+        );
+        fn x86_exit_user(saved_rsp: u64, kernel_cr3: u64) -> !;
+    }
+
+    fn user_abort_or_exit(outcome: super::UserRunOutcome) -> ! {
+        *X86_USER_OUTCOME.lock() = outcome;
+        let saved_rsp = X86_SAVED_KERNEL_RSP.load(core::sync::atomic::Ordering::Acquire);
+        let k_cr3 = X86_SAVED_KERNEL_CR3.load(core::sync::atomic::Ordering::Acquire);
+        unsafe {
+            (*TABLES.0.get()).tss.rsp0 = 0;
+            x86_exit_user(saved_rsp, k_cr3)
+        }
+    }
+
+    pub fn run_user(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: super::PhysAddr,
+    ) -> super::UserRunOutcome {
+        let k_cr3 = super::X86_64Hal::current_kernel_pt_root();
+        X86_SAVED_KERNEL_CR3.store(k_cr3, core::sync::atomic::Ordering::Release);
+        unsafe {
+            let trap_top =
+                core::ptr::addr_of!(X86_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
+            (*TABLES.0.get()).tss.rsp0 = trap_top;
+            x86_enter_user(
+                user_pc,
+                user_sp,
+                X86_SAVED_KERNEL_RSP.as_ptr(),
+                trap_top,
+                user_pt_root,
+            );
+        }
+        let res = *X86_USER_OUTCOME.lock();
+        res
     }
 }
 
@@ -1157,6 +1309,30 @@ impl ArchHal for X86_64Hal {
         unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
     }
 
+    fn user_code_arch_id() -> u8 { 1 }
+    fn clone_kernel_upper_half_needed() -> bool { true }
+    fn sync_user_code_frame(_paddr: PhysAddr) {
+        Self::sync_icache_all();
+    }
+    fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
+        register_global_syscall_hook(hook);
+    }
+    fn run_user_mode(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        #[cfg(target_os = "none")]
+        {
+            Ok(x86_64_traps::run_user(user_pc, user_sp, user_pt_root))
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (user_pc, user_sp, user_pt_root);
+            Err(HalError::UnsupportedFeature)
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
@@ -1406,9 +1582,34 @@ mod aarch64_traps {
             instruction_len: insn_len,
         };
 
+        let from_user = (frame.spsr_el1 & 0xF) == 0;
+        if from_user && matches!(reason, TrapReason::GuestSyscall) {
+            let args = [
+                frame.x[0], frame.x[1], frame.x[2],
+                frame.x[3], frame.x[4], frame.x[5],
+            ];
+            match super::dispatch_user_syscall(frame.x[8], args) {
+                super::UserSyscallAction::Resume(ret) => {
+                    frame.x[0] = ret as u64;
+                    return;
+                }
+                super::UserSyscallAction::Exit(code) => {
+                    user_abort_or_exit(super::UserRunOutcome::Exited(code));
+                }
+            }
+        }
+
         if dispatch_core_trap(&mut event) {
             frame.elr_el1 = event.instruction_ptr;
             return;
+        }
+
+        if from_user {
+            user_abort_or_exit(super::UserRunOutcome::Faulted {
+                reason: event.reason,
+                fault_vaddr: event.fault_vaddr,
+                ip: frame.elr_el1,
+            });
         }
 
         super::Aarch64Hal::try_write_pl011("\n[TRAP/aarch64] esr=");
@@ -1563,6 +1764,150 @@ mod aarch64_traps {
                 options(nostack)
             );
         }
+    }
+
+    static ARM64_SAVED_KERNEL_SP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static ARM64_SAVED_TTBR0: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static ARM64_SAVED_TCR: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static ARM64_SAVED_DAIF: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static ARM64_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
+        super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
+
+    core::arch::global_asm!(
+        ".section .text",
+        ".balign 16",
+        ".global aarch64_enter_user",
+        "aarch64_enter_user:",
+        "    stp x29, x30, [sp, #-16]!",
+        "    stp x27, x28, [sp, #-16]!",
+        "    stp x25, x26, [sp, #-16]!",
+        "    stp x23, x24, [sp, #-16]!",
+        "    stp x21, x22, [sp, #-16]!",
+        "    stp x19, x20, [sp, #-16]!",
+        "    mov x9, sp",
+        "    str x9, [x2]",
+        "    msr sp_el0, x1",
+        "    msr elr_el1, x0",
+        "    mov x9, #0x3c0",
+        "    msr spsr_el1, x9",
+        "    mov x0, xzr",
+        "    mov x1, xzr",
+        "    mov x2, xzr",
+        "    mov x3, xzr",
+        "    mov x4, xzr",
+        "    mov x5, xzr",
+        "    mov x6, xzr",
+        "    mov x7, xzr",
+        "    mov x8, xzr",
+        "    mov x9, xzr",
+        "    mov x10, xzr",
+        "    mov x11, xzr",
+        "    mov x12, xzr",
+        "    mov x13, xzr",
+        "    mov x14, xzr",
+        "    mov x15, xzr",
+        "    mov x16, xzr",
+        "    mov x17, xzr",
+        "    mov x18, xzr",
+        "    mov x19, xzr",
+        "    mov x20, xzr",
+        "    mov x21, xzr",
+        "    mov x22, xzr",
+        "    mov x23, xzr",
+        "    mov x24, xzr",
+        "    mov x25, xzr",
+        "    mov x26, xzr",
+        "    mov x27, xzr",
+        "    mov x28, xzr",
+        "    mov x29, xzr",
+        "    mov x30, xzr",
+        "    isb",
+        "    eret",
+        ".balign 16",
+        ".global aarch64_exit_user",
+        "aarch64_exit_user:",
+        "    mov sp, x0",
+        "    ldp x19, x20, [sp], #16",
+        "    ldp x21, x22, [sp], #16",
+        "    ldp x23, x24, [sp], #16",
+        "    ldp x25, x26, [sp], #16",
+        "    ldp x27, x28, [sp], #16",
+        "    ldp x29, x30, [sp], #16",
+        "    ret"
+    );
+
+    unsafe extern "C" {
+        fn aarch64_enter_user(user_pc: u64, user_sp: u64, saved_sp_slot: *mut u64);
+        fn aarch64_exit_user(saved_sp: u64) -> !;
+    }
+
+    fn user_abort_or_exit(outcome: super::UserRunOutcome) -> ! {
+        *ARM64_USER_OUTCOME.lock() = outcome;
+        let saved_sp = ARM64_SAVED_KERNEL_SP.load(core::sync::atomic::Ordering::Acquire);
+        let old_ttbr0 = ARM64_SAVED_TTBR0.load(core::sync::atomic::Ordering::Acquire);
+        let old_tcr = ARM64_SAVED_TCR.load(core::sync::atomic::Ordering::Acquire);
+        let old_daif = ARM64_SAVED_DAIF.load(core::sync::atomic::Ordering::Acquire);
+        unsafe {
+            core::arch::asm!(
+                "msr ttbr0_el1, {ttbr0}",
+                "msr tcr_el1, {tcr}",
+                "dsb ish",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                "msr daif, {daif}",
+                ttbr0 = in(reg) old_ttbr0,
+                tcr = in(reg) old_tcr,
+                daif = in(reg) old_daif,
+                options(nostack)
+            );
+            aarch64_exit_user(saved_sp)
+        }
+    }
+
+    pub fn run_user(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: super::PhysAddr,
+    ) -> super::UserRunOutcome {
+        unsafe {
+            let old_ttbr0: u64;
+            let old_tcr: u64;
+            let old_daif: u64;
+            core::arch::asm!("mrs {}, ttbr0_el1", out(reg) old_ttbr0, options(nomem, nostack));
+            core::arch::asm!("mrs {}, tcr_el1", out(reg) old_tcr, options(nomem, nostack));
+            core::arch::asm!("mrs {}, daif", out(reg) old_daif, options(nomem, nostack));
+
+            ARM64_SAVED_TTBR0.store(old_ttbr0, core::sync::atomic::Ordering::Release);
+            ARM64_SAVED_TCR.store(old_tcr, core::sync::atomic::Ordering::Release);
+            ARM64_SAVED_DAIF.store(old_daif, core::sync::atomic::Ordering::Release);
+
+            // 對齊 TTBR1 分頁級數 (T0SZ = T1SZ)，設定 TG0=00(4KB), SH0=11, ORGN0=01, IRGN0=01, EPD0=0
+            let t1sz = (old_tcr >> 16) & 0x3F;
+            let new_tcr = (old_tcr & !0xFFFFu64) | t1sz | 0x3500;
+
+            core::arch::asm!(
+                "msr tcr_el1, {tcr}",
+                "isb",
+                "msr ttbr0_el1, {ttbr0}",
+                "dsb ish",
+                "tlbi vmalle1is",
+                "ic ialluis",
+                "dsb ish",
+                "isb",
+                tcr = in(reg) new_tcr,
+                ttbr0 = in(reg) user_pt_root,
+                options(nostack)
+            );
+
+            aarch64_enter_user(user_pc, user_sp, ARM64_SAVED_KERNEL_SP.as_ptr());
+        }
+        let res = *ARM64_USER_OUTCOME.lock();
+        res
     }
 }
 
@@ -2093,6 +2438,52 @@ impl ArchHal for Aarch64Hal {
         { [0; 6] }
     }
 
+    fn user_code_arch_id() -> u8 { 2 }
+    fn clone_kernel_upper_half_needed() -> bool { false }
+    fn sync_user_code_frame(paddr: PhysAddr) {
+        #[cfg(target_os = "none")]
+        {
+            let hhdm = phys_window::hhdm_offset();
+            if hhdm != 0 {
+                if let Ok(p) = usize::try_from(paddr) {
+                    let base = hhdm.wrapping_add(p);
+                    for off in (0..4096usize).step_by(16) {
+                        let line = base.wrapping_add(off);
+                        unsafe {
+                            core::arch::asm!(
+                                "dc cvau, {}",
+                                in(reg) line,
+                                options(nostack, preserves_flags)
+                            );
+                        }
+                    }
+                }
+            }
+            unsafe {
+                core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
+            }
+        }
+        let _ = paddr;
+    }
+    fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
+        register_global_syscall_hook(hook);
+    }
+    fn run_user_mode(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        #[cfg(target_os = "none")]
+        {
+            Ok(aarch64_traps::run_user(user_pc, user_sp, user_pt_root))
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (user_pc, user_sp, user_pt_root);
+            Err(HalError::UnsupportedFeature)
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe {
@@ -2201,26 +2592,46 @@ mod riscv64_traps {
             return;
         }
 
-        let insn_len: u8 = unsafe {
-            let first_half =
-                core::ptr::with_exposed_provenance::<u16>(frame.sepc as usize).read_volatile();
-            if (first_half & 0b11) != 0b11 { 2 } else { 4 }
+        let (reason, access, fault_vaddr) = match code {
+            3 => (TrapReason::Breakpoint, FaultAccessKind::Execute, frame.sepc),
+            2 => (TrapReason::IllegalInstruction, FaultAccessKind::Execute, frame.sepc),
+            4 => (TrapReason::MisalignedAccess, FaultAccessKind::Read, stval),
+            6 => (TrapReason::MisalignedAccess, FaultAccessKind::Write, stval),
+            12 => (TrapReason::PageFault, FaultAccessKind::Execute, stval),
+            13 => (TrapReason::PageFault, FaultAccessKind::Read, stval),
+            15 => (TrapReason::PageFault, FaultAccessKind::Write, stval),
+            8 | 9 => (TrapReason::GuestSyscall, FaultAccessKind::Unknown, 0),
+            _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, stval),
         };
 
-        let (reason, access, fault_vaddr) = if is_interrupt {
-            (TrapReason::ExternalInterrupt, FaultAccessKind::Unknown, 0)
-        } else {
-            match code {
-                3 => (TrapReason::Breakpoint, FaultAccessKind::Execute, frame.sepc),
-                2 => (TrapReason::IllegalInstruction, FaultAccessKind::Execute, frame.sepc),
-                4 => (TrapReason::MisalignedAccess, FaultAccessKind::Read, stval),
-                6 => (TrapReason::MisalignedAccess, FaultAccessKind::Write, stval),
-                12 => (TrapReason::PageFault, FaultAccessKind::Execute, stval),
-                13 => (TrapReason::PageFault, FaultAccessKind::Read, stval),
-                15 => (TrapReason::PageFault, FaultAccessKind::Write, stval),
-                8 | 9 => (TrapReason::GuestSyscall, FaultAccessKind::Unknown, 0),
-                _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, stval),
+        let from_user = (frame.sstatus & (1 << 8)) == 0;
+
+        if from_user && matches!(reason, TrapReason::GuestSyscall) {
+            let args = [
+                frame.x[10], frame.x[11], frame.x[12],
+                frame.x[13], frame.x[14], frame.x[15],
+            ];
+            match super::dispatch_user_syscall(frame.x[17], args) {
+                super::UserSyscallAction::Resume(ret) => {
+                    frame.x[10] = ret as u64;
+                    frame.sepc = frame.sepc.wrapping_add(4);
+                    return;
+                }
+                super::UserSyscallAction::Exit(code) => {
+                    user_abort_or_exit(super::UserRunOutcome::Exited(code));
+                }
             }
+        }
+
+        let insn_len: u8 = match reason {
+            TrapReason::GuestSyscall => 4,
+            TrapReason::Breakpoint if !from_user => unsafe {
+                let first_half =
+                    core::ptr::with_exposed_provenance::<u16>(frame.sepc as usize).read_volatile();
+                if (first_half & 0b11) != 0b11 { 2 } else { 4 }
+            },
+            TrapReason::Breakpoint => 2,
+            _ => 0,
         };
 
         let mut event = TrapEvent {
@@ -2237,20 +2648,54 @@ mod riscv64_traps {
             return;
         }
 
+        if from_user {
+            user_abort_or_exit(super::UserRunOutcome::Faulted {
+                reason: event.reason,
+                fault_vaddr: event.fault_vaddr,
+                ip: frame.sepc,
+            });
+        }
+
         loop {
             super::Riscv64Hal::wait_for_interrupt();
         }
     }
+
+    #[unsafe(no_mangle)]
+    static mut RISCV_KERNEL_GP: u64 = 0;
+
+    const USER_TRAP_STACK_SIZE: usize = 8192;
+    #[repr(C, align(16))]
+    struct AlignedTrapStack([u8; USER_TRAP_STACK_SIZE]);
+    static mut RV64_USER_TRAP_STACK: AlignedTrapStack = AlignedTrapStack([0; USER_TRAP_STACK_SIZE]);
+    static RV64_SAVED_KERNEL_SP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static RV64_SAVED_KERNEL_SATP: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    static RV64_USER_OUTCOME: super::sync::SpinLock<super::UserRunOutcome> =
+        super::sync::SpinLock::new(super::UserRunOutcome::Exited(0));
 
     core::arch::global_asm!(
         ".section .text",
         ".balign 4",
         ".global riscv64_stvec_entry",
         "riscv64_stvec_entry:",
+        "    csrrw sp, sscratch, sp",
+        "    bnez sp, 1f",
+        "    csrr sp, sscratch",
+        "1:",
         "    addi sp, sp, -288",
+        "    sd zero, 0(sp)",
         "    sd x1,  8(sp)",
-        "    sd x2,  16(sp)",
+        "    csrr x1, sscratch",
+        "    sd x1,  16(sp)",
+        "    csrw sscratch, zero",
         "    sd x3,  24(sp)",
+        "    .option push",
+        "    .option norelax",
+        "    la x1, RISCV_KERNEL_GP",
+        "    ld x3, 0(x1)",
+        "    .option pop",
         "    sd x4,  32(sp)",
         "    sd x5,  40(sp)",
         "    sd x6,  48(sp)",
@@ -2289,8 +2734,12 @@ mod riscv64_traps {
         "    ld t1, 264(sp)",
         "    csrw sepc, t0",
         "    csrw sstatus, t1",
+        "    andi t0, t1, 0x100",
+        "    bnez t0, 2f",
+        "    addi t0, sp, 288",
+        "    csrw sscratch, t0",
+        "2:",
         "    ld x1,  8(sp)",
-        "    ld x2,  16(sp)",
         "    ld x3,  24(sp)",
         "    ld x4,  32(sp)",
         "    ld x5,  40(sp)",
@@ -2320,18 +2769,148 @@ mod riscv64_traps {
         "    ld x29, 232(sp)",
         "    ld x30, 240(sp)",
         "    ld x31, 248(sp)",
-        "    addi sp, sp, 288",
-        "    sret"
+        "    ld x2,  16(sp)",
+        "    sret",
+        ".balign 4",
+        ".global riscv64_enter_user",
+        "riscv64_enter_user:",
+        "    addi sp, sp, -128",
+        "    sd ra,  0(sp)",
+        "    sd s0,  8(sp)",
+        "    sd s1,  16(sp)",
+        "    sd s2,  24(sp)",
+        "    sd s3,  32(sp)",
+        "    sd s4,  40(sp)",
+        "    sd s5,  48(sp)",
+        "    sd s6,  56(sp)",
+        "    sd s7,  64(sp)",
+        "    sd s8,  72(sp)",
+        "    sd s9,  80(sp)",
+        "    sd s10, 88(sp)",
+        "    sd s11, 96(sp)",
+        "    sd gp,  104(sp)",
+        "    sd tp,  112(sp)",
+        "    sd sp,  0(a2)",
+        "    csrw sscratch, a3",
+        "    csrw satp, a4",
+        "    sfence.vma zero, zero",
+        "    csrw sepc, a0",
+        "    li t0, 0x40122",
+        "    csrc sstatus, t0",
+        "    mv sp, a1",
+        "    li x1, 0",
+        "    li x3, 0",
+        "    li x4, 0",
+        "    li x5, 0",
+        "    li x6, 0",
+        "    li x7, 0",
+        "    li x8, 0",
+        "    li x9, 0",
+        "    li x10, 0",
+        "    li x11, 0",
+        "    li x12, 0",
+        "    li x13, 0",
+        "    li x14, 0",
+        "    li x15, 0",
+        "    li x16, 0",
+        "    li x17, 0",
+        "    li x18, 0",
+        "    li x19, 0",
+        "    li x20, 0",
+        "    li x21, 0",
+        "    li x22, 0",
+        "    li x23, 0",
+        "    li x24, 0",
+        "    li x25, 0",
+        "    li x26, 0",
+        "    li x27, 0",
+        "    li x28, 0",
+        "    li x29, 0",
+        "    li x30, 0",
+        "    li x31, 0",
+        "    sret",
+        ".balign 4",
+        ".global riscv64_exit_user",
+        "riscv64_exit_user:",
+        "    csrw sscratch, zero",
+        "    csrw satp, a1",
+        "    sfence.vma zero, zero",
+        "    mv sp, a0",
+        "    ld ra,  0(sp)",
+        "    ld s0,  8(sp)",
+        "    ld s1,  16(sp)",
+        "    ld s2,  24(sp)",
+        "    ld s3,  32(sp)",
+        "    ld s4,  40(sp)",
+        "    ld s5,  48(sp)",
+        "    ld s6,  56(sp)",
+        "    ld s7,  64(sp)",
+        "    ld s8,  72(sp)",
+        "    ld s9,  80(sp)",
+        "    ld s10, 88(sp)",
+        "    ld s11, 96(sp)",
+        "    ld gp,  104(sp)",
+        "    ld tp,  112(sp)",
+        "    addi sp, sp, 128",
+        "    ret"
     );
 
     unsafe extern "C" {
         static riscv64_stvec_entry: u8;
+        fn riscv64_enter_user(
+            user_pc: u64,
+            user_sp: u64,
+            saved_sp_slot: *mut u64,
+            trap_stack_top: u64,
+            user_satp: u64,
+        );
+        fn riscv64_exit_user(saved_sp: u64, kernel_satp: u64) -> !;
+    }
+
+    fn user_abort_or_exit(outcome: super::UserRunOutcome) -> ! {
+        *RV64_USER_OUTCOME.lock() = outcome;
+        let saved_sp = RV64_SAVED_KERNEL_SP.load(core::sync::atomic::Ordering::Acquire);
+        let k_satp = RV64_SAVED_KERNEL_SATP.load(core::sync::atomic::Ordering::Acquire);
+        unsafe { riscv64_exit_user(saved_sp, k_satp) }
+    }
+
+    pub fn run_user(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: super::PhysAddr,
+    ) -> super::UserRunOutcome {
+        unsafe {
+            let k_satp: u64;
+            core::arch::asm!("csrr {}, satp", out(reg) k_satp, options(nomem, nostack));
+            RV64_SAVED_KERNEL_SATP.store(k_satp, core::sync::atomic::Ordering::Release);
+            let mode_asid = k_satp & 0xFFFF_F000_0000_0000;
+            let user_satp = mode_asid | ((user_pt_root >> 12) & 0x0000_0FFF_FFFF_FFFF);
+            let trap_top =
+                core::ptr::addr_of!(RV64_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
+            riscv64_enter_user(
+                user_pc,
+                user_sp,
+                RV64_SAVED_KERNEL_SP.as_ptr(),
+                trap_top,
+                user_satp,
+            );
+        }
+        let res = *RV64_USER_OUTCOME.lock();
+        res
     }
 
     pub fn init_stvec() {
         let addr = core::ptr::addr_of!(riscv64_stvec_entry) as u64;
         unsafe {
-            core::arch::asm!("csrw stvec, {addr}", addr = in(reg) addr, options(nostack));
+            let cur_gp: u64;
+            core::arch::asm!("mv {}, gp", out(reg) cur_gp, options(nomem, nostack));
+            RISCV_KERNEL_GP = cur_gp;
+            core::arch::asm!(
+                "csrw sscratch, zero",
+                "csrw stvec, {addr}",
+                addr = in(reg) addr,
+                options(nostack)
+            );
         }
     }
 }
@@ -2553,6 +3132,33 @@ impl ArchHal for Riscv64Hal {
         { 0 }
     }
 
+    fn user_code_arch_id() -> u8 { 3 }
+    fn clone_kernel_upper_half_needed() -> bool { true }
+    fn sync_user_code_frame(_paddr: PhysAddr) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("fence rw, rw", "fence.i", options(nostack));
+        }
+    }
+    fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
+        register_global_syscall_hook(hook);
+    }
+    fn run_user_mode(
+        user_pc: u64,
+        user_sp: u64,
+        user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        #[cfg(target_os = "none")]
+        {
+            Ok(riscv64_traps::run_user(user_pc, user_sp, user_pt_root))
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (user_pc, user_sp, user_pt_root);
+            Err(HalError::UnsupportedFeature)
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
@@ -2724,6 +3330,31 @@ impl ArchHal for MockHal {
     }
     fn timer_stop() {
         MOCK_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+    }
+    fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
+        register_global_syscall_hook(hook);
+    }
+    fn run_user_mode(
+        user_pc: u64,
+        _user_sp: u64,
+        _user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        if user_pc == 0x0040_1000 {
+            return Ok(UserRunOutcome::Faulted {
+                reason: TrapReason::PageFault,
+                fault_vaddr: 0x00C0_0042,
+                ip: user_pc,
+            });
+        }
+        let r1 = match dispatch_user_syscall(16, [0x0000_0001_0000_0000, 0x1337, 0, 0, 0, 0]) {
+            UserSyscallAction::Resume(v) => v,
+            UserSyscallAction::Exit(c) => return Ok(UserRunOutcome::Exited(c)),
+        };
+        let _ = dispatch_user_syscall(3, [0x7788, r1 as u64, 0, 0, 0, 0]);
+        match dispatch_user_syscall(2, [r1 as u64, 0, 0, 0, 0, 0]) {
+            UserSyscallAction::Exit(code) => Ok(UserRunOutcome::Exited(code)),
+            UserSyscallAction::Resume(v) => Ok(UserRunOutcome::Exited(v)),
+        }
     }
     fn enable_irq() {}
     fn disable_irq() {}
