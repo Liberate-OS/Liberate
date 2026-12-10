@@ -7,7 +7,7 @@ use crate::jit_codegen::{
     JIT_CODE_CACHE,
 };
 use crate::jit_ir::{
-    translate_guest_block, BlockExitReason, GuestCpuState, GuestIsa, HostMemoryModel, IrOp,
+    translate_guest_block, GuestCpuState, GuestIsa, HostMemoryModel, IrOp,
     SmcFaultResolution, FLAG_CARRY, FLAG_NEG, FLAG_ZERO, JIT_SMC_CACHE, JIT_TEST_MUTEX,
 };
 use crate::syscall::{KernelRuntime, SyscallId, BOOT_TEST_MUTEX, E_NOSYS, KERNEL_RUNTIME};
@@ -35,6 +35,30 @@ fn jit_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
     }
 }
 
+fn hw_pte_is_user_rx_wx_safe<H: ArchHal>(raw_pte: u64) -> bool {
+    match H::user_code_arch_id() {
+        1 => {
+            // x86_64: Present(0)=1, RW(1)=0, User(2)=1, NX(63)=0
+            (raw_pte & 0b111) == 0b101 && (raw_pte & (1u64 << 63)) == 0
+        }
+        2 => {
+            // AArch64 L3 Page: Valid(1:0)=0b11, AP[1]/EL0(6)=1, AP[2]/RO(7)=1, UXN(54)=0
+            (raw_pte & 0b11) == 0b11
+                && (raw_pte & (1u64 << 6)) != 0
+                && (raw_pte & (1u64 << 7)) != 0
+                && (raw_pte & (1u64 << 54)) == 0
+        }
+        3 => {
+            // RISC-V Sv39/Sv48: V(0)=1, W(2)=0, X(3)=1, U(4)=1
+            (raw_pte & 1) != 0
+                && (raw_pte & (1u64 << 2)) == 0
+                && (raw_pte & (1u64 << 3)) != 0
+                && (raw_pte & (1u64 << 4)) != 0
+        }
+        _ => raw_pte != 0,
+    }
+}
+
 fn mock_update_zn(flags: &mut u64, val: u8) {
     *flags &= !(FLAG_ZERO | FLAG_NEG);
     if val == 0 {
@@ -57,12 +81,19 @@ fn mock_execute_jit_context<H: ArchHal>(
 ) -> Result<UserRunOutcome, &'static str> {
     let mode = H::mmu_mode();
 
-    // 1. 驗證執行視窗在頁表中確實為 USER | READ | EXEC 且不含 WRITE
+    // 1. 驗證執行視窗在頁表與 VMAR 中確實為 USER | READ | EXEC 且不含 WRITE
     let code_tr = PageTableWalker::translate::<H>(user_pt_root, mode, tb.exec_entry_vaddr)
         .map_err(|_| "mock translate jit exec_entry failed")?;
-    if !code_tr.perms.contains(MapPerms::USER)
-        || !code_tr.perms.contains(MapPerms::EXEC)
-        || code_tr.perms.contains(MapPerms::WRITE)
+    let code_perms = KERNEL_RUNTIME
+        .lock()
+        .vmars[0]
+        .vmar
+        .query_perms(tb.exec_entry_vaddr)
+        .ok_or("mock query jit exec_entry perms failed")?;
+    if !hw_pte_is_user_rx_wx_safe::<H>(code_tr.raw_pte)
+        || !code_perms.contains(MapPerms::USER)
+        || !code_perms.contains(MapPerms::EXEC)
+        || code_perms.contains(MapPerms::WRITE)
     {
         return Err("mock detected W^X violation on JIT exec page");
     }
@@ -220,8 +251,14 @@ fn mock_execute_jit_context<H: ArchHal>(
                 let va = JIT_GUEST_RAM_VADDR + (guest_addr as u64);
                 let tr = PageTableWalker::translate::<H>(user_pt_root, mode, va)
                     .map_err(|_| "mock guest store unmapped")?;
+                let store_perms = KERNEL_RUNTIME
+                    .lock()
+                    .vmars[0]
+                    .vmar
+                    .query_perms(va)
+                    .ok_or("mock guest store vmar unmapped")?;
                 // 若頁表未開 WRITE 位元，精準模擬硬體 MMU 寫入斷頁並停在當前指令！
-                if !tr.perms.contains(MapPerms::WRITE) {
+                if !store_perms.contains(MapPerms::WRITE) {
                     ctx.pc = tb.exec_entry_vaddr + (((op_idx + 1) * 4) as u64);
                     H::with_phys_frame_mut(state_tr.paddr & !(PAGE_4K - 1), 12, |buf| {
                         state.write_le_bytes(buf);
@@ -621,7 +658,13 @@ pub fn run_step8c_jit_smc_boot_test<H: ArchHal, A: FrameAllocator>(
         }
         let rx_tr = PageTableWalker::translate::<H>(user_pt_root, mode, JIT_EXEC_RX_BASE)
             .map_err(|_| "translate JIT_EXEC_RX_BASE failed")?;
-        if rx_tr.perms.contains(MapPerms::WRITE) || !rx_tr.perms.contains(MapPerms::EXEC) {
+        let rx_perms = vmar
+            .query_perms(JIT_EXEC_RX_BASE)
+            .ok_or("JIT_EXEC_RX_BASE missing from VMAR")?;
+        if !hw_pte_is_user_rx_wx_safe::<H>(rx_tr.raw_pte)
+            || rx_perms.contains(MapPerms::WRITE)
+            || !rx_perms.contains(MapPerms::EXEC)
+        {
             return Err("JIT_EXEC_RX_BASE violated W^X permissions");
         }
 
