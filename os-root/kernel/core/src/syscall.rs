@@ -8,7 +8,6 @@ use crate::sched::{
 };
 use crate::vmm::{
     FrameAllocator, MapPerms, PageGranule, Vmar, VmarFlags, VmoId, VmoTable, VmmError, PAGE_16K,
-    PAGE_4K,
 };
 use kernel_hal::{ArchHal, PhysAddr};
 
@@ -926,7 +925,7 @@ pub fn run_step4_boot_self_test<H: ArchHal>() -> Result<Step4BootReport, &'stati
 mod tests {
     use super::*;
     use crate::sched::ThreadState;
-    use crate::vmm::PageTableWalker;
+    use crate::vmm::{PageTableWalker, PAGE_4K};
     use kernel_hal::MockHal;
 
     struct BumpAlloc(PhysAddr);
