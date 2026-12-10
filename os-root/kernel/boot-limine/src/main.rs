@@ -5,7 +5,9 @@
 use core::fmt::{self, Write};
 use core::hint::black_box;
 use core::panic::PanicInfo;
-use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy, PhysMemRegion, PhysRegionKind};
+use kernel_hal::{
+    ArchHal, BootHandOff, FramebufferInfo, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+};
 use limine::memmap;
 use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
@@ -52,9 +54,9 @@ impl Write for HalDebugWriter {
     }
 }
 
-fn draw_boot_banner() -> bool {
-    let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() else { return false };
-    let Some(fb) = fb_resp.framebuffers().first().copied() else { return false };
+fn collect_framebuffer(hhdm_offset: usize) -> Option<FramebufferInfo> {
+    let fb_resp = FRAMEBUFFER_REQUEST.response()?;
+    let fb = fb_resp.framebuffers().first().copied()?;
 
     if fb.bpp == 32 {
         let base = fb.address();
@@ -64,15 +66,29 @@ fn draw_boot_banner() -> bool {
 
         for y in 0..height {
             for x in 0..width {
+                // SAFETY: 寫入 Limine 映射之 32-bit Framebuffer 頂部狀態橫幅
                 unsafe {
                     let pixel = base.add(y * pitch + x * 4).cast::<u32>();
                     pixel.write_volatile(0x00_00_E5_A3);
                 }
             }
         }
-        return true;
     }
-    false
+
+    let fb_virt = fb.address().addr();
+    let fb_phys = if hhdm_offset != 0 && fb_virt >= hhdm_offset {
+        (fb_virt - hhdm_offset) as u64
+    } else {
+        fb_virt as u64
+    };
+
+    Some(FramebufferInfo {
+        phys_addr: fb_phys,
+        width: fb.width as u32,
+        height: fb.height as u32,
+        pitch: fb.pitch as u32,
+        bpp: fb.bpp,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -132,16 +148,16 @@ pub extern "C" fn _start() -> ! {
         region_count += 1;
     }
 
-    let fb_ok = draw_boot_banner();
+    let fb_info = collect_framebuffer(hhdm_offset);
 
     let handoff = BootHandOff {
         phys_strategy: PhysAccessStrategy::LinearHhdm {
             base_offset: hhdm_offset,
         },
         memory_map: &regions[..region_count],
+        framebuffer: fb_info,
         acpi_rsdp_phys: None,
         dtb_phys: None,
-        framebuffer_ready: fb_ok,
     };
 
     kernel_core::kernel_main::<SelectedHal>(&handoff)
