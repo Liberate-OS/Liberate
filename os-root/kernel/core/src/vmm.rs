@@ -130,6 +130,14 @@ impl VmoTable {
         }
     }
 
+    pub fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.in_use = false;
+            slot.frame_count = 0;
+            slot.frames.fill(0);
+        }
+    }
+
     pub fn create_from_frames(&mut self, frames: &[PhysAddr]) -> Result<VmoId, VmmError> {
         if frames.is_empty() || frames.len() > MAX_FRAMES_PER_VMO {
             return Err(VmmError::InvalidVmo);
@@ -211,6 +219,21 @@ impl Vmar {
             size,
             flags,
             mappings: [VmarMapping::empty(); MAX_VMAR_MAPPINGS],
+        }
+    }
+
+    pub fn reset(&mut self, base: u64, size: u64, flags: VmarFlags) {
+        self.base = base;
+        self.size = size;
+        self.flags = flags;
+        for m in &mut self.mappings {
+            m.active = false;
+            m.vaddr = 0;
+            m.len = 0;
+            m.vmo_id = VmoId(0);
+            m.vmo_offset = 0;
+            m.granule = PageGranule::Page4K;
+            m.perms = MapPerms::READ;
         }
     }
 
@@ -654,6 +677,7 @@ pub struct VmmBootReport {
 }
 
 /// 開機 VMM 自檢：於 ARM64 正式映射 PL011 Device-nGnRnE，並於三大架構驗證零頁、16KB 與硬體 Aliasing
+#[inline(never)]
 pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<VmmBootReport, VmmError> {
