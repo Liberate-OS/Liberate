@@ -70,6 +70,14 @@ impl JitTargetArch {
         }
     }
 
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
+        }
+    }
+
     pub const fn memory_model(self) -> HostMemoryModel {
         match self {
             Self::X86_64 => HostMemoryModel::StrongTso,
