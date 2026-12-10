@@ -7,6 +7,7 @@ pub mod vmm;
 pub mod cspace;
 pub mod sched;
 pub mod syscall;
+pub mod usermode;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -199,6 +200,23 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[TIMER-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match usermode::run_step5_usermode_self_test::<H, _>(&mut pmm_alloc) {
+                    Ok(urep) => {
+                        let _ = writeln!(
+                            out,
+                            "[USER-TEST] PASS | UserPT=0x{:x} | Exit=0x{:x} | DualTLS=(0x{:x},0x{:x}) | IsolationFault=0x{:x}",
+                            urep.user_pt_root,
+                            urep.exit_code,
+                            urep.host_tls,
+                            urep.guest_tls,
+                            urep.caught_fault_vaddr
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[USER-TEST] FAILED: {}", e);
                     }
                 }
             }
