@@ -219,6 +219,24 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         let _ = writeln!(out, "[USER-TEST] FAILED: {}", e);
                     }
                 }
+
+                match usermode::run_step6c_pager_self_test::<H, _>(&mut pmm_alloc) {
+                    Ok(prep) => {
+                        let _ = writeln!(
+                            out,
+                            "[PAGER-TEST] PASS | Faults={} | FaultByte=0x{:x} | ZeroFrame=0x{:x} | Exit=0x{:x} | Unmap={} | PagerParked={}",
+                            prep.faults_handled,
+                            prep.fault_vaddr,
+                            prep.zero_page_paddr,
+                            prep.client_exit_code,
+                            prep.scratch_unmapped,
+                            prep.pager_parked
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[PAGER-TEST] FAILED: {}", e);
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
