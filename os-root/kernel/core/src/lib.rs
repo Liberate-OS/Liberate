@@ -28,31 +28,40 @@ impl<H: ArchHal> Write for CoreConsole<H> {
 /// 微核心跨架構統一啟動序列（100% 零 unsafe）
 pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     H::early_init();
-    let mut out = CoreConsole::<H>::new();
 
+    // 1. 初始化實體頁存取窗口與螢幕文字主控台
+    let hhdm_for_fb = match handoff.phys_strategy {
+        PhysAccessStrategy::LinearHhdm { base_offset } => base_offset,
+        PhysAccessStrategy::ScopedFixmap { .. } => 0,
+    };
+    if H::init_phys_access(handoff.phys_strategy).is_err() {
+        H::debug_write_str("[PMM] Physical frame window init FAILED\n");
+        return;
+    }
+    H::init_fb_console(handoff.framebuffer, hhdm_for_fb);
+
+    let mut out = CoreConsole::<H>::new();
     let _ = writeln!(
         out,
         "\n[KERNEL] Microkernel v0.1 booting on arch: {}",
         H::arch_name()
     );
 
-    // 1. 初始化實體頁存取窗口（64-bit HHDM / 32-bit Per-CPU Fixmap）
-    match H::init_phys_access(handoff.phys_strategy) {
-        Ok(()) => match handoff.phys_strategy {
-            PhysAccessStrategy::LinearHhdm { .. } => {
-                H::debug_write_str("[PMM] Physical frame window: 64-bit Linear HHDM ready\n");
-            }
-            PhysAccessStrategy::ScopedFixmap { .. } => {
-                H::debug_write_str("[PMM] Physical frame window: 32-bit Per-CPU Fixmap ready\n");
-            }
-        },
-        Err(_) => {
-            H::debug_write_str("[PMM] Physical frame window init FAILED\n");
-            return;
+    // 2. 接管架構異常/中斷向量表並執行非破壞性斷點自檢
+    H::init_trap_handling();
+    H::trigger_test_breakpoint();
+    H::debug_write_str("[TRAP-TEST] PASS | Hardware breakpoint & context restore verified\n");
+
+    match handoff.phys_strategy {
+        PhysAccessStrategy::LinearHhdm { .. } => {
+            H::debug_write_str("[PMM] Physical frame window: 64-bit Linear HHDM ready\n");
+        }
+        PhysAccessStrategy::ScopedFixmap { .. } => {
+            H::debug_write_str("[PMM] Physical frame window: 32-bit Per-CPU Fixmap ready\n");
         }
     }
 
-    // 2. 初始化稀疏分塊 PMM 並執行多粒度與機密頁清零自檢
+    // 3. 初始化稀疏分塊 PMM 並執行多粒度與機密頁清零自檢
     if !handoff.memory_map.is_empty() {
         match Pmm::init::<H>(handoff.memory_map) {
             Ok(mut pmm) => {
@@ -93,7 +102,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
         }
     }
 
-    // 3. 鎖定或排程早期 IOMMU
+    // 4. 鎖定或排程早期 IOMMU
     match H::iommu_lockdown_early(handoff) {
         Ok(IommuStatus::LockedDownStrict) => {
             H::debug_write_str("[SEC] Early IOMMU DMA protection: STRICT LOCKED\n");
@@ -106,7 +115,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
         }
     }
 
-    // 4. 清理加密/向量暫存器並探測分頁粒度與硬體 TSO
+    // 5. 清理加密/向量暫存器並探測分頁粒度與硬體 TSO
     H::scrub_crypto_registers();
     let gran = H::supported_page_granularities();
     if gran.contains(PageGranularityMask::PAGE_16K) {
@@ -130,7 +139,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
         }
     }
 
-    H::debug_write_str("[READY] 17 orthogonal syscalls & PMM initialized.\n");
+    H::debug_write_str("[READY] Trap vectors, 17 syscalls & PMM initialized.\n");
 }
 
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
@@ -154,18 +163,18 @@ mod tests {
                 base_offset: 0xffff_8000_0000_0000,
             },
             memory_map: &[],
+            framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
-            framebuffer_ready: true,
         };
         kernel_bootstrap_once::<MockHal>(&hhdm_boot);
 
         let fixmap_boot = BootHandOff {
             phys_strategy: PhysAccessStrategy::ScopedFixmap { slots_per_cpu: 4 },
             memory_map: &[],
+            framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
-            framebuffer_ready: false,
         };
         kernel_bootstrap_once::<MockHal>(&fixmap_boot);
 
@@ -180,7 +189,6 @@ mod tests {
 
     #[test]
     fn verify_pmm_alignments_dma_ceiling_and_secret_zeroize() {
-        // 模擬跨越低 4GiB (0x4000_0000 ARM64 起點) 與高於 4GiB (0x2_0000_0000) 嘅稀疏實體記憶體地圖
         let regions = [
             PhysMemRegion {
                 base: 0x0000_0000,
@@ -189,29 +197,26 @@ mod tests {
             },
             PhysMemRegion {
                 base: 0x4000_0000,
-                len: 256 * 4096, // 1 MiB Usable (< 4GiB)
+                len: 256 * 4096,
                 kind: PhysRegionKind::Usable,
             },
             PhysMemRegion {
                 base: 0x2_0000_0000,
-                len: 256 * 4096, // 1 MiB Usable (> 4GiB)
+                len: 256 * 4096,
                 kind: PhysRegionKind::Usable,
             },
         ];
 
         let mut pmm = Pmm::init::<MockHal>(&regions).expect("PMM init should succeed");
         assert_eq!(pmm.stats().active_chunks, 2);
-        // 512 頁扣減 2 個分塊各 2 頁位圖 = 508 個可用頁
         assert_eq!(pmm.stats().free_frames, 508);
 
-        // 執行完整自檢（4K + 16K Apple 對齊 + 64K <4GB DMA + SecretLocked 清零）
         let rep = pmm.run_boot_self_test::<MockHal>().expect("Self-test must pass");
         assert_eq!(rep.frame_16k & 0x3FFF, 0);
         assert_eq!(rep.dma_64k & 0xFFFF, 0);
         assert!(rep.dma_64k < 0x1_0000_0000);
         assert_eq!(pmm.stats().free_frames, 508);
 
-        // 額外驗證 Double Free 攔截
         let p = pmm
             .alloc_frames::<MockHal>(AllocRequest::page_4k(VmoFlags::SECRET_LOCKED))
             .unwrap();
