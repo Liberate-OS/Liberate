@@ -11,6 +11,7 @@ pub mod usermode;
 pub mod crypto;
 pub mod cowfs;
 pub mod vfs;
+pub mod jit_ir;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
