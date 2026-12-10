@@ -2,6 +2,8 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::{self, Write};
+use core::hint::black_box;
 use core::panic::PanicInfo;
 use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy};
 use limine::request::{FramebufferRequest, HhdmRequest};
@@ -34,6 +36,15 @@ type SelectedHal = kernel_hal::Aarch64Hal;
 #[cfg(target_arch = "riscv64")]
 type SelectedHal = kernel_hal::Riscv64Hal;
 
+struct HalDebugWriter;
+
+impl Write for HalDebugWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        SelectedHal::debug_write_str(s);
+        Ok(())
+    }
+}
+
 fn draw_boot_banner() -> bool {
     let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() else { return false };
     let Some(fb) = fb_resp.framebuffers().first().copied() else { return false };
@@ -59,12 +70,26 @@ fn draw_boot_banner() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    assert!(BASE_REVISION.is_supported());
+    // 1. 最優先初始化序列埠，確保任何早期診斷都能輸出
+    SelectedHal::early_init();
+
+    // 2. 防止 Fat LTO (lto = true) 將未直接引用嘅首尾標記優化刪除
+    black_box(&_START_MARKER);
+    black_box(&_END_MARKER);
+
+    // 3. 兼容 Limine v10 ~ v12+（Base Revision 2..=6 均完整支援 HHDM 與 Framebuffer）
+    let rev_ok = BASE_REVISION.is_supported()
+        || matches!(BASE_REVISION.actual_revision(), Some(2..=6));
+    assert!(
+        rev_ok,
+        "Unsupported Limine base revision: {:?}",
+        BASE_REVISION.actual_revision()
+    );
 
     let hhdm_offset = HHDM_REQUEST
         .response()
-        .map(|r| r.offset as usize)
-        .unwrap_or(0);
+        .expect("Limine HHDM response missing")
+        .offset as usize;
 
     let fb_ok = draw_boot_banner();
 
@@ -81,8 +106,14 @@ pub extern "C" fn _start() -> ! {
 }
 
 #[panic_handler]
-fn rust_panic(_info: &PanicInfo) -> ! {
-    SelectedHal::debug_write_str("\n[PANIC] Microkernel halted safely.\n");
+fn rust_panic(info: &PanicInfo) -> ! {
+    let mut w = HalDebugWriter;
+    let _ = write!(w, "\n[PANIC] ");
+    if let Some(loc) = info.location() {
+        let _ = write!(w, "{}:{}: ", loc.file(), loc.line());
+    }
+    let _ = writeln!(w, "{}", info.message());
+    SelectedHal::debug_write_str("[PANIC] Microkernel halted safely.\n");
     loop {
         SelectedHal::wait_for_interrupt();
     }
