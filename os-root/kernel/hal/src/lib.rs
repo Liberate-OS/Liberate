@@ -407,6 +407,11 @@ mod x86_64_traps {
             self.offset_high = (handler_addr >> 32) as u32;
             self.reserved = 0;
         }
+
+        fn set_user_handler(&mut self, handler_addr: u64, selector: u16, ist: u8) {
+            self.set_handler(handler_addr, selector, ist);
+            self.type_attr = 0xEE; // Present, DPL=3, 64-bit Interrupt Gate (User Syscall)
+        }
     }
 
     #[repr(C, packed)]
@@ -517,6 +522,7 @@ mod x86_64_traps {
                 (TrapReason::PageFault, acc, read_cr2(), 0)
             }
             17 => (TrapReason::MisalignedAccess, FaultAccessKind::Unknown, read_cr2(), 0),
+            0x80 => (TrapReason::GuestSyscall, FaultAccessKind::Unknown, frame.rip, 0),
             _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, 0, 0),
         };
 
@@ -581,6 +587,12 @@ mod x86_64_traps {
         "    push 255",
         "    jmp x86_common_trap_entry",
         ".balign 16",
+        ".global x86_idt_stub_syscall",
+        "x86_idt_stub_syscall:",
+        "    push 0",
+        "    push 128",
+        "    jmp x86_common_trap_entry",
+        ".balign 16",
         "x86_common_trap_entry:",
         "    push rax",
         "    push rbx",
@@ -628,6 +640,7 @@ mod x86_64_traps {
         fn x86_idt_stub_24(); fn x86_idt_stub_25(); fn x86_idt_stub_26(); fn x86_idt_stub_27();
         fn x86_idt_stub_28(); fn x86_idt_stub_29(); fn x86_idt_stub_30(); fn x86_idt_stub_31();
         fn x86_idt_stub_irq();
+        fn x86_idt_stub_syscall();
     }
 
     pub fn init_gdt_tss_idt() {
@@ -695,6 +708,7 @@ mod x86_64_traps {
             for i in 32..IDT_ENTRIES {
                 t.idt[i].set_handler(irq_addr, 0x08, 0);
             }
+            t.idt[0x80].set_user_handler(x86_idt_stub_syscall as usize as u64, 0x08, 0);
 
             let idtr = DescriptorPtr {
                 limit: (core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
@@ -789,6 +803,10 @@ impl ArchHal for X86_64Hal {
     }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
+        Self::sync_icache_all();
+    }
+
+    fn sync_icache_all() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)); }
     }
@@ -989,13 +1007,14 @@ mod aarch64_traps {
             _ => (TrapReason::OtherFault, FaultAccessKind::Unknown, far),
         };
 
+        let insn_len = if matches!(reason, TrapReason::GuestSyscall) { 0 } else { 4 };
         let mut event = TrapEvent {
             reason,
             access,
             arch_code: esr,
             instruction_ptr: frame.elr_el1,
             fault_vaddr,
-            instruction_len: 4,
+            instruction_len: insn_len,
         };
 
         if dispatch_core_trap(&mut event) {
@@ -1140,7 +1159,9 @@ impl ArchHal for Aarch64Hal {
     }
 
     fn advance_ip_past_trap(event: &mut TrapEvent) {
-        event.instruction_ptr = event.instruction_ptr.saturating_add(4);
+        event.instruction_ptr = event
+            .instruction_ptr
+            .saturating_add(event.instruction_len as u64);
     }
 
     fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -1179,6 +1200,10 @@ impl ArchHal for Aarch64Hal {
     }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
+        Self::sync_icache_all();
+    }
+
+    fn sync_icache_all() {
         #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack));
@@ -1584,6 +1609,10 @@ impl ArchHal for Riscv64Hal {
     }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
+        Self::sync_icache_all();
+    }
+
+    fn sync_icache_all() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("fence.i", options(nostack)); }
     }
