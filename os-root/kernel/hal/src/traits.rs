@@ -138,6 +138,8 @@ pub trait ArchHal {
     fn monotonic_freq_hz() -> u64 { 0 }
     /// 回報最近一次由中斷控制器讀取之 INTID（供診斷用）
     fn last_timer_irq_id() -> u32 { 0xFFFF }
+    /// 取得停表前之硬體計時器與中斷控制器即時快照
+    fn timer_debug_snapshot() -> [u64; 6] { [0; 6] }
     fn wait_for_interrupt();
 }
 
