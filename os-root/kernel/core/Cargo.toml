@@ -2,7 +2,8 @@
 name = "kernel-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 abi = { workspace = true }
-kernel-hal = { path = "../hal" }
+kernel-hal = { workspace = true }
