@@ -17,5 +17,5 @@ rustflags = [
 rustflags = [
     "-C", "link-arg=-Tkernel/boot-limine/linker.ld",
     "-C", "relocation-model=static",
-    "-C", "code-model=medany",
+    "-C", "code-model=medium",
 ]
