@@ -1173,6 +1173,9 @@ static AARCH64_PL011_VADDR: core::sync::atomic::AtomicUsize =
 static AARCH64_GICC_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
+static AARCH64_GICD_VADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "aarch64")]
 static AARCH64_GIC_VERSION: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 #[cfg(target_arch = "aarch64")]
@@ -1803,6 +1806,7 @@ impl ArchHal for Aarch64Hal {
                 return Err(HalError::InvalidAlignment);
             }
             let gicd = mmio_vaddrs[0] as usize;
+            AARCH64_GICD_VADDR.store(gicd, core::sync::atomic::Ordering::Release);
             let gicc = mmio_vaddrs[1] as usize;
             let gicr_rd = mmio_vaddrs[2] as usize;
             let gicr_sgi = mmio_vaddrs[3] as usize;
@@ -1832,6 +1836,7 @@ impl ArchHal for Aarch64Hal {
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x180).write_volatile(0xFFFF_FFFF);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x280).write_volatile(0xFFFF_FFFF);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x380).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x080).write_volatile(0x0000_0000);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0x0000_0000);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x100).write_volatile(1 << 27);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x3);
@@ -1924,7 +1929,7 @@ impl ArchHal for Aarch64Hal {
         #[cfg(target_os = "none")]
         unsafe {
             core::arch::asm!(
-                "msr daifset, #0x2",
+                "msr daifset, #0x3",
                 "msr cntv_ctl_el0, {ctl}",
                 "isb",
                 ctl = in(reg) 2u64,
@@ -1936,14 +1941,14 @@ impl ArchHal for Aarch64Hal {
     fn enable_irq() {
         #[cfg(target_os = "none")]
         unsafe {
-            core::arch::asm!("msr daifclr, #0x2", "isb", options(nomem, nostack));
+            core::arch::asm!("msr daifclr, #0x3", "isb", options(nomem, nostack));
         }
     }
 
     fn disable_irq() {
         #[cfg(target_os = "none")]
         unsafe {
-            core::arch::asm!("msr daifset, #0x2", "isb", options(nomem, nostack));
+            core::arch::asm!("msr daifset, #0x3", "isb", options(nomem, nostack));
         }
     }
 
@@ -1971,6 +1976,44 @@ impl ArchHal for Aarch64Hal {
 
     fn last_timer_irq_id() -> u32 {
         AARCH64_LAST_IRQ_ID.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    fn timer_debug_snapshot() -> [u64; 6] {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let cntv_ctl: u64;
+            let daif: u64;
+            let pfr0: u64;
+            core::arch::asm!("mrs {}, cntv_ctl_el0", out(reg) cntv_ctl, options(nomem, nostack));
+            core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack));
+            core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack));
+
+            let gicd = AARCH64_GICD_VADDR.load(core::sync::atomic::Ordering::Acquire);
+            let gicc = AARCH64_GICC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+            let pidr2 = if gicd != 0 {
+                core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile() as u64
+            } else { 0 };
+            let isenabler0 = if gicd != 0 {
+                core::ptr::with_exposed_provenance::<u32>(gicd + 0x100).read_volatile() as u64
+            } else { 0 };
+            let ispendr0 = if gicd != 0 {
+                core::ptr::with_exposed_provenance::<u32>(gicd + 0x200).read_volatile() as u64
+            } else { 0 };
+            let hppir = if gicc != 0 {
+                core::ptr::with_exposed_provenance::<u32>(gicc + 0x018).read_volatile() as u64
+            } else { 0xFFFF };
+
+            [
+                cntv_ctl,
+                daif,
+                (((pfr0 >> 24) & 0xF) << 32) | pidr2,
+                isenabler0,
+                ispendr0,
+                hppir,
+            ]
+        }
+        #[cfg(not(target_os = "none"))]
+        { [0; 6] }
     }
 
     fn wait_for_interrupt() {
