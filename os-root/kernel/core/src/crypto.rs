@@ -61,6 +61,10 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub struct SecretKey32([u8; 32]);
 
 impl SecretKey32 {
+    pub const fn empty() -> Self {
+        Self([0u8; 32])
+    }
+
     pub fn from_bytes(mut raw: [u8; 32]) -> Self {
         let key = Self(raw);
         zeroize_bytes(&mut raw);
@@ -69,6 +73,10 @@ impl SecretKey32 {
 
     pub fn bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    pub fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.0);
     }
 }
 
