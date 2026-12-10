@@ -1181,6 +1181,9 @@ static AARCH64_TIMER_INTERVAL: core::sync::atomic::AtomicU64 =
 #[cfg(target_arch = "aarch64")]
 static AARCH64_TIMER_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+#[cfg(target_arch = "aarch64")]
+static AARCH64_LAST_IRQ_ID: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0xFFFF);
 
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
@@ -1237,14 +1240,18 @@ impl Aarch64Hal {
                 core::ptr::with_exposed_provenance::<u32>(gicc + 0x00C).read_volatile()
             };
             let intid = iar & 0x3FF;
+            AARCH64_LAST_IRQ_ID.store(intid, core::sync::atomic::Ordering::Release);
             if intid == 27 {
                 if AARCH64_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
                     let interval = AARCH64_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
                     unsafe {
+                        let now: u64;
+                        core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+                        let next = now.wrapping_add(interval);
                         core::arch::asm!(
-                            "msr cntv_tval_el0, {ival}",
+                            "msr cntv_cval_el0, {next}",
                             "isb",
-                            ival = in(reg) interval,
+                            next = in(reg) next,
                             options(nostack)
                         );
                     }
@@ -1277,14 +1284,18 @@ impl Aarch64Hal {
                 );
             }
             let intid = (iar & 0x00FF_FFFF) as u32;
+            AARCH64_LAST_IRQ_ID.store(intid, core::sync::atomic::Ordering::Release);
             if intid == 27 {
                 if AARCH64_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
                     let interval = AARCH64_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
                     unsafe {
+                        let now: u64;
+                        core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+                        let next = now.wrapping_add(interval);
                         core::arch::asm!(
-                            "msr cntv_tval_el0, {ival}",
+                            "msr cntv_cval_el0, {next}",
                             "isb",
-                            ival = in(reg) interval,
+                            next = in(reg) next,
                             options(nostack)
                         );
                     }
@@ -1796,13 +1807,15 @@ impl ArchHal for Aarch64Hal {
             let gicr_rd = mmio_vaddrs[2] as usize;
             let gicr_sgi = mmio_vaddrs[3] as usize;
 
-            // 先屏蔽虛擬計時器避免配置期間搶先觸發
+            // 先屏蔽物理與虛擬計時器，防止 UEFI 殘留中斷干擾
             core::arch::asm!(
+                "msr cntp_ctl_el0, {ctl}",
                 "msr cntv_ctl_el0, {ctl}",
                 "isb",
                 ctl = in(reg) 2u64,
                 options(nostack)
             );
+            AARCH64_LAST_IRQ_ID.store(0xFFFF, core::sync::atomic::Ordering::Release);
 
             let pidr2 = core::ptr::with_exposed_provenance::<u32>(gicd + 0xFE8).read_volatile();
             let gicv2_rev = (pidr2 >> 4) & 0xF;
@@ -1814,9 +1827,12 @@ impl ArchHal for Aarch64Hal {
                 AARCH64_GICC_VADDR.store(gicc, core::sync::atomic::Ordering::Release);
                 AARCH64_GIC_VERSION.store(2, core::sync::atomic::Ordering::Release);
 
-                // 屏蔽 UEFI 可能遺留之 PPI 30，啟用 Virtual Timer PPI 27
-                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x180).write_volatile(1 << 30);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0xA0A0_A0A0);
+                // 徹底清除 UEFI 遺留之 SGI/PPI Enable、Pending 與 Active 狀態
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x0);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x180).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x280).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x380).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x418).write_volatile(0x0000_0000);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x100).write_volatile(1 << 27);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000).write_volatile(0x3);
 
@@ -1824,10 +1840,18 @@ impl ArchHal for Aarch64Hal {
                 core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x008).write_volatile(0x0);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x000).write_volatile(0x3);
                 core::arch::asm!("dsb sy", "isb", options(nostack));
+
+                // 排空可能殘留於 GICC 佇列之舊中斷
+                for _ in 0..16 {
+                    let stale = core::ptr::with_exposed_provenance::<u32>(gicc + 0x00C).read_volatile();
+                    if (stale & 0x3FF) >= 1020 {
+                        break;
+                    }
+                    core::ptr::with_exposed_provenance_mut::<u32>(gicc + 0x010).write_volatile(stale);
+                }
             } else {
                 AARCH64_GIC_VERSION.store(3, core::sync::atomic::Ordering::Release);
 
-                // 喚醒 CPU 0 Redistributor
                 let waker_ptr = core::ptr::with_exposed_provenance_mut::<u32>(gicr_rd + 0x014);
                 let mut waker = waker_ptr.read_volatile();
                 waker &= !(1 << 1);
@@ -1838,17 +1862,17 @@ impl ArchHal for Aarch64Hal {
                     }
                 }
 
-                // 設定 Redistributor SGI/PPI：Group 1 NS、屏蔽 PPI 30、啟用 PPI 27
                 let igroup = core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x080);
                 igroup.write_volatile(igroup.read_volatile() | (1 << 27));
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x180).write_volatile(1 << 30);
-                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x418).write_volatile(0xA0A0_A0A0);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x180).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x280).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x380).write_volatile(0xFFFF_FFFF);
+                core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x418).write_volatile(0x0000_0000);
                 core::ptr::with_exposed_provenance_mut::<u32>(gicr_sgi + 0x100).write_volatile(1 << 27);
 
                 let gicd_ctlr = core::ptr::with_exposed_provenance_mut::<u32>(gicd + 0x000);
                 gicd_ctlr.write_volatile(gicd_ctlr.read_volatile() | 0x12);
 
-                // 啟用 GICv3 CPU System Register Interface (ICC_SRE / PMR / BPR1 / IGRPEN1)
                 let mut sre: u64;
                 core::arch::asm!("mrs {}, S3_0_C12_C12_5", out(reg) sre, options(nomem, nostack));
                 sre |= 1;
@@ -1868,18 +1892,21 @@ impl ArchHal for Aarch64Hal {
             }
 
             let cntfrq: u64;
+            let now: u64;
             core::arch::asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nomem, nostack));
-            let freq = if cntfrq == 0 { 62_500_000 } else { cntfrq };
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+            let freq = if cntfrq == 0 { 24_000_000 } else { cntfrq };
             let interval = (freq / hz.max(1) as u64).max(10_000);
+            let next = now.wrapping_add(interval);
 
             AARCH64_TIMER_INTERVAL.store(interval, core::sync::atomic::Ordering::Release);
             AARCH64_TIMER_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
 
             core::arch::asm!(
-                "msr cntv_tval_el0, {ival}",
+                "msr cntv_cval_el0, {next}",
                 "msr cntv_ctl_el0, {ctl}",
                 "isb",
-                ival = in(reg) interval,
+                next = in(reg) next,
                 ctl = in(reg) 1u64,
                 options(nostack)
             );
@@ -1918,6 +1945,32 @@ impl ArchHal for Aarch64Hal {
         unsafe {
             core::arch::asm!("msr daifset, #0x2", "isb", options(nomem, nostack));
         }
+    }
+
+    fn monotonic_ticks() -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            let v: u64;
+            unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); }
+            v
+        }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn monotonic_freq_hz() -> u64 {
+        #[cfg(target_os = "none")]
+        {
+            let f: u64;
+            unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f, options(nomem, nostack)); }
+            f
+        }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn last_timer_irq_id() -> u32 {
+        AARCH64_LAST_IRQ_ID.load(core::sync::atomic::Ordering::Acquire)
     }
 
     fn wait_for_interrupt() {
@@ -2364,6 +2417,20 @@ impl ArchHal for Riscv64Hal {
             core::arch::asm!("csrc sstatus, {}", in(reg) (1usize << 1), options(nomem, nostack));
             core::arch::asm!("csrc sie, {}", in(reg) (1usize << 5), options(nomem, nostack));
         }
+    }
+
+    fn monotonic_ticks() -> u64 {
+        #[cfg(target_os = "none")]
+        { Self::rdtime() }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn monotonic_freq_hz() -> u64 {
+        #[cfg(target_os = "none")]
+        { 10_000_000 }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
     }
 
     fn wait_for_interrupt() {
