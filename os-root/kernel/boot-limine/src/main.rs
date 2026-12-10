@@ -39,11 +39,11 @@ fn draw_boot_banner() -> bool {
     let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() else { return false };
     let Some(fb) = fb_resp.framebuffers().first().copied() else { return false };
 
-    if fb.bpp() == 32 {
-        let base = fb.addr();
-        let width = fb.width() as usize;
-        let height = (fb.height() as usize).min(16);
-        let pitch = fb.pitch() as usize;
+    if fb.bpp == 32 {
+        let base = fb.address();
+        let width = fb.width as usize;
+        let height = (fb.height as usize).min(16);
+        let pitch = fb.pitch as usize;
 
         for y in 0..height {
             for x in 0..width {
