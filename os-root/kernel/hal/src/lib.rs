@@ -4,7 +4,7 @@
 
 pub mod traits;
 pub use traits::{
-    ArchHal, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
+    ArchHal, ArchMmuMode, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
     PhysMemRegion, PhysRegionKind,
 };
 
@@ -807,6 +807,66 @@ impl ArchHal for X86_64Hal {
         }
     }
 
+    fn current_kernel_pt_root() -> PhysAddr {
+        #[cfg(target_os = "none")]
+        {
+            let cr3: u64;
+            unsafe {
+                core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            }
+            cr3 & 0x000F_FFFF_FFFF_F000
+        }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn mmu_mode() -> ArchMmuMode {
+        #[cfg(target_os = "none")]
+        {
+            let cr4: u64;
+            let efer_lo: u32;
+            unsafe {
+                core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+                core::arch::asm!(
+                    "rdmsr",
+                    in("ecx") 0xC000_0080u32,
+                    out("eax") efer_lo,
+                    out("edx") _,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            let levels = if (cr4 & (1 << 12)) != 0 { 5 } else { 4 };
+            let nx_enabled = (efer_lo & (1 << 11)) != 0;
+            ArchMmuMode::X86_64 { levels, nx_enabled }
+        }
+        #[cfg(not(target_os = "none"))]
+        { ArchMmuMode::X86_64 { levels: 4, nx_enabled: true } }
+    }
+
+    fn tlb_flush_page(vaddr: u64) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        }
+        let _ = vaddr;
+    }
+
+    fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64 {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let w = core::ptr::with_exposed_provenance_mut::<u64>(vaddr_write as usize);
+            let r = core::ptr::with_exposed_provenance::<u64>(vaddr_read as usize);
+            w.write_volatile(pattern);
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+            r.read_volatile()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (vaddr_write, vaddr_read);
+            pattern
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
@@ -816,6 +876,10 @@ impl ArchHal for X86_64Hal {
 // ============================================================================
 // 2. AArch64 架構實作（修正 TrapFrame 堆疊對齊 + AT S1E1W 無異常 PL011 探測）
 // ============================================================================
+#[cfg(target_arch = "aarch64")]
+static AARCH64_PL011_VADDR: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
 
@@ -840,21 +904,15 @@ impl Aarch64Hal {
     }
 
     fn try_write_pl011(s: &str) {
-        const PL011_PHYS: usize = 0x0900_0000;
-        let hhdm = phys_window::hhdm_offset();
-        let uart_base = if Self::is_mapped_el1_write(PL011_PHYS) {
-            PL011_PHYS
-        } else if hhdm != 0 && Self::is_mapped_el1_write(hhdm.wrapping_add(PL011_PHYS)) {
-            hhdm.wrapping_add(PL011_PHYS)
-        } else {
+        let uart_base = AARCH64_PL011_VADDR.load(core::sync::atomic::Ordering::Acquire);
+        if uart_base == 0 {
             return;
-        };
-
+        }
         let dr_ptr = core::ptr::with_exposed_provenance_mut::<u32>(uart_base);
         let fr_ptr = core::ptr::with_exposed_provenance::<u32>(uart_base + 0x18);
         const UART_FR_TXFF: u32 = 1 << 5;
         for &b in s.as_bytes() {
-            // SAFETY: 已透過 AT S1E1W 驗證該頁可寫
+            // SAFETY: 該虛擬頁已由 VMM 映射為 Device-nGnRnE 並經 AT S1E1W 驗證可寫
             unsafe {
                 let mut guard = 0usize;
                 while (fr_ptr.read_volatile() & UART_FR_TXFF) != 0 && guard < 2_000 {
@@ -1060,8 +1118,9 @@ impl ArchHal for Aarch64Hal {
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        // 待第 3 步 VMM 建立 Device-nGnRnE 映射後再啟用 PL011，避免 HVF 經 Normal Cacheable 頁寫入 MMIO 停滯
         fb_console::write_str(s);
+        #[cfg(target_os = "none")]
+        Self::try_write_pl011(s);
     }
 
     fn init_fb_console(fb: Option<FramebufferInfo>, hhdm_offset: usize) {
@@ -1145,6 +1204,122 @@ impl ArchHal for Aarch64Hal {
         match req.provider {
             TeeProviderId::ArmTrustZoneSmc | TeeProviderId::CustomCryptoChip0 => Ok(0),
             _ => Err(HalError::UnsupportedFeature),
+        }
+    }
+
+    fn current_kernel_pt_root() -> PhysAddr {
+        #[cfg(target_os = "none")]
+        {
+            let ttbr1: u64;
+            unsafe {
+                core::arch::asm!("mrs {}, ttbr1_el1", out(reg) ttbr1, options(nomem, nostack));
+            }
+            ttbr1 & 0x0000_FFFF_FFFF_F000
+        }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn mmu_mode() -> ArchMmuMode {
+        #[cfg(target_os = "none")]
+        {
+            let tcr: u64;
+            let mut mair: u64;
+            unsafe {
+                core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack));
+                core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nomem, nostack));
+            }
+            let t1sz = ((tcr >> 16) & 0x3F) as u8;
+            let va_bits = 64u8.saturating_sub(t1sz);
+            let levels = if va_bits > 39 { 4 } else { 3 };
+
+            let mut normal_idx: Option<u8> = None;
+            let mut device_idx: Option<u8> = None;
+            for i in 0u8..8u8 {
+                let attr = ((mair >> (i * 8)) & 0xFF) as u8;
+                if normal_idx.is_none() && (attr == 0xFF || (attr & 0xF0) == 0xF0) {
+                    normal_idx = Some(i);
+                }
+                if device_idx.is_none() && attr == 0x00 {
+                    device_idx = Some(i);
+                }
+            }
+
+            let normal_attr_idx = normal_idx.unwrap_or(0);
+            let device_attr_idx = match device_idx {
+                Some(idx) => idx,
+                None => {
+                    // 若 MAIR_EL1 未預載 0x00 (Device-nGnRnE)，於非 Normal 槽位寫入 0x00 並同步
+                    let chosen = if normal_attr_idx == 7 { 6 } else { 7 };
+                    let mask = !(0xFFu64 << (chosen * 8));
+                    mair &= mask;
+                    unsafe {
+                        core::arch::asm!(
+                            "msr mair_el1, {m}",
+                            "isb",
+                            m = in(reg) mair,
+                            options(nostack)
+                        );
+                    }
+                    chosen
+                }
+            };
+
+            ArchMmuMode::Aarch64 {
+                levels,
+                normal_attr_idx,
+                device_attr_idx,
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            ArchMmuMode::Aarch64 {
+                levels: 4,
+                normal_attr_idx: 0,
+                device_attr_idx: 1,
+            }
+        }
+    }
+
+    fn tlb_flush_page(vaddr: u64) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let va_arg = (vaddr >> 12) & 0x0000_0FFF_FFFF_FFFF;
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vaae1is, {va}",
+                "dsb ish",
+                "isb",
+                va = in(reg) va_arg,
+                options(nostack)
+            );
+        }
+        let _ = vaddr;
+    }
+
+    fn register_pl011_vaddr(vaddr: u64) {
+        #[cfg(target_os = "none")]
+        {
+            if vaddr != 0 && Self::is_mapped_el1_write(vaddr as usize) {
+                AARCH64_PL011_VADDR.store(vaddr as usize, core::sync::atomic::Ordering::Release);
+            }
+        }
+        let _ = vaddr;
+    }
+
+    fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64 {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let w = core::ptr::with_exposed_provenance_mut::<u64>(vaddr_write as usize);
+            let r = core::ptr::with_exposed_provenance::<u64>(vaddr_read as usize);
+            w.write_volatile(pattern);
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            r.read_volatile()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (vaddr_write, vaddr_read);
+            pattern
         }
     }
 
@@ -1427,6 +1602,62 @@ impl ArchHal for Riscv64Hal {
         }
     }
 
+    fn current_kernel_pt_root() -> PhysAddr {
+        #[cfg(target_os = "none")]
+        {
+            let satp: u64;
+            unsafe {
+                core::arch::asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack));
+            }
+            (satp & 0x0000_0FFF_FFFF_FFFF) << 12
+        }
+        #[cfg(not(target_os = "none"))]
+        { 0 }
+    }
+
+    fn mmu_mode() -> ArchMmuMode {
+        #[cfg(target_os = "none")]
+        {
+            let satp: u64;
+            unsafe {
+                core::arch::asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack));
+            }
+            let levels = match satp >> 60 {
+                8 => 3,  // Sv39
+                9 => 4,  // Sv48
+                10 => 5, // Sv57
+                _ => 3,
+            };
+            ArchMmuMode::Riscv64 { levels }
+        }
+        #[cfg(not(target_os = "none"))]
+        { ArchMmuMode::Riscv64 { levels: 3 } }
+    }
+
+    fn tlb_flush_page(vaddr: u64) {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!("sfence.vma {}, zero", in(reg) vaddr, options(nostack));
+        }
+        let _ = vaddr;
+    }
+
+    fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64 {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let w = core::ptr::with_exposed_provenance_mut::<u64>(vaddr_write as usize);
+            let r = core::ptr::with_exposed_provenance::<u64>(vaddr_read as usize);
+            w.write_volatile(pattern);
+            core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
+            r.read_volatile()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = (vaddr_write, vaddr_read);
+            pattern
+        }
+    }
+
     fn wait_for_interrupt() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
@@ -1442,7 +1673,7 @@ mod mock_ram {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    const MOCK_SLOTS: usize = 64;
+    const MOCK_SLOTS: usize = 256;
 
     struct MockRamPool {
         tags: [u64; MOCK_SLOTS],
@@ -1577,5 +1808,15 @@ impl ArchHal for MockHal {
     fn apply_thread_arch_config(_cfg: &ThreadArchConfig) -> Result<bool, HalError> { Ok(true) }
     fn scrub_crypto_registers() {}
     fn tee_invoke(_req: &TeeInvocation) -> Result<u64, HalError> { Ok(0) }
+    fn current_kernel_pt_root() -> PhysAddr { 0x0010_0000 }
+    fn mmu_mode() -> ArchMmuMode {
+        ArchMmuMode::Aarch64 {
+            levels: 4,
+            normal_attr_idx: 0,
+            device_attr_idx: 2,
+        }
+    }
+    fn tlb_flush_page(_vaddr: u64) {}
+    fn probe_alias_u64(_vaddr_write: u64, _vaddr_read: u64, pattern: u64) -> u64 { pattern }
     fn wait_for_interrupt() {}
 }
