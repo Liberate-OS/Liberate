@@ -8,7 +8,7 @@ pub use traits::{
     PhysMemRegion, PhysRegionKind,
 };
 
-use abi::{CapPtr, FaultAccessKind, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent, TrapReason};
+use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -217,6 +217,7 @@ fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
 
 mod phys_window {
     use super::{HalError, PhysAccessStrategy, PhysAddr};
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     static PHYS_WINDOW_STATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -769,7 +770,7 @@ pub struct Aarch64Hal;
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64_traps {
-    use super::{dispatch_core_trap, TrapEvent};
+    use super::{dispatch_core_trap, ArchHal, TrapEvent};
     use abi::{FaultAccessKind, TrapReason};
 
     #[repr(C)]
@@ -1313,6 +1314,8 @@ impl ArchHal for Riscv64Hal {
 #[cfg(not(target_os = "none"))]
 mod mock_ram {
     use super::{HalError, PhysAddr};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     const MOCK_SLOTS: usize = 64;
 
