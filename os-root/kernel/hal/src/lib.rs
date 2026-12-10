@@ -660,10 +660,10 @@ mod x86_64_traps {
             core::arch::asm!(
                 "lgdt [{gdtr}]",
                 "push 0x08",
-                "lea rax, [rip + 1f]",
+                "lea rax, [rip + 2f]",
                 "push rax",
                 "retfq",
-                "1:",
+                "2:",
                 "mov ax, 0x10",
                 "mov ds, ax",
                 "mov es, ax",
