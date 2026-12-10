@@ -9,6 +9,7 @@ pub mod sched;
 pub mod syscall;
 pub mod usermode;
 pub mod crypto;
+pub mod cowfs;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
