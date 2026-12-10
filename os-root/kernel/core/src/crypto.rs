@@ -236,6 +236,56 @@ impl Output {
         }
         zeroize_bytes(&mut ks_block);
     }
+
+    fn decrypt_verify_and_extract(
+        &self,
+        ciphertext: &[u8],
+        slice_offset: usize,
+        dst: &mut [u8],
+    ) -> [u8; BLAKE3_OUT_LEN] {
+        let mut plain_hasher = Blake3Hasher::new();
+        let mut out_block_counter = 0u64;
+        let mut ks_block = [0u8; BLAKE3_BLOCK_LEN];
+        let mut plain_chunk = [0u8; BLAKE3_BLOCK_LEN];
+        let slice_end = slice_offset.saturating_add(dst.len());
+        let mut chunk_base = 0usize;
+
+        for c_chunk in ciphertext.chunks(BLAKE3_BLOCK_LEN) {
+            let words = compress(
+                &self.input_cv,
+                &self.block_words,
+                out_block_counter,
+                self.block_len,
+                self.flags | ROOT,
+            );
+            for (i, &w) in words.iter().enumerate() {
+                let off = i * 4;
+                ks_block[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let clen = c_chunk.len();
+            for i in 0..clen {
+                plain_chunk[i] = c_chunk[i] ^ ks_block[i];
+            }
+            plain_hasher.update(&plain_chunk[..clen]);
+
+            let chunk_end = chunk_base + clen;
+            let copy_start = chunk_base.max(slice_offset);
+            let copy_end = chunk_end.min(slice_end);
+            if copy_start < copy_end {
+                let dst_off = copy_start - slice_offset;
+                let src_off = copy_start - chunk_base;
+                let len = copy_end - copy_start;
+                dst[dst_off..dst_off + len].copy_from_slice(&plain_chunk[src_off..src_off + len]);
+            }
+
+            chunk_base = chunk_end;
+            out_block_counter = out_block_counter.wrapping_add(1);
+        }
+
+        zeroize_bytes(&mut ks_block);
+        zeroize_bytes(&mut plain_chunk);
+        plain_hasher.finalize()
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -760,6 +810,67 @@ pub fn open_block_in_place<H: ArchHal>(
     let actual_b3 = blake3_hash(buf);
     if !ct_eq_32(&actual_b3, &meta.plaintext_b3) {
         zeroize_bytes(buf);
+        return Err(CryptoError::IntegrityMismatch);
+    }
+    Ok(())
+}
+
+/// 在不修改底層 4KB 密文實體頁之前提下，驗證整頁 AEAD 標籤與整頁明文 BLAKE3 指紋，並擷取目標明文區間
+#[allow(clippy::too_many_arguments)]
+pub fn open_block_slice<H: ArchHal>(
+    dek: &SecretKey32,
+    object_id: u64,
+    stream_id: u16,
+    block_index: u64,
+    cow_gen: u64,
+    meta: &BlockAuthMeta,
+    ciphertext_4k: &[u8],
+    slice_offset: usize,
+    dst: &mut [u8],
+) -> Result<(), CryptoError> {
+    let mut enc_key = [0u8; 32];
+    let mut mac_key = [0u8; 32];
+    derive_block_keys(
+        dek,
+        object_id,
+        stream_id,
+        block_index,
+        cow_gen,
+        &mut enc_key,
+        &mut mac_key,
+    );
+
+    let expected_tag = compute_block_aead_tag(
+        &mac_key,
+        object_id,
+        stream_id,
+        block_index,
+        cow_gen,
+        ciphertext_4k,
+    );
+    if !ct_eq_32(&expected_tag, &meta.aead_tag) {
+        zeroize_bytes(&mut enc_key);
+        zeroize_bytes(&mut mac_key);
+        H::scrub_crypto_registers();
+        return Err(CryptoError::AuthFailed);
+    }
+
+    let mut stream = Blake3Hasher::new_keyed(&enc_key);
+    stream.update(b"LIBERATE-OS-COW-XOF-STREAM-V1");
+    stream.update(&object_id.to_le_bytes());
+    stream.update(&stream_id.to_le_bytes());
+    stream.update(&block_index.to_le_bytes());
+    stream.update(&cow_gen.to_le_bytes());
+    let actual_b3 = stream
+        .root_output()
+        .decrypt_verify_and_extract(ciphertext_4k, slice_offset, dst);
+
+    zeroize_bytes(&mut enc_key);
+    zeroize_bytes(&mut mac_key);
+    H::scrub_crypto_registers();
+
+    if !ct_eq_32(&actual_b3, &meta.plaintext_b3) {
+        zeroize_bytes(dst);
         return Err(CryptoError::IntegrityMismatch);
     }
     Ok(())
