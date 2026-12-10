@@ -140,6 +140,22 @@ pub trait ArchHal {
     fn last_timer_irq_id() -> u32 { 0xFFFF }
     /// 取得停表前之硬體計時器與中斷控制器即時快照
     fn timer_debug_snapshot() -> [u64; 6] { [0; 6] }
+    /// 回傳目標架構機器碼識別碼 (1=x86_64, 2=aarch64, 3=riscv64, 0=mock)
+    fn user_code_arch_id() -> u8 { 0 }
+    /// 建立獨立使用者頁表時是否需要複製高半部核心根項目 (x86_64 CR3 與 RISC-V satp 為 true，AArch64 TTBR0 為 false)
+    fn clone_kernel_upper_half_needed() -> bool { false }
+    /// 針對剛寫入機器碼之實體頁執行 D-Cache Clean 至 PoU 並刷新 I-Cache（關鍵支援 Apple Silicon HVF）
+    fn sync_user_code_frame(_paddr: PhysAddr) {}
+    /// 註冊由硬體系統呼叫入口 (int 0x80 / svc #0 / ecall) 觸發之純安全核心派發回呼
+    fn register_syscall_hook(_hook: fn(u64, [u64; 6]) -> UserSyscallAction) {}
+    /// 切換至獨立使用者頁表並降權進入 Ring-3 / EL0 / U-Mode，直至 ThreadExit 或硬體保護異常返回核心
+    fn run_user_mode(
+        _user_pc: u64,
+        _user_sp: u64,
+        _user_pt_root: PhysAddr,
+    ) -> Result<UserRunOutcome, HalError> {
+        Err(HalError::UnsupportedFeature)
+    }
     fn wait_for_interrupt();
 }
 
@@ -165,4 +181,27 @@ pub enum ArchMmuMode {
 pub struct TimerMmioSpec {
     pub phys_addrs: [PhysAddr; 4],
     pub count: usize,
+}
+
+
+/// 使用者態系統呼叫攔截動作（由 kernel/core 純安全派發器回傳予 HAL Trap 層）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UserSyscallAction {
+    /// 將回傳值寫入使用者態暫存器 (rax / x0 / a0) 並返回 Ring-3 / EL0 / U-Mode 繼續執行
+    Resume(i64),
+    /// 使用者執行緒呼叫 ThreadExit，立即切回核心頁表並返回核心呼叫點
+    Exit(i64),
+}
+
+/// 單次進入 User-Mode 執行直至正常退出或觸發硬體保護異常之結果
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UserRunOutcome {
+    /// 經硬體系統呼叫 ThreadExit 正常結束並帶回狀態碼
+    Exited(i64),
+    /// 使用者態觸發越權存取或異常，由核心安全攔截並終止該執行緒
+    Faulted {
+        reason: abi::TrapReason,
+        fault_vaddr: u64,
+        ip: u64,
+    },
 }
