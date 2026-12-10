@@ -3,7 +3,7 @@
 
 use crate::cspace::{CapObject, CapRights};
 use crate::sched::{PersonalityKind, ThreadArchState, ThreadState};
-use crate::syscall::{SyscallFrame, SyscallId, BOOT_TEST_MUTEX, KERNEL_RUNTIME};
+use crate::syscall::{KernelRuntime, SyscallFrame, SyscallId, BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::{
     FrameAllocator, MapPerms, PageGranule, PageTableWalker, Vmar, VmarFlags, VmoTable, VmmError,
     PAGE_4K,
