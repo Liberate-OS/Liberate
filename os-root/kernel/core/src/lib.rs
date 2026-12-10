@@ -8,6 +8,7 @@ pub mod cspace;
 pub mod sched;
 pub mod syscall;
 pub mod usermode;
+pub mod crypto;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
