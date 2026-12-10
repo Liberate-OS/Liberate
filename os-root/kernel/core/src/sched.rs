@@ -51,6 +51,7 @@ pub struct ThreadArchState {
     pub pt_root: u64,
     pub host_tls: u64,
     pub guest_tls: u64,
+    pub regs: kernel_hal::UserContext,
 }
 
 impl ThreadArchState {
@@ -61,6 +62,18 @@ impl ThreadArchState {
             pt_root: 0,
             host_tls: 0,
             guest_tls: 0,
+            regs: kernel_hal::UserContext::empty(),
+        }
+    }
+
+    pub const fn with_entry(pc: u64, sp: u64, pt_root: u64) -> Self {
+        Self {
+            pc,
+            sp,
+            pt_root,
+            host_tls: 0,
+            guest_tls: 0,
+            regs: kernel_hal::UserContext::new_entry(pc, sp),
         }
     }
 }
@@ -343,6 +356,7 @@ impl Scheduler {
         };
 
         self.threads[fault_tid as usize].arch.pc = fault_ip;
+        self.threads[fault_tid as usize].arch.regs.pc = fault_ip;
         self.threads[fault_tid as usize].state = ThreadState::BlockedFault {
             ep_id,
             fault_vaddr,
