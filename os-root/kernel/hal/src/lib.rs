@@ -3417,6 +3417,63 @@ impl ArchHal for MockHal {
         ctx: &mut UserContext,
         _user_pt_root: PhysAddr,
     ) -> Result<UserRunOutcome, HalError> {
+        // Step 6C 模擬：Retro Client (0x0040_3000) 與 User-Mode Pager (0x0040_4000)
+        if ctx.pc == 0x0040_3000 {
+            let _ = dispatch_user_syscall(13, [0x0000_0001_0000_0000, 0, 0, 0, 0, 0]);
+            ctx.pc = 0x0040_301C;
+            ctx.gpr[1] = 0x6502;
+            ctx.gpr[2] = 0x0000_0042;
+            return Ok(UserRunOutcome::Faulted {
+                reason: TrapReason::PageFault,
+                access: abi::FaultAccessKind::Read,
+                fault_vaddr: 0x0000_0042,
+                ip: 0x0040_301C,
+            });
+        }
+        if ctx.pc == 0x0040_4000 {
+            let fault_va = match dispatch_user_syscall(8, [0x0000_0001_0001_0000, 1, 0, 0, 0, 0]) {
+                UserSyscallAction::Resume(v) | UserSyscallAction::Yielded(v) => v as u64,
+                UserSyscallAction::Exit(c) => return Ok(UserRunOutcome::Exited(c)),
+            };
+            let vmo_cap = match dispatch_user_syscall(10, [1, 0, 0, 0, 0, 0]) {
+                UserSyscallAction::Resume(v) | UserSyscallAction::Yielded(v) => v as u64,
+                UserSyscallAction::Exit(c) => return Ok(UserRunOutcome::Exited(c)),
+            };
+            let _ = dispatch_user_syscall(
+                11,
+                [0x0000_0001_0001_0001, vmo_cap, 0x0050_0000, 4096, 3, 0],
+            );
+            let _ = dispatch_user_syscall(
+                11,
+                [
+                    0x0000_0001_0001_0002,
+                    vmo_cap,
+                    fault_va & !0xFFFu64,
+                    4096,
+                    3,
+                    0,
+                ],
+            );
+            let _ = dispatch_user_syscall(12, [0x0000_0001_0001_0001, 0x0050_0000, 0, 0, 0, 0]);
+            ctx.pc = 0x0040_4040;
+            return match dispatch_user_syscall(9, [0x0000_0001_0001_0000, 0, 0, 0, 0, 0]) {
+                UserSyscallAction::Yielded(_) => Ok(UserRunOutcome::Yielded),
+                UserSyscallAction::Resume(_) => Ok(UserRunOutcome::Yielded),
+                UserSyscallAction::Exit(c) => Ok(UserRunOutcome::Exited(c)),
+            };
+        }
+        if ctx.pc == 0x0040_301C {
+            if ctx.gpr[1] != 0x6502 || ctx.gpr[2] != 0x0000_0042 {
+                return Err(HalError::InvalidAlignment);
+            }
+            ctx.pc = 0x0040_3030;
+            return match dispatch_user_syscall(2, [0x6502_5BA5, 0, 0, 0, 0, 0]) {
+                UserSyscallAction::Exit(code) => Ok(UserRunOutcome::Exited(code)),
+                UserSyscallAction::Resume(v) | UserSyscallAction::Yielded(v) => {
+                    Ok(UserRunOutcome::Exited(v))
+                }
+            };
+        }
         if ctx.pc == 0x0040_1000 {
             return Ok(UserRunOutcome::Faulted {
                 reason: TrapReason::PageFault,
