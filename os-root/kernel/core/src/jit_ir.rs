@@ -174,6 +174,47 @@ pub struct GuestCpuState {
 const _: () = assert!(core::mem::size_of::<GuestCpuState>() == 96);
 
 impl GuestCpuState {
+    pub fn write_le_bytes(&self, dst: &mut [u8]) {
+        if dst.len() < 96 {
+            return;
+        }
+        for (i, &r) in self.regs.iter().enumerate() {
+            let off = i * 8;
+            dst[off..off + 8].copy_from_slice(&r.to_le_bytes());
+        }
+        dst[64..72].copy_from_slice(&self.pc.to_le_bytes());
+        dst[72..80].copy_from_slice(&self.flags.to_le_bytes());
+        dst[80..88].copy_from_slice(&self.retired_ops.to_le_bytes());
+        dst[88..96].copy_from_slice(&self.fences_executed.to_le_bytes());
+    }
+
+    pub fn read_le_bytes(src: &[u8]) -> Self {
+        let mut out = Self::new(0);
+        if src.len() < 96 {
+            return out;
+        }
+        let rd_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                src[off],
+                src[off + 1],
+                src[off + 2],
+                src[off + 3],
+                src[off + 4],
+                src[off + 5],
+                src[off + 6],
+                src[off + 7],
+            ])
+        };
+        for i in 0..8 {
+            out.regs[i] = rd_u64(i * 8);
+        }
+        out.pc = rd_u64(64);
+        out.flags = rd_u64(72);
+        out.retired_ops = rd_u64(80);
+        out.fences_executed = rd_u64(88);
+        out
+    }
+
     pub const fn new(entry_pc: u64) -> Self {
         Self {
             regs: [0; 8],
@@ -1068,6 +1109,12 @@ impl SmcTranslationCache {
 
     pub const fn total_false_sharing_spared(&self) -> u64 {
         self.total_false_sharing_spared
+    }
+
+    pub fn is_code_slot_active(&self, code_slot_offset: u32) -> bool {
+        self.tbs
+            .iter()
+            .any(|t| t.active && t.code_slot_offset == code_slot_offset)
     }
 
     pub fn active_tb_count(&self) -> usize {
