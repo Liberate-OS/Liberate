@@ -188,6 +188,30 @@ impl Scheduler {
         }
     }
 
+    pub fn reset(&mut self) {
+        for (i, t) in self.threads.iter_mut().enumerate() {
+            t.tid = i as u16;
+            t.cspace_id = 0;
+            t.priority = 0;
+            t.quantum = DEFAULT_QUANTUM;
+            t.ticks_executed = 0;
+            t.personality = PersonalityKind::MicrokernelNative;
+            t.fault_ep = None;
+            t.state = ThreadState::Empty;
+            t.arch = ThreadArchState::empty();
+            t.ipc_buf = IpcMessage::empty();
+        }
+        for ep in &mut self.endpoints {
+            ep.active = false;
+            ep.waiting_sender = None;
+            ep.waiting_receiver = None;
+            ep.faulted_waiter = None;
+        }
+        self.current = None;
+        self.total_switches = 0;
+        self.total_ipc_ops = 0;
+    }
+
     pub fn spawn(
         &mut self,
         cspace_id: u16,
@@ -508,6 +532,7 @@ pub struct TimerPreemptReport {
 }
 
 /// 映射硬體計時器 MMIO、啟動 100Hz 中斷並驗證真實跨執行緒搶佔輪替 (T0 -> T1 -> T2)
+#[inline(never)]
 pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<TimerPreemptReport, &'static str> {
@@ -540,7 +565,7 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
 
     let (t0, t1, t2) = {
         let mut sched = PREEMPT_SCHED.lock();
-        *sched = Scheduler::new();
+        sched.reset();
         let a = sched
             .spawn(0, 5, PersonalityKind::LinuxElf, ThreadArchState::empty())
             .map_err(|_| "spawn t0")?;
