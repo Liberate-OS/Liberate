@@ -237,6 +237,15 @@ impl Vmar {
         }
     }
 
+    pub fn query_perms(&self, vaddr: u64) -> Option<MapPerms> {
+        for m in &self.mappings {
+            if m.active && vaddr >= m.vaddr && vaddr < m.vaddr.saturating_add(m.len) {
+                return Some(m.perms);
+            }
+        }
+        None
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
         for m in &self.mappings {
             if !m.active {
