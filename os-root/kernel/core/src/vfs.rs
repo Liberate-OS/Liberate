@@ -494,8 +494,6 @@ impl VfsManager {
     ) -> Result<(usize, usize, [u8; 32]), VfsError> {
         let inode = &self.inodes[inode_idx];
         let mut h = Blake3Hasher::new_derive_key("LIBERATE-OS-VFS-INODE-MANIFEST-V1");
-        h.update(&inode.mount_id.to_le_bytes());
-        h.update(&inode.path[..inode.path_len as usize]);
 
         let mut fork_count = 0usize;
         let mut total_bytes = 0usize;
@@ -1036,6 +1034,13 @@ pub fn run_step7_vfs_cow_boot_test<H: ArchHal, A: FrameAllocator>(
         }
         vfs.verify_stream_scrub::<H>(&store, &rt.cspaces[0], main_cap)
             .map_err(|_| "deep scrub live main failed")?;
+
+        let live_stat_v2 = vfs
+            .stat_path(&store, &rt.cspaces[0], root_cap, "/apps/HyperCard.app")
+            .map_err(|_| "stat live v2 failed")?;
+        if live_stat_v2.fork_count != 2 || ct_eq_32(&live_stat_v2.manifest_b3_root, &live_stat_v1.manifest_b3_root) {
+            return Err("live composite BLAKE3 manifest did not reflect mutation");
+        }
 
         let snap_stat = vfs
             .stat_path(&store, &rt.cspaces[0], root_cap, "/snaps/HyperCard.app@v1")
