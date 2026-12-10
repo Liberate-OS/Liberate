@@ -1381,12 +1381,15 @@ impl ArchHal for X86_64Hal {
 // 2. AArch64 架構實作（修正 TrapFrame 堆疊對齊 + AT S1E1W 無異常 PL011 探測）
 // ============================================================================
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 static AARCH64_PL011_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 static AARCH64_GICC_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 static AARCH64_GICD_VADDR: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(target_arch = "aarch64")]
@@ -1397,6 +1400,7 @@ static AARCH64_GICR_SGI_VADDR: core::sync::atomic::AtomicUsize =
 static AARCH64_GIC_VERSION: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 static AARCH64_TIMER_INTERVAL: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_arch = "aarch64")]
@@ -2741,7 +2745,7 @@ mod riscv64_traps {
     static RV64_ACTIVE_USER_CTX: super::sync::SpinLock<super::UserContext> =
         super::sync::SpinLock::new(super::UserContext::empty());
 
-    fn save_rv64_user_ctx(frame: &Riscv64TrapFrame) {
+    fn save_rv64_user_ctx(frame: &RiscvTrapFrame) {
         let mut ctx = RV64_ACTIVE_USER_CTX.lock();
         ctx.pc = frame.sepc;
         ctx.sp = frame.x[2];
