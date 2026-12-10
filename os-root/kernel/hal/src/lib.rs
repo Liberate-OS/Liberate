@@ -861,7 +861,12 @@ impl Aarch64Hal {
                     guard += 1;
                 }
                 dr_ptr.write_volatile(b as u32);
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                core::arch::asm!(
+                    "dc civac, {addr}",
+                    "dsb sy",
+                    addr = in(reg) dr_ptr,
+                    options(nostack, preserves_flags)
+                );
             }
         }
     }
@@ -1038,9 +1043,16 @@ mod aarch64_traps {
         unsafe {
             core::arch::asm!(
                 "msr daifset, #0x7",
+                "mrs {tmp}, spsel",
+                "cbnz {tmp}, 2f",
+                "mov {tmp}, sp",
+                "msr spsel, #1",
+                "mov sp, {tmp}",
+                "2:",
                 "msr vbar_el1, {vbar}",
                 "isb",
                 vbar = in(reg) vbar,
+                tmp = out(reg) _,
                 options(nostack)
             );
         }
