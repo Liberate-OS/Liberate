@@ -37,7 +37,7 @@ type SelectedHal = kernel_hal::Riscv64Hal;
 /// 喺 UEFI Framebuffer 頂部繪製 16px 青綠色診斷橫幅（三大架構視覺驗證）
 fn draw_boot_banner() -> bool {
     let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() else { return false };
-    let Some(fb) = fb_resp.framebuffers().next() else { return false };
+    let Some(fb) = fb_resp.framebuffers().first().copied() else { return false };
 
     if fb.bpp() == 32 {
         let base = fb.addr();
@@ -64,7 +64,7 @@ pub extern "C" fn _start() -> ! {
 
     let hhdm_offset = HHDM_REQUEST
         .response()
-        .map(|r| r.offset() as usize)
+        .map(|r| r.offset as usize)
         .unwrap_or(0);
 
     let fb_ok = draw_boot_banner();
