@@ -3,12 +3,102 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod traits;
-pub use traits::{ArchHal, BootHandOff, HalError, IommuStatus};
+pub use traits::{ArchHal, BootHandOff, HalError, IommuStatus, PhysAccessStrategy, PhysAddr};
 
 use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig};
 
+/// 跨位元寬度實體頁存取引擎（64-bit 走 HHDM 線性窗口；32-bit 預留 Per-CPU Fixmap 動態掛載）
+mod phys_window {
+    use super::{HalError, PhysAccessStrategy, PhysAddr};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    // 64-bit 模式儲存 HHDM 基底；32-bit 模式儲存已啟用嘅 Per-CPU Fixmap 槽位數
+    static PHYS_WINDOW_STATE: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn init(strategy: PhysAccessStrategy) -> Result<(), HalError> {
+        match strategy {
+            PhysAccessStrategy::LinearHhdm { base_offset } => {
+                if cfg!(target_pointer_width = "32") {
+                    return Err(HalError::UnsupportedFeature);
+                }
+                if base_offset == 0 || (base_offset & 0xFFF) != 0 {
+                    return Err(HalError::InvalidAlignment);
+                }
+                PHYS_WINDOW_STATE.store(base_offset, Ordering::Release);
+                Ok(())
+            }
+            PhysAccessStrategy::ScopedFixmap { slots_per_cpu } => {
+                if slots_per_cpu == 0 {
+                    return Err(HalError::InvalidAlignment);
+                }
+                PHYS_WINDOW_STATE.store(slots_per_cpu as usize, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    pub fn with_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        if !(12..=16).contains(&page_shift) {
+            return Err(HalError::InvalidAlignment);
+        }
+        let frame_size = 1usize << page_shift;
+        if (paddr & ((frame_size as u64) - 1)) != 0 {
+            return Err(HalError::InvalidAlignment);
+        }
+
+        let hhdm_base = PHYS_WINDOW_STATE.load(Ordering::Acquire);
+        if hhdm_base == 0 {
+            return Err(HalError::HardwareFault);
+        }
+
+        let paddr_usize = usize::try_from(paddr).map_err(|_| HalError::HardwareFault)?;
+        let virt_addr = hhdm_base
+            .checked_add(paddr_usize)
+            .ok_or(HalError::HardwareFault)?;
+
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(virt_addr);
+        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且擁有獨佔存取權；HHDM 已由引導器線性映射
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr, frame_size) };
+        Ok(f(slice))
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    pub fn with_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, _f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        if page_shift != 12 || (paddr & 0xFFF) != 0 {
+            return Err(HalError::InvalidAlignment);
+        }
+        if PHYS_WINDOW_STATE.load(Ordering::Acquire) == 0 {
+            return Err(HalError::HardwareFault);
+        }
+        // 32-bit 目標（i686 / ARMv7 / RV32）將於 VMM 階段在此掛載 Per-CPU Fixmap PTE + invlpg，執行 _f 後即時卸載
+        Err(HalError::UnsupportedFeature)
+    }
+
+    /// 防編譯器優化刪除嘅機密頁強制覆寫清零（服務 VMO_SECRET_LOCKED 金鑰銷毀）
+    pub fn zeroize_frame_volatile<H: super::ArchHal>(
+        paddr: PhysAddr,
+        page_shift: u8,
+    ) -> Result<(), HalError> {
+        H::with_phys_frame_mut(paddr, page_shift, |buf| {
+            for byte in buf.iter_mut() {
+                // SAFETY: write_volatile 確保 LLVM 唔會因隨即釋放記憶體而將清零動作當成 Dead Store 優化刪走
+                unsafe {
+                    core::ptr::write_volatile(byte, 0);
+                }
+            }
+        })
+    }
+}
+
 // ============================================================================
-// 1. x86_64 架構實作（Intel / AMD）
+// 1. x86_64 架構實作
 // ============================================================================
 #[cfg(target_arch = "x86_64")]
 pub struct X86_64Hal;
@@ -17,7 +107,6 @@ pub struct X86_64Hal;
 impl X86_64Hal {
     #[inline]
     unsafe fn outb(port: u16, val: u8) {
-        // SAFETY: 僅限核心早期初始化與 COM1 除錯埠使用
         unsafe {
             core::arch::asm!(
                 "out dx, al",
@@ -31,7 +120,6 @@ impl X86_64Hal {
     #[inline]
     unsafe fn inb(port: u16) -> u8 {
         let ret: u8;
-        // SAFETY: 讀取 COM1 狀態暫存器
         unsafe {
             core::arch::asm!(
                 "in al, dx",
@@ -49,7 +137,6 @@ impl ArchHal for X86_64Hal {
     fn arch_name() -> &'static str { "x86_64" }
 
     fn early_init() {
-        // 初始化標準 COM1 (0x3F8) 115200 8N1 序列埠
         unsafe {
             Self::outb(0x3F8 + 1, 0x00);
             Self::outb(0x3F8 + 3, 0x80);
@@ -69,41 +156,49 @@ impl ArchHal for X86_64Hal {
         }
     }
 
+    fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
+        phys_window::init(strategy)
+    }
+
+    fn with_phys_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        phys_window::with_frame_mut(paddr, page_shift, f)
+    }
+
     fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
-        // v0.2 將透過 handoff.acpi_rsdp_phys 解析 ACPI DMAR (VT-d) / IVRS (AMD-Vi) 鎖定 DMA
         let _ = handoff.acpi_rsdp_phys;
         Ok(IommuStatus::DeferredToBusScan)
     }
 
     fn supported_page_granularities() -> PageGranularityMask {
-        // x86_64 硬體為 4KB 基礎頁；16KB 對齊由 VMAR 軟體強制約束滿足 Apple 二進位需求
         PageGranularityMask::PAGE_4K
     }
 
-    fn map_secret_page(_vaddr: CapPtr, _paddr: u64, page_shift: u8) -> Result<(), HalError> {
+    fn map_secret_page(_vaddr: CapPtr, _paddr: PhysAddr, page_shift: u8) -> Result<(), HalError> {
         if page_shift < 12 { return Err(HalError::InvalidAlignment); }
-        // 預留掛載頁表項並自動附加 AMD SME C-bit 或 Intel MKTME KeyID
         Ok(())
     }
 
-    fn unmap_and_zeroize_secret(_vaddr: CapPtr, hhdm_offset: usize, page_shift: u8) {
-        let _ = (hhdm_offset, page_shift);
+    fn unmap_and_zeroize_secret(
+        _vaddr: CapPtr,
+        paddr: PhysAddr,
+        page_shift: u8,
+    ) -> Result<(), HalError> {
+        phys_window::zeroize_frame_volatile::<Self>(paddr, page_shift)
     }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
-        // x86_64 硬體保證本核 I/D-Cache 一致，僅需序列化指令流供跨核 JIT 同步
         unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)); }
     }
 
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError> {
-        // x86_64 天生即為 TSO 強記憶體序；FS/GS 分別綁定 Linux/Win64 與 Runtime TLS
         let _ = (cfg.host_runtime_tls, cfg.guest_app_tls);
         Ok(true)
     }
 
-    fn scrub_crypto_registers() {
-        // 設置 CR0.TS 標記延遲切換並按需清零 XMM/YMM/AES 狀態，避免未啟用 OSFXSR 時觸發 #UD
-    }
+    fn scrub_crypto_registers() {}
 
     fn tee_invoke(req: &TeeInvocation) -> Result<u64, HalError> {
         match req.provider {
@@ -118,7 +213,7 @@ impl ArchHal for X86_64Hal {
 }
 
 // ============================================================================
-// 2. AArch64 架構實作（ARMv8 / ARMv9 / Apple Silicon）
+// 2. AArch64 架構實作
 // ============================================================================
 #[cfg(target_arch = "aarch64")]
 pub struct Aarch64Hal;
@@ -126,11 +221,9 @@ pub struct Aarch64Hal;
 #[cfg(target_arch = "aarch64")]
 impl ArchHal for Aarch64Hal {
     fn arch_name() -> &'static str { "aarch64" }
-
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        // 使用 ARM Semihosting SYS_WRITEC (0x03) 免除早期未映射 PL011 MMIO 嘅 Page Fault
         for &b in s.as_bytes() {
             let ch = b;
             unsafe {
@@ -147,28 +240,42 @@ impl ArchHal for Aarch64Hal {
         }
     }
 
+    fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
+        phys_window::init(strategy)
+    }
+
+    fn with_phys_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        phys_window::with_frame_mut(paddr, page_shift, f)
+    }
+
     fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
-        // v0.2 解析 ACPI IORT 或 DTB 配置 ARM SMMUv3 Stream Table 預設阻斷
         let _ = (handoff.acpi_rsdp_phys, handoff.dtb_phys);
         Ok(IommuStatus::DeferredToBusScan)
     }
 
     fn supported_page_granularities() -> PageGranularityMask {
-        // ARM64 硬體同時支援 4KB、16KB（iOS/macOS 原生粒度）及 64KB Granule
         PageGranularityMask::PAGE_4K | PageGranularityMask::PAGE_16K | PageGranularityMask::PAGE_64K
     }
 
-    fn map_secret_page(_vaddr: CapPtr, _paddr: u64, page_shift: u8) -> Result<(), HalError> {
+    fn map_secret_page(_vaddr: CapPtr, _paddr: PhysAddr, page_shift: u8) -> Result<(), HalError> {
         if page_shift != 12 && page_shift != 14 && page_shift != 16 {
             return Err(HalError::InvalidAlignment);
         }
         Ok(())
     }
 
-    fn unmap_and_zeroize_secret(_vaddr: CapPtr, _hhdm_offset: usize, _page_shift: u8) {}
+    fn unmap_and_zeroize_secret(
+        _vaddr: CapPtr,
+        paddr: PhysAddr,
+        page_shift: u8,
+    ) -> Result<(), HalError> {
+        phys_window::zeroize_frame_volatile::<Self>(paddr, page_shift)
+    }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
-        // ARM64 D-Cache 與 I-Cache 分離，JIT 生成代碼後必須廣播 Inner Shareable I-Cache 失效
         unsafe {
             core::arch::asm!(
                 "dsb ish",
@@ -181,7 +288,6 @@ impl ArchHal for Aarch64Hal {
     }
 
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError> {
-        // 利用 TPIDR_EL0 與 TPIDRRO_EL0 隔離外來 App 與人格層 TLS；探測硬體 TSO 支援（如 Apple M 系晶片）
         unsafe {
             core::arch::asm!(
                 "msr tpidr_el0, {guest}",
@@ -189,17 +295,14 @@ impl ArchHal for Aarch64Hal {
                 options(nomem, nostack)
             );
         }
-        Ok(false) // 標準公版 Cortex 預設回報 false，通知 JIT 插入精準 Acquire/Release 指令
+        Ok(false)
     }
 
     fn scrub_crypto_registers() {}
 
     fn tee_invoke(req: &TeeInvocation) -> Result<u64, HalError> {
         match req.provider {
-            TeeProviderId::ArmTrustZoneSmc | TeeProviderId::CustomCryptoChip0 => {
-                // 特權級 EL1 安全監控呼叫（SMC）預留閘道，User Space 無法直接執行
-                Ok(0)
-            }
+            TeeProviderId::ArmTrustZoneSmc | TeeProviderId::CustomCryptoChip0 => Ok(0),
             _ => Err(HalError::UnsupportedFeature),
         }
     }
@@ -210,7 +313,7 @@ impl ArchHal for Aarch64Hal {
 }
 
 // ============================================================================
-// 3. RISC-V 64 架構實作（RV64GC / RV64IMAC）
+// 3. RISC-V 64 架構實作
 // ============================================================================
 #[cfg(target_arch = "riscv64")]
 pub struct Riscv64Hal;
@@ -218,25 +321,34 @@ pub struct Riscv64Hal;
 #[cfg(target_arch = "riscv64")]
 impl ArchHal for Riscv64Hal {
     fn arch_name() -> &'static str { "riscv64" }
-
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        // 透過 OpenSBI ecall 輸出至終端，無需提前建立 UART MMIO 頁表
         for &b in s.as_bytes() {
             unsafe {
                 core::arch::asm!(
                     "ecall",
                     inout("a0") b as usize => _,
-                    in("a7") 0x01usize, // SBI Console Putchar
+                    in("a7") 0x01usize,
                     options(nomem, nostack)
                 );
             }
         }
     }
 
+    fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
+        phys_window::init(strategy)
+    }
+
+    fn with_phys_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        phys_window::with_frame_mut(paddr, page_shift, f)
+    }
+
     fn iommu_lockdown_early(handoff: &BootHandOff) -> Result<IommuStatus, HalError> {
-        let _ = handoff.dtb_phys; // v0.2 解析 DTB 啟用 RISC-V IOMMU 規範
+        let _ = handoff.dtb_phys;
         Ok(IommuStatus::DeferredToBusScan)
     }
 
@@ -244,21 +356,26 @@ impl ArchHal for Riscv64Hal {
         PageGranularityMask::PAGE_4K
     }
 
-    fn map_secret_page(_vaddr: CapPtr, _paddr: u64, page_shift: u8) -> Result<(), HalError> {
+    fn map_secret_page(_vaddr: CapPtr, _paddr: PhysAddr, page_shift: u8) -> Result<(), HalError> {
         if page_shift < 12 { return Err(HalError::InvalidAlignment); }
         Ok(())
     }
 
-    fn unmap_and_zeroize_secret(_vaddr: CapPtr, _hhdm_offset: usize, _page_shift: u8) {}
+    fn unmap_and_zeroize_secret(
+        _vaddr: CapPtr,
+        paddr: PhysAddr,
+        page_shift: u8,
+    ) -> Result<(), HalError> {
+        phys_window::zeroize_frame_volatile::<Self>(paddr, page_shift)
+    }
 
     fn sync_icache_range(_start: CapPtr, _len: usize) {
-        // 刷新本核指令流水線（多核環境配合 SBI Remote FENCE.I 廣播）
         unsafe { core::arch::asm!("fence.i", options(nomem, nostack)); }
     }
 
     fn apply_thread_arch_config(cfg: &ThreadArchConfig) -> Result<bool, HalError> {
         let _ = cfg;
-        Ok(false) // 若將來偵測到 RISC-V Ztso 擴展則回傳 true
+        Ok(false)
     }
 
     fn scrub_crypto_registers() {}
@@ -276,7 +393,7 @@ impl ArchHal for Riscv64Hal {
 }
 
 // ============================================================================
-// 4. MockHal 虛擬測試架構（供宿主機 CI 驗證 kernel/core 100% 零硬體耦合）
+// 4. MockHal 虛擬測試架構（供宿主機同時驗證 32-bit Fixmap 與 64-bit HHDM 契約）
 // ============================================================================
 pub struct MockHal;
 
@@ -284,14 +401,48 @@ impl ArchHal for MockHal {
     fn arch_name() -> &'static str { "mock_arch" }
     fn early_init() {}
     fn debug_write_str(_s: &str) {}
+
+    fn init_phys_access(strategy: PhysAccessStrategy) -> Result<(), HalError> {
+        match strategy {
+            PhysAccessStrategy::LinearHhdm { base_offset } if base_offset == 0 => {
+                Err(HalError::InvalidAlignment)
+            }
+            PhysAccessStrategy::ScopedFixmap { slots_per_cpu } if slots_per_cpu == 0 => {
+                Err(HalError::InvalidAlignment)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn with_phys_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        if page_shift != 12 || (paddr & 0xFFF) != 0 {
+            return Err(HalError::InvalidAlignment);
+        }
+        let mut simulated_frame = [0xAAu8; 4096];
+        Ok(f(&mut simulated_frame))
+    }
+
     fn iommu_lockdown_early(_h: &BootHandOff) -> Result<IommuStatus, HalError> {
         Ok(IommuStatus::LockedDownStrict)
     }
+
     fn supported_page_granularities() -> PageGranularityMask {
         PageGranularityMask::PAGE_4K | PageGranularityMask::PAGE_16K
     }
-    fn map_secret_page(_v: CapPtr, _p: u64, _s: u8) -> Result<(), HalError> { Ok(()) }
-    fn unmap_and_zeroize_secret(_v: CapPtr, _h: usize, _s: u8) {}
+
+    fn map_secret_page(_v: CapPtr, _p: PhysAddr, _s: u8) -> Result<(), HalError> { Ok(()) }
+
+    fn unmap_and_zeroize_secret(
+        _v: CapPtr,
+        paddr: PhysAddr,
+        page_shift: u8,
+    ) -> Result<(), HalError> {
+        phys_window::zeroize_frame_volatile::<Self>(paddr, page_shift)
+    }
+
     fn sync_icache_range(_start: CapPtr, _len: usize) {}
     fn apply_thread_arch_config(_cfg: &ThreadArchConfig) -> Result<bool, HalError> { Ok(true) }
     fn scrub_crypto_registers() {}
