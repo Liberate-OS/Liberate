@@ -96,6 +96,15 @@ pub enum CapObject {
     IoPort { base: u16, len: u16 },
     TeeProvider { provider_id: u8 },
     Console,
+    VfsRoot {
+        mount_id: u16,
+    },
+    VfsStream {
+        inode_id: u32,
+        fork_slot: u8,
+        cow_slot: u16,
+        cow_gen: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
