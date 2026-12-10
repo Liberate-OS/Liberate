@@ -3416,7 +3416,7 @@ impl ArchHal for MockHal {
         if ctx.pc == 0x0040_1000 {
             return Ok(UserRunOutcome::Faulted {
                 reason: TrapReason::PageFault,
-                access: FaultAccessKind::Read,
+                access: abi::FaultAccessKind::Read,
                 fault_vaddr: 0x00C0_0042,
                 ip: ctx.pc,
             });
@@ -3428,7 +3428,7 @@ impl ArchHal for MockHal {
             ctx.gpr[2] = 0xCAFE_1234_5678_9ABC;
             return Ok(UserRunOutcome::Faulted {
                 reason: TrapReason::PageFault,
-                access: FaultAccessKind::Read,
+                access: abi::FaultAccessKind::Read,
                 fault_vaddr: 0x0000_0042,
                 ip: 0x0040_2008,
             });
