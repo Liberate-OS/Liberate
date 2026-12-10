@@ -109,6 +109,29 @@ pub trait ArchHal {
     fn probe_alias_u64(vaddr_write: u64, vaddr_read: u64, pattern: u64) -> u64;
     /// 全核心指令快取同步（供 IR JIT 系統呼叫使用）
     fn sync_icache_all() {}
+    /// 回報計時器與中斷控制器所需之實體 MMIO 頁（x86_64 LAPIC / AArch64 GIC）
+    fn timer_mmio_spec() -> TimerMmioSpec {
+        TimerMmioSpec {
+            phys_addrs: [0; 4],
+            count: 0,
+        }
+    }
+    /// 回傳當前啟用之硬體計時器後端名稱
+    fn timer_backend_name() -> &'static str {
+        "none"
+    }
+    /// 註冊計時器中斷發生時由 HAL 呼叫之純安全 Rust 回呼
+    fn register_timer_hook(_hook: fn()) {}
+    /// 接收 VMM 映射完成之 MMIO 虛擬位址並以指定頻率 (Hz) 啟動週期計時器
+    fn timer_init(_mmio_vaddrs: &[u64], _hz: u32) -> Result<(), HalError> {
+        Err(HalError::UnsupportedFeature)
+    }
+    /// 停止硬體計時器並屏蔽其來源
+    fn timer_stop() {}
+    /// 開啟當前 CPU 核心外部中斷 (x86_64 sti / AArch64 daifclr #2 / RISC-V sstatus.SIE)
+    fn enable_irq() {}
+    /// 關閉當前 CPU 核心外部中斷
+    fn disable_irq() {}
     fn wait_for_interrupt();
 }
 
@@ -126,4 +149,12 @@ pub enum ArchMmuMode {
     },
     /// RISC-V 64 Sv39 (3 級) / Sv48 (4 級) / Sv57 (5 級)
     Riscv64 { levels: u8 },
+}
+
+
+/// 硬體計時器與中斷控制器所需映射之 MMIO 實體頁清單（由 kernel/core VMM 統一映射）
+#[derive(Copy, Clone, Debug)]
+pub struct TimerMmioSpec {
+    pub phys_addrs: [PhysAddr; 4],
+    pub count: usize,
 }
