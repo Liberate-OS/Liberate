@@ -13,6 +13,7 @@ pub mod cowfs;
 pub mod vfs;
 pub mod jit_ir;
 pub mod jit_codegen;
+pub mod jit_runtime;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -259,6 +260,28 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[VFS-COW-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match jit_runtime::run_step8c_jit_smc_boot_test::<H, _>(&mut pmm_alloc) {
+                    Ok(jrep) => {
+                        let _ = writeln!(
+                            out,
+                            "[JIT-SMC-TEST] PASS | Arch={} | Out=0x{:x}->0x{:x}(Epoch={}) | X86Tso=0x{:x}(Fences={}) | SmcByte=0x{:x}(Inv={},Kept={}) | Spared={}",
+                            jrep.backend_arch,
+                            jrep.pre_smc_val,
+                            jrep.post_smc_val,
+                            jrep.recompiled_epoch,
+                            jrep.x86_tso_val,
+                            jrep.fences_executed,
+                            jrep.smc_fault_byte,
+                            jrep.smc_invalidated,
+                            jrep.smc_preserved_on_page,
+                            jrep.false_sharing_spared
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[JIT-SMC-TEST] FAILED: {}", e);
                     }
                 }
             }
