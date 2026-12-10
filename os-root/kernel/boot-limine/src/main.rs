@@ -3,7 +3,7 @@
 #![no_main]
 
 use core::panic::PanicInfo;
-use kernel_hal::{ArchHal, BootHandOff};
+use kernel_hal::{ArchHal, BootHandOff, PhysAccessStrategy};
 use limine::request::{FramebufferRequest, HhdmRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
@@ -34,7 +34,6 @@ type SelectedHal = kernel_hal::Aarch64Hal;
 #[cfg(target_arch = "riscv64")]
 type SelectedHal = kernel_hal::Riscv64Hal;
 
-/// 喺 UEFI Framebuffer 頂部繪製 16px 青綠色診斷橫幅（三大架構視覺驗證）
 fn draw_boot_banner() -> bool {
     let Some(fb_resp) = FRAMEBUFFER_REQUEST.response() else { return false };
     let Some(fb) = fb_resp.framebuffers().first().copied() else { return false };
@@ -70,7 +69,9 @@ pub extern "C" fn _start() -> ! {
     let fb_ok = draw_boot_banner();
 
     let handoff = BootHandOff {
-        hhdm_offset,
+        phys_strategy: PhysAccessStrategy::LinearHhdm {
+            base_offset: hhdm_offset,
+        },
         acpi_rsdp_phys: None,
         dtb_phys: None,
         framebuffer_ready: fb_ok,
