@@ -4,7 +4,7 @@ rustflags = [
     "-C", "relocation-model=static",
     "-C", "code-model=kernel",
     "-C", "no-redzone=y",
-    "-C", "target-feature=-mmx,-sse,-sse2",
+    "-C", "target-feature=-sse,-sse2",
 ]
 
 [target.aarch64-unknown-none-softfloat]
