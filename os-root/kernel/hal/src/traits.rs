@@ -132,6 +132,12 @@ pub trait ArchHal {
     fn enable_irq() {}
     /// 關閉當前 CPU 核心外部中斷
     fn disable_irq() {}
+    /// 讀取單調遞增硬體計數器（AArch64 CNTVCT_EL0 / RISC-V time）；不支援則回傳 0
+    fn monotonic_ticks() -> u64 { 0 }
+    /// 回報單調計數器頻率 (Hz)；若回傳 0 則退回迴圈上限計數
+    fn monotonic_freq_hz() -> u64 { 0 }
+    /// 回報最近一次由中斷控制器讀取之 INTID（供診斷用）
+    fn last_timer_irq_id() -> u32 { 0xFFFF }
     fn wait_for_interrupt();
 }
 
