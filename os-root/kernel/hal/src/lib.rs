@@ -542,75 +542,85 @@ mod x86_64_traps {
         }
     }
 
-    // 產生 256 個 IDT Stub（無 Error Code 向量自動 push 0 保持 X86TrapFrame 版面一致）
-    core::arch::global_asm!(
-        ".section .text",
-        ".macro IDT_STUB_NOERR vec",
-        ".global x86_idt_stub_\\vec",
-        "x86_idt_stub_\\vec:",
-        "    push 0",
-        "    push \\vec",
-        "    jmp x86_common_trap_entry",
-        ".endm",
-        ".macro IDT_STUB_ERR vec",
-        ".global x86_idt_stub_\\vec",
-        "x86_idt_stub_\\vec:",
-        "    push \\vec",
-        "    jmp x86_common_trap_entry",
-        ".endm",
-        "IDT_STUB_NOERR 0", "IDT_STUB_NOERR 1", "IDT_STUB_NOERR 2", "IDT_STUB_NOERR 3",
-        "IDT_STUB_NOERR 4", "IDT_STUB_NOERR 5", "IDT_STUB_NOERR 6", "IDT_STUB_NOERR 7",
-        "IDT_STUB_ERR 8",   "IDT_STUB_NOERR 9", "IDT_STUB_ERR 10",  "IDT_STUB_ERR 11",
-        "IDT_STUB_ERR 12",  "IDT_STUB_ERR 13",  "IDT_STUB_ERR 14",  "IDT_STUB_NOERR 15",
-        "IDT_STUB_NOERR 16","IDT_STUB_ERR 17",  "IDT_STUB_NOERR 18","IDT_STUB_NOERR 19",
-        "IDT_STUB_NOERR 20","IDT_STUB_ERR 21",  "IDT_STUB_NOERR 22","IDT_STUB_NOERR 23",
-        "IDT_STUB_NOERR 24","IDT_STUB_NOERR 25","IDT_STUB_NOERR 26","IDT_STUB_NOERR 27",
-        "IDT_STUB_NOERR 28","IDT_STUB_NOERR 29","IDT_STUB_ERR 30",  "IDT_STUB_NOERR 31",
-        ".set i, 32",
-        ".rept 224",
-        "    IDT_STUB_NOERR %i",
-        "    .set i, i + 1",
-        ".endr",
-        "x86_common_trap_entry:",
-        "    push rax",
-        "    push rbx",
-        "    push rcx",
-        "    push rdx",
-        "    push rsi",
-        "    push rdi",
-        "    push rbp",
-        "    push r8",
-        "    push r9",
-        "    push r10",
-        "    push r11",
-        "    push r12",
-        "    push r13",
-        "    push r14",
-        "    push r15",
-        "    mov rdi, rsp",
-        "    call rust_x86_trap_dispatch",
-        "    pop r15",
-        "    pop r14",
-        "    pop r13",
-        "    pop r12",
-        "    pop r11",
-        "    pop r10",
-        "    pop r9",
-        "    pop r8",
-        "    pop rbp",
-        "    pop rdi",
-        "    pop rsi",
-        "    pop rdx",
-        "    pop rcx",
-        "    pop rbx",
-        "    pop rax",
-        "    add rsp, 16", // 彈出 vector 與 error_code
-        "    iretq"
-    );
+    // 每個向量 16 bytes 對齊：
+//   0..6 : `push imm32 vec`  -> `68 <vec:u32 le>` (6 bytes)
+//   6..11: `jmp rel32 common` -> `E9 <rel:i32 le>`  (5 bytes)
+//   11..16: `int3` padding    -> `CC` x 5
+#[repr(C, align(16))]
+struct IdtStubs {
+    bytes: [u8; IDT_ENTRIES * 16],
+}
 
-    unsafe extern "C" {
-        static x86_idt_stub_0: u8;
+static IDT_STUBS: IdtStubs = IdtStubs {
+    bytes: build_idt_stubs(),
+};
+
+const fn build_idt_stubs() -> [u8; IDT_ENTRIES * 16] {
+    let mut buf = [0xCCu8; IDT_ENTRIES * 16];
+    let mut i = 0usize;
+    while i < IDT_ENTRIES {
+        let off = i * 16;
+        buf[off] = 0x68; // push imm32
+        let vec_bytes = (i as u32).to_le_bytes();
+        buf[off + 1] = vec_bytes[0];
+        buf[off + 2] = vec_bytes[1];
+        buf[off + 3] = vec_bytes[2];
+        buf[off + 4] = vec_bytes[3];
+        buf[off + 5] = 0xE9; // jmp rel32（稍後由 init_gdt_tss_idt 回填相對位移）
+        i += 1;
     }
+    buf
+}
+
+core::arch::global_asm!(
+    ".section .text",
+    ".balign 16",
+    ".global x86_common_trap_entry",
+    "x86_common_trap_entry:",
+    "    push rax",
+    "    push rbx",
+    "    push rcx",
+    "    push rdx",
+    "    push rsi",
+    "    push rdi",
+    "    push rbp",
+    "    push r8",
+    "    push r9",
+    "    push r10",
+    "    push r11",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    mov rdi, rsp",
+    "    call rust_x86_trap_dispatch",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop r11",
+    "    pop r10",
+    "    pop r9",
+    "    pop r8",
+    "    pop rbp",
+    "    pop rdi",
+    "    pop rsi",
+    "    pop rdx",
+    "    pop rcx",
+    "    pop rbx",
+    "    pop rax",
+    "    add rsp, 8", // 彈出 vector（error_code 已由硬體或 Stub 處理）
+    "    iretq"
+);
+
+unsafe extern "C" {
+    static x86_common_trap_entry: u8;
+}
+
+fn stub_addr(vec: usize) -> u64 {
+    let base = core::ptr::addr_of!(IDT_STUBS.bytes) as *const u8 as u64;
+    base + (vec as u64) * 16
+}
 
     fn stub_addr(vec: usize) -> u64 {
         let base = core::ptr::addr_of!(x86_idt_stub_0) as u64;
