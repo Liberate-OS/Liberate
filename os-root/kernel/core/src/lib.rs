@@ -183,13 +183,18 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(trep) => {
                         let _ = writeln!(
                             out,
-                            "[TIMER-TEST] FAILED | Backend={} | Ticks={} | Preempts={} | WfiLoops={} | Elapsed={}ms | LastIrq={}",
+                            "[TIMER-TEST] FAILED | Backend={} | Ticks={} | Wfi={} | {}ms | LastIrq={} | CntvCtl=0x{:x} Daif=0x{:x} PfrPidr=0x{:x} En0=0x{:x} Pend0=0x{:x} Hppir=0x{:x}",
                             trep.backend,
                             trep.ticks,
-                            trep.preempts,
                             trep.wfi_loops,
                             trep.elapsed_ms,
-                            trep.last_irq
+                            trep.last_irq,
+                            trep.dbg[0],
+                            trep.dbg[1],
+                            trep.dbg[2],
+                            trep.dbg[3],
+                            trep.dbg[4],
+                            trep.dbg[5]
                         );
                     }
                     Err(e) => {
