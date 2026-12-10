@@ -401,14 +401,14 @@ impl CowObjectStore {
         let dek = SecretKey32::from_bytes(ikm_hasher.finalize());
 
         let wrapped = wrap_dek::<H>(&self.active_kek, self.key_epoch, envelope_id, nonce, &dek);
-        let gen = self.streams[slot].generation;
+        let stream_gen = self.streams[slot].generation;
 
         self.streams[slot] = CowStreamNode {
             in_use: true,
             erased: false,
             read_only: false,
             stream_tag,
-            generation: gen,
+            generation: stream_gen,
             owner_inode,
             envelope_id,
             logical_len: 0,
@@ -419,7 +419,7 @@ impl CowObjectStore {
         self.streams[slot].merkle_root = self.compute_stream_merkle_root(slot)?;
         Ok(CowStreamId {
             slot: slot as u16,
-            generation: gen,
+            generation: stream_gen,
         })
     }
 
@@ -485,7 +485,7 @@ impl CowObjectStore {
                             buf,
                         )?;
                         buf[blk_off..blk_off + take].copy_from_slice(slice);
-                        Ok(seal_block_in_place::<H>(
+                        Ok::<BlockAuthMeta, CryptoError>(seal_block_in_place::<H>(
                             &dek,
                             owner_inode,
                             s_idx as u16,
@@ -674,13 +674,13 @@ impl CowObjectStore {
             }
         }
 
-        let gen = self.streams[dst_slot].generation;
+        let stream_gen = self.streams[dst_slot].generation;
         self.streams[dst_slot] = CowStreamNode {
             in_use: true,
             erased: false,
             read_only,
             stream_tag,
-            generation: gen,
+            generation: stream_gen,
             owner_inode,
             envelope_id: new_env_id,
             logical_len,
@@ -691,7 +691,7 @@ impl CowObjectStore {
 
         Ok(CowStreamId {
             slot: dst_slot as u16,
-            generation: gen,
+            generation: stream_gen,
         })
     }
 
