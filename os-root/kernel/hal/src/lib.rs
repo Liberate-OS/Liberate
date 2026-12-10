@@ -8,9 +8,8 @@ pub use traits::{
     PhysMemRegion, PhysRegionKind,
 };
 
-use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent};
+use abi::{CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent, TrapReason};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // ============================================================================
 // 零依賴 8x8 點陣字型與 Framebuffer 螢幕主控台（日後 Recovery GUI 早期畫面共用）
