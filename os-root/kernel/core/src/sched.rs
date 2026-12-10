@@ -36,6 +36,10 @@ pub enum ThreadState {
     Running,
     BlockedIpcSend(u16),
     BlockedIpcRecv(u16),
+    BlockedFault {
+        ep_id: u16,
+        fault_vaddr: u64,
+    },
     Exited(i64),
 }
 
@@ -89,6 +93,7 @@ pub struct ThreadControlBlock {
     pub quantum: u32,
     pub ticks_executed: u64,
     pub personality: PersonalityKind,
+    pub fault_ep: Option<u16>,
     pub state: ThreadState,
     pub arch: ThreadArchState,
     pub ipc_buf: IpcMessage,
@@ -103,6 +108,7 @@ impl ThreadControlBlock {
             quantum: DEFAULT_QUANTUM,
             ticks_executed: 0,
             personality: PersonalityKind::MicrokernelNative,
+            fault_ep: None,
             state: ThreadState::Empty,
             arch: ThreadArchState::empty(),
             ipc_buf: IpcMessage::empty(),
@@ -115,6 +121,7 @@ struct Endpoint {
     active: bool,
     waiting_sender: Option<u16>,
     waiting_receiver: Option<u16>,
+    faulted_waiter: Option<u16>,
 }
 
 impl Endpoint {
@@ -123,6 +130,7 @@ impl Endpoint {
             active: false,
             waiting_sender: None,
             waiting_receiver: None,
+            faulted_waiter: None,
         }
     }
 }
@@ -187,6 +195,7 @@ impl Scheduler {
             quantum: DEFAULT_QUANTUM,
             ticks_executed: 0,
             personality,
+            fault_ep: None,
             state: ThreadState::Ready,
             arch,
             ipc_buf: IpcMessage::empty(),
@@ -204,6 +213,7 @@ impl Scheduler {
             active: true,
             waiting_sender: None,
             waiting_receiver: None,
+            faulted_waiter: None,
         };
         Ok(idx as u16)
     }
@@ -290,6 +300,72 @@ impl Scheduler {
         }
     }
 
+    pub fn bind_fault_endpoint(&mut self, tid: u16, ep_id: u16) -> Result<(), SchedError> {
+        let ep_valid = self
+            .endpoints
+            .get(ep_id as usize)
+            .map(|e| e.active)
+            .unwrap_or(false);
+        if !ep_valid {
+            return Err(SchedError::InvalidEndpoint);
+        }
+        let tcb = self.thread_mut(tid).ok_or(SchedError::InvalidThread)?;
+        tcb.fault_ep = Some(ep_id);
+        Ok(())
+    }
+
+    /// 將當前執行緒之硬體斷頁包裝為零拷貝 IPC 訊息轉發予 User-Mode Pager，並切換排程
+    pub fn raise_user_fault(
+        &mut self,
+        fault_vaddr: u64,
+        fault_ip: u64,
+        access_code: u64,
+    ) -> Result<u16, SchedError> {
+        let fault_tid = self.current.ok_or(SchedError::NoCurrentThread)?;
+        let ep_id = self.threads[fault_tid as usize]
+            .fault_ep
+            .ok_or(SchedError::InvalidEndpoint)?;
+
+        let ep = self
+            .endpoints
+            .get_mut(ep_id as usize)
+            .filter(|e| e.active)
+            .ok_or(SchedError::InvalidEndpoint)?;
+        if ep.faulted_waiter.is_some() {
+            return Err(SchedError::EndpointBusy);
+        }
+
+        let msg = IpcMessage {
+            badge: 0xFA00_0000u64 | (fault_tid as u64),
+            regs: [fault_vaddr, fault_ip, access_code, fault_tid as u64],
+            attached_cap: None,
+            cap_mask: CapRights::NONE,
+        };
+
+        self.threads[fault_tid as usize].arch.pc = fault_ip;
+        self.threads[fault_tid as usize].state = ThreadState::BlockedFault {
+            ep_id,
+            fault_vaddr,
+        };
+        ep.faulted_waiter = Some(fault_tid);
+
+        if let Some(pager_tid) = ep.waiting_receiver.take() {
+            self.threads[pager_tid as usize].ipc_buf = msg;
+            self.threads[pager_tid as usize].state = ThreadState::Ready;
+            self.total_ipc_ops += 1;
+        } else {
+            if ep.waiting_sender.is_some() {
+                ep.faulted_waiter = None;
+                return Err(SchedError::EndpointBusy);
+            }
+            self.threads[fault_tid as usize].ipc_buf = msg;
+            ep.waiting_sender = Some(fault_tid);
+        }
+
+        self.schedule_next();
+        Ok(ep_id)
+    }
+
     pub fn yield_current(&mut self) -> Option<u16> {
         self.schedule_next()
     }
@@ -309,6 +385,21 @@ impl Scheduler {
             .get_mut(ep_id as usize)
             .filter(|e| e.active)
             .ok_or(SchedError::InvalidEndpoint)?;
+
+        if let Some(fault_tid) = ep.faulted_waiter.take() {
+            if ep.waiting_sender == Some(fault_tid) {
+                ep.waiting_sender = None;
+            }
+            if msg.regs[0] == 0 {
+                self.threads[fault_tid as usize].state = ThreadState::Ready;
+            } else {
+                self.threads[fault_tid as usize].state = ThreadState::Exited(msg.regs[0] as i64);
+            }
+            self.total_ipc_ops += 1;
+            return Ok(IpcSendOutcome::Delivered {
+                receiver_tid: fault_tid,
+            });
+        }
 
         if let Some(recv_tid) = ep.waiting_receiver.take() {
             self.threads[recv_tid as usize].ipc_buf = msg;
@@ -341,7 +432,12 @@ impl Scheduler {
         if let Some(sender_tid) = ep.waiting_sender.take() {
             let msg = self.threads[sender_tid as usize].ipc_buf;
             self.threads[recv_tid as usize].ipc_buf = msg;
-            self.threads[sender_tid as usize].state = ThreadState::Ready;
+            if matches!(
+                self.threads[sender_tid as usize].state,
+                ThreadState::BlockedIpcSend(_)
+            ) {
+                self.threads[sender_tid as usize].state = ThreadState::Ready;
+            }
             self.total_ipc_ops += 1;
             Ok(IpcRecvOutcome::Received { sender_tid, msg })
         } else {
