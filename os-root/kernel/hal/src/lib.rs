@@ -861,12 +861,7 @@ impl Aarch64Hal {
                     guard += 1;
                 }
                 dr_ptr.write_volatile(b as u32);
-                core::arch::asm!(
-                    "dc civac, {addr}",
-                    "dsb sy",
-                    addr = in(reg) dr_ptr,
-                    options(nostack, preserves_flags)
-                );
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
             }
         }
     }
@@ -1065,8 +1060,7 @@ impl ArchHal for Aarch64Hal {
     fn early_init() {}
 
     fn debug_write_str(s: &str) {
-        #[cfg(target_os = "none")]
-        Self::try_write_pl011(s);
+        // 待第 3 步 VMM 建立 Device-nGnRnE 映射後再啟用 PL011，避免 HVF 經 Normal Cacheable 頁寫入 MMIO 停滯
         fb_console::write_str(s);
     }
 
