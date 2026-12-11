@@ -5,6 +5,8 @@ members = [
     "kernel/hal",
     "kernel/core",
     "kernel/boot-limine",
+    "services/compositor",
+    "services/desktop-shell",
 ]
 
 [workspace.package]
