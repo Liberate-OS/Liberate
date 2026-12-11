@@ -285,6 +285,25 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         let _ = writeln!(out, "[JIT-SMC-TEST] FAILED: {}", e);
                     }
                 }
+
+                match loader::run_step9c_loader_boot_test::<H, _>(&mut pmm_alloc) {
+                    Ok(lrep) => {
+                        let _ = writeln!(
+                            out,
+                            "[LOADER-TEST] PASS | ZoneAdsBlk={} | ELF64=0x{:x} | PE32+=0x{:x} | Mac68k=(D0=0x{:x},JT=0x{:x},Fences={}) | Reclaimed={}",
+                            lrep.zone_quarantine_blocked,
+                            lrep.elf_exit_code,
+                            lrep.pe_exit_code,
+                            lrep.mac_d0,
+                            lrep.mac_jt_opcode_hi,
+                            lrep.mac_fences,
+                            lrep.frames_reclaimed
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[LOADER-TEST] FAILED: {}", e);
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
