@@ -4,14 +4,15 @@
 use crate::crypto::{blake3_hash, zeroize_bytes};
 use crate::cspace::{CSpace, CapError, CapHandle, CapObject, CapRights};
 use crate::vmm::{
-    map_contiguous_wc_pages, unmap_contiguous_wc_pages, FrameAllocator, MapPerms,
+    install_kernel_wc_aperture_cow, map_contiguous_wc_pages, translate_kernel_high_4k,
+    unmap_contiguous_wc_pages, FrameAllocator, MapPerms,
     PageTableWalker, Vmar, VmmError, AARCH64_MAIR_WC_ATTR_IDX, PAGE_4K,
 };
 use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, HalError, PhysAddr};
 
 /// 微核心高半核專用 Write-Combining 顯存虛擬視窗（相容 Sv39 / Sv48 / x86_64 / AArch64 TTBR1，上限 16 MiB）
-pub const KERNEL_FB_WC_VADDR: u64 = 0xFFFF_FFFF_D000_0000;
+pub const KERNEL_FB_WC_VADDR: u64 = 0xFFFF_FFFF_4000_0000;
 pub const MAX_FB_MAPPED_PAGES: usize = 4096; // 16 MiB (足以覆蓋 1920x1200x32bpp / 2560x1440x32bpp)
 pub const USER_DEFAULT_FB_WC_VADDR: u64 = 0x0000_0000_0100_0000;
 
@@ -231,38 +232,56 @@ impl FramebufferManager {
             return Err(FbError::ApertureTooLarge);
         }
 
-        let pt_root = match pt_root_override {
-            Some(r) => r,
-            None => H::kernel_high_pt_root().ok_or(FbError::NotMapped)?,
-        };
-
         // 1. 啟用 CPU 硬體 Write-Combining 支援（x86_64 IA32_PAT PA1=0x01；AArch64 MAIR_EL1 Attr2=0x44）
         H::enable_write_combining_support();
 
-        // 2. 以嚴格 W^X + WRITE_COMBINE 映射連續顯存頁至高半核視窗
-        let mode = H::mmu_mode();
-        map_contiguous_wc_pages::<H, A>(
-            pt_root,
-            mode,
-            wc_virt_base,
-            aligned_phys,
-            pages,
-            false,
-            alloc,
-        )?;
-
-        // 3. 驗證首尾頁之硬體 PTE 已正確寫入 WC 位元且絕不具備 EXEC 權限
-        let first_tr = PageTableWalker::translate::<H>(pt_root, mode, wc_virt_base)?;
+        // 2. 實機開機採用 CoW 頁表脊柱複製並切換活動頁表根（不動 Limine 唯讀啟動頁表）；單元測試則直接寫入測試 pt_root
         let last_va = wc_virt_base + (((pages - 1) as u64) * PAGE_4K);
-        let last_tr = PageTableWalker::translate::<H>(pt_root, mode, last_va)?;
-        if (first_tr.paddr & !(PAGE_4K - 1)) != aligned_phys
-            || (last_tr.paddr & !(PAGE_4K - 1)) != aligned_phys + (((pages - 1) as u64) * PAGE_4K)
-            || !verify_hw_wc_pte_bits::<H>(first_tr.raw_pte)
-            || !verify_hw_wc_pte_bits::<H>(last_tr.raw_pte)
-        {
-            let _ = unmap_contiguous_wc_pages::<H>(pt_root, mode, wc_virt_base, pages);
-            return Err(FbError::WxOrWcPteMismatch);
-        }
+        let pt_root = if let Some(test_root) = pt_root_override {
+            let mode = H::mmu_mode();
+            map_contiguous_wc_pages::<H, A>(
+                test_root,
+                mode,
+                wc_virt_base,
+                aligned_phys,
+                pages,
+                false,
+                alloc,
+            )?;
+            let first_tr = PageTableWalker::translate::<H>(test_root, mode, wc_virt_base)?;
+            let last_tr = PageTableWalker::translate::<H>(test_root, mode, last_va)?;
+            if (first_tr.paddr & !(PAGE_4K - 1)) != aligned_phys
+                || (last_tr.paddr & !(PAGE_4K - 1)) != aligned_phys + (((pages - 1) as u64) * PAGE_4K)
+                || !verify_hw_wc_pte_bits::<H>(first_tr.raw_pte)
+                || !verify_hw_wc_pte_bits::<H>(last_tr.raw_pte)
+            {
+                let _ = unmap_contiguous_wc_pages::<H>(test_root, mode, wc_virt_base, pages);
+                return Err(FbError::WxOrWcPteMismatch);
+            }
+            test_root
+        } else {
+            let old_root = H::kernel_high_pt_root().ok_or(FbError::NotMapped)?;
+            let levels = H::active_kernel_paging_levels();
+            let new_root = install_kernel_wc_aperture_cow::<H, A>(
+                old_root,
+                levels,
+                wc_virt_base,
+                aligned_phys,
+                pages,
+                alloc,
+            )?;
+            let (first_pa, first_pte) = translate_kernel_high_4k::<H>(new_root, levels, wc_virt_base)?;
+            let (last_pa, last_pte) = translate_kernel_high_4k::<H>(new_root, levels, last_va)?;
+            if first_pa != aligned_phys
+                || last_pa != aligned_phys + (((pages - 1) as u64) * PAGE_4K)
+                || !verify_hw_wc_pte_bits::<H>(first_pte)
+                || !verify_hw_wc_pte_bits::<H>(last_pte)
+            {
+                return Err(FbError::WxOrWcPteMismatch);
+            }
+            H::activate_kernel_high_pt_root(new_root);
+            new_root
+        };
 
         self.mapped = true;
         self.fb_id = self.fb_id.wrapping_add(1).max(1);
@@ -760,6 +779,77 @@ const fn glyph_8x8(ch: u8) -> [u8; 8] {
         b' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x7E, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7E, 0x00],
     }
+}
+
+
+/// 微核心開機顯存接管入口：轉換韌體顯存描述 -> 建立高半核 WC 視窗 -> 鑄造 CSpace Framebuffer 控制碼 -> 繪製測試畫面
+#[inline(never)]
+pub fn run_boot_framebuffer_bringup<H: ArchHal, A: FrameAllocator>(
+    raw: &kernel_hal::FramebufferInfo,
+    alloc: &mut A,
+) -> Result<(FramebufferRenderReport, bool), &'static str> {
+    let source = match raw.firmware {
+        abi::BootFirmwareKind::X86LegacyBios => FramebufferFirmwareSource::BiosVbe,
+        abi::BootFirmwareKind::Uefi32 | abi::BootFirmwareKind::Uefi64 => {
+            if H::user_code_arch_id() == 1 {
+                FramebufferFirmwareSource::UefiGop
+            } else {
+                FramebufferFirmwareSource::Ramfb
+            }
+        }
+        abi::BootFirmwareKind::Sbi => FramebufferFirmwareSource::Ramfb,
+        abi::BootFirmwareKind::Unknown => {
+            if H::user_code_arch_id() == 1 {
+                FramebufferFirmwareSource::UefiGop
+            } else {
+                FramebufferFirmwareSource::Ramfb
+            }
+        }
+    };
+
+    let arch_label = match H::user_code_arch_id() {
+        1 => "x86_64",
+        2 => "aarch64",
+        3 => "riscv64",
+        _ => "mock",
+    };
+
+    let info = FramebufferBootInfo {
+        phys_base: raw.phys_addr,
+        width: raw.width,
+        height: raw.height,
+        pitch: raw.pitch,
+        bpp: raw.bpp,
+        red_mask_size: raw.red_mask_size,
+        red_mask_shift: raw.red_mask_shift,
+        green_mask_size: raw.green_mask_size,
+        green_mask_shift: raw.green_mask_shift,
+        blue_mask_size: raw.blue_mask_size,
+        blue_mask_shift: raw.blue_mask_shift,
+        source,
+    };
+
+    let mut fbm = FRAMEBUFFER_MGR.lock();
+    fbm.init_and_map_wc::<H, A>(info, None, KERNEL_FB_WC_VADDR, alloc)
+        .map_err(|_| "init_and_map_wc failed on hardware framebuffer")?;
+
+    let cap_minted = {
+        let mut rt = crate::syscall::KERNEL_RUNTIME.lock();
+        fbm.mint_display_cap(
+            &mut rt.cspaces[0],
+            CapRights::READ
+                .union(CapRights::WRITE)
+                .union(CapRights::DERIVE)
+                .union(CapRights::GRANT)
+                .union(CapRights::REVOKE),
+        )
+        .is_ok()
+    };
+
+    let rep = fbm
+        .render_boot_test_pattern::<H>(arch_label)
+        .map_err(|_| "render_boot_test_pattern failed")?;
+    Ok((rep, cap_minted))
 }
 
 #[cfg(test)]
