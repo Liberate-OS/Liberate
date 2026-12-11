@@ -105,6 +105,11 @@ pub enum CapObject {
         cow_slot: u16,
         cow_gen: u32,
     },
+    Framebuffer {
+        fb_id: u16,
+        width: u16,
+        height: u16,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
