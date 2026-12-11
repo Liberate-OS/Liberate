@@ -4,14 +4,13 @@
 
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 
-/// Q16.16 定點數單位 1.0 (65536)，相容無 FPU 之 riscv64imac / softfloat 目標
 pub const Q16_ONE: i32 = 65_536;
 pub const MAX_DIRTY_RECTS: usize = 8;
-pub const MAX_SCENE_CMDS: usize = 224;
+pub const MAX_SCENE_CMDS: usize = 192;
 const L1_STRIP_WIDTH: usize = 128;
 
 // ============================================================================
-// 1. 非線性物理動畫引擎（Quartic Ease-Out + Cubic-Bezier + 可中斷阻尼彈簧）
+// 1. 非線性動畫引擎（Windows 8 Quartic Ease-Out + Cubic-Bezier + 可中斷阻尼彈簧）
 // ============================================================================
 
 #[inline]
@@ -97,20 +96,8 @@ impl Spring1D {
     }
 
     #[inline]
-    pub fn snap_to(&mut self, px: i32) {
-        let q = (px as i64) * (Q16_ONE as i64);
-        self.pos_q16 = q;
-        self.target_q16 = q;
-        self.vel_q16 = 0;
-    }
-
-    #[inline]
     pub const fn position_px(&self) -> i32 {
-        if self.pos_q16 >= 0 {
-            ((self.pos_q16 + 32_768) >> 16) as i32
-        } else {
-            ((self.pos_q16 - 32_768) >> 16) as i32
-        }
+        ((self.pos_q16 + 32_768) >> 16) as i32
     }
 
     #[inline]
@@ -148,7 +135,7 @@ impl Spring1D {
 }
 
 // ============================================================================
-// 2. 幾何矩形與髒矩形追蹤器
+// 2. 幾何矩形與髒矩形追蹤器（DirtyRegionSet）
 // ============================================================================
 
 #[repr(C)]
@@ -190,12 +177,20 @@ impl Rect {
 
     #[inline]
     pub const fn contains_point(&self, px: i32, py: i32) -> bool {
-        if px < 0 || py < 0 || self.is_empty() {
+        if px < 0 || py < 0 || self.w == 0 || self.h == 0 {
             return false;
         }
         let ux = px as u32;
         let uy = py as u32;
         ux >= self.x && ux < self.right() && uy >= self.y && uy < self.bottom()
+    }
+
+    #[inline]
+    pub const fn inset(&self, pad: u32) -> Self {
+        if self.w <= pad * 2 || self.h <= pad * 2 {
+            return Self::EMPTY;
+        }
+        Self::new(self.x + pad, self.y + pad, self.w - pad * 2, self.h - pad * 2)
     }
 
     pub fn intersect(self, other: Self) -> Self {
@@ -283,27 +278,40 @@ impl DirtyRegionSet {
 }
 
 // ============================================================================
-// 3. SDF 反鋸齒幾何、2D 極光網格背景、毛玻璃與比例字型合成器
+// 3. 現代幾何圖示、SDF 抗鋸齒圓角、環境陰影與 2D 極光網格合成引擎
 // ============================================================================
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UiIconKind {
+    LiberateTiles = 0, // 左下角 Taskbar Start / Launchpad 標誌與頂部品牌徽章
+    SearchGlass = 1,   // 抗鋸齒搜尋放大鏡
+    WifiSignal = 2,    // 現代扇形 Wi-Fi 指示
+    VolumeWave = 3,    // 喇叭與聲波
+    ControlSliders = 4,// macOS 風格控制中心雙撥桿
+    FolderGlyph = 5,   // 檔案管理員圖示
+    TerminalGlyph = 6, // 終端機 `>_` 圖示
+    CodeGlyph = 7,     // 開發工具雙尖括號圖示
+    StoreBag = 8,      // 應用程式商店圖示
+    ShieldLock = 9,    // LB Guard / MDM 安全盾牌
+    GlobeBrowser = 10, // 瀏覽器圓球圖示
+    HomeGlyph = 11,    // 回到桌面圖示
+    BackChevron = 12,  // 返回箭咀
+    PaletteSpark = 13, // 個人化主題圖示
+    PointerCursor = 14,// 現代抗鋸齒深色白邊游標
+}
 
 pub trait ScanlineSink {
     fn write_rgb_strip(&mut self, x: u32, y: u32, pixels: &[RgbColor]) -> Result<(), &'static str>;
     fn flush(&mut self);
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BackdropStyle {
-    Solid(RgbColor),
-    /// 2D 多光源極光網格桌布（含 2x2 Bayer 抖動消除色階斷層；darkened 用於 Launchpad 全螢幕背景壓暗）
-    LiberateAurora {
-        width: u32,
-        height: u32,
-        darkened: bool,
-    },
-}
-
 #[derive(Copy, Clone, Debug)]
 pub enum DrawCmd<'a> {
+    AuroraBackdrop {
+        rect: Rect,
+        dim_alpha: u8,
+    },
     SolidRect {
         rect: Rect,
         color: RgbColor,
@@ -322,39 +330,38 @@ pub enum DrawCmd<'a> {
         thickness: u16,
         color: RgbColor,
     },
-    /// 8x 次像素 SDF 反鋸齒圓角矩形
+    DropShadow {
+        caster: Rect,
+        radius: u16,
+        blur: u16,
+        offset_y: i16,
+        color: RgbaColor,
+    },
     RoundedRect {
         rect: Rect,
         radius: u16,
         color: RgbaColor,
     },
-    /// 4x SDF 二次衰減柔和環境投影
-    ShadowRect {
+    RoundedGradient {
         rect: Rect,
         radius: u16,
-        blur: u16,
-        max_alpha: u8,
+        top: RgbColor,
+        bottom: RgbColor,
+        alpha: u8,
     },
-    /// 現代毛玻璃面板（背景散射提亮 + 垂直微光澤 + 雙邊反鋸齒圓角 + 頂部受光 1px 鏡面高光框）
-    GlassPanel {
+    RoundedBorder {
         rect: Rect,
         radius: u16,
-        tint: RgbaColor,
-        border_alpha: u8,
-    },
-    /// 8x SDF 反鋸齒圓形
-    Circle {
-        cx: u32,
-        cy: u32,
-        radius: u16,
+        thickness: u16,
         color: RgbaColor,
     },
-    /// 現代反鋸齒箭咀游標（12x18）
-    Cursor {
+    Icon {
         x: u32,
         y: u32,
+        size: u16,
+        kind: UiIconKind,
+        color: RgbaColor,
     },
-    /// 8x16 現代比例字距無襯線字型（自動墨水邊界緊排 + 曲線灰階反鋸齒）
     Text {
         x: u32,
         y: u32,
@@ -368,23 +375,28 @@ impl<'a> DrawCmd<'a> {
     #[inline]
     fn y_span(&self) -> (u32, u32) {
         match *self {
-            Self::SolidRect { rect, .. }
+            Self::AuroraBackdrop { rect, .. }
+            | Self::SolidRect { rect, .. }
             | Self::AlphaRect { rect, .. }
             | Self::VerticalGradient { rect, .. }
             | Self::BorderRect { rect, .. }
             | Self::RoundedRect { rect, .. }
-            | Self::GlassPanel { rect, .. } => (rect.y, rect.bottom()),
-            Self::ShadowRect { rect, blur, .. } => {
-                let b = blur as u32;
-                (rect.y.saturating_sub(b), rect.bottom().saturating_add(b))
+            | Self::RoundedGradient { rect, .. }
+            | Self::RoundedBorder { rect, .. } => (rect.y, rect.bottom()),
+            Self::DropShadow {
+                caster,
+                blur,
+                offset_y,
+                ..
+            } => {
+                let b = blur as i32;
+                let y0 = (caster.y as i32 + offset_y as i32 - b).max(0) as u32;
+                let y1 = (caster.bottom() as i32 + offset_y as i32 + b).max(0) as u32;
+                (y0, y1)
             }
-            Self::Circle { cy, radius, .. } => {
-                let r = (radius as u32).saturating_add(1);
-                (cy.saturating_sub(r), cy.saturating_add(r + 1))
-            }
-            Self::Cursor { y, .. } => (y, y.saturating_add(18)),
+            Self::Icon { y, size, .. } => (y, y.saturating_add(size as u32)),
             Self::Text { y, scale, .. } => {
-                let sc = (scale.clamp(1, 3)) as u32;
+                let sc = (scale.max(1).min(3)) as u32;
                 (y, y.saturating_add(16 * sc))
             }
         }
@@ -392,7 +404,7 @@ impl<'a> DrawCmd<'a> {
 }
 
 pub struct SceneBuilder<'a> {
-    backdrop: BackdropStyle,
+    bg_color: RgbColor,
     count: usize,
     cmds: [DrawCmd<'a>; MAX_SCENE_CMDS],
 }
@@ -400,7 +412,7 @@ pub struct SceneBuilder<'a> {
 impl<'a> SceneBuilder<'a> {
     pub const fn new(bg_color: RgbColor) -> Self {
         Self {
-            backdrop: BackdropStyle::Solid(bg_color),
+            bg_color,
             count: 0,
             cmds: [DrawCmd::SolidRect {
                 rect: Rect::EMPTY,
@@ -410,16 +422,8 @@ impl<'a> SceneBuilder<'a> {
     }
 
     pub fn clear(&mut self, bg_color: RgbColor) {
-        self.backdrop = BackdropStyle::Solid(bg_color);
+        self.bg_color = bg_color;
         self.count = 0;
-    }
-
-    pub fn set_aurora_backdrop(&mut self, width: u32, height: u32, darkened: bool) {
-        self.backdrop = BackdropStyle::LiberateAurora {
-            width,
-            height,
-            darkened,
-        };
     }
 
     pub const fn command_count(&self) -> usize {
@@ -431,6 +435,12 @@ impl<'a> SceneBuilder<'a> {
         if self.count < MAX_SCENE_CMDS {
             self.cmds[self.count] = cmd;
             self.count += 1;
+        }
+    }
+
+    pub fn aurora_backdrop(&mut self, rect: Rect, dim_alpha: u8) {
+        if !rect.is_empty() {
+            self.push(DrawCmd::AuroraBackdrop { rect, dim_alpha });
         }
     }
 
@@ -462,6 +472,25 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
+    pub fn drop_shadow(
+        &mut self,
+        caster: Rect,
+        radius: u16,
+        blur: u16,
+        offset_y: i16,
+        color: RgbaColor,
+    ) {
+        if !caster.is_empty() && blur > 0 && color.a > 0 {
+            self.push(DrawCmd::DropShadow {
+                caster,
+                radius,
+                blur,
+                offset_y,
+                color,
+            });
+        }
+    }
+
     pub fn rounded_rect(&mut self, rect: Rect, radius: u16, color: RgbaColor) {
         if !rect.is_empty() && color.a > 0 {
             self.push(DrawCmd::RoundedRect {
@@ -472,41 +501,46 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
-    pub fn shadow_rect(&mut self, rect: Rect, radius: u16, blur: u16, max_alpha: u8) {
-        if !rect.is_empty() && blur > 0 && max_alpha > 0 {
-            self.push(DrawCmd::ShadowRect {
+    pub fn rounded_gradient(
+        &mut self,
+        rect: Rect,
+        radius: u16,
+        top: RgbColor,
+        bottom: RgbColor,
+        alpha: u8,
+    ) {
+        if !rect.is_empty() && alpha > 0 {
+            self.push(DrawCmd::RoundedGradient {
                 rect,
                 radius,
-                blur,
-                max_alpha,
+                top,
+                bottom,
+                alpha,
             });
         }
     }
 
-    pub fn glass_panel(&mut self, rect: Rect, radius: u16, tint: RgbaColor, border_alpha: u8) {
-        if !rect.is_empty() {
-            self.push(DrawCmd::GlassPanel {
+    pub fn rounded_border(&mut self, rect: Rect, radius: u16, thickness: u16, color: RgbaColor) {
+        if !rect.is_empty() && thickness > 0 && color.a > 0 {
+            self.push(DrawCmd::RoundedBorder {
                 rect,
                 radius,
-                tint,
-                border_alpha,
-            });
-        }
-    }
-
-    pub fn circle(&mut self, cx: u32, cy: u32, radius: u16, color: RgbaColor) {
-        if radius > 0 && color.a > 0 {
-            self.push(DrawCmd::Circle {
-                cx,
-                cy,
-                radius,
+                thickness,
                 color,
             });
         }
     }
 
-    pub fn cursor(&mut self, x: u32, y: u32) {
-        self.push(DrawCmd::Cursor { x, y });
+    pub fn icon(&mut self, x: u32, y: u32, size: u16, kind: UiIconKind, color: RgbaColor) {
+        if size > 0 && color.a > 0 {
+            self.push(DrawCmd::Icon {
+                x,
+                y,
+                size,
+                kind,
+                color,
+            });
+        }
     }
 
     pub fn text(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbColor) {
@@ -514,7 +548,7 @@ impl<'a> SceneBuilder<'a> {
             self.push(DrawCmd::Text {
                 x,
                 y,
-                scale: scale.clamp(1, 3),
+                scale: scale.max(1).min(3),
                 text,
                 fg,
             });
@@ -527,7 +561,7 @@ impl<'a> SceneBuilder<'a> {
         sink: &mut S,
     ) -> Result<usize, &'static str> {
         let mut strips_written = 0usize;
-        let mut strip = [RgbColor::rgb(0, 0, 0); L1_STRIP_WIDTH];
+        let mut strip = [self.bg_color; L1_STRIP_WIDTH];
         let mut active_indices = [0u16; MAX_SCENE_CMDS];
 
         for drect in dirty.rects() {
@@ -549,8 +583,7 @@ impl<'a> SceneBuilder<'a> {
                 while sx < x_end {
                     let sw = ((x_end - sx) as usize).min(L1_STRIP_WIDTH);
                     let sx_end = sx + (sw as u32);
-
-                    fill_backdrop_strip(self.backdrop, sx, y, &mut strip[..sw]);
+                    strip[..sw].fill(self.bg_color);
 
                     for &cidx in &active_indices[..act_len] {
                         rasterize_cmd_on_strip(
@@ -575,177 +608,483 @@ impl<'a> SceneBuilder<'a> {
     }
 }
 
-/// 精確無溢位整數平方根（零 unsafe）
 #[inline]
-pub const fn isqrt_u32(n: u32) -> u32 {
+const fn scale_rgba(c: RgbaColor, cov: u8) -> RgbaColor {
+    if cov == 255 {
+        return c;
+    }
+    if cov == 0 || c.a == 0 {
+        return RgbaColor::rgba(c.r, c.g, c.b, 0);
+    }
+    let a = ((c.a as u32 * cov as u32 + 127) / 255) as u8;
+    RgbaColor::rgba(c.r, c.g, c.b, a)
+}
+
+#[inline]
+const fn isqrt_u32(n: u32) -> u32 {
     if n < 2 {
         return n;
     }
     let mut x = n;
-    let mut res = 0u32;
-    let mut bit = 1u32 << 30;
-    while bit > x {
-        bit >>= 2;
+    let mut y = (x + 1) >> 1;
+    while y < x {
+        x = y;
+        y = (x + n / x) >> 1;
     }
-    while bit != 0 {
-        if x >= res + bit {
-            x -= res + bit;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    res
+    x
 }
 
-/// 2D 多光源極光網格渲染 + 2x2 Bayer 抖動（徹底消除 8-bit 漸層色帶）
+/// 2x 次像素座標圓角矩形 SDF 覆蓋率 (0..=255)，無浮點、無三角函數
 #[inline]
-fn fill_backdrop_strip(backdrop: BackdropStyle, sx: u32, y: u32, strip: &mut [RgbColor]) {
-    match backdrop {
-        BackdropStyle::Solid(c) => strip.fill(c),
-        BackdropStyle::LiberateAurora {
-            width,
-            height,
-            darkened,
-        } => {
-            let w = width.max(1);
-            let h = height.max(1);
-            let ny = ((y * 256) / h) as i32; // 0..=256
-            let inv_w_q16 = ((256u64 << 16) / (w as u64)) as u32;
+fn rounded_rect_coverage_2x(px: i32, py: i32, rect: Rect, radius: u16) -> u8 {
+    let rx0 = rect.x as i32;
+    let ry0 = rect.y as i32;
+    let rx1 = rect.right() as i32;
+    let ry1 = rect.bottom() as i32;
+    if px < rx0 || px >= rx1 || py < ry0 || py >= ry1 {
+        return 0;
+    }
+    let r = (radius as i32)
+        .min((rect.w as i32) / 2)
+        .min((rect.h as i32) / 2);
+    if r <= 0 {
+        return 255;
+    }
+    let px2 = 2 * px + 1;
+    let py2 = 2 * py + 1;
+    let r2 = 2 * r;
+    let cx_min = 2 * rx0 + r2;
+    let cx_max = 2 * rx1 - r2;
+    let cy_min = 2 * ry0 + r2;
+    let cy_max = 2 * ry1 - r2;
 
-            // 垂直暮光底調：頂部深靛藍 (#17162E) -> 中段主色 (#363559) -> 底部深藍紫 (#1D1C35)
-            let base_row = if ny < 150 {
-                RgbColor::rgb(23, 22, 46).lerp(LiberatePalette::PRIMARY, ((ny * 255) / 150) as u8)
-            } else {
-                LiberatePalette::PRIMARY
-                    .lerp(RgbColor::rgb(29, 28, 53), (((ny - 150) * 255) / 106).min(255) as u8)
-            };
+    let qx = if px2 < cx_min {
+        cx_min - px2
+    } else if px2 > cx_max {
+        px2 - cx_max
+    } else {
+        0
+    };
+    let qy = if py2 < cy_min {
+        cy_min - py2
+    } else if py2 > cy_max {
+        py2 - cy_max
+    } else {
+        0
+    };
+    if qx == 0 || qy == 0 {
+        return 255;
+    }
+    let d2 = qx * qx + qy * qy;
+    let outer2 = (r2 + 1) * (r2 + 1);
+    if d2 >= outer2 {
+        return 0;
+    }
+    let inner_r = (r2 - 1).max(0);
+    let inner2 = inner_r * inner_r;
+    if d2 <= inner2 {
+        return 255;
+    }
+    (((outer2 - d2) * 255) / (outer2 - inner2).max(1)) as u8
+}
 
-            // 三顆柔和極光光球之 Y 軸距離平方（每列僅算一次）
-            let dy1 = ny - 68;  // 左上 #634FA2 輔助紫星雲
-            let dy1_sq = dy1 * dy1;
-            let dy2 = ny - 198; // 右下 #B18672 暖陶土暮光
-            let dy2_sq = dy2 * dy2;
-            let dy3 = ny - 52;  // 右上 #FFE599 / #D9D2E9 柔金薄霧
-            let dy3_sq = dy3 * dy3;
+fn rasterize_aurora_strip(
+    rect: Rect,
+    dim_alpha: u8,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let ox0 = rect.x.max(sx);
+    let ox1 = rect.right().min(sx_end);
+    if ox1 <= ox0 {
+        return;
+    }
+    let w = rect.w.max(1);
+    let h = rect.h.max(1);
+    let ny = (((y - rect.y) * 256) / h) as i32; // 0..256
 
-            let bayer_row = if (y & 1) == 0 { [0i32, 2] } else { [3i32, 1] };
+    // 垂直深空暮色基底 (#141326 -> #29274C -> #35294F)
+    let base_row = if ny < 140 {
+        let t = ((ny * 255) / 140) as u8;
+        RgbColor::rgb(0x14, 0x13, 0x26).lerp(LiberatePalette::PRIMARY, t)
+    } else {
+        let t = (((ny - 140) * 255) / 116).min(255) as u8;
+        LiberatePalette::PRIMARY.lerp(RgbColor::rgb(0x3D, 0x2D, 0x52), t)
+    };
 
-            for (i, px_out) in strip.iter_mut().enumerate() {
-                let px = sx + (i as u32);
-                let nx = (((px * inv_w_q16) >> 16) as i32).min(256);
+    // 預先計算 3 個極光能量場之 Y 分量，內迴圈僅做加減乘與位移（零除法）
+    let dy1 = ny - 82;
+    let dy1_sq = dy1 * dy1;
+    const R1_SQ: i32 = 172 * 172;
 
-                let mut r = (base_row.r as i32) << 2;
-                let mut g = (base_row.g as i32) << 2;
-                let mut b = (base_row.b as i32) << 2;
+    let dy2 = ((ny - 196) * 3) / 2;
+    let dy2_sq = dy2 * dy2;
+    const R2_SQ: i32 = 176 * 176;
 
-                // Orb 1: Accent Violet (#634FA2) @ (64, 68), R^2 = 34000
-                let dx1 = nx - 64;
-                let d1 = dx1 * dx1 + dy1_sq;
-                if d1 < 34_000 {
-                    let t = ((34_000 - d1) * 256) / 34_000;
-                    let w1 = (t * t) >> 9; // 0..=128
-                    r += ((99 - base_row.r as i32) * w1) >> 5;
-                    g += ((79 - base_row.g as i32) * w1) >> 5;
-                    b += ((162 - base_row.b as i32) * w1) >> 5;
-                }
+    let x_step_q8 = ((256u64 << 8) / (w as u64)) as i32;
+    let mut nx_q8 = (((ox0 - rect.x) as i32) * x_step_q8) + 128;
+    let bayer_y = (y & 1) as i32;
 
-                // Orb 2: Warm Earth (#B18672) @ (204, 198), R^2 = 32000
-                let dx2 = nx - 204;
-                let d2 = dx2 * dx2 + dy2_sq;
-                if d2 < 32_000 {
-                    let t = ((32_000 - d2) * 256) / 32_000;
-                    let w2 = (t * t) >> 9; // 0..=128
-                    r += ((177 - base_row.r as i32) * w2 * 3) >> 7;
-                    g += ((134 - base_row.g as i32) * w2 * 3) >> 7;
-                    b += ((114 - base_row.b as i32) * w2 * 3) >> 7;
-                }
+    for (idx, px_out) in strip[(ox0 - sx) as usize..(ox1 - sx) as usize]
+        .iter_mut()
+        .enumerate()
+    {
+        let nx = nx_q8 >> 8;
+        nx_q8 += x_step_q8;
 
-                // Orb 3: Soft Cream / Lavender Crown (#FFE599) @ (176, 52), R^2 = 18000
-                let dx3 = nx - 176;
-                let d3 = dx3 * dx3 + dy3_sq;
-                if d3 < 18_000 {
-                    let t = ((18_000 - d3) * 256) / 18_000;
-                    let w3 = (t * t) >> 10; // 0..=64
-                    r += ((235 - base_row.r as i32) * w3) >> 6;
-                    g += ((215 - base_row.g as i32) * w3) >> 6;
-                    b += ((195 - base_row.b as i32) * w3) >> 6;
-                }
+        let mut r = base_row.r as i32;
+        let mut g = base_row.g as i32;
+        let mut b = base_row.b as i32;
 
-                let dither = bayer_row[(px & 1) as usize];
-                let mut rf = ((r + dither) >> 2).clamp(0, 255) as u8;
-                let mut gf = ((g + dither) >> 2).clamp(0, 255) as u8;
-                let mut bf = ((b + dither) >> 2).clamp(0, 255) as u8;
+        // 極光星雲 1：左上偏中 #634FA2 輔助紫柔和光暈
+        let dx1 = nx - 74;
+        let d1 = dx1 * dx1 + dy1_sq;
+        if d1 < R1_SQ {
+            let w1 = ((R1_SQ - d1) * 210) / R1_SQ;
+            let g1 = (w1 * w1) >> 8;
+            r += ((0x6E - r) * g1) >> 8;
+            g += ((0x56 - g) * g1) >> 8;
+            b += ((0xB8 - b) * g1) >> 8;
+        }
 
-                if darkened {
-                    // Launchpad 全螢幕模式壓暗背景並保留柔和色彩透出
-                    rf = ((rf as u16 * 135) >> 8) as u8;
-                    gf = ((gf as u16 * 135) >> 8) as u8;
-                    bf = ((bf as u16 * 148) >> 8) as u8;
-                }
+        // 極光星雲 2：右下地平線 #B18672 暖陶土 + #FFE599 柔金暮光
+        let dx2 = nx - 196;
+        let d2 = dx2 * dx2 + dy2_sq;
+        if d2 < R2_SQ {
+            let w2 = ((R2_SQ - d2) * 205) / R2_SQ;
+            let g2 = (w2 * w2) >> 8;
+            r += ((0xC4 - r) * g2) >> 8;
+            g += ((0x8F - g) * g2) >> 8;
+            b += ((0x76 - b) * g2) >> 8;
+        }
 
-                *px_out = RgbColor::rgb(rf, gf, bf);
+        // 極光絲帶 3：橫跨中段之流線極光弧帶 (#D9D2E9 / #FFDE59 微光)
+        let arc_x = nx - 118;
+        let wave_y = 114 + ((arc_x * arc_x) >> 8) - (nx >> 3);
+        let band_dist = (ny - wave_y).abs();
+        if band_dist < 44 {
+            let wb = ((44 - band_dist) * 96) / 44;
+            let gb = (wb * wb) >> 8;
+            r += ((0xE8 - r) * gb) >> 9;
+            g += ((0xDC - g) * gb) >> 9;
+            b += ((0xF6 - b) * gb) >> 9;
+        }
+
+        // 2x2 Bayer 有序微抖動消除 8-bit 漸層色帶
+        let bx = ((ox0 as usize + idx) & 1) as i32;
+        let dither = ((bx ^ (bayer_y << 1)) - 1).clamp(-1, 1);
+        let mut c = RgbColor::rgb(
+            (r + dither).clamp(0, 255) as u8,
+            (g + dither).clamp(0, 255) as u8,
+            (b + dither).clamp(0, 255) as u8,
+        );
+        if dim_alpha > 0 {
+            c = RgbaColor::rgba(0x12, 0x11, 0x22, dim_alpha).blend_over(c);
+        }
+        *px_out = c;
+    }
+}
+
+fn rasterize_rounded_fill_strip(
+    rect: Rect,
+    radius: u16,
+    color: RgbaColor,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let ox0 = rect.x.max(sx);
+    let ox1 = rect.right().min(sx_end);
+    if ox1 <= ox0 {
+        return;
+    }
+    let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
+    let in_middle_rows = y >= rect.y + r && y < rect.bottom().saturating_sub(r);
+
+    if r == 0 || in_middle_rows {
+        let s = &mut strip[(ox0 - sx) as usize..(ox1 - sx) as usize];
+        if color.a == 255 {
+            s.fill(RgbColor::rgb(color.r, color.g, color.b));
+        } else {
+            for px in s {
+                *px = color.blend_over(*px);
+            }
+        }
+        return;
+    }
+
+    // 頂底圓角列：中間直線段直接批次填色，僅左右 r 像素執行 2x SDF 抗鋸齒
+    let mid_x0 = (rect.x + r).max(ox0).min(ox1);
+    let mid_x1 = rect.right().saturating_sub(r).max(mid_x0).min(ox1);
+
+    for px in ox0..mid_x0 {
+        let cov = rounded_rect_coverage_2x(px as i32, y as i32, rect, radius);
+        if cov > 0 {
+            let i = (px - sx) as usize;
+            strip[i] = scale_rgba(color, cov).blend_over(strip[i]);
+        }
+    }
+    if mid_x1 > mid_x0 {
+        let s = &mut strip[(mid_x0 - sx) as usize..(mid_x1 - sx) as usize];
+        if color.a == 255 {
+            s.fill(RgbColor::rgb(color.r, color.g, color.b));
+        } else {
+            for p in s {
+                *p = color.blend_over(*p);
             }
         }
     }
+    for px in mid_x1..ox1 {
+        let cov = rounded_rect_coverage_2x(px as i32, y as i32, rect, radius);
+        if cov > 0 {
+            let i = (px - sx) as usize;
+            strip[i] = scale_rgba(color, cov).blend_over(strip[i]);
+        }
+    }
 }
 
-/// 回傳圓角矩形於像素 `(px, py)` 之 `(8x 反鋸齒內部覆蓋率 0..=255, 1px 雙邊反鋸齒邊框覆蓋率 0..=255)`
-#[inline]
-fn rounded_box_cov_and_rim_8x(px: u32, py: u32, rect: Rect, radius: u16) -> (u8, u8) {
-    let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
-    let in_x_mid = px >= rect.x + r && px + r < rect.right();
-    let in_y_mid = py >= rect.y + r && py + r < rect.bottom();
+fn rasterize_drop_shadow_strip(
+    caster: Rect,
+    radius: u16,
+    blur: u16,
+    offset_y: i16,
+    color: RgbaColor,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let b = blur as i32;
+    let cx0 = caster.x as i32;
+    let cy0 = caster.y as i32 + offset_y as i32;
+    let cx1 = caster.right() as i32;
+    let cy1 = caster.bottom() as i32 + offset_y as i32;
 
-    if r == 0 || in_x_mid || in_y_mid {
-        let edge_d = (px - rect.x)
-            .min(rect.right() - 1 - px)
-            .min(py - rect.y)
-            .min(rect.bottom() - 1 - py);
-        let rim = if edge_d == 0 { 255 } else { 0 };
-        return (255, rim);
+    let ox0 = (cx0 - b).max(sx as i32);
+    let ox1 = (cx1 + b).min(sx_end as i32);
+    if ox1 <= ox0 {
+        return;
     }
 
-    let cx8 = if px < rect.x + r {
-        (rect.x + r) * 8
-    } else {
-        (rect.right() - r) * 8
-    };
-    let cy8 = if py < rect.y + r {
-        (rect.y + r) * 8
-    } else {
-        (rect.bottom() - r) * 8
-    };
+    let r = (radius as i32)
+        .min((caster.w as i32) / 2)
+        .min((caster.h as i32) / 2);
+    let r2 = 2 * r;
+    let blur2 = (2 * b).max(1) as u32;
+    let blur2_sq = blur2 * blur2;
 
-    let px8 = px * 8 + 4;
-    let py8 = py * 8 + 4;
-    let dx8 = px8.abs_diff(cx8);
-    let dy8 = py8.abs_diff(cy8);
-    let dist8 = isqrt_u32(dx8 * dx8 + dy8 * dy8);
-    let r8 = r * 8;
+    let core_x0 = 2 * cx0 + r2;
+    let core_x1 = 2 * cx1 - r2;
+    let core_y0 = 2 * cy0 + r2;
+    let core_y1 = 2 * cy1 - r2;
 
-    if dist8 >= r8 + 4 {
-        return (0, 0);
-    }
-    let cov = if dist8 <= r8 - 4 {
-        255
+    let py2 = 2 * (y as i32) + 1;
+    let qy = if py2 < core_y0 {
+        (core_y0 - py2) as u32
+    } else if py2 > core_y1 {
+        (py2 - core_y1) as u32
     } else {
-        (((r8 + 4 - dist8) * 255) / 8) as u8
-    };
-
-    let rim = if dist8 <= r8 - 14 {
         0
-    } else if dist8 >= r8 - 4 {
-        cov
-    } else {
-        (((dist8 - (r8 - 14)) * 255) / 10) as u8
     };
 
-    (cov, rim)
+    for px in ox0..ox1 {
+        let px2 = 2 * px + 1;
+        let qx = if px2 < core_x0 {
+            (core_x0 - px2) as u32
+        } else if px2 > core_x1 {
+            (px2 - core_x1) as u32
+        } else {
+            0
+        };
+
+        let dist2 = if qx == 0 {
+            qy
+        } else if qy == 0 {
+            qx
+        } else {
+            isqrt_u32(qx * qx + qy * qy)
+        };
+
+        let over2 = dist2.saturating_sub(r2 as u32);
+        if over2 >= blur2 {
+            continue;
+        }
+        let t = blur2 - over2;
+        let alpha = ((color.a as u32 * t * t) / blur2_sq) as u8;
+        if alpha > 0 {
+            let idx = (px as u32 - sx) as usize;
+            strip[idx] = RgbaColor::rgba(color.r, color.g, color.b, alpha).blend_over(strip[idx]);
+        }
+    }
 }
 
-#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_icon_on_strip(
+    ix: u32,
+    iy: u32,
+    size: u16,
+    kind: UiIconKind,
+    color: RgbaColor,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let sz = size as u32;
+    let ox0 = ix.max(sx);
+    let ox1 = (ix + sz).min(sx_end);
+    if ox1 <= ox0 || sz < 8 {
+        return;
+    }
+
+    // 正規化至 16x16 虛擬向量網格，支援任意圖示尺寸縮放
+    let ny = (((y - iy) * 16) / sz) as i32;
+    for px in ox0..ox1 {
+        let nx = (((px - ix) * 16) / sz) as i32;
+        let idx = (px - sx) as usize;
+
+        if kind == UiIconKind::PointerCursor {
+            // 現代 macOS / Win11 風格斜箭咀游標：白邊外框 + 深藍紫實心內核
+            if nx <= 11 && ny >= nx && ny <= 14 {
+                let in_head = ny <= 10 && nx <= (ny * 3) / 4 + 1;
+                let in_stem = ny > 10 && ny <= 14 && (nx >= (ny - 7) / 2 && nx <= (ny - 7) / 2 + 2);
+                if in_head || in_stem {
+                    let is_border = nx == 0
+                        || ny == nx
+                        || (ny == 10 && nx > 4)
+                        || (in_head && nx == (ny * 3) / 4 + 1)
+                        || (in_stem && (nx == (ny - 7) / 2 || nx == (ny - 7) / 2 + 2 || ny == 14));
+                    if is_border {
+                        strip[idx] = LiberatePalette::PURE_WHITE;
+                    } else {
+                        strip[idx] = LiberatePalette::DEEP_CANVAS;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let cov: u8 = match kind {
+            UiIconKind::LiberateTiles => {
+                // Liberate 四格圓角星徽（左上、右上、左下主格 + 右下旋轉亮點）
+                let in_tl = (2..=6).contains(&nx) && (2..=6).contains(&ny);
+                let in_tr = (9..=13).contains(&nx) && (2..=6).contains(&ny);
+                let in_bl = (2..=6).contains(&nx) && (9..=13).contains(&ny);
+                let in_br = (nx - 11).abs() + (ny - 11).abs() <= 3;
+                if in_tl || in_tr || in_bl || in_br {
+                    let corner_cut = ((nx == 2 || nx == 6) && (ny == 2 || ny == 6))
+                        || ((nx == 9 || nx == 13) && (ny == 2 || ny == 6))
+                        || ((nx == 2 || nx == 6) && (ny == 9 || ny == 13));
+                    if corner_cut { 110 } else { 255 }
+                } else {
+                    0
+                }
+            }
+            UiIconKind::SearchGlass => {
+                let dx = nx - 6;
+                let dy = ny - 6;
+                let d2 = dx * dx + dy * dy;
+                let ring = (12..=24).contains(&d2);
+                let handle = nx >= 10 && ny >= 10 && (nx - ny).abs() <= 1 && nx <= 14;
+                if ring || handle { 240 } else { 0 }
+            }
+            UiIconKind::WifiSignal => {
+                let dx = nx - 8;
+                let dy = ny - 12;
+                let d2 = dx * dx + dy * dy;
+                let in_cone = dy <= 0 && dx.abs() <= (-dy) + 1;
+                let dot = d2 <= 2;
+                let arc1 = in_cone && (18..=30).contains(&d2);
+                let arc2 = in_cone && (56..=78).contains(&d2);
+                if dot || arc1 || arc2 { 245 } else { 0 }
+            }
+            UiIconKind::VolumeWave => {
+                let cone = ((2..=4).contains(&nx) && (6..=9).contains(&ny))
+                    || ((5..=7).contains(&nx) && (8 - ny).abs() <= (nx - 2));
+                let dx = nx - 7;
+                let dy = ny - 8;
+                let d2 = dx * dx + dy * dy;
+                let wave = nx >= 9 && ((12..=20).contains(&d2) || (32..=46).contains(&d2));
+                if cone || wave { 240 } else { 0 }
+            }
+            UiIconKind::ControlSliders => {
+                let top_track = (2..=13).contains(&nx) && (4..=6).contains(&ny);
+                let bot_track = (2..=13).contains(&nx) && (10..=12).contains(&ny);
+                let knob1 = (nx - 10).abs() <= 2 && (ny - 5).abs() <= 2;
+                let knob2 = (nx - 5).abs() <= 2 && (ny - 11).abs() <= 2;
+                if knob1 || knob2 {
+                    255
+                } else if top_track || bot_track {
+                    135
+                } else {
+                    0
+                }
+            }
+            UiIconKind::FolderGlyph => {
+                let tab = (2..=6).contains(&nx) && (3..=4).contains(&ny);
+                let body = (2..=13).contains(&nx) && (5..=12).contains(&ny);
+                if tab || body { 245 } else { 0 }
+            }
+            UiIconKind::TerminalGlyph => {
+                let arrow = (3..=7).contains(&nx)
+                    && ((ny >= 4 && ny <= 8 && (nx - 3) == (ny - 4))
+                        || (ny > 8 && ny <= 12 && (nx - 3) == (12 - ny)));
+                let bar = (8..=13).contains(&nx) && ny == 12;
+                if arrow || bar { 255 } else { 0 }
+            }
+            UiIconKind::CodeGlyph => {
+                let left_br = nx <= 6 && (ny - 8).abs() <= 4 && (6 - nx) == (ny - 8).abs();
+                let right_br = nx >= 9 && (ny - 8).abs() <= 4 && (nx - 9) == (ny - 8).abs();
+                if left_br || right_br { 255 } else { 0 }
+            }
+            UiIconKind::StoreBag => {
+                let bag = (3..=12).contains(&nx) && (6..=13).contains(&ny);
+                let handle = (6..=9).contains(&nx) && (3..=5).contains(&ny) && (nx == 6 || nx == 9 || ny == 3);
+                if bag || handle { 245 } else { 0 }
+            }
+            UiIconKind::ShieldLock => {
+                let half_w = if ny < 3 || ny > 13 {
+                    -1
+                } else if ny <= 8 {
+                    5
+                } else {
+                    13 - ny
+                };
+                if (nx - 8).abs() <= half_w { 245 } else { 0 }
+            }
+            UiIconKind::GlobeBrowser => {
+                let dx = nx - 8;
+                let dy = ny - 8;
+                let d2 = dx * dx + dy * dy;
+                let outer = (22..=36).contains(&d2);
+                let cross = d2 <= 36 && (dx.abs() <= 1 || dy.abs() <= 1);
+                if outer || cross { 245 } else { 0 }
+            }
+            UiIconKind::HomeGlyph => {
+                let roof = (3..=7).contains(&ny) && (nx - 8).abs() <= (ny - 2);
+                let wall = (8..=13).contains(&ny) && (4..=12).contains(&nx) && !((7..=9).contains(&nx) && ny >= 10);
+                if roof || wall { 245 } else { 0 }
+            }
+            UiIconKind::BackChevron => {
+                let hit = (4..=12).contains(&ny) && ((nx - 5) - (ny - 8).abs()).abs() <= 1;
+                if hit { 255 } else { 0 }
+            }
+            UiIconKind::PaletteSpark => {
+                let d = (nx - 8).abs() + (ny - 8).abs();
+                if d <= 5 && !(nx == 8 && ny == 8) { 245 } else { 0 }
+            }
+            UiIconKind::PointerCursor => 0,
+        };
+
+        if cov > 0 {
+            strip[idx] = scale_rgba(color, cov).blend_over(strip[idx]);
+        }
+    }
+}
+
 fn rasterize_cmd_on_strip(
     cmd: &DrawCmd<'_>,
     sx: u32,
@@ -754,6 +1093,9 @@ fn rasterize_cmd_on_strip(
     strip: &mut [RgbColor],
 ) {
     match *cmd {
+        DrawCmd::AuroraBackdrop { rect, dim_alpha } => {
+            rasterize_aurora_strip(rect, dim_alpha, sx, sx_end, y, strip);
+        }
         DrawCmd::SolidRect { rect, color } => {
             let ox0 = rect.x.max(sx);
             let ox1 = rect.right().min(sx_end);
@@ -776,8 +1118,7 @@ fn rasterize_cmd_on_strip(
             if ox1 > ox0 {
                 let denom = rect.h.saturating_sub(1).max(1);
                 let t = (((y - rect.y) * 255) / denom).min(255) as u8;
-                let row_c = top.lerp(bottom, t);
-                strip[(ox0 - sx) as usize..(ox1 - sx) as usize].fill(row_c);
+                strip[(ox0 - sx) as usize..(ox1 - sx) as usize].fill(top.lerp(bottom, t));
             }
         }
         DrawCmd::BorderRect {
@@ -806,191 +1147,92 @@ fn rasterize_cmd_on_strip(
                 }
             }
         }
+        DrawCmd::DropShadow {
+            caster,
+            radius,
+            blur,
+            offset_y,
+            color,
+        } => {
+            rasterize_drop_shadow_strip(caster, radius, blur, offset_y, color, sx, sx_end, y, strip);
+        }
         DrawCmd::RoundedRect {
             rect,
             radius,
             color,
         } => {
-            let ox0 = rect.x.max(sx);
-            let ox1 = rect.right().min(sx_end);
-            if ox1 <= ox0 {
-                return;
-            }
-            let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
-            let in_y_mid = y >= rect.y + r && y + r < rect.bottom();
-            if r == 0 || in_y_mid {
-                for dst in &mut strip[(ox0 - sx) as usize..(ox1 - sx) as usize] {
-                    *dst = color.blend_over(*dst);
-                }
-            } else {
-                for px in ox0..ox1 {
-                    let (cov, _) = rounded_box_cov_and_rim_8x(px, y, rect, radius);
-                    if cov > 0 {
-                        let eff_a = ((color.a as u16 * cov as u16 + 127) / 255) as u8;
-                        let c = RgbaColor::rgba(color.r, color.g, color.b, eff_a);
-                        let slot = (px - sx) as usize;
-                        strip[slot] = c.blend_over(strip[slot]);
-                    }
-                }
-            }
+            rasterize_rounded_fill_strip(rect, radius, color, sx, sx_end, y, strip);
         }
-        DrawCmd::ShadowRect {
+        DrawCmd::RoundedGradient {
             rect,
             radius,
-            blur,
-            max_alpha,
+            top,
+            bottom,
+            alpha,
         } => {
-            let b = blur as u32;
-            let bx0 = rect.x.saturating_sub(b).max(sx);
-            let bx1 = rect.right().saturating_add(b).min(sx_end);
-            if bx1 <= bx0 {
-                return;
-            }
-            let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
-            let ix0 = rect.x + r;
-            let ix1 = rect.right() - r;
-            let iy0 = rect.y + r;
-            let iy1 = rect.bottom() - r;
-            let qy = if y < iy0 {
-                iy0 - y
-            } else if y >= iy1 {
-                y + 1 - iy1
-            } else {
-                0
-            };
-            let b4 = b * 4;
-            let r4 = r * 4;
-            let denom = (b4 * b4).max(1);
-
-            for px in bx0..bx1 {
-                let qx = if px < ix0 {
-                    ix0 - px
-                } else if px >= ix1 {
-                    px + 1 - ix1
-                } else {
-                    0
-                };
-                let dist4 = if qx == 0 {
-                    qy * 4
-                } else if qy == 0 {
-                    qx * 4
-                } else {
-                    isqrt_u32((qx * 4) * (qx * 4) + (qy * 4) * (qy * 4))
-                };
-                let out4 = dist4.saturating_sub(r4);
-                if out4 < b4 {
-                    let rem = b4 - out4;
-                    let a = (((max_alpha as u32) * rem * rem) / denom) as u8;
-                    if a > 0 {
-                        let slot = (px - sx) as usize;
-                        strip[slot] = RgbaColor::rgba(8, 7, 18, a).blend_over(strip[slot]);
-                    }
-                }
-            }
+            let denom = rect.h.saturating_sub(1).max(1);
+            let t = (((y - rect.y) * 255) / denom).min(255) as u8;
+            let row_c = RgbaColor::from_rgb(top.lerp(bottom, t), alpha);
+            rasterize_rounded_fill_strip(rect, radius, row_c, sx, sx_end, y, strip);
         }
-        DrawCmd::GlassPanel {
+        DrawCmd::RoundedBorder {
             rect,
             radius,
-            tint,
-            border_alpha,
-        } => {
-            let ox0 = rect.x.max(sx);
-            let ox1 = rect.right().min(sx_end);
-            if ox1 <= ox0 {
-                return;
-            }
-            let sheen = (10u32.saturating_sub(((y - rect.y) * 10) / rect.h.max(1))) as u8;
-            let glass_tint = RgbaColor::rgba(
-                tint.r.saturating_add(sheen),
-                tint.g.saturating_add(sheen),
-                tint.b.saturating_add(sheen + 2),
-                tint.a,
-            );
-            let is_top_light = y <= rect.y + (radius as u32).max(2);
-            let rim_base_a = if is_top_light {
-                (border_alpha as u16 + 44).min(230) as u8
-            } else {
-                border_alpha
-            };
-
-            for px in ox0..ox1 {
-                let (cov, rim) = rounded_box_cov_and_rim_8x(px, y, rect, radius);
-                if cov == 0 {
-                    continue;
-                }
-                let slot = (px - sx) as usize;
-                let dst = strip[slot];
-
-                // 模擬毛玻璃散射：輕微向平均亮度收斂並微提亮背景
-                let luma = ((dst.r as u32 * 77 + dst.g as u32 * 150 + dst.b as u32 * 29) >> 8) as u8;
-                let frosted_bg = dst.lerp(RgbColor::rgb(luma.saturating_add(14), luma.saturating_add(14), luma.saturating_add(20)), 44);
-                let panel_c = glass_tint.blend_over(frosted_bg);
-
-                let mut out_c = if cov == 255 {
-                    panel_c
-                } else {
-                    dst.lerp(panel_c, cov)
-                };
-
-                if rim > 0 && rim_base_a > 0 {
-                    let ra = ((rim_base_a as u16 * rim as u16 + 127) / 255) as u8;
-                    out_c = RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ra).blend_over(out_c);
-                }
-                strip[slot] = out_c;
-            }
-        }
-        DrawCmd::Circle {
-            cx,
-            cy,
-            radius,
+            thickness,
             color,
         } => {
-            let r = radius as u32;
-            let x0 = cx.saturating_sub(r + 1).max(sx);
-            let x1 = cx.saturating_add(r + 2).min(sx_end);
-            if x1 <= x0 {
+            let ox0 = rect.x.max(sx);
+            let ox1 = rect.right().min(sx_end);
+            if ox1 <= ox0 {
                 return;
             }
-            let r8 = r * 8;
-            let cy8 = cy * 8 + 4;
-            let py8 = y * 8 + 4;
-            let dy8 = py8.abs_diff(cy8);
-            for px in x0..x1 {
-                let px8 = px * 8 + 4;
-                let dx8 = px8.abs_diff(cx * 8 + 4);
-                let dist8 = isqrt_u32(dx8 * dx8 + dy8 * dy8);
-                if dist8 < r8 + 4 {
-                    let cov = if dist8 <= r8.saturating_sub(4) {
-                        255
-                    } else {
-                        (((r8 + 4 - dist8) * 255) / 8) as u8
-                    };
-                    let eff_a = ((color.a as u16 * cov as u16 + 127) / 255) as u8;
-                    let slot = (px - sx) as usize;
-                    strip[slot] =
-                        RgbaColor::rgba(color.r, color.g, color.b, eff_a).blend_over(strip[slot]);
+            let t = thickness as u32;
+            let inner = rect.inset(t);
+            let inner_r = radius.saturating_sub(thickness);
+            let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
+
+            // 中間直線邊框列快速路徑：直接跳過內部空白區段
+            if y >= rect.y + r && y < rect.bottom().saturating_sub(r) && !inner.is_empty() {
+                let lx1 = inner.x.min(ox1);
+                if lx1 > ox0 {
+                    for px in &mut strip[(ox0 - sx) as usize..(lx1 - sx) as usize] {
+                        *px = color.blend_over(*px);
+                    }
+                }
+                let rx0 = inner.right().max(ox0);
+                if ox1 > rx0 {
+                    for px in &mut strip[(rx0 - sx) as usize..(ox1 - sx) as usize] {
+                        *px = color.blend_over(*px);
+                    }
+                }
+                return;
+            }
+
+            for px in ox0..ox1 {
+                let cov_out = rounded_rect_coverage_2x(px as i32, y as i32, rect, radius);
+                if cov_out == 0 {
+                    continue;
+                }
+                let cov_in = if inner.is_empty() {
+                    0
+                } else {
+                    rounded_rect_coverage_2x(px as i32, y as i32, inner, inner_r)
+                };
+                let cov = cov_out.saturating_sub(cov_in);
+                if cov > 0 {
+                    let i = (px - sx) as usize;
+                    strip[i] = scale_rgba(color, cov).blend_over(strip[i]);
                 }
             }
         }
-        DrawCmd::Cursor { x, y: cy } => {
-            let row = (y - cy) as usize;
-            if row >= 18 || x >= sx_end || x + 12 <= sx {
-                return;
-            }
-            let (outline_bits, fill_bits) = CURSOR_ARROW_12X18[row];
-            for bit in 0..12u32 {
-                let px = x + bit;
-                if px < sx || px >= sx_end {
-                    continue;
-                }
-                let mask = 1u16 << (11 - bit);
-                let slot = (px - sx) as usize;
-                if (fill_bits & mask) != 0 {
-                    strip[slot] = LiberatePalette::PURE_WHITE;
-                } else if (outline_bits & mask) != 0 {
-                    strip[slot] = RgbColor::rgb(18, 17, 34);
-                }
-            }
+        DrawCmd::Icon {
+            x,
+            y: iy,
+            size,
+            kind,
+            color,
+        } => {
+            rasterize_icon_on_strip(x, iy, size, kind, color, sx, sx_end, y, strip);
         }
         DrawCmd::Text {
             x,
@@ -999,279 +1241,226 @@ fn rasterize_cmd_on_strip(
             text,
             fg,
         } => {
-            let sc = (scale.clamp(1, 3)) as u32;
-            let total_w = measure_text_px(text, scale);
-            if x >= sx_end || x.saturating_add(total_w) <= sx {
-                return;
-            }
-            let rel_y = y - ty;
-            let glyph_row = (rel_y / sc) as usize;
-            if glyph_row >= 16 {
-                return;
-            }
-            let sub_y = (rel_y % sc) as usize;
-
-            let mut pen_x = x;
-            for &ch in text.as_bytes() {
-                let (glyph, min_col, adv) = glyph_metrics_8x16(ch);
-                let gw = adv * sc;
-                if pen_x >= sx_end {
-                    break;
-                }
-                if pen_x + gw <= sx || ch == b' ' {
-                    pen_x += gw;
-                    continue;
-                }
-
-                let ink_cols = adv.saturating_sub(1);
-                for c in 0..ink_cols {
-                    let src_col = min_col + c;
-                    if src_col >= 8 {
-                        break;
-                    }
-                    let bit_on = ((glyph[glyph_row] >> (7 - src_col)) & 1) != 0;
-                    for sx_sub in 0..sc {
-                        let px = pen_x + c * sc + sx_sub;
-                        if px < sx || px >= sx_end {
-                            continue;
-                        }
-                        let alpha = sample_smoothed_glyph_alpha(
-                            &glyph,
-                            src_col as usize,
-                            glyph_row,
-                            bit_on,
-                            sc as usize,
-                            sx_sub as usize,
-                            sub_y,
-                        );
-                        if alpha > 0 {
-                            let slot = (px - sx) as usize;
-                            strip[slot] =
-                                RgbaColor::from_rgb(fg, alpha).blend_over(strip[slot]);
-                        }
-                    }
-                }
-                pen_x += gw;
-            }
+            rasterize_smooth_text_on_strip(x, ty, scale, text, fg, sx, sx_end, y, strip);
         }
     }
 }
 
-#[inline]
-fn glyph_bit(glyph: &[u8; 16], col: isize, row: isize) -> bool {
-    if col < 0 || col >= 8 || row < 0 || row >= 16 {
-        return false;
-    }
-    ((glyph[row as usize] >> (7 - col as usize)) & 1) != 0
-}
+// ============================================================================
+// 4. 現代 8x16 比例字距（Proportional Sans-Serif）+ 對角次像素抗鋸齒字型引擎
+// ============================================================================
 
-/// 曲線轉角灰階反鋸齒（保留 L/T/E 直角銳利度，僅對斜線與圓弧階梯補上平滑過渡像素）
-#[inline]
-fn sample_smoothed_glyph_alpha(
-    glyph: &[u8; 16],
-    col: usize,
-    row: usize,
-    bit_on: bool,
-    scale: usize,
-    sub_x: usize,
-    sub_y: usize,
-) -> u8 {
-    let c = col as isize;
-    let r = row as isize;
-    if scale == 1 {
-        if bit_on {
-            return 255;
-        }
-        let n = glyph_bit(glyph, c, r - 1);
-        let s = glyph_bit(glyph, c, r + 1);
-        let w = glyph_bit(glyph, c - 1, r);
-        let e = glyph_bit(glyph, c + 1, r);
-        let smooth_corner = (n && w && !glyph_bit(glyph, c - 1, r - 1))
-            || (n && e && !glyph_bit(glyph, c + 1, r - 1))
-            || (s && w && !glyph_bit(glyph, c - 1, r + 1))
-            || (s && e && !glyph_bit(glyph, c + 1, r + 1));
-        return if smooth_corner { 76 } else { 0 };
-    }
-
-    // Scale >= 2：Scale2x 斜角曲線插值 + 邊緣半透明柔化
-    let dir_y = if sub_y * 2 < scale { -1 } else { 1 };
-    let dir_x = if sub_x * 2 < scale { -1 } else { 1 };
-    let v_adj = glyph_bit(glyph, c, r + dir_y);
-    let h_adj = glyph_bit(glyph, c + dir_x, r);
-    let diag = glyph_bit(glyph, c + dir_x, r + dir_y);
-
-    if bit_on {
-        if !v_adj && !h_adj && !diag {
-            210
-        } else {
-            255
-        }
-    } else if v_adj && h_adj && !diag {
-        172
-    } else {
-        0
-    }
-}
-
-const CURSOR_ARROW_12X18: [(u16, u16); 18] = [
-    (0b1000_0000_0000, 0b0000_0000_0000),
-    (0b1100_0000_0000, 0b0000_0000_0000),
-    (0b1110_0000_0000, 0b0100_0000_0000),
-    (0b1111_0000_0000, 0b0110_0000_0000),
-    (0b1111_1000_0000, 0b0111_0000_0000),
-    (0b1111_1100_0000, 0b0111_1000_0000),
-    (0b1111_1110_0000, 0b0111_1100_0000),
-    (0b1111_1111_0000, 0b0111_1110_0000),
-    (0b1111_1111_1000, 0b0111_1111_0000),
-    (0b1111_1111_1100, 0b0111_1111_1000),
-    (0b1111_1111_1110, 0b0111_1111_1100),
-    (0b1111_1110_0000, 0b0111_1100_0000),
-    (0b1110_1111_0000, 0b0100_0110_0000),
-    (0b1100_1111_0000, 0b0000_0110_0000),
-    (0b1000_0111_1000, 0b0000_0011_0000),
-    (0b0000_0111_1000, 0b0000_0011_0000),
-    (0b0000_0011_0000, 0b0000_0000_0000),
-    (0b0000_0000_0000, 0b0000_0000_0000),
-];
-
-/// 量度比例字型字串像素寬度（供選單列、膠囊標籤與置中標題精確排版）
-pub const fn measure_text_px(text: &str, scale: u8) -> u32 {
-    let sc = (if scale < 1 {
-        1
-    } else if scale > 3 {
-        3
-    } else {
-        scale
-    }) as u32;
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
+/// 計算比例字距文字像素總寬度，供按鈕置中與選單列右對齊排版
+pub fn measure_text_width(text: &str, scale: u8) -> u32 {
+    let sc = (scale.max(1).min(3)) as u32;
     let mut w = 0u32;
-    while i < bytes.len() {
-        let (_, _, adv) = glyph_metrics_8x16(bytes[i]);
-        w += adv * sc;
-        i += 1;
+    for &b in text.as_bytes() {
+        w = w.saturating_add((glyph_advance_px(b) as u32) * sc);
     }
     w
 }
 
 #[inline]
-const fn glyph_metrics_8x16(ch: u8) -> ([u8; 16], u32, u32) {
-    let g = ui_glyph_8x16(ch);
-    if ch == b' ' {
-        return (g, 0, 4);
+const fn glyph_advance_px(ch: u8) -> u8 {
+    match ch {
+        b' ' => 4,
+        b'i' | b'l' | b'!' | b'|' | b':' | b';' | b'.' | b',' | b'\'' => 4,
+        b'I' | b'j' | b't' | b'f' | b'(' | b')' | b'[' | b']' => 5,
+        b'r' | b'-' => 6,
+        b'm' | b'w' | b'M' | b'W' | b'@' | b'#' => 9,
+        _ => 7,
     }
-    let mut or_bits = 0u8;
-    let mut i = 0usize;
-    while i < 16 {
-        or_bits |= g[i];
-        i += 1;
-    }
-    if or_bits == 0 {
-        return (g, 0, 4);
-    }
-    let min_col = or_bits.leading_zeros();
-    let max_col = 7 - or_bits.trailing_zeros();
-    let ink_w = (max_col - min_col) + 1;
-    (g, min_col, ink_w + 2)
 }
 
-/// 現代無襯線 8x16 UI 點陣字型（大寫高 10px、小寫 x-height 7px、基準線 row 11、下延線 row 12..14）
+#[inline]
+fn glyph_bit(glyph: &[u8; 16], gx: i32, gy: i32) -> bool {
+    if !(0..8).contains(&gx) || !(0..16).contains(&gy) {
+        return false;
+    }
+    ((glyph[gy as usize] >> (7 - gx)) & 1) != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_smooth_text_on_strip(
+    tx: u32,
+    ty: u32,
+    scale: u8,
+    text: &str,
+    fg: RgbColor,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let sc = (scale.max(1).min(3)) as u32;
+    if tx >= sx_end || y < ty {
+        return;
+    }
+    let rel_y = y - ty;
+    let gy = (rel_y / sc) as i32;
+    if gy >= 16 {
+        return;
+    }
+    let sub_y = (rel_y % sc) as i32;
+
+    let mut pen_x = tx;
+    for &ch in text.as_bytes() {
+        let adv = (glyph_advance_px(ch) as u32) * sc;
+        let char_end = pen_x + 8 * sc;
+        if pen_x >= sx_end {
+            break;
+        }
+        if char_end <= sx || ch == b' ' {
+            pen_x += adv;
+            continue;
+        }
+
+        let glyph = ui_glyph_8x16(ch);
+        let px0 = pen_x.max(sx);
+        let px1 = char_end.min(sx_end);
+
+        for px in px0..px1 {
+            let rel_x = px - pen_x;
+            let gx = (rel_x / sc) as i32;
+            let on = glyph_bit(&glyph, gx, gy);
+
+            let cov: u8 = if sc == 1 {
+                if on {
+                    255
+                } else {
+                    // 1x 比例字對角平滑：僅於斜筆畫內凹轉角補入 36% 次像素灰階，保持直橫筆畫銳利
+                    let up = glyph_bit(&glyph, gx, gy - 1);
+                    let dn = glyph_bit(&glyph, gx, gy + 1);
+                    let lt = glyph_bit(&glyph, gx - 1, gy);
+                    let rt = glyph_bit(&glyph, gx + 1, gy);
+                    let diag = (up && lt && !glyph_bit(&glyph, gx - 1, gy - 1))
+                        || (up && rt && !glyph_bit(&glyph, gx + 1, gy - 1))
+                        || (dn && lt && !glyph_bit(&glyph, gx - 1, gy + 1))
+                        || (dn && rt && !glyph_bit(&glyph, gx + 1, gy + 1));
+                    if diag { 92 } else { 0 }
+                }
+            } else {
+                // 2x/3x 大字標題 HQ 對角圓滑插值：消除放大方塊鋸齒
+                let sub_x = (rel_x % sc) as i32;
+                let nx = if sub_x * 2 < (sc as i32) { gx - 1 } else { gx + 1 };
+                let ny = if sub_y * 2 < (sc as i32) { gy - 1 } else { gy + 1 };
+                let h_nb = glyph_bit(&glyph, nx, gy);
+                let v_nb = glyph_bit(&glyph, gx, ny);
+                let d_nb = glyph_bit(&glyph, nx, ny);
+                if on {
+                    if !h_nb && !v_nb && !d_nb { 185 } else { 255 }
+                } else if h_nb && v_nb && !d_nb {
+                    148
+                } else {
+                    0
+                }
+            };
+
+            if cov > 0 {
+                let idx = (px - sx) as usize;
+                strip[idx] = RgbaColor::from_rgb(fg, cov).blend_over(strip[idx]);
+            }
+        }
+
+        pen_x += adv;
+    }
+}
+
+/// 現代高可讀性 8x16 無襯線字型（基線位於第 12 列，大寫高度 10px，小寫 x-height 7px）
 const fn ui_glyph_8x16(ch: u8) -> [u8; 16] {
     match ch {
-        b'A' => [0x00,0x00,0x18,0x24,0x24,0x42,0x42,0x7E,0x42,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'B' => [0x00,0x00,0x7C,0x42,0x42,0x42,0x7C,0x42,0x42,0x42,0x42,0x7C,0x00,0x00,0x00,0x00],
-        b'C' => [0x00,0x00,0x3C,0x42,0x40,0x40,0x40,0x40,0x40,0x40,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'D' => [0x00,0x00,0x78,0x44,0x42,0x42,0x42,0x42,0x42,0x42,0x44,0x78,0x00,0x00,0x00,0x00],
-        b'E' => [0x00,0x00,0x7E,0x40,0x40,0x40,0x7C,0x40,0x40,0x40,0x40,0x7E,0x00,0x00,0x00,0x00],
-        b'F' => [0x00,0x00,0x7E,0x40,0x40,0x40,0x7C,0x40,0x40,0x40,0x40,0x40,0x00,0x00,0x00,0x00],
-        b'G' => [0x00,0x00,0x3C,0x42,0x40,0x40,0x40,0x4E,0x42,0x42,0x46,0x3A,0x00,0x00,0x00,0x00],
-        b'H' => [0x00,0x00,0x42,0x42,0x42,0x42,0x7E,0x42,0x42,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'I' => [0x00,0x00,0x38,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x38,0x00,0x00,0x00,0x00],
-        b'J' => [0x00,0x00,0x1E,0x04,0x04,0x04,0x04,0x04,0x04,0x44,0x44,0x38,0x00,0x00,0x00,0x00],
-        b'K' => [0x00,0x00,0x42,0x44,0x48,0x50,0x60,0x50,0x48,0x44,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'L' => [0x00,0x00,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x7E,0x00,0x00,0x00,0x00],
-        b'M' => [0x00,0x00,0x82,0xC6,0xAA,0x92,0x82,0x82,0x82,0x82,0x82,0x82,0x00,0x00,0x00,0x00],
-        b'N' => [0x00,0x00,0x42,0x62,0x52,0x52,0x4A,0x4A,0x46,0x46,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'O' => [0x00,0x00,0x3C,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'P' => [0x00,0x00,0x7C,0x42,0x42,0x42,0x7C,0x40,0x40,0x40,0x40,0x40,0x00,0x00,0x00,0x00],
-        b'Q' => [0x00,0x00,0x3C,0x42,0x42,0x42,0x42,0x42,0x42,0x4A,0x44,0x3A,0x00,0x00,0x00,0x00],
-        b'R' => [0x00,0x00,0x7C,0x42,0x42,0x42,0x7C,0x48,0x44,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'S' => [0x00,0x00,0x3C,0x42,0x40,0x30,0x0C,0x02,0x02,0x02,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'T' => [0x00,0x00,0x7E,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x00,0x00,0x00,0x00],
-        b'U' => [0x00,0x00,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'V' => [0x00,0x00,0x42,0x42,0x42,0x42,0x24,0x24,0x24,0x18,0x18,0x18,0x00,0x00,0x00,0x00],
-        b'W' => [0x00,0x00,0x82,0x82,0x82,0x82,0x92,0x92,0x92,0xAA,0xC6,0x82,0x00,0x00,0x00,0x00],
-        b'X' => [0x00,0x00,0x42,0x42,0x24,0x18,0x18,0x18,0x24,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'Y' => [0x00,0x00,0x44,0x44,0x28,0x28,0x10,0x10,0x10,0x10,0x10,0x10,0x00,0x00,0x00,0x00],
-        b'Z' => [0x00,0x00,0x7E,0x02,0x04,0x08,0x10,0x10,0x20,0x40,0x40,0x7E,0x00,0x00,0x00,0x00],
+        b'A' => [0x00,0x00,0x18,0x3C,0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'B' => [0x00,0x00,0x7C,0x66,0x66,0x66,0x7C,0x66,0x66,0x66,0x66,0x7C,0x00,0x00,0x00,0x00],
+        b'C' => [0x00,0x00,0x3C,0x66,0x60,0x60,0x60,0x60,0x60,0x60,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'D' => [0x00,0x00,0x78,0x6C,0x66,0x66,0x66,0x66,0x66,0x66,0x6C,0x78,0x00,0x00,0x00,0x00],
+        b'E' => [0x00,0x00,0x7E,0x60,0x60,0x60,0x7C,0x60,0x60,0x60,0x60,0x7E,0x00,0x00,0x00,0x00],
+        b'F' => [0x00,0x00,0x7E,0x60,0x60,0x60,0x7C,0x60,0x60,0x60,0x60,0x60,0x00,0x00,0x00,0x00],
+        b'G' => [0x00,0x00,0x3C,0x66,0x60,0x60,0x60,0x6E,0x66,0x66,0x66,0x3E,0x00,0x00,0x00,0x00],
+        b'H' => [0x00,0x00,0x66,0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'I' => [0x00,0x00,0x78,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x78,0x00,0x00,0x00,0x00],
+        b'J' => [0x00,0x00,0x1E,0x0C,0x0C,0x0C,0x0C,0x0C,0x0C,0x6C,0x6C,0x38,0x00,0x00,0x00,0x00],
+        b'K' => [0x00,0x00,0x66,0x66,0x6C,0x78,0x70,0x78,0x6C,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'L' => [0x00,0x00,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x7E,0x00,0x00,0x00,0x00],
+        b'M' => [0x00,0x00,0x63,0x77,0x7F,0x6B,0x63,0x63,0x63,0x63,0x63,0x63,0x00,0x00,0x00,0x00],
+        b'N' => [0x00,0x00,0x66,0x76,0x76,0x7E,0x6E,0x6E,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'O' => [0x00,0x00,0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'P' => [0x00,0x00,0x7C,0x66,0x66,0x66,0x7C,0x60,0x60,0x60,0x60,0x60,0x00,0x00,0x00,0x00],
+        b'Q' => [0x00,0x00,0x3C,0x66,0x66,0x66,0x66,0x66,0x66,0x6E,0x3C,0x0E,0x00,0x00,0x00,0x00],
+        b'R' => [0x00,0x00,0x7C,0x66,0x66,0x66,0x7C,0x78,0x6C,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'S' => [0x00,0x00,0x3C,0x66,0x60,0x60,0x3C,0x06,0x06,0x06,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'T' => [0x00,0x00,0x7E,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00],
+        b'U' => [0x00,0x00,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'V' => [0x00,0x00,0x66,0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x3C,0x18,0x00,0x00,0x00,0x00],
+        b'W' => [0x00,0x00,0x63,0x63,0x63,0x63,0x6B,0x6B,0x7F,0x77,0x63,0x63,0x00,0x00,0x00,0x00],
+        b'X' => [0x00,0x00,0x66,0x66,0x3C,0x3C,0x18,0x3C,0x3C,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'Y' => [0x00,0x00,0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x18,0x18,0x18,0x00,0x00,0x00,0x00],
+        b'Z' => [0x00,0x00,0x7E,0x06,0x0C,0x0C,0x18,0x30,0x30,0x60,0x60,0x7E,0x00,0x00,0x00,0x00],
 
-        b'a' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x02,0x3E,0x42,0x42,0x46,0x3A,0x00,0x00,0x00,0x00],
-        b'b' => [0x00,0x00,0x40,0x40,0x40,0x5C,0x62,0x42,0x42,0x42,0x62,0x5C,0x00,0x00,0x00,0x00],
-        b'c' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x42,0x40,0x40,0x40,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'd' => [0x00,0x00,0x02,0x02,0x02,0x3A,0x46,0x42,0x42,0x42,0x46,0x3A,0x00,0x00,0x00,0x00],
-        b'e' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x42,0x42,0x7E,0x40,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'f' => [0x00,0x00,0x1C,0x20,0x20,0x78,0x20,0x20,0x20,0x20,0x20,0x20,0x00,0x00,0x00,0x00],
-        b'g' => [0x00,0x00,0x00,0x00,0x00,0x3A,0x46,0x42,0x42,0x46,0x3A,0x02,0x02,0x42,0x3C,0x00],
-        b'h' => [0x00,0x00,0x40,0x40,0x40,0x5C,0x62,0x42,0x42,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'i' => [0x00,0x00,0x00,0x10,0x00,0x30,0x10,0x10,0x10,0x10,0x10,0x38,0x00,0x00,0x00,0x00],
-        b'j' => [0x00,0x00,0x00,0x08,0x00,0x18,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x48,0x30,0x00],
-        b'k' => [0x00,0x00,0x40,0x40,0x40,0x44,0x48,0x50,0x60,0x50,0x48,0x44,0x00,0x00,0x00,0x00],
-        b'l' => [0x00,0x00,0x30,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x38,0x00,0x00,0x00,0x00],
-        b'm' => [0x00,0x00,0x00,0x00,0x00,0xEC,0x92,0x92,0x92,0x92,0x92,0x92,0x00,0x00,0x00,0x00],
-        b'n' => [0x00,0x00,0x00,0x00,0x00,0x5C,0x62,0x42,0x42,0x42,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'o' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x42,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'p' => [0x00,0x00,0x00,0x00,0x00,0x5C,0x62,0x42,0x42,0x62,0x5C,0x40,0x40,0x40,0x40,0x00],
-        b'q' => [0x00,0x00,0x00,0x00,0x00,0x3A,0x46,0x42,0x42,0x46,0x3A,0x02,0x02,0x02,0x02,0x00],
-        b'r' => [0x00,0x00,0x00,0x00,0x00,0x5C,0x62,0x40,0x40,0x40,0x40,0x40,0x00,0x00,0x00,0x00],
-        b's' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x42,0x30,0x0C,0x02,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b't' => [0x00,0x00,0x00,0x20,0x20,0x78,0x20,0x20,0x20,0x20,0x24,0x18,0x00,0x00,0x00,0x00],
-        b'u' => [0x00,0x00,0x00,0x00,0x00,0x42,0x42,0x42,0x42,0x42,0x46,0x3A,0x00,0x00,0x00,0x00],
-        b'v' => [0x00,0x00,0x00,0x00,0x00,0x42,0x42,0x42,0x24,0x24,0x18,0x18,0x00,0x00,0x00,0x00],
-        b'w' => [0x00,0x00,0x00,0x00,0x00,0x82,0x82,0x92,0x92,0xAA,0xC6,0x82,0x00,0x00,0x00,0x00],
-        b'x' => [0x00,0x00,0x00,0x00,0x00,0x42,0x24,0x18,0x18,0x24,0x42,0x42,0x00,0x00,0x00,0x00],
-        b'y' => [0x00,0x00,0x00,0x00,0x00,0x42,0x42,0x42,0x46,0x3A,0x02,0x02,0x04,0x48,0x30,0x00],
-        b'z' => [0x00,0x00,0x00,0x00,0x00,0x7E,0x04,0x08,0x10,0x20,0x40,0x7E,0x00,0x00,0x00,0x00],
+        b'a' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x06,0x3E,0x66,0x66,0x66,0x3E,0x00,0x00,0x00,0x00],
+        b'b' => [0x00,0x00,0x60,0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x66,0x7C,0x00,0x00,0x00,0x00],
+        b'c' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'd' => [0x00,0x00,0x06,0x06,0x06,0x3E,0x66,0x66,0x66,0x66,0x66,0x3E,0x00,0x00,0x00,0x00],
+        b'e' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x66,0x66,0x7E,0x60,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'f' => [0x00,0x00,0x1C,0x30,0x30,0x7C,0x30,0x30,0x30,0x30,0x30,0x30,0x00,0x00,0x00,0x00],
+        b'g' => [0x00,0x00,0x00,0x00,0x00,0x3E,0x66,0x66,0x66,0x66,0x3E,0x06,0x06,0x66,0x3C,0x00],
+        b'h' => [0x00,0x00,0x60,0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'i' => [0x00,0x00,0x30,0x30,0x00,0x70,0x30,0x30,0x30,0x30,0x30,0x78,0x00,0x00,0x00,0x00],
+        b'j' => [0x00,0x00,0x18,0x18,0x00,0x38,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x68,0x30,0x00],
+        b'k' => [0x00,0x00,0x60,0x60,0x60,0x66,0x6C,0x78,0x78,0x6C,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'l' => [0x00,0x00,0x70,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x78,0x00,0x00,0x00,0x00],
+        b'm' => [0x00,0x00,0x00,0x00,0x00,0x76,0x7F,0x6B,0x6B,0x63,0x63,0x63,0x00,0x00,0x00,0x00],
+        b'n' => [0x00,0x00,0x00,0x00,0x00,0x7C,0x66,0x66,0x66,0x66,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'o' => [0x00,0x00,0x00,0x00,0x00,0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'p' => [0x00,0x00,0x00,0x00,0x00,0x7C,0x66,0x66,0x66,0x66,0x7C,0x60,0x60,0x60,0x60,0x00],
+        b'q' => [0x00,0x00,0x00,0x00,0x00,0x3E,0x66,0x66,0x66,0x66,0x3E,0x06,0x06,0x06,0x06,0x00],
+        b'r' => [0x00,0x00,0x00,0x00,0x00,0x6E,0x76,0x60,0x60,0x60,0x60,0x60,0x00,0x00,0x00,0x00],
+        b's' => [0x00,0x00,0x00,0x00,0x00,0x3E,0x60,0x60,0x3C,0x06,0x06,0x7C,0x00,0x00,0x00,0x00],
+        b't' => [0x00,0x00,0x00,0x30,0x30,0x7C,0x30,0x30,0x30,0x30,0x34,0x18,0x00,0x00,0x00,0x00],
+        b'u' => [0x00,0x00,0x00,0x00,0x00,0x66,0x66,0x66,0x66,0x66,0x66,0x3E,0x00,0x00,0x00,0x00],
+        b'v' => [0x00,0x00,0x00,0x00,0x00,0x66,0x66,0x66,0x66,0x3C,0x3C,0x18,0x00,0x00,0x00,0x00],
+        b'w' => [0x00,0x00,0x00,0x00,0x00,0x63,0x63,0x6B,0x6B,0x7F,0x36,0x36,0x00,0x00,0x00,0x00],
+        b'x' => [0x00,0x00,0x00,0x00,0x00,0x66,0x3C,0x18,0x18,0x3C,0x66,0x66,0x00,0x00,0x00,0x00],
+        b'y' => [0x00,0x00,0x00,0x00,0x00,0x66,0x66,0x66,0x66,0x66,0x3E,0x06,0x06,0x66,0x3C,0x00],
+        b'z' => [0x00,0x00,0x00,0x00,0x00,0x7E,0x0C,0x18,0x18,0x30,0x60,0x7E,0x00,0x00,0x00,0x00],
 
-        b'0' => [0x00,0x00,0x3C,0x42,0x46,0x4A,0x52,0x52,0x62,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'1' => [0x00,0x00,0x10,0x30,0x50,0x10,0x10,0x10,0x10,0x10,0x10,0x7C,0x00,0x00,0x00,0x00],
-        b'2' => [0x00,0x00,0x3C,0x42,0x02,0x02,0x0C,0x10,0x20,0x40,0x40,0x7E,0x00,0x00,0x00,0x00],
-        b'3' => [0x00,0x00,0x3C,0x42,0x02,0x02,0x1C,0x02,0x02,0x02,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'4' => [0x00,0x00,0x04,0x0C,0x14,0x24,0x44,0x44,0x7E,0x04,0x04,0x04,0x00,0x00,0x00,0x00],
-        b'5' => [0x00,0x00,0x7E,0x40,0x40,0x40,0x7C,0x02,0x02,0x02,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'6' => [0x00,0x00,0x1C,0x20,0x40,0x40,0x7C,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'7' => [0x00,0x00,0x7E,0x02,0x04,0x08,0x08,0x10,0x10,0x20,0x20,0x20,0x00,0x00,0x00,0x00],
-        b'8' => [0x00,0x00,0x3C,0x42,0x42,0x42,0x3C,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'9' => [0x00,0x00,0x3C,0x42,0x42,0x42,0x42,0x3E,0x02,0x02,0x04,0x38,0x00,0x00,0x00,0x00],
+        b'0' => [0x00,0x00,0x3C,0x66,0x66,0x6E,0x76,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'1' => [0x00,0x00,0x18,0x38,0x78,0x18,0x18,0x18,0x18,0x18,0x18,0x7E,0x00,0x00,0x00,0x00],
+        b'2' => [0x00,0x00,0x3C,0x66,0x06,0x06,0x0C,0x18,0x30,0x60,0x60,0x7E,0x00,0x00,0x00,0x00],
+        b'3' => [0x00,0x00,0x3C,0x66,0x06,0x06,0x1C,0x06,0x06,0x06,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'4' => [0x00,0x00,0x0C,0x1C,0x3C,0x6C,0x6C,0x7E,0x0C,0x0C,0x0C,0x0C,0x00,0x00,0x00,0x00],
+        b'5' => [0x00,0x00,0x7E,0x60,0x60,0x7C,0x06,0x06,0x06,0x06,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'6' => [0x00,0x00,0x3C,0x66,0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'7' => [0x00,0x00,0x7E,0x06,0x06,0x0C,0x18,0x18,0x30,0x30,0x30,0x30,0x00,0x00,0x00,0x00],
+        b'8' => [0x00,0x00,0x3C,0x66,0x66,0x66,0x3C,0x66,0x66,0x66,0x66,0x3C,0x00,0x00,0x00,0x00],
+        b'9' => [0x00,0x00,0x3C,0x66,0x66,0x66,0x3E,0x06,0x06,0x06,0x66,0x3C,0x00,0x00,0x00,0x00],
 
-        b'(' => [0x00,0x08,0x10,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x10,0x08,0x00,0x00,0x00],
-        b')' => [0x00,0x20,0x10,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x10,0x20,0x00,0x00,0x00],
-        b'[' => [0x00,0x38,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x38,0x00,0x00,0x00],
-        b']' => [0x00,0x38,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x38,0x00,0x00,0x00],
-        b'{' => [0x00,0x0C,0x10,0x10,0x10,0x10,0x20,0x10,0x10,0x10,0x10,0x10,0x0C,0x00,0x00,0x00],
-        b'}' => [0x00,0x30,0x08,0x08,0x08,0x08,0x04,0x08,0x08,0x08,0x08,0x08,0x30,0x00,0x00,0x00],
-        b'<' => [0x00,0x00,0x00,0x04,0x08,0x10,0x20,0x10,0x08,0x04,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'>' => [0x00,0x00,0x00,0x20,0x10,0x08,0x04,0x08,0x10,0x20,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'-' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x3E,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'+' => [0x00,0x00,0x00,0x00,0x10,0x10,0x10,0x7C,0x10,0x10,0x10,0x00,0x00,0x00,0x00,0x00],
-        b'=' => [0x00,0x00,0x00,0x00,0x00,0x7C,0x00,0x00,0x7C,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
-        b':' => [0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00,0x00,0x00,0x00,0x00],
-        b';' => [0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x08,0x10,0x00,0x00,0x00],
-        b'.' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00,0x00,0x00,0x00],
-        b',' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x08,0x10,0x00,0x00],
-        b'/' => [0x00,0x00,0x02,0x04,0x04,0x08,0x08,0x10,0x10,0x20,0x20,0x40,0x00,0x00,0x00,0x00],
-        b'|' => [0x00,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x00,0x00,0x00],
-        b'^' => [0x00,0x00,0x10,0x28,0x44,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'(' => [0x00,0x0C,0x18,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x18,0x0C,0x00,0x00,0x00,0x00],
+        b')' => [0x00,0x60,0x30,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x30,0x60,0x00,0x00,0x00,0x00],
+        b'[' => [0x00,0x78,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x60,0x78,0x00,0x00,0x00,0x00],
+        b']' => [0x00,0x78,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x78,0x00,0x00,0x00,0x00],
+        b'{' => [0x00,0x1C,0x30,0x30,0x30,0x60,0x30,0x30,0x30,0x30,0x30,0x1C,0x00,0x00,0x00,0x00],
+        b'}' => [0x00,0x70,0x18,0x18,0x18,0x0C,0x18,0x18,0x18,0x18,0x18,0x70,0x00,0x00,0x00,0x00],
+        b'<' => [0x00,0x00,0x00,0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'>' => [0x00,0x00,0x00,0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'-' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x7C,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'+' => [0x00,0x00,0x00,0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'=' => [0x00,0x00,0x00,0x00,0x00,0x7E,0x00,0x00,0x7E,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b':' => [0x00,0x00,0x00,0x00,0x00,0x30,0x30,0x00,0x00,0x30,0x30,0x00,0x00,0x00,0x00,0x00],
+        b';' => [0x00,0x00,0x00,0x00,0x00,0x30,0x30,0x00,0x00,0x30,0x30,0x20,0x40,0x00,0x00,0x00],
+        b'.' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x30,0x00,0x00,0x00,0x00],
+        b',' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x30,0x20,0x40,0x00,0x00],
+        b'/' => [0x00,0x00,0x02,0x06,0x0C,0x0C,0x18,0x18,0x30,0x30,0x60,0x40,0x00,0x00,0x00,0x00],
+        b'|' => [0x00,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x00,0x00,0x00],
         b'_' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x7E,0x00,0x00,0x00],
-        b'*' => [0x00,0x00,0x00,0x10,0x54,0x38,0x7C,0x38,0x54,0x10,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'!' => [0x00,0x00,0x10,0x10,0x10,0x10,0x10,0x10,0x10,0x00,0x10,0x10,0x00,0x00,0x00,0x00],
-        b'?' => [0x00,0x00,0x3C,0x42,0x02,0x04,0x08,0x10,0x10,0x00,0x10,0x10,0x00,0x00,0x00,0x00],
-        b'@' => [0x00,0x00,0x3C,0x42,0x42,0x4E,0x52,0x52,0x4E,0x40,0x42,0x3C,0x00,0x00,0x00,0x00],
-        b'#' => [0x00,0x00,0x00,0x24,0x24,0x7E,0x24,0x24,0x7E,0x24,0x24,0x00,0x00,0x00,0x00,0x00],
-        b'%' => [0x00,0x00,0x62,0x64,0x08,0x08,0x10,0x10,0x20,0x26,0x46,0x00,0x00,0x00,0x00,0x00],
-        b'&' => [0x00,0x00,0x30,0x48,0x48,0x30,0x50,0x4A,0x44,0x44,0x4A,0x34,0x00,0x00,0x00,0x00],
-        b'~' => [0x00,0x00,0x00,0x00,0x00,0x00,0x32,0x4C,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'"' => [0x00,0x00,0x28,0x28,0x28,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
-        b'\''=> [0x00,0x00,0x10,0x10,0x10,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'*' => [0x00,0x00,0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'!' => [0x00,0x00,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x00,0x30,0x30,0x00,0x00,0x00,0x00],
+        b'?' => [0x00,0x00,0x3C,0x66,0x06,0x0C,0x18,0x18,0x00,0x00,0x18,0x18,0x00,0x00,0x00,0x00],
+        b'@' => [0x00,0x00,0x3C,0x66,0x66,0x6E,0x6E,0x6E,0x60,0x62,0x3C,0x00,0x00,0x00,0x00,0x00],
+        b'#' => [0x00,0x00,0x24,0x24,0x7E,0x24,0x24,0x24,0x7E,0x24,0x24,0x00,0x00,0x00,0x00,0x00],
+        b'&' => [0x00,0x00,0x38,0x6C,0x6C,0x38,0x76,0xDC,0xCC,0xCC,0x76,0x00,0x00,0x00,0x00,0x00],
+        b'"' => [0x00,0x00,0x66,0x66,0x24,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'\'' => [0x00,0x00,0x30,0x30,0x20,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        b'^' => [0x00,0x00,0x18,0x3C,0x66,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00],
         b' ' => [0u8; 16],
         _ => [0x00,0x00,0x3C,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x42,0x3C,0x00,0x00,0x00,0x00],
     }
@@ -1318,16 +1507,14 @@ mod tests {
     fn verify_step13a_win8_quartic_ease_out_and_cubic_bezier_non_linearity() {
         assert_eq!(ease_out_quart_q16(0), 0);
         assert_eq!(ease_out_quart_q16(Q16_ONE), Q16_ONE);
-        let mid = ease_out_quart_q16(Q16_ONE / 2);
-        assert_eq!(mid, 61_440);
+        assert_eq!(ease_out_quart_q16(Q16_ONE / 2), 61_440);
 
         let mut prev = 0;
         for step in 1..=16 {
             let cur = ease_out_quart_q16((Q16_ONE * step) / 16);
-            assert!(cur > prev, "ease_out_quart must be strictly monotonic");
+            assert!(cur > prev);
             prev = cur;
         }
-
         assert_eq!(cubic_bezier_1d_q16(0, 16_384, 65_536), 0);
         assert_eq!(cubic_bezier_1d_q16(Q16_ONE, 16_384, 65_536), Q16_ONE);
     }
@@ -1374,16 +1561,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_step13a_v2_sdf_antialiased_rounded_rect_drop_shadow_and_proportional_font() {
-        // 1. 比例字型寬度：窄字 "iii" 明顯窄於寬字 "MMM"
-        assert!(measure_text_px("iii", 1) < measure_text_px("MMM", 1));
+    fn verify_step13a_sdf_rounded_rect_antialiasing_and_proportional_font() {
+        // 1. 驗證比例字距：窄字元 "iii" 明顯窄於寬字元 "MMM"
+        assert!(measure_text_width("iii", 1) < measure_text_width("MMM", 1));
 
-        // 2. 圓角毛玻璃與投影 SDF 幾何：圓角外頂點保留背景色，中心點完成上色
+        // 2. 驗證 SDF 圓角矩形：最外頂角像素完全透明、圓弧過渡像素具抗鋸齒半透明混色、中心完全覆蓋
         let mut sink = MemorySurfaceSink::new();
         let mut scene = SceneBuilder::new(LiberatePalette::PRIMARY);
-        scene.shadow_rect(Rect::new(10, 8, 24, 16), 6, 4, 120);
         scene.rounded_rect(
-            Rect::new(10, 6, 24, 16),
+            Rect::new(4, 4, 24, 20),
             6,
             RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
         );
@@ -1391,8 +1577,10 @@ mod tests {
         dirty.mark_full();
         scene.present_dirty(&dirty, &mut sink).unwrap();
 
-        // (10, 6) 為 radius=6 之左上角圓弧外頂點，不得被硬邊填成純黃色；(22, 14) 中心則為純副色 #FFDE59
-        assert_ne!(sink.pixels[6 * 64 + 10], LiberatePalette::SECONDARY);
-        assert_eq!(sink.pixels[14 * 64 + 22], LiberatePalette::SECONDARY);
+        // (4, 4) 位於 r=6 圓弧外，保持底色 #363559；(6, 4) 位於圓弧邊緣，呈過渡色；(12, 12) 中心為純 #FFDE59
+        assert_eq!(sink.pixels[4 * 64 + 4], LiberatePalette::PRIMARY);
+        let edge_px = sink.pixels[4 * 64 + 6];
+        assert!(edge_px != LiberatePalette::PRIMARY && edge_px != LiberatePalette::SECONDARY);
+        assert_eq!(sink.pixels[12 * 64 + 12], LiberatePalette::SECONDARY);
     }
 }
