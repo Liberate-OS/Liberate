@@ -2,11 +2,18 @@
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
 use crate::cowfs::CowObjectStore;
+use crate::crypto::{blake3_hash, zeroize_bytes};
 use crate::cspace::{CSpace, CapHandle};
-use crate::sched::PersonalityKind;
+use crate::jit_codegen::{
+    prepare_jit_user_context, JitCodegenError, JitEpilogueKind, JitTargetArch, JIT_CODE_CACHE,
+};
+use crate::jit_ir::{GuestCpuState, GuestIsa, JIT_SMC_CACHE};
+use crate::sched::{PersonalityKind, ThreadArchState};
 use crate::vfs::{parse_vfs_path, VfsError, VfsManager, VfsOpenFlags, MAX_VFS_PATH_LEN};
-use crate::vmm::{FrameAllocator, MapPerms, PAGE_4K};
-use kernel_hal::ArchHal;
+use crate::vmm::{
+    FrameAllocator, MapPerms, PageGranule, PageTableWalker, Vmar, VmoTable, VmmError, PAGE_4K,
+};
+use kernel_hal::{ArchHal, PhysAddr, UserContext};
 
 pub const MAX_LOAD_SEGMENTS: usize = 6;
 pub const DEFAULT_USER_SPACE_LIMIT: u64 = 0x0000_0000_0200_0000;
@@ -57,6 +64,23 @@ pub enum LoaderError {
     AddressOutOfBounds,
     EntryPointUnmapped,
     MissingCodeResource,
+    Vmm(VmmError),
+    Jit(JitCodegenError),
+    OutOfMemory,
+    TlsBlockTooLarge,
+    PayloadFrameLimitExceeded,
+}
+
+impl From<VmmError> for LoaderError {
+    fn from(e: VmmError) -> Self {
+        Self::Vmm(e)
+    }
+}
+
+impl From<JitCodegenError> for LoaderError {
+    fn from(e: JitCodegenError) -> Self {
+        Self::Jit(e)
+    }
 }
 
 impl From<VfsError> for LoaderError {
@@ -1532,6 +1556,762 @@ pub fn write_mac_rsrc_fork_to_vfs<H: ArchHal, A: FrameAllocator>(
     Ok(())
 }
 
+// ============================================================================
+// 第 9B 步：VMM 按頁串流映射器、三大人格雙 TLS 記憶體建構器與硬體暫存器綁定
+// ============================================================================
+
+pub const LOADER_JIT_EXEC_RX_BASE: u64 = 0x0000_0000_0060_0000;
+pub const LOADER_JIT_STAGE_RW_VADDR: u64 = 0x0000_0000_0070_0000;
+pub const LOADER_USER_STACK_VADDR: u64 = 0x0000_0000_0080_0000;
+pub const LOADER_USER_STACK_PAGES: usize = 2;
+pub const LOADER_USER_STACK_TOP: u64 =
+    LOADER_USER_STACK_VADDR + ((LOADER_USER_STACK_PAGES as u64) * PAGE_4K);
+pub const LOADER_USER_INITIAL_SP: u64 = LOADER_USER_STACK_TOP - 16;
+
+pub const LOADER_NATIVE_TLS_VADDR: u64 = 0x0000_0000_00B0_0000;
+pub const LOADER_PERSONALITY_TLS_VADDR: u64 = 0x0000_0000_00B0_1000;
+
+/// ELF TCB 樞紐設於頁內 +0x800，同時相容 x86_64 Variant II 負偏移與 ARM64/RV64 Variant I 正偏移
+pub const ELF_TCB_PIVOT_OFFSET: usize = 0x0800;
+pub const ELF_TCB_PIVOT_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR + (ELF_TCB_PIVOT_OFFSET as u64);
+
+/// Windows 64-bit TEB / PEB / TlsArray 固定頁內版面
+pub const WIN_TEB_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR;
+pub const WIN_PEB_OFFSET: usize = 0x0200;
+pub const WIN_PEB_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR + (WIN_PEB_OFFSET as u64);
+pub const WIN_TLS_ARRAY_OFFSET: usize = 0x0300;
+pub const WIN_TLS_ARRAY_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR + (WIN_TLS_ARRAY_OFFSET as u64);
+pub const WIN_TLS_DATA_OFFSET: usize = 0x0400;
+pub const WIN_TLS_DATA_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR + (WIN_TLS_DATA_OFFSET as u64);
+
+/// Classic Mac A5-World 與 M68k JIT GuestCpuState 固定頁內版面
+pub const MAC_A5_PIVOT_OFFSET: usize = 0x0400;
+pub const MAC_A5_WORLD_VADDR: u64 = LOADER_PERSONALITY_TLS_VADDR + (MAC_A5_PIVOT_OFFSET as u64);
+pub const MAC_JIT_CPU_STATE_OFFSET: usize = 0x0800;
+pub const MAC_JIT_CPU_STATE_VADDR: u64 =
+    LOADER_PERSONALITY_TLS_VADDR + (MAC_JIT_CPU_STATE_OFFSET as u64);
+
+pub const MICROKERNEL_TCB_MAGIC: u64 = 0x4C49_424F_535F_5443; // "LIBOS_TC"
+pub const MAX_IMAGE_PAYLOAD_FRAMES: usize = 24;
+const VMO_CHUNK_PAGES: usize = 4;
+
+#[inline]
+const fn align_up_usize(val: usize, align: usize) -> usize {
+    let a = if align.is_power_of_two() && align >= 8 {
+        align
+    } else {
+        16
+    };
+    (val + (a - 1)) & !(a - 1)
+}
+
+#[inline]
+const fn personality_tag_id(p: PersonalityKind) -> u64 {
+    match p {
+        PersonalityKind::MicrokernelNative => 0,
+        PersonalityKind::LinuxElf => 1,
+        PersonalityKind::WindowsPe => 2,
+        PersonalityKind::Retro6502 => 3,
+        PersonalityKind::ClassicMacM68k | PersonalityKind::RetroM68k => 4,
+        PersonalityKind::DosReal16 => 5,
+    }
+}
+
+/// 雙 TLS 虛擬位址與硬體暫存器對應描述
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DualTlsBinding {
+    /// 微核心原生系統 TCB 基底 (`0x00B0_0000`)
+    pub microkernel_tcb_vaddr: u64,
+    /// 客體人格錨點（ELF `tp` / Windows `TEB` / Classic Mac `A5`）
+    pub personality_anchor_vaddr: u64,
+    /// 客體靜態 TLS 資料首個位元組之虛擬位址（`.tdata[0]` / `.tls[0]` / `DATA#128[0]`）
+    pub tls_payload_vaddr: u64,
+    /// 綁定至硬體主暫存器（`IA32_FS_BASE` / `TPIDR_EL0` / `tp`）之值
+    pub hw_native_reg: u64,
+    /// 綁定至硬體副暫存器（`IA32_GS_BASE` / `TPIDRRO_EL0`+`x18` / `gp`）之值
+    pub hw_personality_reg: u64,
+    /// BLAKE3 衍生之堆疊／TCB 防溢位金絲雀值
+    pub abi_canary: u64,
+}
+
+/// 已完成 VMM 映射、W^X 檢驗、雙 TLS 建構與硬體暫存器準備之可執行進程映像
+pub struct LoadedProcessImage {
+    pub plan: LoadedImagePlan,
+    pub pt_root: PhysAddr,
+    pub dual_tls: DualTlsBinding,
+    pub entry_ctx: UserContext,
+    pub uses_jit_arena: bool,
+    pub mapped_segment_pages: usize,
+    pub payload_frame_count: usize,
+    pub payload_frames: [PhysAddr; MAX_IMAGE_PAYLOAD_FRAMES],
+}
+
+impl LoadedProcessImage {
+    fn track_frame(&mut self, paddr: PhysAddr) -> Result<(), LoaderError> {
+        if self.payload_frame_count >= MAX_IMAGE_PAYLOAD_FRAMES {
+            return Err(LoaderError::PayloadFrameLimitExceeded);
+        }
+        self.payload_frames[self.payload_frame_count] = paddr;
+        self.payload_frame_count += 1;
+        Ok(())
+    }
+
+    /// 將此進程之雙 TLS 基底正式寫入當前 CPU 硬體暫存器與 `entry_ctx`
+    pub fn activate_dual_tls_on_cpu<H: ArchHal>(&mut self) {
+        H::bind_dual_tls_context(
+            &mut self.entry_ctx,
+            self.dual_tls.hw_native_reg,
+            self.dual_tls.hw_personality_reg,
+        );
+    }
+
+    /// 轉換為排程器 `ThreadArchState`（保留全部已綁定之 UserContext GPR 與入口 PC/SP）
+    pub fn to_thread_arch_state(&self) -> ThreadArchState {
+        let mut arch =
+            ThreadArchState::with_entry(self.entry_ctx.pc, self.entry_ctx.sp, self.pt_root);
+        arch.regs = self.entry_ctx;
+        arch
+    }
+
+    /// 清零並歸還所有為此映像配置之資料／程式碼／堆疊／雙 TLS／JIT 實體頁至 PMM
+    pub fn reclaim_payload_frames<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
+        let mut freed = 0usize;
+        for i in 0..self.payload_frame_count {
+            let p = self.payload_frames[i];
+            if p != 0 {
+                let _ = H::with_phys_frame_mut(p, 12, |buf| zeroize_bytes(buf));
+                alloc.free_frame_4k(p);
+                self.payload_frames[i] = 0;
+                freed += 1;
+            }
+        }
+        self.payload_frame_count = 0;
+        if self.uses_jit_arena {
+            JIT_CODE_CACHE.lock().reset_and_reclaim::<H, A>(alloc);
+            JIT_SMC_CACHE.lock().reset();
+            self.uses_jit_arena = false;
+        }
+        freed
+    }
+}
+
+fn hw_pte_respects_wx<H: ArchHal>(raw_pte: u64) -> bool {
+    match H::user_code_arch_id() {
+        1 => {
+            // x86_64: Present=1，且不可同時具備 RW(bit 1)=1 與 NX(bit 63)=0
+            let present = (raw_pte & 1) != 0;
+            let writable = (raw_pte & (1u64 << 1)) != 0;
+            let executable = (raw_pte & (1u64 << 63)) == 0;
+            present && !(writable && executable)
+        }
+        2 => {
+            // AArch64: Valid=0b11，不可同時具備 AP[2](bit 7)=0 (RW) 與 UXN(bit 54)=0 (Exec)
+            let valid = (raw_pte & 0b11) == 0b11;
+            let writable = (raw_pte & (1u64 << 7)) == 0;
+            let executable = (raw_pte & (1u64 << 54)) == 0;
+            valid && !(writable && executable)
+        }
+        3 => {
+            // RISC-V Sv39/Sv48: V(bit 0)=1，不可同時具備 W(bit 2)=1 與 X(bit 3)=1
+            let valid = (raw_pte & 1) != 0;
+            let writable = (raw_pte & (1u64 << 2)) != 0;
+            let executable = (raw_pte & (1u64 << 3)) != 0;
+            valid && !(writable && executable)
+        }
+        _ => raw_pte != 0,
+    }
+}
+
+/// 以 128-Byte 串流視窗自加密 VFS 複製指定區間至單一已分配 4KB 實體頁（零 4KB 堆疊陣列）
+#[allow(clippy::too_many_arguments)]
+fn stream_vfs_into_frame<H: ArchHal>(
+    vfs: &VfsManager,
+    store: &CowObjectStore,
+    cspace: &CSpace,
+    stream_cap: CapHandle,
+    file_offset: usize,
+    frame_paddr: PhysAddr,
+    in_frame_offset: usize,
+    len: usize,
+) -> Result<(), LoaderError> {
+    if len == 0 {
+        return Ok(());
+    }
+    if in_frame_offset.saturating_add(len) > (PAGE_4K as usize) {
+        return Err(LoaderError::AddressOutOfBounds);
+    }
+    let mut chunk = [0u8; 128];
+    let mut done = 0usize;
+    while done < len {
+        let take = 128.min(len - done);
+        read_exact_stream::<H>(
+            vfs,
+            store,
+            cspace,
+            stream_cap,
+            file_offset + done,
+            &mut chunk[..take],
+        )?;
+        let dst_off = in_frame_offset + done;
+        H::with_phys_frame_mut(frame_paddr, 12, |fbuf| {
+            fbuf[dst_off..dst_off + take].copy_from_slice(&chunk[..take]);
+        })
+        .map_err(VmmError::Hal)?;
+        done += take;
+    }
+    zeroize_bytes(&mut chunk);
+    Ok(())
+}
+
+/// 分批（每批最多 4 頁以適配 VmoSlot 容量）將實體頁陣列封裝為 VMO 並映射進 VMAR + 硬體頁表
+#[allow(clippy::too_many_arguments)]
+fn map_frames_chunked<H: ArchHal, A: FrameAllocator>(
+    vmos: &mut VmoTable,
+    vmar: &mut Vmar,
+    pt_root: PhysAddr,
+    base_vaddr: u64,
+    frames: &[PhysAddr],
+    perms: MapPerms,
+    alloc: &mut A,
+) -> Result<(), LoaderError> {
+    if perms.contains(MapPerms::WRITE) && perms.contains(MapPerms::EXEC) {
+        return Err(LoaderError::WxSegmentViolation);
+    }
+    let mode = H::mmu_mode();
+    let mut idx = 0usize;
+    while idx < frames.len() {
+        let batch = VMO_CHUNK_PAGES.min(frames.len() - idx);
+        let chunk_va = base_vaddr + ((idx as u64) * PAGE_4K);
+        let chunk_len = (batch as u64) * PAGE_4K;
+        let vmo_id = vmos.create_from_frames(&frames[idx..idx + batch])?;
+        vmar.map_vmo::<H, A>(
+            vmos,
+            vmo_id,
+            0,
+            chunk_va,
+            chunk_len,
+            PageGranule::Page4K,
+            perms,
+            pt_root,
+            mode,
+            alloc,
+        )?;
+        for p in 0..batch {
+            let va = chunk_va + ((p as u64) * PAGE_4K);
+            let tr = PageTableWalker::translate::<H>(pt_root, mode, va)?;
+            if !hw_pte_respects_wx::<H>(tr.raw_pte) {
+                return Err(LoaderError::WxSegmentViolation);
+            }
+        }
+        idx += batch;
+    }
+    Ok(())
+}
+
+fn write_microkernel_system_tcb<H: ArchHal>(
+    native_frame: PhysAddr,
+    personality: PersonalityKind,
+    peer_tls_vaddr: u64,
+    canary: u64,
+) -> Result<(), LoaderError> {
+    H::with_phys_frame_mut(native_frame, 12, |buf| {
+        buf.fill(0);
+        buf[0x00..0x08].copy_from_slice(&LOADER_NATIVE_TLS_VADDR.to_le_bytes());
+        buf[0x08..0x10].copy_from_slice(&personality_tag_id(personality).to_le_bytes());
+        buf[0x10..0x18].copy_from_slice(&(LOADER_NATIVE_TLS_VADDR + 0x0100).to_le_bytes());
+        buf[0x18..0x20].copy_from_slice(&canary.to_le_bytes());
+        buf[0x20..0x28].copy_from_slice(&peer_tls_vaddr.to_le_bytes());
+        buf[0x28..0x30].copy_from_slice(&canary.to_le_bytes());
+        buf[0x30..0x38].copy_from_slice(&MICROKERNEL_TCB_MAGIC.to_le_bytes());
+    })
+    .map_err(VmmError::Hal)?;
+    Ok(())
+}
+
+fn open_source_stream_for_plan<H: ArchHal>(
+    vfs: &mut VfsManager,
+    store: &mut CowObjectStore,
+    cspace: &mut CSpace,
+    root_cap: CapHandle,
+    raw_path: &str,
+    source_fork: BinarySourceFork,
+) -> Result<CapHandle, LoaderError> {
+    match source_fork {
+        BinarySourceFork::PrimaryData => {
+            Ok(vfs.open_stream::<H>(store, cspace, root_cap, raw_path, VfsOpenFlags::READ)?)
+        }
+        BinarySourceFork::AppleResourceFork => {
+            let parsed = parse_vfs_path(raw_path)?;
+            if parsed.stream_name_bytes() == b"rsrc" {
+                Ok(vfs.open_stream::<H>(store, cspace, root_cap, raw_path, VfsOpenFlags::READ)?)
+            } else {
+                let mut base_copy = [0u8; MAX_VFS_PATH_LEN];
+                let blen = parsed.base_path_bytes().len();
+                base_copy[..blen].copy_from_slice(parsed.base_path_bytes());
+                let mut rsrc_buf = [0u8; 96];
+                let rsrc_path =
+                    build_substream_path(&base_copy[..blen], b"/..namedfork/rsrc", &mut rsrc_buf)?;
+                Ok(vfs.open_stream::<H>(store, cspace, root_cap, rsrc_path, VfsOpenFlags::READ)?)
+            }
+        }
+    }
+}
+
+/// 一步完成：VFS 嗅探與 Zone.Identifier 閘門 -> 按頁串流映射與 .bss 清零 -> 三大人格雙 TLS 建構 -> 硬體雙 TLS 綁定
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
+    vfs: &mut VfsManager,
+    store: &mut CowObjectStore,
+    cspace: &mut CSpace,
+    root_cap: CapHandle,
+    raw_path: &str,
+    policy: &LoaderPolicy,
+    vmos: &mut VmoTable,
+    vmar: &mut Vmar,
+    pt_root: PhysAddr,
+    alloc: &mut A,
+) -> Result<LoadedProcessImage, LoaderError> {
+    let plan = inspect_vfs_executable::<H>(vfs, store, cspace, root_cap, raw_path, policy)?;
+
+    let mut canary_seed = [0u8; 40];
+    let path_bytes = raw_path.as_bytes();
+    let take_p = path_bytes.len().min(32);
+    canary_seed[..take_p].copy_from_slice(&path_bytes[..take_p]);
+    canary_seed[32..40].copy_from_slice(&plan.entry_pc.to_le_bytes());
+    let b3 = blake3_hash(&canary_seed);
+    let abi_canary = u64::from_le_bytes([b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], 0x00]);
+
+    let mut img = LoadedProcessImage {
+        plan,
+        pt_root,
+        dual_tls: DualTlsBinding {
+            microkernel_tcb_vaddr: LOADER_NATIVE_TLS_VADDR,
+            personality_anchor_vaddr: LOADER_PERSONALITY_TLS_VADDR,
+            tls_payload_vaddr: LOADER_PERSONALITY_TLS_VADDR,
+            hw_native_reg: LOADER_NATIVE_TLS_VADDR,
+            hw_personality_reg: LOADER_PERSONALITY_TLS_VADDR,
+            abi_canary,
+        },
+        entry_ctx: UserContext::new_entry(plan.entry_pc, LOADER_USER_INITIAL_SP),
+        uses_jit_arena: false,
+        mapped_segment_pages: 0,
+        payload_frame_count: 0,
+        payload_frames: [0; MAX_IMAGE_PAYLOAD_FRAMES],
+    };
+
+    let src_cap =
+        open_source_stream_for_plan::<H>(vfs, store, cspace, root_cap, raw_path, plan.source_fork)?;
+
+    let build_res = (|| -> Result<(), LoaderError> {
+        // 1. 按頁配置、清零（含 .bss）並以 128-Byte 串流視窗載入所有執行檔區段
+        for seg in plan.active_segments() {
+            let map_base = seg.vaddr & !(PAGE_4K - 1);
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.mem_size)
+                .ok_or(LoaderError::AddressOutOfBounds)?;
+            let map_end = seg_end
+                .checked_add(PAGE_4K - 1)
+                .ok_or(LoaderError::AddressOutOfBounds)?
+                & !(PAGE_4K - 1);
+            let page_count = ((map_end - map_base) / PAGE_4K) as usize;
+            if page_count == 0 || page_count > 12 {
+                return Err(LoaderError::AddressOutOfBounds);
+            }
+
+            let mut seg_frames = [0 as PhysAddr; 12];
+            for slot in &mut seg_frames[..page_count] {
+                let frame = alloc.alloc_frame_4k().ok_or(LoaderError::OutOfMemory)?;
+                H::with_phys_frame_mut(frame, 12, |buf| buf.fill(0)).map_err(VmmError::Hal)?;
+                img.track_frame(frame)?;
+                *slot = frame;
+            }
+
+            // 串流寫入檔案初始化區間 [0..seg.file_size)，其餘自動保留為 0 (.bss)
+            let mut copied = 0usize;
+            while copied < seg.file_size {
+                let cur_va = seg.vaddr + (copied as u64);
+                let p_idx = ((cur_va - map_base) / PAGE_4K) as usize;
+                let in_page_off = (cur_va & (PAGE_4K - 1)) as usize;
+                let page_rem = (PAGE_4K as usize) - in_page_off;
+                let to_copy = page_rem.min(seg.file_size - copied);
+
+                stream_vfs_into_frame::<H>(
+                    vfs,
+                    store,
+                    cspace,
+                    src_cap,
+                    seg.file_offset + copied,
+                    seg_frames[p_idx],
+                    in_page_off,
+                    to_copy,
+                )?;
+                copied += to_copy;
+            }
+
+            if seg.perms.contains(MapPerms::EXEC) {
+                for &frame in &seg_frames[..page_count] {
+                    H::sync_user_code_frame(frame);
+                }
+            }
+
+            map_frames_chunked::<H, A>(
+                vmos,
+                vmar,
+                pt_root,
+                map_base,
+                &seg_frames[..page_count],
+                seg.perms,
+                alloc,
+            )?;
+            img.mapped_segment_pages += page_count;
+        }
+
+        // 2. 配置並映射隔離之 User Stack（2 * 4KB = 8 KiB，USER | READ | WRITE，嚴禁 EXEC）
+        let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
+        let mut stack_frames = [0 as PhysAddr; LOADER_USER_STACK_PAGES];
+        for sf in &mut stack_frames {
+            let frame = alloc.alloc_frame_4k().ok_or(LoaderError::OutOfMemory)?;
+            H::with_phys_frame_mut(frame, 12, |buf| buf.fill(0)).map_err(VmmError::Hal)?;
+            img.track_frame(frame)?;
+            *sf = frame;
+        }
+        map_frames_chunked::<H, A>(
+            vmos,
+            vmar,
+            pt_root,
+            LOADER_USER_STACK_VADDR,
+            &stack_frames,
+            user_rw,
+            alloc,
+        )?;
+
+        // 3. 配置雙 TLS 實體頁（Page A: 微核心原生 SystemTcb；Page B: 客體 OS 人格專屬 TLS / TEB / A5-World）
+        let native_tls_frame = alloc.alloc_frame_4k().ok_or(LoaderError::OutOfMemory)?;
+        H::with_phys_frame_mut(native_tls_frame, 12, |b| b.fill(0)).map_err(VmmError::Hal)?;
+        img.track_frame(native_tls_frame)?;
+
+        let foreign_tls_frame = alloc.alloc_frame_4k().ok_or(LoaderError::OutOfMemory)?;
+        H::with_phys_frame_mut(foreign_tls_frame, 12, |b| b.fill(0)).map_err(VmmError::Hal)?;
+        img.track_frame(foreign_tls_frame)?;
+
+        match plan.personality {
+            PersonalityKind::LinuxElf | PersonalityKind::MicrokernelNative => {
+                // Linux ELF64 TCB：x86_64 採用 Variant II（負偏移），AArch64 / RISC-V 64 採用 Variant I
+                let align = plan.tls.align.max(16);
+                let aligned_total = align_up_usize(plan.tls.total_size, align);
+                if aligned_total > 0x0700 {
+                    return Err(LoaderError::TlsBlockTooLarge);
+                }
+
+                let (elf_tp_vaddr, tls_data_in_page) = match plan.arch {
+                    ExecArch::X86_64 => {
+                        let data_off = ELF_TCB_PIVOT_OFFSET - aligned_total;
+                        let tp_va = ELF_TCB_PIVOT_VADDR;
+                        let data_va = LOADER_PERSONALITY_TLS_VADDR + (data_off as u64);
+                        H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
+                            buf[ELF_TCB_PIVOT_OFFSET..ELF_TCB_PIVOT_OFFSET + 8]
+                                .copy_from_slice(&tp_va.to_le_bytes()); // %fs:0x0 self
+                            buf[ELF_TCB_PIVOT_OFFSET + 8..ELF_TCB_PIVOT_OFFSET + 16]
+                                .copy_from_slice(&(tp_va + 16).to_le_bytes()); // dtv ptr
+                            buf[ELF_TCB_PIVOT_OFFSET + 16..ELF_TCB_PIVOT_OFFSET + 24]
+                                .copy_from_slice(&data_va.to_le_bytes()); // dtv[0]
+                            buf[ELF_TCB_PIVOT_OFFSET + 0x28..ELF_TCB_PIVOT_OFFSET + 0x30]
+                                .copy_from_slice(&abi_canary.to_le_bytes()); // %fs:0x28 canary
+                        })
+                        .map_err(VmmError::Hal)?;
+                        (tp_va, data_off)
+                    }
+                    ExecArch::Aarch64 | ExecArch::M68k => {
+                        let hdr_padded = align_up_usize(16, align);
+                        let data_off = ELF_TCB_PIVOT_OFFSET + hdr_padded;
+                        if data_off + aligned_total > (PAGE_4K as usize) {
+                            return Err(LoaderError::TlsBlockTooLarge);
+                        }
+                        let tp_va = ELF_TCB_PIVOT_VADDR;
+                        let data_va = LOADER_PERSONALITY_TLS_VADDR + (data_off as u64);
+                        H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
+                            buf[ELF_TCB_PIVOT_OFFSET..ELF_TCB_PIVOT_OFFSET + 8]
+                                .copy_from_slice(&data_va.to_le_bytes()); // DTV / module0
+                            buf[ELF_TCB_PIVOT_OFFSET + 8..ELF_TCB_PIVOT_OFFSET + 16]
+                                .copy_from_slice(&tp_va.to_le_bytes()); // TCB self
+                        })
+                        .map_err(VmmError::Hal)?;
+                        (tp_va, data_off)
+                    }
+                    ExecArch::Riscv64 => {
+                        // RISC-V ELF psABI: tp 直接指向靜態 TLS 區起點，前 16 Bytes [tp-16..tp) 為 TCB 標頭
+                        let data_off = ELF_TCB_PIVOT_OFFSET;
+                        if data_off + aligned_total > (PAGE_4K as usize) {
+                            return Err(LoaderError::TlsBlockTooLarge);
+                        }
+                        let tp_va = ELF_TCB_PIVOT_VADDR;
+                        H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
+                            buf[ELF_TCB_PIVOT_OFFSET - 16..ELF_TCB_PIVOT_OFFSET - 8]
+                                .copy_from_slice(&tp_va.to_le_bytes());
+                            buf[ELF_TCB_PIVOT_OFFSET - 8..ELF_TCB_PIVOT_OFFSET]
+                                .copy_from_slice(&tp_va.to_le_bytes());
+                        })
+                        .map_err(VmmError::Hal)?;
+                        (tp_va, data_off)
+                    }
+                };
+
+                if plan.tls.present && plan.tls.init_size > 0 {
+                    stream_vfs_into_frame::<H>(
+                        vfs,
+                        store,
+                        cspace,
+                        src_cap,
+                        plan.tls.init_file_offset,
+                        foreign_tls_frame,
+                        tls_data_in_page,
+                        plan.tls.init_size,
+                    )?;
+                }
+
+                write_microkernel_system_tcb::<H>(
+                    native_tls_frame,
+                    plan.personality,
+                    elf_tp_vaddr,
+                    abi_canary,
+                )?;
+
+                // ELF64 執行緒主暫存器 (FS / TPIDR_EL0 / tp) 指向 ELF TCB，副暫存器 (GS / TPIDRRO_EL0+x18 / gp) 指向微核心 SystemTcb
+                img.dual_tls = DualTlsBinding {
+                    microkernel_tcb_vaddr: LOADER_NATIVE_TLS_VADDR,
+                    personality_anchor_vaddr: elf_tp_vaddr,
+                    tls_payload_vaddr: LOADER_PERSONALITY_TLS_VADDR + (tls_data_in_page as u64),
+                    hw_native_reg: elf_tp_vaddr,
+                    hw_personality_reg: LOADER_NATIVE_TLS_VADDR,
+                    abi_canary,
+                };
+            }
+            PersonalityKind::WindowsPe => {
+                // Windows 64-bit TEB (0x00B0_1000) + PEB (0x00B0_1200) + TlsArray (0x00B0_1300) + Module0 TLS (0x00B0_1400)
+                if WIN_TLS_DATA_OFFSET.saturating_add(plan.tls.total_size) > (PAGE_4K as usize) {
+                    return Err(LoaderError::TlsBlockTooLarge);
+                }
+                if plan.tls.present && plan.tls.init_size > 0 {
+                    stream_vfs_into_frame::<H>(
+                        vfs,
+                        store,
+                        cspace,
+                        src_cap,
+                        plan.tls.init_file_offset,
+                        foreign_tls_frame,
+                        WIN_TLS_DATA_OFFSET,
+                        plan.tls.init_size,
+                    )?;
+                }
+
+                H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
+                    // TEB (NT_TIB64 + ClientId + ThreadLocalStoragePointer + PEB)
+                    buf[0x00..0x08].copy_from_slice(&u64::MAX.to_le_bytes()); // ExceptionList = -1
+                    buf[0x08..0x10].copy_from_slice(&LOADER_USER_STACK_TOP.to_le_bytes()); // StackBase
+                    buf[0x10..0x18].copy_from_slice(&LOADER_USER_STACK_VADDR.to_le_bytes()); // StackLimit
+                    buf[0x30..0x38].copy_from_slice(&WIN_TEB_VADDR.to_le_bytes()); // NtCurrentTeb() Self
+                    buf[0x40..0x48].copy_from_slice(&1u64.to_le_bytes()); // UniqueProcess
+                    buf[0x48..0x50].copy_from_slice(&1u64.to_le_bytes()); // UniqueThread
+                    buf[0x58..0x60].copy_from_slice(&WIN_TLS_ARRAY_VADDR.to_le_bytes()); // ThreadLocalStoragePointer
+                    buf[0x60..0x68].copy_from_slice(&WIN_PEB_VADDR.to_le_bytes()); // ProcessEnvironmentBlock
+
+                    // PEB @ +0x200
+                    buf[WIN_PEB_OFFSET + 0x02] = 0; // BeingDebugged = 0
+                    buf[WIN_PEB_OFFSET + 0x10..WIN_PEB_OFFSET + 0x18]
+                        .copy_from_slice(&plan.image_base.to_le_bytes()); // ImageBaseAddress
+
+                    // TlsArray[0] @ +0x300 -> Module 0 TLS block (0x00B0_1400)
+                    buf[WIN_TLS_ARRAY_OFFSET..WIN_TLS_ARRAY_OFFSET + 8]
+                        .copy_from_slice(&WIN_TLS_DATA_VADDR.to_le_bytes());
+                })
+                .map_err(VmmError::Hal)?;
+
+                // 將 `.data` 內之 `_tls_index` (AddressOfIndex) 重定位寫入 Slot 0
+                if plan.tls.present && plan.tls.pe_tls_index_vaddr != 0 {
+                    let idx_va = plan.tls.pe_tls_index_vaddr;
+                    let idx_off = (idx_va & (PAGE_4K - 1)) as usize;
+                    if idx_off + 4 > (PAGE_4K as usize) {
+                        return Err(LoaderError::MalformedHeader);
+                    }
+                    let tr = PageTableWalker::translate::<H>(pt_root, H::mmu_mode(), idx_va)?;
+                    let idx_frame = tr.paddr & !(PAGE_4K - 1);
+                    H::with_phys_frame_mut(idx_frame, 12, |dbuf| {
+                        dbuf[idx_off..idx_off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    })
+                    .map_err(VmmError::Hal)?;
+                }
+
+                write_microkernel_system_tcb::<H>(
+                    native_tls_frame,
+                    plan.personality,
+                    WIN_TEB_VADDR,
+                    abi_canary,
+                )?;
+
+                // Windows PE32+：主暫存器保留微核心 SystemTcb，副暫存器 (GS / x18+TPIDRRO_EL0 / gp) 指向 Windows 64-bit TEB
+                img.dual_tls = DualTlsBinding {
+                    microkernel_tcb_vaddr: LOADER_NATIVE_TLS_VADDR,
+                    personality_anchor_vaddr: WIN_TEB_VADDR,
+                    tls_payload_vaddr: WIN_TLS_DATA_VADDR,
+                    hw_native_reg: LOADER_NATIVE_TLS_VADDR,
+                    hw_personality_reg: WIN_TEB_VADDR,
+                    abi_canary,
+                };
+            }
+            PersonalityKind::ClassicMacM68k
+            | PersonalityKind::RetroM68k
+            | PersonalityKind::Retro6502
+            | PersonalityKind::DosReal16 => {
+                // Classic Mac A5-World：負偏移 [A5 - below_a5 .. A5) 承載 DATA#128 全域變數，[A5 + 0x20] 為 Big-Endian M68k 跳躍表
+                let raw_below = if plan.mac_a5.present {
+                    plan.mac_a5.below_a5_size as usize
+                } else {
+                    64
+                };
+                let below_a5 = align_up_usize(raw_below.max(plan.tls.init_size).max(16), 16);
+                if below_a5 > 0x0380 {
+                    return Err(LoaderError::TlsBlockTooLarge);
+                }
+                let globals_in_page = MAC_A5_PIVOT_OFFSET - below_a5;
+
+                if plan.tls.present && plan.tls.init_size > 0 {
+                    stream_vfs_into_frame::<H>(
+                        vfs,
+                        store,
+                        cspace,
+                        src_cap,
+                        plan.tls.init_file_offset,
+                        foreign_tls_frame,
+                        globals_in_page,
+                        plan.tls.init_size,
+                    )?;
+                }
+
+                let mut m68k_cpu = GuestCpuState::new(plan.entry_pc);
+                m68k_cpu.regs[2] = MAC_A5_WORLD_VADDR; // A5 / A0 World Anchor
+                m68k_cpu.regs[3] = LOADER_USER_INITIAL_SP; // A7 Stack Pointer
+
+                H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
+                    // QuickDraw thePort 指標 @ [A5 + 0] (Big-Endian 32-bit) + 64-bit A5 自指標 @ [A5 + 0x10]
+                    let qd_port_be = ((MAC_A5_WORLD_VADDR as u32).wrapping_sub(8)).to_be_bytes();
+                    buf[MAC_A5_PIVOT_OFFSET..MAC_A5_PIVOT_OFFSET + 4].copy_from_slice(&qd_port_be);
+                    buf[MAC_A5_PIVOT_OFFSET + 0x10..MAC_A5_PIVOT_OFFSET + 0x18]
+                        .copy_from_slice(&MAC_A5_WORLD_VADDR.to_le_bytes());
+
+                    // Classic Mac Jump Table Entry 0 @ [A5 + 0x20]：0x4EF9 (JMP abs.L) + entry_pc (BE32)
+                    let jt_off = MAC_A5_PIVOT_OFFSET + 0x20;
+                    buf[jt_off..jt_off + 2].copy_from_slice(&0x4EF9u16.to_be_bytes());
+                    buf[jt_off + 2..jt_off + 6]
+                        .copy_from_slice(&(plan.entry_pc as u32).to_be_bytes());
+
+                    // M68k JIT 執行期狀態區 @ +0x800 (MAC_JIT_CPU_STATE_VADDR)
+                    m68k_cpu.write_le_bytes(&mut buf[MAC_JIT_CPU_STATE_OFFSET..]);
+                })
+                .map_err(VmmError::Hal)?;
+
+                write_microkernel_system_tcb::<H>(
+                    native_tls_frame,
+                    plan.personality,
+                    MAC_A5_WORLD_VADDR,
+                    abi_canary,
+                )?;
+
+                // 透過第 8B 步 WxJitCodeCache 將 `/..namedfork/rsrc` 之 M68k `CODE#1` 編譯並封裝為宿主原生 W^X 機器碼
+                let host_jit_arch =
+                    JitTargetArch::from_hal::<H>().unwrap_or(JitTargetArch::Aarch64);
+                let code_seg = plan.segments[0];
+                let mut m68k_window = [0u8; 64];
+                let entry_delta = (plan.entry_pc - code_seg.vaddr) as usize;
+                let avail = code_seg.file_size.saturating_sub(entry_delta).min(64);
+                if avail == 0 {
+                    return Err(LoaderError::EntryPointUnmapped);
+                }
+                read_exact_stream::<H>(
+                    vfs,
+                    store,
+                    cspace,
+                    src_cap,
+                    code_seg.file_offset + entry_delta,
+                    &mut m68k_window[..avail],
+                )?;
+
+                let compiled_tb = {
+                    let mut code_cache = JIT_CODE_CACHE.lock();
+                    let mut smc_cache = JIT_SMC_CACHE.lock();
+                    smc_cache.reset();
+                    code_cache.init_wx_arena::<H, A>(
+                        host_jit_arch,
+                        vmos,
+                        vmar,
+                        pt_root,
+                        LOADER_JIT_EXEC_RX_BASE,
+                        LOADER_JIT_STAGE_RW_VADDR,
+                        1,
+                        alloc,
+                    )?;
+                    code_cache.compile_guest_and_seal::<H, A>(
+                        GuestIsa::M68k,
+                        plan.entry_pc,
+                        &m68k_window[..avail],
+                        true,
+                        JitEpilogueKind::SyscallExit,
+                        &mut smc_cache,
+                        vmos,
+                        vmar,
+                        pt_root,
+                        alloc,
+                    )?
+                };
+                zeroize_bytes(&mut m68k_window);
+                img.uses_jit_arena = true;
+
+                img.entry_ctx = prepare_jit_user_context(
+                    H::user_code_arch_id(),
+                    compiled_tb.exec_entry_vaddr,
+                    LOADER_USER_INITIAL_SP,
+                    MAC_JIT_CPU_STATE_VADDR,
+                    LOADER_PERSONALITY_TLS_VADDR,
+                );
+
+                img.dual_tls = DualTlsBinding {
+                    microkernel_tcb_vaddr: LOADER_NATIVE_TLS_VADDR,
+                    personality_anchor_vaddr: MAC_A5_WORLD_VADDR,
+                    tls_payload_vaddr: LOADER_PERSONALITY_TLS_VADDR + (globals_in_page as u64),
+                    hw_native_reg: LOADER_NATIVE_TLS_VADDR,
+                    hw_personality_reg: MAC_A5_WORLD_VADDR,
+                    abi_canary,
+                };
+            }
+        }
+
+        // 4. 將雙 TLS 實體頁映射進使用者位址空間 (0x00B0_0000 與 0x00B0_1000)
+        map_frames_chunked::<H, A>(
+            vmos,
+            vmar,
+            pt_root,
+            LOADER_NATIVE_TLS_VADDR,
+            &[native_tls_frame, foreign_tls_frame],
+            user_rw,
+            alloc,
+        )?;
+
+        Ok(())
+    })();
+
+    let _ = cspace.revoke(src_cap);
+
+    if let Err(e) = build_res {
+        img.reclaim_payload_frames::<H, A>(alloc);
+        return Err(e);
+    }
+
+    // 5. 綁定硬體雙 TLS 暫存器並寫入 entry_ctx
+    img.activate_dual_tls_on_cpu::<H>();
+    Ok(img)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1895,4 +2675,389 @@ mod tests {
         rt.reset();
         assert_eq!(alloc.live, 0);
     }
+
+    #[test]
+    fn verify_step9b_materialize_elf64_vmm_wx_and_variant_tcb_across_archs() {
+        use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+        use crate::vmm::VmarFlags;
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let _c = COW_TEST_MUTEX.lock();
+        let mut alloc = BumpReclaimAlloc {
+            next: 0x0110_0000,
+            live: 0,
+        };
+
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let mut store = COW_STORE.lock();
+        store.reset();
+        store.init_volume_kek::<MockHal>(b"step9b-elf-vmm-kek", 1);
+        let mut vfs = VFS_MANAGER.lock();
+        let root_cap = vfs.mount(&mut rt.cspaces[0], 0, root_rights()).unwrap();
+
+        let create_rw = VfsOpenFlags::CREATE
+            .union(VfsOpenFlags::READ)
+            .union(VfsOpenFlags::WRITE);
+
+        // 測試 x86_64 Variant II（負偏移 TLS + %fs:0 自指標）與 RISC-V 64 Variant I（tp-8 自指標 + tp+0 .tdata）
+        for &(arch, path) in &[
+            (ExecArch::X86_64, "/bin/elf_x64"),
+            (ExecArch::Aarch64, "/bin/elf_arm64"),
+            (ExecArch::Riscv64, "/bin/elf_rv64"),
+        ] {
+            let cap = vfs
+                .open_stream::<MockHal>(&mut store, &mut rt.cspaces[0], root_cap, path, create_rw)
+                .unwrap();
+            write_elf64_image_to_vfs::<MockHal, _>(
+                &vfs,
+                &mut store,
+                &rt.cspaces[0],
+                cap,
+                arch,
+                0x0040_0000,
+                &[0x90, 0x90, 0x90, 0x90],
+                0x0040_4000,
+                b"DATA-INIT",
+                40, // .bss 尾端必須自動清零
+                b"ELF-TDATA!",
+                22, // .tbss 尾端必須自動清零
+                false,
+                &mut alloc,
+            )
+            .unwrap();
+
+            let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+            let mut vmos = VmoTable::new();
+            let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+            let mut policy = LoaderPolicy::strict_for_hal::<MockHal>();
+            policy.expected_host_arch = arch;
+
+            let mut img = materialize_vfs_executable::<MockHal, _>(
+                &mut vfs,
+                &mut store,
+                &mut rt.cspaces[0],
+                root_cap,
+                path,
+                &policy,
+                &mut vmos,
+                &mut vmar,
+                pt_root,
+                &mut alloc,
+            )
+            .expect("materialize ELF64 failed");
+
+            // 1. 驗證 W^X 區段權限與 .bss 自動清零
+            assert_eq!(
+                vmar.query_perms(0x0040_0000),
+                Some(MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC))
+            );
+            assert_eq!(
+                vmar.query_perms(0x0040_4000),
+                Some(MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE))
+            );
+            let data_paddr =
+                PageTableWalker::translate::<MockHal>(pt_root, MockHal::mmu_mode(), 0x0040_4000)
+                    .unwrap()
+                    .paddr;
+            MockHal::with_phys_frame_mut(data_paddr, 12, |ram| {
+                assert_eq!(&ram[..9], b"DATA-INIT");
+                assert!(ram[9..49].iter().all(|&b| b == 0), ".bss must be zeroed");
+            })
+            .unwrap();
+
+            // 2. 驗證雙 TLS 硬體綁定與各架構專屬 ELF TCB 偏移
+            let (hw_nat, hw_per) = MockHal::read_dual_tls_context(&img.entry_ctx);
+            assert_eq!(hw_nat, ELF_TCB_PIVOT_VADDR);
+            assert_eq!(hw_per, LOADER_NATIVE_TLS_VADDR);
+
+            let tls_paddr = PageTableWalker::translate::<MockHal>(
+                pt_root,
+                MockHal::mmu_mode(),
+                LOADER_PERSONALITY_TLS_VADDR,
+            )
+            .unwrap()
+            .paddr;
+            let payload_off = (img.dual_tls.tls_payload_vaddr - LOADER_PERSONALITY_TLS_VADDR) as usize;
+            MockHal::with_phys_frame_mut(tls_paddr, 12, |ram| {
+                assert_eq!(&ram[payload_off..payload_off + 10], b"ELF-TDATA!");
+                assert!(ram[payload_off + 10..payload_off + 32].iter().all(|&b| b == 0));
+                if arch == ExecArch::X86_64 {
+                    assert!(img.dual_tls.tls_payload_vaddr < ELF_TCB_PIVOT_VADDR);
+                    assert_eq!(
+                        rd_u64_le(ram, ELF_TCB_PIVOT_OFFSET),
+                        Some(ELF_TCB_PIVOT_VADDR)
+                    );
+                    assert_eq!(
+                        rd_u64_le(ram, ELF_TCB_PIVOT_OFFSET + 0x28),
+                        Some(img.dual_tls.abi_canary)
+                    );
+                } else if arch == ExecArch::Riscv64 {
+                    assert_eq!(img.dual_tls.tls_payload_vaddr, ELF_TCB_PIVOT_VADDR);
+                    assert_eq!(
+                        rd_u64_le(ram, ELF_TCB_PIVOT_OFFSET - 8),
+                        Some(ELF_TCB_PIVOT_VADDR)
+                    );
+                } else {
+                    assert_eq!(
+                        img.dual_tls.tls_payload_vaddr,
+                        ELF_TCB_PIVOT_VADDR + 16
+                    );
+                }
+            })
+            .unwrap();
+
+            let expected_frames = img.payload_frame_count;
+            assert_eq!(img.reclaim_payload_frames::<MockHal, _>(&mut alloc), expected_frames);
+        }
+
+        store.reset_and_reclaim::<MockHal, _>(&mut alloc);
+        vfs.reset();
+        rt.reset();
+    }
+
+    #[test]
+    fn verify_step9b_materialize_pe32plus_teb_peb_tls_array_and_index_reloc() {
+        use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+        use crate::vmm::VmarFlags;
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let _c = COW_TEST_MUTEX.lock();
+        let mut alloc = BumpReclaimAlloc {
+            next: 0x0120_0000,
+            live: 0,
+        };
+
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let mut store = COW_STORE.lock();
+        store.reset();
+        store.init_volume_kek::<MockHal>(b"step9b-pe-vmm-kek", 1);
+        let mut vfs = VFS_MANAGER.lock();
+        let root_cap = vfs.mount(&mut rt.cspaces[0], 0, root_rights()).unwrap();
+
+        let create_rw = VfsOpenFlags::CREATE
+            .union(VfsOpenFlags::READ)
+            .union(VfsOpenFlags::WRITE);
+        let pe_cap = vfs
+            .open_stream::<MockHal>(
+                &mut store,
+                &mut rt.cspaces[0],
+                root_cap,
+                r"C:\apps\WinApp64.exe",
+                create_rw,
+            )
+            .unwrap();
+
+        // 故意在 .data 預填非零垃圾值，驗證載入器會將 _tls_index (0x0040_2040) 精準覆寫為 0u32
+        let dirty_data = [0xEEu8; 0x48];
+        write_pe32plus_image_to_vfs::<MockHal, _>(
+            &vfs,
+            &mut store,
+            &rt.cspaces[0],
+            pe_cap,
+            ExecArch::Aarch64,
+            0x0040_0000,
+            &[0x01, 0x00, 0x00, 0xD4],
+            &dirty_data,
+            b"WIN-TLS!",
+            16,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        let mut vmos = VmoTable::new();
+        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let policy = LoaderPolicy::strict_for_hal::<MockHal>();
+
+        let mut img = materialize_vfs_executable::<MockHal, _>(
+            &mut vfs,
+            &mut store,
+            &mut rt.cspaces[0],
+            root_cap,
+            r"C:\apps\WinApp64.exe",
+            &policy,
+            &mut vmos,
+            &mut vmar,
+            pt_root,
+            &mut alloc,
+        )
+        .expect("materialize PE32+ failed");
+
+        // 1. 驗證硬體雙 TLS 暫存器：native = Microkernel TCB (0xB00000)，personality = Windows TEB (0xB01000)
+        let (hw_nat, hw_per) = MockHal::read_dual_tls_context(&img.entry_ctx);
+        assert_eq!(hw_nat, LOADER_NATIVE_TLS_VADDR);
+        assert_eq!(hw_per, WIN_TEB_VADDR);
+        assert_eq!(img.entry_ctx.gpr[18], WIN_TEB_VADDR); // ARM64 x18 = TEB
+        assert_eq!(img.entry_ctx.gpr[3], WIN_TEB_VADDR);  // RV64  gp  = TEB
+        assert_eq!(img.entry_ctx.gpr[4], LOADER_NATIVE_TLS_VADDR); // RV64 tp = Native TCB
+
+        // 2. 查驗實體頁內 Windows 64-bit TEB (+0x30, +0x58, +0x60)、PEB (+0x10) 與 Module0 TLS 區塊
+        let teb_paddr =
+            PageTableWalker::translate::<MockHal>(pt_root, MockHal::mmu_mode(), WIN_TEB_VADDR)
+                .unwrap()
+                .paddr;
+        MockHal::with_phys_frame_mut(teb_paddr, 12, |ram| {
+            assert_eq!(rd_u64_le(ram, 0x30), Some(WIN_TEB_VADDR));
+            assert_eq!(rd_u64_le(ram, 0x58), Some(WIN_TLS_ARRAY_VADDR));
+            assert_eq!(rd_u64_le(ram, 0x60), Some(WIN_PEB_VADDR));
+            assert_eq!(rd_u64_le(ram, WIN_PEB_OFFSET + 0x10), Some(0x0040_0000));
+            assert_eq!(
+                rd_u64_le(ram, WIN_TLS_ARRAY_OFFSET),
+                Some(WIN_TLS_DATA_VADDR)
+            );
+            assert_eq!(
+                &ram[WIN_TLS_DATA_OFFSET..WIN_TLS_DATA_OFFSET + 8],
+                b"WIN-TLS!"
+            );
+            assert!(
+                ram[WIN_TLS_DATA_OFFSET + 8..WIN_TLS_DATA_OFFSET + 24]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        })
+        .unwrap();
+
+        // 3. 查驗 `.data` 區段之 `_tls_index` (0x0040_2040) 已被重定位為 0u32
+        let data_paddr =
+            PageTableWalker::translate::<MockHal>(pt_root, MockHal::mmu_mode(), 0x0040_2000)
+                .unwrap()
+                .paddr;
+        MockHal::with_phys_frame_mut(data_paddr, 12, |ram| {
+            assert_eq!(rd_u32_le(ram, 0x40), Some(0));
+            assert_eq!(ram[0], 0xEE);
+        })
+        .unwrap();
+
+        let count = img.payload_frame_count;
+        assert_eq!(img.reclaim_payload_frames::<MockHal, _>(&mut alloc), count);
+        store.reset_and_reclaim::<MockHal, _>(&mut alloc);
+        vfs.reset();
+        rt.reset();
+    }
+
+    #[test]
+    fn verify_step9b_materialize_classic_mac_rsrc_a5_world_and_wx_m68k_jit() {
+        use crate::jit_ir::JIT_TEST_MUTEX;
+        use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+        use crate::vmm::VmarFlags;
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let _c = COW_TEST_MUTEX.lock();
+        let _j = JIT_TEST_MUTEX.lock();
+        let mut alloc = BumpReclaimAlloc {
+            next: 0x0130_0000,
+            live: 0,
+        };
+
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let mut store = COW_STORE.lock();
+        store.reset();
+        store.init_volume_kek::<MockHal>(b"step9b-mac-vmm-kek", 1);
+        let mut vfs = VFS_MANAGER.lock();
+        let root_cap = vfs.mount(&mut rt.cspaces[0], 0, root_rights()).unwrap();
+
+        let create_rw = VfsOpenFlags::CREATE
+            .union(VfsOpenFlags::READ)
+            .union(VfsOpenFlags::WRITE);
+        let rsrc_cap = vfs
+            .open_stream::<MockHal>(
+                &mut store,
+                &mut rt.cspaces[0],
+                root_cap,
+                "/apps/Finder68k.app/..namedfork/rsrc",
+                create_rw,
+            )
+            .unwrap();
+
+        // Big-Endian M68k CODE#1: MOVE.B ($03C0).W, D0; ADDQ.B #5, D0; MOVE.B D0, ($0408).W; RTS
+        let m68k_code: [u8; 12] = [
+            0x10, 0x38, 0x03, 0xC0, // MOVE.B ($03C0).W, D0 (讀取 A5 - 64 之 DATA#128 首 Byte)
+            0x5A, 0x00,             // ADDQ.B #5, D0
+            0x11, 0xC0, 0x04, 0x08, // MOVE.B D0, ($0408).W (寫回 A5 + 8)
+            0x4E, 0x75,             // RTS
+        ];
+        write_mac_rsrc_fork_to_vfs::<MockHal, _>(
+            &vfs,
+            &mut store,
+            &rt.cspaces[0],
+            rsrc_cap,
+            32,
+            64,
+            &m68k_code,
+            b"=MAC-A5-GLOBAL",
+            &mut alloc,
+        )
+        .unwrap();
+
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        let mut vmos = VmoTable::new();
+        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let policy = LoaderPolicy::strict_for_hal::<MockHal>();
+
+        let mut img = materialize_vfs_executable::<MockHal, _>(
+            &mut vfs,
+            &mut store,
+            &mut rt.cspaces[0],
+            root_cap,
+            "/apps/Finder68k.app",
+            &policy,
+            &mut vmos,
+            &mut vmar,
+            pt_root,
+            &mut alloc,
+        )
+        .expect("materialize Classic Mac rsrc app failed");
+
+        assert!(img.uses_jit_arena);
+        assert_eq!(img.entry_ctx.pc, LOADER_JIT_EXEC_RX_BASE);
+        // 確認臨時 RW 寫入視窗已卸載，且 JIT 執行區維持嚴格 W^X (USER | READ | EXEC)
+        assert!(
+            PageTableWalker::translate::<MockHal>(
+                pt_root,
+                MockHal::mmu_mode(),
+                LOADER_JIT_STAGE_RW_VADDR
+            )
+            .is_err()
+        );
+        assert_eq!(
+            vmar.query_perms(LOADER_JIT_EXEC_RX_BASE),
+            Some(MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC))
+        );
+
+        let (hw_nat, hw_per) = MockHal::read_dual_tls_context(&img.entry_ctx);
+        assert_eq!(hw_nat, LOADER_NATIVE_TLS_VADDR);
+        assert_eq!(hw_per, MAC_A5_WORLD_VADDR);
+
+        let a5_paddr = PageTableWalker::translate::<MockHal>(
+            pt_root,
+            MockHal::mmu_mode(),
+            LOADER_PERSONALITY_TLS_VADDR,
+        )
+        .unwrap()
+        .paddr;
+        MockHal::with_phys_frame_mut(a5_paddr, 12, |ram| {
+            // A5 - 64 (0x03C0) 必為 DATA#128 初始值 0x3D
+            assert_eq!(ram[0x03C0], 0x3D);
+            assert_eq!(&ram[0x03C1..0x03CE], b"MAC-A5-GLOBAL");
+            // A5 + 0x20 (0x0420) 必為 Classic Mac Jump Table `JMP 0x00010000` (0x4EF9 0001 0000)
+            assert_eq!(rd_u16_be(ram, 0x0420), Some(0x4EF9));
+            assert_eq!(rd_u32_be(ram, 0x0422), Some(MAC_M68K_CODE_VADDR as u32));
+            // GuestCpuState @ 0x0800 已寫入 entry_pc 與 A5 暫存器
+            let gst = GuestCpuState::read_le_bytes(&ram[MAC_JIT_CPU_STATE_OFFSET..]);
+            assert_eq!(gst.pc, MAC_M68K_CODE_VADDR);
+            assert_eq!(gst.regs[2], MAC_A5_WORLD_VADDR);
+        })
+        .unwrap();
+
+        let count = img.payload_frame_count;
+        assert_eq!(img.reclaim_payload_frames::<MockHal, _>(&mut alloc), count);
+        store.reset_and_reclaim::<MockHal, _>(&mut alloc);
+        vfs.reset();
+        rt.reset();
+    }
+
 }
