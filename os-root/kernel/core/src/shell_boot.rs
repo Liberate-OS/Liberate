@@ -11,7 +11,7 @@ use abi::ipc_proto::{
 use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
 use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink};
 use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
-use services_i18n::LocaleId;
+use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
 struct KernelWcFramebufferSink<'a, H: ArchHal> {
     fbm: &'a FramebufferManager,
@@ -82,17 +82,29 @@ pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &
         return Err("Desktop shell initial clean state check failed");
     }
 
-    // 2. 驗證真實開啟「系統設定」視窗、熱切換至 en-US 再切回 zh-HK，最後真實關閉視窗
+    // 2. 驗證真實開啟「系統設定」視窗，測試繁中(廣東話) / 韓文(濟州語) / 日文(關西腔) / 英文熱切換且 UI 保持標準書面語
     let wid = shell.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
     if wid == 0 || shell.open_window_count() != 1 || shell.active_menubar_title() != "系統設定" {
         return Err("Real Settings window launch or menu hoisting failed");
     }
+    let yue_ok = shell.dialect() == DialectId::YueHk
+        && shell.export_voice_ai_locale_payload().dialect_str() == "yue-HK";
+    shell.set_locale(LocaleId::KoKr, &mut dirty);
+    let jeju_ok = shell.set_dialect(DialectId::JjeKr, &mut dirty)
+        && shell.active_menubar_title() == "시스템 설정"
+        && shell.export_voice_ai_locale_payload().dialect_str() == "jje-KR";
+    shell.set_locale(LocaleId::JaJp, &mut dirty);
+    let kansai_ok = shell.set_dialect(DialectId::JaKansai, &mut dirty)
+        && shell.active_menubar_title() == "システム設定"
+        && shell.export_voice_ai_locale_payload().dialect_str() == "ja-kansai";
     shell.set_locale(LocaleId::EnUs, &mut dirty);
     let en_ok = shell.active_menubar_title() == "System Settings";
     shell.set_locale(LocaleId::ZhHk, &mut dirty);
-    let zh_ok = shell.active_menubar_title() == "系統設定";
+    let zh_ok = shell.set_dialect(DialectId::YueHk, &mut dirty)
+        && shell.active_menubar_title() == "系統設定";
     shell.close_window(wid, &mut dirty);
-    let i18n_hot_switch_verified = en_ok && zh_ok && shell.open_window_count() == 0;
+    let i18n_hot_switch_verified =
+        yue_ok && jeju_ok && kansai_ok && en_ok && zh_ok && shell.open_window_count() == 0;
     if !i18n_hot_switch_verified {
         return Err("Multi-language hot switch or window close lifecycle failed");
     }
@@ -217,7 +229,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
     let modalities = InputModalityMask::POINTER
         .union(InputModalityMask::HW_KEYBOARD)
         .union(InputModalityMask::TOUCH);
-    let shell = LiberateDesktopShell::new_with_locale(surface, modalities, LocaleId::ZhHk, telemetry);
+    let shell = LiberateDesktopShell::new_with_profile(surface, modalities, LanguageProfile::new(LocaleId::ZhHk, DialectId::YueHk), telemetry);
 
     let mut dirty = DirtyRegionSet::new(info.width, info.height);
     dirty.mark_full();
