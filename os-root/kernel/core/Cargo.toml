@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+services-compositor = { path = "../../services/compositor" }
+services-desktop-shell = { path = "../../services/desktop-shell" }
 abi = { workspace = true }
 kernel-hal = { workspace = true }
