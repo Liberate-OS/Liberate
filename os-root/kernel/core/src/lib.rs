@@ -15,6 +15,7 @@ pub mod jit_ir;
 pub mod jit_codegen;
 pub mod jit_runtime;
 pub mod loader;
+pub mod fb;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
