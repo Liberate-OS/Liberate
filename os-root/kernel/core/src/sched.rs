@@ -26,6 +26,7 @@ pub enum PersonalityKind {
     WindowsPe,
     DosReal16,
     Retro6502,
+    ClassicMacM68k,
     RetroM68k,
 }
 
