@@ -8,6 +8,8 @@ members = [
     "services/compositor",
     "services/desktop-shell",
     "services/i18n",
+    "services/virtio-core",
+    "services/drv-virtio-input",
 ]
 
 [workspace.package]
