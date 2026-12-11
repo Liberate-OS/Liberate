@@ -2312,6 +2312,796 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
     Ok(img)
 }
 
+// ============================================================================
+// 第 9C 步：三大人格（ELF64 / PE32+ / Classic Mac rsrc）User-Mode 雙 TLS 實機執行驗證
+// ============================================================================
+
+pub const EXPECTED_STEP9C_ELF_EXIT: i64 = 0x454C_4676;
+pub const EXPECTED_STEP9C_PE_EXIT: i64 = 0x5045_0097;
+
+/// x86_64 Ring-3 Linux ELF64：同時讀取 %fs (Variant II 負偏移 .tdata/.tbss)、%gs (SystemTcb+0x30) 與 .data/.bss
+const X86_64_ELF64_DUAL_TLS_CODE: &[u8] = &[
+    0x31, 0xC9,                         // xor ecx, ecx
+    0x64, 0x48, 0x8B, 0x01,             // mov rax, qword ptr fs:[rcx]    (TCB self = 0x00B0_1800)
+    0x0F, 0xB6, 0x50, 0xF0,             // movzx edx, byte ptr [rax - 16] (.tdata[0] = 0x22)
+    0x0F, 0xB6, 0x70, 0xF8,             // movzx esi, byte ptr [rax - 8]  (.tbss[0]  = 0x00)
+    0x01, 0xF2,                         // add edx, esi
+    0xB9, 0x30, 0x00, 0x00, 0x00,       // mov ecx, 0x30
+    0x65, 0x0F, 0xB6, 0x31,             // movzx esi, byte ptr gs:[rcx]   (SystemTcb magic[0] = 0x43)
+    0x01, 0xF2,                         // add edx, esi
+    0xB9, 0x00, 0x40, 0x40, 0x00,       // mov ecx, 0x00404000            (.data base)
+    0x0F, 0xB6, 0x31,                   // movzx esi, byte ptr [rcx]      (.data[0] = 0x11)
+    0x01, 0xF2,                         // add edx, esi                   (edx = 0x76)
+    0x0F, 0xB6, 0x71, 0x08,             // movzx esi, byte ptr [rcx + 8]  (.bss[0]  = 0x00)
+    0x01, 0xF2,                         // add edx, esi
+    0x88, 0x51, 0x08,                   // mov byte ptr [rcx + 8], dl     (寫回 .bss[0] = 0x76)
+    0xBF, 0x00, 0x46, 0x4C, 0x45,       // mov edi, 0x454C4600
+    0x09, 0xD7,                         // or  edi, edx                   (0x454C_4676)
+    0xB8, 0x02, 0x00, 0x00, 0x00,       // mov eax, 2                     (SyscallId::ThreadExit)
+    0xCD, 0x80,                         // int 0x80
+];
+
+/// AArch64 EL0 Linux ELF64：同時讀取 TPIDR_EL0 (Variant I +16 .tdata)、TPIDRRO_EL0 (SystemTcb+0x30) 與 .data/.bss
+const AARCH64_ELF64_DUAL_TLS_WORDS: &[u32] = &[
+    0xD53B_D049, // mrs  x9, tpidr_el0
+    0xD53B_D06A, // mrs  x10, tpidrro_el0
+    0x3940_412B, // ldrb w11, [x9, #16]        (.tdata[0] = 0x22)
+    0x3940_612C, // ldrb w12, [x9, #24]        (.tbss[0]  = 0x00)
+    0x8B0C_016B, // add  x11, x11, x12
+    0x3940_C14C, // ldrb w12, [x10, #48]       (SystemTcb magic[0] = 0x43)
+    0x8B0C_016B, // add  x11, x11, x12
+    0xD288_000D, // movz x13, #0x4000
+    0xF2A0_080D, // movk x13, #0x0040, lsl #16 (x13 = 0x0040_4000)
+    0x3940_01AC, // ldrb w12, [x13, #0]        (.data[0] = 0x11)
+    0x8B0C_016B, // add  x11, x11, x12
+    0x3940_21AC, // ldrb w12, [x13, #8]        (.bss[0]  = 0x00)
+    0x8B0C_016B, // add  x11, x11, x12         (x11 = 0x76)
+    0x3900_21AB, // strb w11, [x13, #8]        (寫回 .bss[0] = 0x76)
+    0xD288_C000, // movz x0, #0x4600
+    0xF2A8_A980, // movk x0, #0x454c, lsl #16
+    0xAA0B_0000, // orr  x0, x0, x11           (x0 = 0x454C_4676)
+    0xD280_0048, // movz x8, #2                (SyscallId::ThreadExit)
+    0xD400_0001, // svc  #0
+];
+
+/// RISC-V 64 U-Mode Linux ELF64：同時讀取 tp (0(tp) .tdata) 與 gp (48(gp) SystemTcb) 及 .data/.bss
+const RISCV64_ELF64_DUAL_TLS_WORDS: &[u32] = &[
+    0x0002_4283, // lbu  t0, 0(tp)             (.tdata[0] = 0x22)
+    0x0082_4303, // lbu  t1, 8(tp)             (.tbss[0]  = 0x00)
+    0x0062_82B3, // add  t0, t0, t1
+    0x0301_C303, // lbu  t1, 48(gp)            (SystemTcb magic[0] = 0x43)
+    0x0062_82B3, // add  t0, t0, t1
+    0x0040_43B7, // lui  t2, 0x404             (t2 = 0x0040_4000)
+    0x0003_C303, // lbu  t1, 0(t2)             (.data[0] = 0x11)
+    0x0062_82B3, // add  t0, t0, t1
+    0x0083_C303, // lbu  t1, 8(t2)             (.bss[0]  = 0x00)
+    0x0062_82B3, // add  t0, t0, t1            (t0 = 0x76)
+    0x0053_8423, // sb   t0, 8(t2)             (寫回 .bss[0] = 0x76)
+    0x454C_4537, // lui  a0, 0x454c4
+    0x6005_0513, // addi a0, a0, 0x600         (a0 = 0x454C_4600)
+    0x0055_6533, // or   a0, a0, t0            (a0 = 0x454C_4676)
+    0x0020_0893, // addi a7, zero, 2           (SyscallId::ThreadExit)
+    0x0000_0073, // ecall
+];
+
+/// x86_64 Ring-3 Windows PE32+：循 gs:[0x30] NtCurrentTeb() -> PEB -> TlsArray[_tls_index] 與 fs:[0x08] SystemTcb
+const X86_64_PE32_DUAL_TLS_CODE: &[u8] = &[
+    0xB9, 0x30, 0x00, 0x00, 0x00,       // mov ecx, 0x30
+    0x65, 0x48, 0x8B, 0x01,             // mov rax, qword ptr gs:[rcx]    (NtCurrentTeb() = 0x00B0_1000)
+    0x48, 0x8B, 0x50, 0x60,             // mov rdx, qword ptr [rax+0x60]  (PEB = 0x00B0_1200)
+    0x48, 0x8B, 0x52, 0x10,             // mov rdx, qword ptr [rdx+0x10]  (PEB.ImageBase = 0x0040_0000)
+    0x48, 0xC1, 0xEA, 0x10,             // shr rdx, 16                    (edx = 0x40)
+    0xB9, 0x00, 0x20, 0x40, 0x00,       // mov ecx, 0x00402000            (.data)
+    0x8B, 0x71, 0x40,                   // mov esi, dword ptr [rcx+0x40]  (_tls_index = 0)
+    0x48, 0x8B, 0x78, 0x58,             // mov rdi, qword ptr [rax+0x58]  (TlsArray = 0x00B0_1300)
+    0x48, 0x8B, 0x3C, 0xF7,             // mov rdi, qword ptr [rdi+rsi*8] (Module0 .tls = 0x00B0_1400)
+    0x0F, 0xB6, 0x37,                   // movzx esi, byte ptr [rdi]      (.tls[0] = 0x50)
+    0x01, 0xF2,                         // add edx, esi
+    0x0F, 0xB6, 0x77, 0x08,             // movzx esi, byte ptr [rdi+8]    (.tls zero-fill = 0x00)
+    0x01, 0xF2,                         // add edx, esi
+    0x0F, 0xB6, 0x31,                   // movzx esi, byte ptr [rcx]      (.data[0] = 0x05)
+    0x01, 0xF2,                         // add edx, esi
+    0xBF, 0x08, 0x00, 0x00, 0x00,       // mov edi, 8
+    0x64, 0x0F, 0xB6, 0x37,             // movzx esi, byte ptr fs:[rdi]   (SystemTcb.personality = 0x02)
+    0x01, 0xF2,                         // add edx, esi                   (edx = 0x97)
+    0x88, 0x51, 0x08,                   // mov byte ptr [rcx+8], dl       (寫回 .data[8] = 0x97)
+    0xBF, 0x00, 0x00, 0x45, 0x50,       // mov edi, 0x50450000
+    0x09, 0xD7,                         // or  edi, edx                   (0x5045_0097)
+    0xB8, 0x02, 0x00, 0x00, 0x00,       // mov eax, 2                     (SyscallId::ThreadExit)
+    0xCD, 0x80,                         // int 0x80
+];
+
+/// AArch64 EL0 Windows PE32+：循 Windows ARM64 x18 ([x18,#0x30] TEB) -> PEB -> TlsArray[_tls_index] 與 TPIDR_EL0 SystemTcb
+const AARCH64_PE32_DUAL_TLS_WORDS: &[u32] = &[
+    0xF940_1A49, // ldr  x9, [x18, #0x30]      (NtCurrentTeb() via x18)
+    0xF940_312A, // ldr  x10, [x9, #0x60]      (TEB->PEB)
+    0xF940_094A, // ldr  x10, [x10, #0x10]     (PEB->ImageBaseAddress = 0x0040_0000)
+    0xD350_FD4B, // lsr  x11, x10, #16         (x11 = 0x40)
+    0xD284_000D, // movz x13, #0x2000
+    0xF2A0_080D, // movk x13, #0x0040, lsl #16 (x13 = 0x0040_2000)
+    0xB940_41AC, // ldr  w12, [x13, #0x40]     (_tls_index = 0)
+    0xF940_2D2E, // ldr  x14, [x9, #0x58]      (TEB->ThreadLocalStoragePointer)
+    0x8B0C_018C, // add  x12, x12, x12
+    0x8B0C_018C, // add  x12, x12, x12
+    0x8B0C_018C, // add  x12, x12, x12         (x12 = _tls_index * 8)
+    0x8B0C_01CE, // add  x14, x14, x12
+    0xF940_01CE, // ldr  x14, [x14, #0]        (Module0 .tls = 0x00B0_1400)
+    0x3940_01CC, // ldrb w12, [x14, #0]        (.tls[0] = 0x50)
+    0x8B0C_016B, // add  x11, x11, x12
+    0x3940_21CC, // ldrb w12, [x14, #8]        (.tls zero-fill = 0x00)
+    0x8B0C_016B, // add  x11, x11, x12
+    0x3940_01AC, // ldrb w12, [x13, #0]        (.data[0] = 0x05)
+    0x8B0C_016B, // add  x11, x11, x12
+    0xD53B_D04F, // mrs  x15, tpidr_el0        (Microkernel SystemTcb)
+    0x3940_21EC, // ldrb w12, [x15, #8]        (SystemTcb.personality = 0x02)
+    0x8B0C_016B, // add  x11, x11, x12         (x11 = 0x97)
+    0x3900_21AB, // strb w11, [x13, #8]        (寫回 .data[8] = 0x97)
+    0xD2AA_08A0, // movz x0, #0x5045, lsl #16
+    0xAA0B_0000, // orr  x0, x0, x11           (x0 = 0x5045_0097)
+    0xD280_0048, // movz x8, #2                (SyscallId::ThreadExit)
+    0xD400_0001, // svc  #0
+];
+
+/// RISC-V 64 U-Mode Windows PE32+：循 48(gp) TEB -> PEB -> TlsArray[_tls_index] 與 8(tp) SystemTcb
+const RISCV64_PE32_DUAL_TLS_WORDS: &[u32] = &[
+    0x0301_B283, // ld   t0, 48(gp)            (TEB->Self)
+    0x0602_B303, // ld   t1, 96(t0)            (TEB->PEB)
+    0x0103_3303, // ld   t1, 16(t1)            (PEB->ImageBaseAddress = 0x0040_0000)
+    0x0103_5313, // srli t1, t1, 16            (t1 = 0x40)
+    0x0040_23B7, // lui  t2, 0x402             (t2 = 0x0040_2000)
+    0x0403_EE03, // lwu  t3, 64(t2)            (_tls_index = 0)
+    0x003E_1E13, // slli t3, t3, 3
+    0x0582_BE83, // ld   t4, 88(t0)            (TEB->ThreadLocalStoragePointer)
+    0x01CE_8EB3, // add  t4, t4, t3
+    0x000E_BE83, // ld   t4, 0(t4)             (Module0 .tls = 0x00B0_1400)
+    0x000E_CE03, // lbu  t3, 0(t4)             (.tls[0] = 0x50)
+    0x01C3_0333, // add  t1, t1, t3
+    0x008E_CE03, // lbu  t3, 8(t4)             (.tls zero-fill = 0x00)
+    0x01C3_0333, // add  t1, t1, t3
+    0x0003_CE03, // lbu  t3, 0(t2)             (.data[0] = 0x05)
+    0x01C3_0333, // add  t1, t1, t3
+    0x0082_4E03, // lbu  t3, 8(tp)             (SystemTcb.personality = 0x02)
+    0x01C3_0333, // add  t1, t1, t3            (t1 = 0x97)
+    0x0063_8423, // sb   t1, 8(t2)             (寫回 .data[8] = 0x97)
+    0x5045_0537, // lui  a0, 0x50450
+    0x0065_6533, // or   a0, a0, t1            (a0 = 0x5045_0097)
+    0x0020_0893, // addi a7, zero, 2           (SyscallId::ThreadExit)
+    0x0000_0073, // ecall
+];
+
+/// Classic Mac Big-Endian Motorola 68000 `CODE#1`（讀取 -(A5) DATA#128 與 A5+0x20 跳躍表並寫回 A5+8）
+const CLASSIC_MAC_M68K_CODE1: &[u8] = &[
+    0x10, 0x38, 0x03, 0xC0, // MOVE.B ($03C0).W, D0  (DATA#128[0] = 0x60)
+    0x54, 0x00,             // ADDQ.B #2, D0         (D0 = 0x62)
+    0x0A, 0x00, 0x00, 0x0A, // EORI.B #$0A, D0       (D0 = 0x68)
+    0x12, 0x38, 0x04, 0x20, // MOVE.B ($0420).W, D1  (JumpTable[0] = 0x4E of JMP)
+    0x11, 0xC0, 0x04, 0x08, // MOVE.B D0, ($0408).W  (寫入 A5 + 8 全域槽位 = 0x68)
+    0x4E, 0x75,             // RTS
+];
+
+fn encode_u32_le_words(words: &[u32], out: &mut [u8]) -> usize {
+    let total = words.len() * 4;
+    for (i, &w) in words.iter().enumerate() {
+        let off = i * 4;
+        out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    total
+}
+
+fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
+    out.fill(0);
+    // 確保三個架構陣列在所有編譯目標下均被檢驗且零 dead_code 警告
+    let _all_lens = (
+        X86_64_ELF64_DUAL_TLS_CODE.len(),
+        AARCH64_ELF64_DUAL_TLS_WORDS.len(),
+        RISCV64_ELF64_DUAL_TLS_WORDS.len(),
+    );
+    match arch {
+        ExecArch::X86_64 => {
+            let n = X86_64_ELF64_DUAL_TLS_CODE.len();
+            out[..n].copy_from_slice(X86_64_ELF64_DUAL_TLS_CODE);
+            n
+        }
+        ExecArch::Aarch64 | ExecArch::M68k => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
+        ExecArch::Riscv64 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
+    }
+}
+
+fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
+    out.fill(0);
+    let _all_lens = (
+        X86_64_PE32_DUAL_TLS_CODE.len(),
+        AARCH64_PE32_DUAL_TLS_WORDS.len(),
+        RISCV64_PE32_DUAL_TLS_WORDS.len(),
+    );
+    match arch {
+        ExecArch::X86_64 => {
+            let n = X86_64_PE32_DUAL_TLS_CODE.len();
+            out[..n].copy_from_slice(X86_64_PE32_DUAL_TLS_CODE);
+            n
+        }
+        ExecArch::Aarch64 | ExecArch::M68k => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
+        ExecArch::Riscv64 => encode_u32_le_words(RISCV64_PE32_DUAL_TLS_WORDS, out),
+    }
+}
+
+fn loader_syscall_bridge(nr: u64, args: [u64; 6]) -> kernel_hal::UserSyscallAction {
+    if nr == crate::syscall::SyscallId::ThreadExit as u64 {
+        kernel_hal::UserSyscallAction::Exit(args[0] as i64)
+    } else {
+        kernel_hal::UserSyscallAction::Resume(crate::syscall::E_NOSYS)
+    }
+}
+
+/// 宿主機 `cargo test` (`MockHal`, `arch_id == 0`) 模擬執行器：直接查驗頁表、硬體雙 TLS 綁定與實體頁內容
+#[inline(never)]
+fn mock_execute_loaded_image<H: ArchHal>(
+    img: &mut LoadedProcessImage,
+) -> Result<i64, &'static str> {
+    use crate::jit_codegen::pack_jit_exit_tag;
+    use crate::jit_ir::{execute_ir_block_reference, translate_guest_block, HostMemoryModel};
+
+    let mode = H::mmu_mode();
+    let (hw_nat, hw_per) = H::read_dual_tls_context(&img.entry_ctx);
+
+    match img.plan.personality {
+        PersonalityKind::LinuxElf | PersonalityKind::MicrokernelNative => {
+            if hw_nat != ELF_TCB_PIVOT_VADDR || hw_per != LOADER_NATIVE_TLS_VADDR {
+                return Err("mock ELF64 dual-TLS hardware registers mismatch");
+            }
+            let tls_p = PageTableWalker::translate::<H>(img.pt_root, mode, LOADER_PERSONALITY_TLS_VADDR)
+                .map_err(|_| "mock translate ELF personality TLS failed")?
+                .paddr;
+            let sys_p = PageTableWalker::translate::<H>(img.pt_root, mode, LOADER_NATIVE_TLS_VADDR)
+                .map_err(|_| "mock translate ELF system TCB failed")?
+                .paddr;
+            let dat_p = PageTableWalker::translate::<H>(img.pt_root, mode, 0x0040_4000)
+                .map_err(|_| "mock translate ELF .data failed")?
+                .paddr;
+
+            let (td0, tb0) = H::with_phys_frame_mut(tls_p & !(PAGE_4K - 1), 12, |ram| {
+                (ram[ELF_TCB_PIVOT_OFFSET + 16], ram[ELF_TCB_PIVOT_OFFSET + 24])
+            })
+            .map_err(|_| "mock read ELF TLS frame")?;
+            let magic0 = H::with_phys_frame_mut(sys_p & !(PAGE_4K - 1), 12, |ram| ram[0x30])
+                .map_err(|_| "mock read system TCB")?;
+            let sum = H::with_phys_frame_mut(dat_p & !(PAGE_4K - 1), 12, |ram| {
+                let s = td0
+                    .wrapping_add(tb0)
+                    .wrapping_add(magic0)
+                    .wrapping_add(ram[0])
+                    .wrapping_add(ram[8]);
+                ram[8] = s;
+                s
+            })
+            .map_err(|_| "mock update ELF .bss")?;
+            Ok(0x454C_4600i64 | (sum as i64))
+        }
+        PersonalityKind::WindowsPe => {
+            if hw_nat != LOADER_NATIVE_TLS_VADDR || hw_per != WIN_TEB_VADDR {
+                return Err("mock PE32+ dual-TLS hardware registers mismatch");
+            }
+            let teb_p = PageTableWalker::translate::<H>(img.pt_root, mode, WIN_TEB_VADDR)
+                .map_err(|_| "mock translate WIN_TEB failed")?
+                .paddr;
+            let sys_p = PageTableWalker::translate::<H>(img.pt_root, mode, LOADER_NATIVE_TLS_VADDR)
+                .map_err(|_| "mock translate SystemTcb failed")?
+                .paddr;
+            let dat_p = PageTableWalker::translate::<H>(img.pt_root, mode, 0x0040_2000)
+                .map_err(|_| "mock translate PE .data failed")?
+                .paddr;
+
+            let (d0, tls_idx) = H::with_phys_frame_mut(dat_p & !(PAGE_4K - 1), 12, |ram| {
+                (ram[0], rd_u32_le(ram, 0x40).unwrap_or(u32::MAX) as usize)
+            })
+            .map_err(|_| "mock read PE .data")?;
+            let (img_hi, tls0, tls_z) = H::with_phys_frame_mut(teb_p & !(PAGE_4K - 1), 12, |ram| {
+                let peb_va = rd_u64_le(ram, 0x60).unwrap_or(0);
+                let peb_off = (peb_va - WIN_TEB_VADDR) as usize;
+                let base_va = rd_u64_le(ram, peb_off + 0x10).unwrap_or(0);
+                let arr_va = rd_u64_le(ram, 0x58).unwrap_or(0);
+                let arr_off = (arr_va - WIN_TEB_VADDR) as usize;
+                let blk_va = rd_u64_le(ram, arr_off + tls_idx * 8).unwrap_or(0);
+                let blk_off = (blk_va - WIN_TEB_VADDR) as usize;
+                (((base_va >> 16) & 0xFF) as u8, ram[blk_off], ram[blk_off + 8])
+            })
+            .map_err(|_| "mock read TEB/PEB")?;
+            let pid_tag = H::with_phys_frame_mut(sys_p & !(PAGE_4K - 1), 12, |ram| ram[8])
+                .map_err(|_| "mock read SystemTcb personality tag")?;
+
+            let sum = img_hi
+                .wrapping_add(tls0)
+                .wrapping_add(tls_z)
+                .wrapping_add(d0)
+                .wrapping_add(pid_tag);
+            H::with_phys_frame_mut(dat_p & !(PAGE_4K - 1), 12, |ram| {
+                ram[8] = sum;
+            })
+            .map_err(|_| "mock write PE .data[8]")?;
+            Ok(0x5045_0000i64 | (sum as i64))
+        }
+        PersonalityKind::ClassicMacM68k
+        | PersonalityKind::RetroM68k
+        | PersonalityKind::Retro6502
+        | PersonalityKind::DosReal16 => {
+            if hw_nat != LOADER_NATIVE_TLS_VADDR || hw_per != MAC_A5_WORLD_VADDR {
+                return Err("mock ClassicMac dual-TLS hardware registers mismatch");
+            }
+            let code_p = PageTableWalker::translate::<H>(img.pt_root, mode, MAC_M68K_CODE_VADDR)
+                .map_err(|_| "mock translate M68k CODE#1 failed")?
+                .paddr;
+            let a5_p = PageTableWalker::translate::<H>(img.pt_root, mode, LOADER_PERSONALITY_TLS_VADDR)
+                .map_err(|_| "mock translate Mac A5-World page failed")?
+                .paddr;
+
+            let mut code_win = [0u8; 32];
+            H::with_phys_frame_mut(code_p & !(PAGE_4K - 1), 12, |ram| {
+                code_win.copy_from_slice(&ram[..32]);
+            })
+            .map_err(|_| "mock read M68k code window")?;
+
+            let ir = translate_guest_block(
+                GuestIsa::M68k,
+                img.plan.entry_pc,
+                &code_win[..img.plan.segments[0].file_size],
+                HostMemoryModel::WeaklyOrdered,
+                true,
+            )
+            .map_err(|_| "mock translate M68k IR failed")?;
+
+            let tag = H::with_phys_frame_mut(a5_p & !(PAGE_4K - 1), 12, |a5_page| {
+                let mut cpu = GuestCpuState::read_le_bytes(&a5_page[MAC_JIT_CPU_STATE_OFFSET..]);
+                let reason = execute_ir_block_reference(&ir, &mut cpu, a5_page, |_, _| {})
+                    .unwrap_or(crate::jit_ir::BlockExitReason::GuestTrap);
+                cpu.write_le_bytes(&mut a5_page[MAC_JIT_CPU_STATE_OFFSET..]);
+                pack_jit_exit_tag(reason, cpu.pc)
+            })
+            .map_err(|_| "mock execute M68k IR on A5 page failed")?;
+            Ok(tag as i64)
+        }
+    }
+}
+
+fn execute_loaded_image_usermode<H: ArchHal>(
+    img: &mut LoadedProcessImage,
+) -> Result<i64, &'static str> {
+    img.activate_dual_tls_on_cpu::<H>();
+    if H::user_code_arch_id() != 0 {
+        match H::run_user_context(&mut img.entry_ctx, img.pt_root)
+            .map_err(|_| "H::run_user_context failed in step9c")?
+        {
+            kernel_hal::UserRunOutcome::Exited(code) => Ok(code),
+            _ => Err("loaded user-mode process faulted or did not exit cleanly"),
+        }
+    } else {
+        mock_execute_loaded_image::<H>(img)
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct Step9LoaderReport {
+    pub zone_quarantine_blocked: bool,
+    pub elf_exit_code: i64,
+    pub pe_exit_code: i64,
+    pub mac_d0: u8,
+    pub mac_jt_opcode_hi: u8,
+    pub mac_fences: u64,
+    pub frames_reclaimed: bool,
+}
+
+#[inline(never)]
+fn run_step9c_elf_stage<H: ArchHal, A: FrameAllocator>(
+    vfs: &mut VfsManager,
+    store: &mut CowObjectStore,
+    root_cap: CapHandle,
+    policy: &LoaderPolicy,
+    alloc: &mut A,
+) -> Result<i64, &'static str> {
+    use crate::syscall::{KernelRuntime, KERNEL_RUNTIME};
+    use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+    use crate::vmm::VmarFlags;
+
+    let pt_root = create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc elf pt_root failed")?;
+    let mut img = {
+        let mut rt = KERNEL_RUNTIME.lock();
+        let KernelRuntime {
+            ref mut cspaces,
+            ref mut vmos,
+            ref mut vmars,
+            ..
+        } = *rt;
+        vmos.reset();
+        vmars[0].vmar.reset(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        materialize_vfs_executable::<H, A>(
+            vfs,
+            store,
+            &mut cspaces[0],
+            root_cap,
+            "/bin/linux_dual_tls.elf",
+            policy,
+            vmos,
+            &mut vmars[0].vmar,
+            pt_root,
+            alloc,
+        )
+        .map_err(|_| "materialize ELF64 failed")?
+    };
+
+    let run_res = (|| -> Result<i64, &'static str> {
+        let code = execute_loaded_image_usermode::<H>(&mut img)?;
+        if code != EXPECTED_STEP9C_ELF_EXIT {
+            return Err("ELF64 dual-TLS user-mode exit code mismatch");
+        }
+        let bss_paddr = PageTableWalker::translate::<H>(pt_root, H::mmu_mode(), 0x0040_4000)
+            .map_err(|_| "translate ELF .bss page failed")?
+            .paddr;
+        let bss_val = H::with_phys_frame_mut(bss_paddr & !(PAGE_4K - 1), 12, |ram| ram[8])
+            .map_err(|_| "inspect ELF .bss byte failed")?;
+        if bss_val != 0x76 {
+            return Err("ELF64 user-mode write to .bss[0] did not persist");
+        }
+        Ok(code)
+    })();
+
+    let _ = img.reclaim_payload_frames::<H, A>(alloc);
+    run_res
+}
+
+#[inline(never)]
+fn run_step9c_pe32_stage<H: ArchHal, A: FrameAllocator>(
+    vfs: &mut VfsManager,
+    store: &mut CowObjectStore,
+    root_cap: CapHandle,
+    policy: &LoaderPolicy,
+    alloc: &mut A,
+) -> Result<(bool, i64), &'static str> {
+    use crate::syscall::{KernelRuntime, KERNEL_RUNTIME};
+    use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+    use crate::vmm::VmarFlags;
+
+    let pt_root = create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc pe pt_root failed")?;
+
+    // 1. 驗證 NTFS `:Zone.Identifier` (ZoneId=3) 預設攔截未受信任外部執行檔
+    let zone_blocked = {
+        let mut rt = KERNEL_RUNTIME.lock();
+        let KernelRuntime {
+            ref mut cspaces,
+            ref mut vmos,
+            ref mut vmars,
+            ..
+        } = *rt;
+        vmos.reset();
+        vmars[0].vmar.reset(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let blocked = matches!(
+            materialize_vfs_executable::<H, A>(
+                vfs,
+                store,
+                &mut cspaces[0],
+                root_cap,
+                r"C:\apps\win64_teb.exe",
+                policy,
+                vmos,
+                &mut vmars[0].vmar,
+                pt_root,
+                alloc,
+            ),
+            Err(LoaderError::QuarantinedByZoneAds { zone_id: 3 })
+        );
+        if !blocked {
+            return Err("NTFS :Zone.Identifier ZoneId=3 quarantine gate did not block PE32+");
+        }
+        // 對 `:Zone.Identifier` 具名資料流執行秒級 Crypto-Erase 解除封鎖
+        vfs.unlink_stream::<H, A>(
+            store,
+            &cspaces[0],
+            root_cap,
+            r"C:\apps\win64_teb.exe:Zone.Identifier",
+            alloc,
+        )
+        .map_err(|_| "Crypto-Erase :Zone.Identifier failed")?;
+        blocked
+    };
+
+    // 2. 解除封鎖後正式載入 PE32+ 並建構 64-bit TEB + PEB + TlsArray + _tls_index
+    let mut img = {
+        let mut rt = KERNEL_RUNTIME.lock();
+        let KernelRuntime {
+            ref mut cspaces,
+            ref mut vmos,
+            ref mut vmars,
+            ..
+        } = *rt;
+        vmos.reset();
+        vmars[0].vmar.reset(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        materialize_vfs_executable::<H, A>(
+            vfs,
+            store,
+            &mut cspaces[0],
+            root_cap,
+            r"C:\apps\win64_teb.exe",
+            policy,
+            vmos,
+            &mut vmars[0].vmar,
+            pt_root,
+            alloc,
+        )
+        .map_err(|_| "materialize unblocked PE32+ failed")?
+    };
+
+    let run_res = (|| -> Result<(bool, i64), &'static str> {
+        let code = execute_loaded_image_usermode::<H>(&mut img)?;
+        if code != EXPECTED_STEP9C_PE_EXIT {
+            return Err("PE32+ TEB/PEB dual-TLS user-mode exit code mismatch");
+        }
+        let data_paddr = PageTableWalker::translate::<H>(pt_root, H::mmu_mode(), 0x0040_2000)
+            .map_err(|_| "translate PE .data page failed")?
+            .paddr;
+        let written = H::with_phys_frame_mut(data_paddr & !(PAGE_4K - 1), 12, |ram| ram[8])
+            .map_err(|_| "inspect PE .data[8] byte failed")?;
+        if written != 0x97 {
+            return Err("PE32+ user-mode write to .data[8] did not persist");
+        }
+        Ok((zone_blocked, code))
+    })();
+
+    let _ = img.reclaim_payload_frames::<H, A>(alloc);
+    run_res
+}
+
+#[inline(never)]
+fn run_step9c_mac68k_stage<H: ArchHal, A: FrameAllocator>(
+    vfs: &mut VfsManager,
+    store: &mut CowObjectStore,
+    root_cap: CapHandle,
+    policy: &LoaderPolicy,
+    alloc: &mut A,
+) -> Result<(u8, u8, u64), &'static str> {
+    use crate::jit_codegen::pack_jit_exit_tag;
+    use crate::jit_ir::BlockExitReason;
+    use crate::syscall::{KernelRuntime, KERNEL_RUNTIME};
+    use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+    use crate::vmm::VmarFlags;
+
+    let pt_root = create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc mac pt_root failed")?;
+    let mut img = {
+        let mut rt = KERNEL_RUNTIME.lock();
+        let KernelRuntime {
+            ref mut cspaces,
+            ref mut vmos,
+            ref mut vmars,
+            ..
+        } = *rt;
+        vmos.reset();
+        vmars[0].vmar.reset(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        // 傳入 0-Byte 主路徑 `/apps/System7Calc.app`，驗證載入器自動切換 `/..namedfork/rsrc` 並啟動 W^X M68k JIT
+        materialize_vfs_executable::<H, A>(
+            vfs,
+            store,
+            &mut cspaces[0],
+            root_cap,
+            "/apps/System7Calc.app",
+            policy,
+            vmos,
+            &mut vmars[0].vmar,
+            pt_root,
+            alloc,
+        )
+        .map_err(|_| "materialize Classic Mac Resource Fork app failed")?
+    };
+
+    let run_res = (|| -> Result<(u8, u8, u64), &'static str> {
+        let exit_raw = execute_loaded_image_usermode::<H>(&mut img)? as u64;
+        let expected_end = MAC_M68K_CODE_VADDR + (CLASSIC_MAC_M68K_CODE1.len() as u64);
+        if exit_raw != pack_jit_exit_tag(BlockExitReason::GuestReturn, expected_end) {
+            return Err("Classic Mac M68k JIT exit tag mismatch");
+        }
+
+        let a5_paddr = PageTableWalker::translate::<H>(
+            pt_root,
+            H::mmu_mode(),
+            LOADER_PERSONALITY_TLS_VADDR,
+        )
+        .map_err(|_| "translate Classic Mac A5-World page failed")?
+        .paddr;
+
+        let (cpu, stored_a5_plus_8) =
+            H::with_phys_frame_mut(a5_paddr & !(PAGE_4K - 1), 12, |ram| {
+                let st = GuestCpuState::read_le_bytes(&ram[MAC_JIT_CPU_STATE_OFFSET..]);
+                (st, ram[MAC_A5_PIVOT_OFFSET + 8])
+            })
+            .map_err(|_| "read Classic Mac A5-World result failed")?;
+
+        let d0 = (cpu.regs[0] & 0xFF) as u8;
+        let d1 = (cpu.regs[1] & 0xFF) as u8;
+        let expected_fences = if policy.expected_host_arch == ExecArch::X86_64 {
+            0
+        } else {
+            3
+        };
+        if d0 != 0x68 || d1 != 0x4E || stored_a5_plus_8 != 0x68 || cpu.fences_executed != expected_fences {
+            return Err("Classic Mac M68k A5-World globals / JumpTable / fence count mismatch");
+        }
+        Ok((d0, d1, cpu.fences_executed))
+    })();
+
+    let _ = img.reclaim_payload_frames::<H, A>(alloc);
+    run_res
+}
+
+/// 第 9C 步開機實機驗證：自加密 CoW VFS 載入 ELF64、PE32+（含 Zone.Identifier 閘門）與 Classic Mac rsrc 並於 User-Mode 驗證雙 TLS
+#[inline(never)]
+pub fn run_step9c_loader_boot_test<H: ArchHal, A: FrameAllocator>(
+    alloc: &mut A,
+) -> Result<Step9LoaderReport, &'static str> {
+    use crate::cowfs::{COW_STORE, COW_TEST_MUTEX};
+    use crate::cspace::CapRights;
+    use crate::jit_ir::JIT_TEST_MUTEX;
+    use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
+    use crate::vfs::VFS_MANAGER;
+
+    let _b = BOOT_TEST_MUTEX.lock();
+    let _c = COW_TEST_MUTEX.lock();
+    let _j = JIT_TEST_MUTEX.lock();
+
+    let policy = LoaderPolicy::strict_for_hal::<H>();
+    let mut store = COW_STORE.lock();
+    store.reset();
+    store.init_volume_kek::<H>(b"liberate-step9c-loader-volume-kek-v1", 1);
+
+    let mut vfs = VFS_MANAGER.lock();
+    vfs.reset();
+
+    let root_cap = {
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let rights = CapRights::READ
+            .union(CapRights::WRITE)
+            .union(CapRights::DERIVE)
+            .union(CapRights::GRANT)
+            .union(CapRights::REVOKE);
+        vfs.mount(&mut rt.cspaces[0], 0, rights)
+            .map_err(|_| "step9c vfs mount failed")?
+    };
+
+    let populate_res = (|| -> Result<(), &'static str> {
+        let mut rt = KERNEL_RUNTIME.lock();
+        let cspace = &mut rt.cspaces[0];
+        let create_rw = VfsOpenFlags::CREATE
+            .union(VfsOpenFlags::READ)
+            .union(VfsOpenFlags::WRITE);
+        let mut code_buf = [0u8; 128];
+
+        // 1. 寫入原生架構 Linux ELF64 執行檔（含 .text RX、.data/.bss RW 與 PT_TLS .tdata/.tbss）
+        let elf_len = encode_step9c_elf_code(policy.expected_host_arch, &mut code_buf);
+        let elf_cap = vfs
+            .open_stream::<H>(&mut store, cspace, root_cap, "/bin/linux_dual_tls.elf", create_rw)
+            .map_err(|_| "create /bin/linux_dual_tls.elf failed")?;
+        write_elf64_image_to_vfs::<H, A>(
+            &vfs,
+            &mut store,
+            cspace,
+            elf_cap,
+            policy.expected_host_arch,
+            0x0040_0000,
+            &code_buf[..elf_len],
+            0x0040_4000,
+            &[0x11, 0, 0, 0, 0, 0, 0, 0],
+            24,
+            &[0x22, 0, 0, 0, 0, 0, 0, 0],
+            8,
+            false,
+            alloc,
+        )
+        .map_err(|_| "write ELF64 image to VFS failed")?;
+
+        // 2. 寫入原生架構 Windows PE32+ 執行檔與 NTFS `:Zone.Identifier:$DATA` 具名資料流
+        let pe_len = encode_step9c_pe32_code(policy.expected_host_arch, &mut code_buf);
+        let pe_cap = vfs
+            .open_stream::<H>(&mut store, cspace, root_cap, r"C:\apps\win64_teb.exe", create_rw)
+            .map_err(|_| "create C:\\apps\\win64_teb.exe failed")?;
+        let mut pe_data = [0u8; 0x48];
+        pe_data[0] = 0x05;
+        pe_data[0x40..0x44].copy_from_slice(&0xEEEE_EEEEu32.to_le_bytes()); // 待重定位為 0 之 _tls_index
+        write_pe32plus_image_to_vfs::<H, A>(
+            &vfs,
+            &mut store,
+            cspace,
+            pe_cap,
+            policy.expected_host_arch,
+            0x0040_0000,
+            &code_buf[..pe_len],
+            &pe_data,
+            &[0x50, 0, 0, 0, 0, 0, 0, 0],
+            16,
+            false,
+            alloc,
+        )
+        .map_err(|_| "write PE32+ image to VFS failed")?;
+
+        let ads_cap = vfs
+            .open_stream::<H>(
+                &mut store,
+                cspace,
+                root_cap,
+                r"C:\apps\win64_teb.exe:Zone.Identifier:$DATA",
+                create_rw,
+            )
+            .map_err(|_| "create PE32+ :Zone.Identifier ADS failed")?;
+        vfs.write_stream::<H, A>(
+            &mut store,
+            cspace,
+            ads_cap,
+            0,
+            b"[ZoneTransfer]\r\nZoneId=3\r\n",
+            alloc,
+        )
+        .map_err(|_| "write PE32+ :Zone.Identifier ADS failed")?;
+
+        // 3. 寫入 Classic Mac 應用程式（0-Byte 主資料流 + `/..namedfork/rsrc` Big-Endian Resource Map）
+        let rsrc_cap = vfs
+            .open_stream::<H>(
+                &mut store,
+                cspace,
+                root_cap,
+                "/apps/System7Calc.app/..namedfork/rsrc",
+                create_rw,
+            )
+            .map_err(|_| "create Classic Mac ..namedfork/rsrc failed")?;
+        write_mac_rsrc_fork_to_vfs::<H, A>(
+            &vfs,
+            &mut store,
+            cspace,
+            rsrc_cap,
+            32,
+            64,
+            CLASSIC_MAC_M68K_CODE1,
+            b"\x60MAC-A5-WORLD",
+            alloc,
+        )
+        .map_err(|_| "write Classic Mac Resource Fork failed")?;
+
+        zeroize_bytes(&mut code_buf);
+        Ok(())
+    })();
+
+    H::register_syscall_hook(loader_syscall_bridge);
+
+    let exec_res = match populate_res {
+        Err(e) => Err(e),
+        Ok(()) => (|| -> Result<Step9LoaderReport, &'static str> {
+            let elf_exit = run_step9c_elf_stage::<H, A>(&mut vfs, &mut store, root_cap, &policy, alloc)?;
+            let (zone_blk, pe_exit) =
+                run_step9c_pe32_stage::<H, A>(&mut vfs, &mut store, root_cap, &policy, alloc)?;
+            let (mac_d0, mac_jt, mac_fences) =
+                run_step9c_mac68k_stage::<H, A>(&mut vfs, &mut store, root_cap, &policy, alloc)?;
+
+            Ok(Step9LoaderReport {
+                zone_quarantine_blocked: zone_blk,
+                elf_exit_code: elf_exit,
+                pe_exit_code: pe_exit,
+                mac_d0,
+                mac_jt_opcode_hi: mac_jt,
+                mac_fences,
+                frames_reclaimed: false,
+            })
+        })(),
+    };
+
+    store.reset_and_reclaim::<H, A>(alloc);
+    let all_cow_reclaimed = store.active_physical_frames() == 0;
+    vfs.reset();
+    JIT_CODE_CACHE.lock().reset();
+    JIT_SMC_CACHE.lock().reset();
+    KERNEL_RUNTIME.lock().reset();
+
+    let mut rep = exec_res?;
+    if !all_cow_reclaimed {
+        return Err("failed to reclaim VFS CoW frames after step9c");
+    }
+    rep.frames_reclaimed = true;
+    Ok(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3058,6 +3848,24 @@ mod tests {
         store.reset_and_reclaim::<MockHal, _>(&mut alloc);
         vfs.reset();
         rt.reset();
+    }
+
+
+    #[test]
+    fn verify_step9c_three_personalities_dual_tls_usermode_end_to_end() {
+        let mut alloc = BumpReclaimAlloc {
+            next: 0x0140_0000,
+            live: 0,
+        };
+        let rep = run_step9c_loader_boot_test::<MockHal, _>(&mut alloc)
+            .expect("Step 9C 3-personality VFS loader + Dual-TLS user-mode test failed");
+        assert!(rep.zone_quarantine_blocked);
+        assert_eq!(rep.elf_exit_code, EXPECTED_STEP9C_ELF_EXIT);
+        assert_eq!(rep.pe_exit_code, EXPECTED_STEP9C_PE_EXIT);
+        assert_eq!(rep.mac_d0, 0x68);
+        assert_eq!(rep.mac_jt_opcode_hi, 0x4E);
+        assert_eq!(rep.mac_fences, 3);
+        assert!(rep.frames_reclaimed);
     }
 
 }
