@@ -16,6 +16,7 @@ pub mod jit_codegen;
 pub mod jit_runtime;
 pub mod loader;
 pub mod fb;
+pub mod mdm_backup;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -334,6 +335,26 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                 } else {
                     let _ = writeln!(out, "[FB-WC-TEST] SKIPPED: No linear framebuffer handed off");
+                }
+
+                match mdm_backup::run_step11b_mdm_backup_boot_test::<H, _>(&mut pmm_alloc) {
+                    Ok(mrep) => {
+                        let _ = writeln!(
+                            out,
+                            "[MDM-BKUP-TEST] PASS | LockPersist={} | ReplayBlk={} | FbRevoked={} | LockCapOk={} | RestoreClamp={}x{} | TamperBlk={} | Reclaimed={}",
+                            mrep.lock_persisted_across_reload,
+                            mrep.replay_blocked_after_reload,
+                            mrep.revoked_display_caps,
+                            mrep.lockscreen_takeover_ok,
+                            mrep.restored_clamp_x,
+                            mrep.restored_clamp_y,
+                            mrep.wallpaper_tamper_blocked,
+                            mrep.frames_reclaimed
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[MDM-BKUP-TEST] FAILED: {}", e);
+                    }
                 }
             }
             Err(e) => {
