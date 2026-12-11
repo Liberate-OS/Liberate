@@ -1577,9 +1577,10 @@ mod tests {
         dirty.mark_full();
         scene.present_dirty(&dirty, &mut sink).unwrap();
 
-        // (4, 4) 位於 r=6 圓弧外，保持底色 #363559；(6, 4) 位於圓弧邊緣，呈過渡色；(12, 12) 中心為純 #FFDE59
+        // (4, 4) 與 (6, 4) 位於 r=6 圓弧外 (d > 6.5)，保持底色 #363559；(7, 4) 位於圓弧邊緣 (d ≈ 6.04)，呈平滑過渡色
         assert_eq!(sink.pixels[4 * 64 + 4], LiberatePalette::PRIMARY);
-        let edge_px = sink.pixels[4 * 64 + 6];
+        assert_eq!(sink.pixels[4 * 64 + 6], LiberatePalette::PRIMARY);
+        let edge_px = sink.pixels[4 * 64 + 7];
         assert!(edge_px != LiberatePalette::PRIMARY && edge_px != LiberatePalette::SECONDARY);
         assert_eq!(sink.pixels[12 * 64 + 12], LiberatePalette::SECONDARY);
     }
