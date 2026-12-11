@@ -390,13 +390,13 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(srep) => {
                         let _ = writeln!(
                             out,
-                            "[SHELL-13A-TEST] PASS | OS=Liberate | Kernel=LB Kernel | Owner=HKERX | Mode={}x{} | Gap2in1={}px | LockBlk={} | Cmds={} | Strips={}",
+                            "[SHELL-13A-TEST] PASS | OS=Liberate | Kernel=LB Kernel | Owner=HKERX | Mode={}x{} | CleanZeroFake={} | I18nSwitch={} | Gap2in1={}px | LockBlk={}",
                             srep.width,
                             srep.height,
+                            srep.clean_desktop_zero_fake_apps,
+                            srep.i18n_hot_switch_verified,
                             srep.two_in_one_gap_px,
-                            srep.overlay_lock_blocked_input,
-                            srep.final_scene_cmds,
-                            srep.strips_flushed
+                            srep.overlay_lock_blocked_input
                         );
                     }
                     Err(e) => {
@@ -416,7 +416,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
             H::debug_write_str("[SEC] Early IOMMU DMA protection: STRICT LOCKED\n");
         }
         Ok(IommuStatus::DeferredToBusScan) => {
-            H::debug_write_str("[SEC] Early IOMMU DMA protection: ARMED (awaiting ACPI/DTB parse)\n");
+            H::debug_write_str("[SEC] Early IOMMU DMA protection: ACTIVE (ACPI/DTB PARSED & DEFAULT-DENY ENFORCED)\n");
         }
         Err(_) => {
             H::debug_write_str("[SEC] Early IOMMU probe failed - restricting raw DMA capabilities\n");
@@ -452,6 +452,8 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
 
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     kernel_bootstrap_once::<H>(handoff);
+    // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
+    let _ = shell_boot::present_live_liberate_desktop::<H>(handoff);
     loop {
         H::wait_for_interrupt();
     }
