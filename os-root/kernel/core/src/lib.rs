@@ -19,6 +19,7 @@ pub mod fb;
 pub mod mdm_backup;
 pub mod iommu;
 pub mod shell_boot;
+pub mod virtio_bus;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -401,6 +402,23 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[SHELL-13A-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match virtio_bus::run_step13b2_virtio_bus_boot_test::<H, _>(handoff, &mut pmm_alloc) {
+                    Ok(vrep) => {
+                        let _ = writeln!(
+                            out,
+                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | IommuDmaOk={} | OobBlk={}",
+                            vrep.pci_functions_seen,
+                            vrep.mmio_magic_slots,
+                            vrep.active_virtio_devs,
+                            vrep.iommu_dma_authorized,
+                            vrep.out_of_bounds_dma_blocked
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[VIRTIO-BUS-TEST] FAILED: {}", e);
                     }
                 }
             }
