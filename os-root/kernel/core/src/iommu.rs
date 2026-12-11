@@ -1,10 +1,11 @@
 // kernel/core/src/iommu.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
-use crate::cspace::{CSpace, CapError, CapHandle, CapObject, CapRights};
+use crate::cspace::{transfer_cap, CSpace, CapError, CapHandle, CapObject, CapRights};
+use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::PAGE_4K;
 use kernel_hal::sync::SpinLock;
-use kernel_hal::{ArchHal, HalError, PhysAddr};
+use kernel_hal::{ArchHal, BootHandOff, HalError, PhysAddr, PhysRegionKind};
 
 pub const MAX_IOMMU_UNITS: usize = 8;
 pub const MAX_PROTECTED_DMA_REGIONS: usize = 16;
@@ -141,6 +142,16 @@ pub enum DmaPolicyMode {
     DefaultDenyNoHardware = 2,
     /// 緊急鎖定（例如 MDM 遙距鎖定或安全隔離，全面阻斷所有既有與新增 DMA）
     LockdownAllBlocked = 3,
+}
+
+impl DmaPolicyMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DefaultDenyEnforced => "DENY-HW",
+            Self::DefaultDenyNoHardware => "DENY-NOHW",
+            Self::LockdownAllBlocked => "LOCKDOWN",
+        }
+    }
 }
 
 #[repr(u8)]
@@ -1195,11 +1206,278 @@ impl IommuDmaGate {
     }
 }
 
+
+impl IommuDmaGate {
+    pub const fn protected_region_count(&self) -> usize {
+        self.protected_count
+    }
+
+    pub fn is_phys_protected(&self, base: PhysAddr, len: u64) -> bool {
+        for p in &self.protected[..self.protected_count] {
+            if p.active && ranges_overlap(base, len, p.base, p.len).unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 解除緊急鎖定並恢復至符合目前硬體狀態之 Default-Deny 模式（保留受保護記憶體黑名單與探索結果）
+    pub fn restore_default_deny_mode(&mut self) {
+        self.policy_mode = if self.unit_count > 0 {
+            DmaPolicyMode::DefaultDenyEnforced
+        } else {
+            DmaPolicyMode::DefaultDenyNoHardware
+        };
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Step12IommuReport {
+    pub acpi_rsdp_valid: bool,
+    pub fdt_valid: bool,
+    pub units_found: usize,
+    pub primary_kind: Option<IommuKind>,
+    pub primary_mmio_base: PhysAddr,
+    pub policy_mode: DmaPolicyMode,
+    pub protected_regions: usize,
+    pub default_deny_blocked: bool,
+    pub protected_secret_blocked: bool,
+    pub revoked_domain_caps: usize,
+    pub lockdown_verified: bool,
+}
+
+/// 第 12B 步開機實機自檢：解析 Limine 移交之 ACPI RSDP / FDT DTB、登記核心與顯存黑名單並驗證 Default-Deny DMA 閘門
+#[inline(never)]
+pub fn run_step12b_iommu_boot_test<H: ArchHal>(
+    handoff: &BootHandOff<'_>,
+) -> Result<Step12IommuReport, &'static str> {
+    let _b = BOOT_TEST_MUTEX.lock();
+    let mut rt = KERNEL_RUNTIME.lock();
+    rt.reset();
+
+    let mut gate = IOMMU_GATE.lock();
+    gate.reset();
+
+    // 1. 解析韌體移交之真實 ACPI RSDP 與 FDT DTB
+    let disc = gate
+        .discover_from_firmware::<H>(handoff.acpi_rsdp_phys, handoff.dtb_phys)
+        .map_err(|_| "firmware ACPI/DTB IOMMU discovery failed")?;
+
+    // 2. 自動登記核心映像與顯存為不可 DMA 存取之受保護實體區段
+    let mut first_kernel_pa: Option<PhysAddr> = None;
+    for r in handoff.memory_map {
+        if gate.protected_region_count() >= MAX_PROTECTED_DMA_REGIONS - 2 {
+            break;
+        }
+        let kind = match r.kind {
+            PhysRegionKind::KernelAndModules => ProtectedRegionKind::KernelImage,
+            PhysRegionKind::Framebuffer => ProtectedRegionKind::Framebuffer,
+            _ => continue,
+        };
+        let aligned_base = r.base & !(PAGE_4K - 1);
+        let aligned_end = r
+            .base
+            .saturating_add(r.len)
+            .saturating_add(PAGE_4K - 1)
+            & !(PAGE_4K - 1);
+        let aligned_len = aligned_end.saturating_sub(aligned_base);
+        if aligned_len == 0 {
+            continue;
+        }
+        if kind == ProtectedRegionKind::KernelImage && first_kernel_pa.is_none() {
+            first_kernel_pa = Some(aligned_base);
+        }
+        let _ = gate.register_protected_region(aligned_base, aligned_len, kind);
+    }
+
+    if let Some(ref fb) = handoff.framebuffer {
+        if fb.phys_addr != 0
+            && fb.pitch != 0
+            && fb.height != 0
+            && gate.protected_region_count() < MAX_PROTECTED_DMA_REGIONS - 1
+        {
+            let fb_base = fb.phys_addr & !(PAGE_4K - 1);
+            let fb_bytes = (fb.pitch as u64).saturating_mul(fb.height as u64);
+            let fb_end = fb
+                .phys_addr
+                .saturating_add(fb_bytes)
+                .saturating_add(PAGE_4K - 1)
+                & !(PAGE_4K - 1);
+            let fb_len = fb_end.saturating_sub(fb_base);
+            if fb_len > 0 && !gate.is_phys_protected(fb_base, PAGE_4K) {
+                let _ = gate.register_protected_region(
+                    fb_base,
+                    fb_len,
+                    ProtectedRegionKind::Framebuffer,
+                );
+            }
+        }
+    }
+
+    // 登記一個機密金鑰頁區段供即時驗證 ProtectedMemoryViolation 攔截
+    let mut secret_pa: PhysAddr = 0x0200_0000;
+    while gate.is_phys_protected(secret_pa, PAGE_4K) {
+        secret_pa = secret_pa.saturating_add(0x0010_0000);
+    }
+    gate.register_protected_region(secret_pa, PAGE_4K, ProtectedRegionKind::SecretLockedVmo)
+        .map_err(|_| "register VMO_SECRET_LOCKED protected region failed")?;
+
+    // 3. 驗證未授權裝置觸發 Default-Deny 阻斷
+    let test_dev_id: u32 = 0x0000_0200;
+    let default_deny_blocked = matches!(
+        gate.check_dma_access(test_dev_id, 0x0050_0000, PAGE_4K, false),
+        Err(IommuError::DefaultDenyBlocked)
+    );
+    if !default_deny_blocked {
+        return Err("unattached device was not blocked by Default-Deny DMA gate");
+    }
+
+    // 4. 透過 CSpace 鑄造與跨進程授予 DmaDomain 能力，並驗證權限與黑名單隔離
+    let full_rights = CapRights::READ
+        .union(CapRights::WRITE)
+        .union(CapRights::DERIVE)
+        .union(CapRights::GRANT)
+        .union(CapRights::REVOKE);
+    let (dom_id, root_cap) = gate
+        .create_domain_for_device(&mut rt.cspaces[0], test_dev_id, full_rights)
+        .map_err(|_| "create_domain_for_device failed")?;
+    let ro_cap = rt.cspaces[0]
+        .derive(root_cap, CapRights::READ)
+        .map_err(|_| "derive readonly dma domain cap failed")?;
+    let driver_cap = {
+        let (left, right) = rt.cspaces.split_at_mut(1);
+        transfer_cap(
+            &left[0],
+            &mut right[0],
+            root_cap,
+            CapRights::READ.union(CapRights::WRITE),
+        )
+        .map_err(|_| "transfer dma domain cap failed")?
+    };
+
+    // 唯讀控制碼無權新增 DMA 映射
+    if !matches!(
+        gate.grant_dma_mapping(
+            &rt.cspaces[0],
+            ro_cap,
+            0x0050_0000,
+            0x0300_0000,
+            PAGE_4K,
+            DmaPerms::READ,
+        ),
+        Err(IommuError::UnauthorizedCapability)
+    ) {
+        return Err("readonly DmaDomain cap was allowed to grant DMA mapping");
+    }
+
+    // 嘗試對 VMO_SECRET_LOCKED 與核心映像建立 DMA 映射必遭攔截
+    let secret_blocked = matches!(
+        gate.grant_dma_mapping(
+            &rt.cspaces[1],
+            driver_cap,
+            0x0050_0000,
+            secret_pa,
+            PAGE_4K,
+            DmaPerms::READ,
+        ),
+        Err(IommuError::ProtectedMemoryViolation)
+    );
+    if !secret_blocked {
+        return Err("DMA mapping to VMO_SECRET_LOCKED was not blocked");
+    }
+    if let Some(kpa) = first_kernel_pa {
+        if !matches!(
+            gate.grant_dma_mapping(
+                &rt.cspaces[1],
+                driver_cap,
+                0x0050_0000,
+                kpa,
+                PAGE_4K,
+                DmaPerms::READ,
+            ),
+            Err(IommuError::ProtectedMemoryViolation)
+        ) {
+            return Err("DMA mapping to KernelImage was not blocked");
+        }
+    }
+
+    // 挑選非受保護測試緩衝區驗證合法只讀映射與寫入攔截
+    let mut safe_buf_pa: PhysAddr = 0x0300_0000;
+    while gate.is_phys_protected(safe_buf_pa, PAGE_4K) {
+        safe_buf_pa = safe_buf_pa.saturating_add(0x0010_0000);
+    }
+    gate.grant_dma_mapping(
+        &rt.cspaces[1],
+        driver_cap,
+        0x0050_0000,
+        safe_buf_pa,
+        PAGE_4K,
+        DmaPerms::READ,
+    )
+    .map_err(|_| "grant authorized READ DMA mapping failed")?;
+
+    if gate.check_dma_access(test_dev_id, 0x0050_0100, 128, false) != Ok(safe_buf_pa + 0x100) {
+        return Err("authorized DMA READ translation mismatch");
+    }
+    if !matches!(
+        gate.check_dma_access(test_dev_id, 0x0050_0100, 128, true),
+        Err(IommuError::DefaultDenyBlocked)
+    ) {
+        return Err("unauthorized DMA WRITE on READ-only mapping was not blocked");
+    }
+
+    // 5. 撤銷 Domain 驗證級聯撤銷、IOTLB 世代遞增與跨 CSpace 舊控制碼作廢
+    let prev_epoch = gate.iotlb_invalidation_epoch();
+    let revoked_caps = gate
+        .revoke_domain(&mut rt.cspaces[0], root_cap, dom_id)
+        .map_err(|_| "revoke_domain failed")?;
+    if revoked_caps != 2 || gate.iotlb_invalidation_epoch() != prev_epoch + 1 {
+        return Err("revoke_domain cap count or IOTLB epoch mismatch");
+    }
+    if !matches!(
+        gate.check_dma_access(test_dev_id, 0x0050_0100, 128, false),
+        Err(IommuError::DefaultDenyBlocked)
+    ) {
+        return Err("DMA access still permitted after revoke_domain");
+    }
+
+    // 6. 驗證 MDM 緊急 Lockdown 封鎖全部新建 Domain，完成後恢復常態 Default-Deny 待命
+    gate.enter_lockdown();
+    let lockdown_ok = matches!(
+        gate.create_domain_for_device(&mut rt.cspaces[0], test_dev_id, full_rights),
+        Err(IommuError::DefaultDenyBlocked)
+    );
+    gate.restore_default_deny_mode();
+    if !lockdown_ok {
+        return Err("IOMMU lockdown failed to block domain creation");
+    }
+
+    let primary_mmio_base = if disc.units_found > 0 {
+        gate.units()[0].mmio_base
+    } else {
+        0
+    };
+    let report = Step12IommuReport {
+        acpi_rsdp_valid: disc.acpi_rsdp_valid,
+        fdt_valid: disc.fdt_valid,
+        units_found: disc.units_found,
+        primary_kind: disc.primary_kind,
+        primary_mmio_base,
+        policy_mode: gate.policy_mode(),
+        protected_regions: gate.protected_region_count(),
+        default_deny_blocked,
+        protected_secret_blocked: secret_blocked,
+        revoked_domain_caps: revoked_caps,
+        lockdown_verified: lockdown_ok,
+    };
+
+    rt.reset();
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cspace::transfer_cap;
-    use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
     use kernel_hal::MockHal;
 
     fn write_mock_phys(phys_addr: PhysAddr, data: &[u8]) {
@@ -1572,4 +1850,79 @@ mod tests {
 
         rt.reset();
     }
+
+    #[test]
+    fn verify_step12b_boot_handoff_discovery_and_live_default_deny_gate() {
+        use kernel_hal::{PhysAccessStrategy, PhysMemRegion};
+
+        let rsdp_pa: PhysAddr = 0x01A8_0000;
+        let xsdt_pa: PhysAddr = 0x01A8_1000;
+        let dmar_pa: PhysAddr = 0x01A8_2000;
+        for &pa in &[rsdp_pa, xsdt_pa, dmar_pa] {
+            MockHal::with_phys_frame_mut(pa, 12, |b| b.fill(0)).unwrap();
+        }
+
+        let mut dmar = [0u8; 64];
+        dmar[0..4].copy_from_slice(b"DMAR");
+        dmar[4..8].copy_from_slice(&64u32.to_le_bytes());
+        dmar[36] = 38;
+        dmar[48..50].copy_from_slice(&0u16.to_le_bytes());
+        dmar[50..52].copy_from_slice(&16u16.to_le_bytes());
+        dmar[52] = 0x01;
+        dmar[56..64].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        acpi_fix_checksum(&mut dmar, 9);
+        write_mock_phys(dmar_pa, &dmar);
+
+        let mut xsdt = [0u8; 44];
+        xsdt[0..4].copy_from_slice(b"XSDT");
+        xsdt[4..8].copy_from_slice(&44u32.to_le_bytes());
+        xsdt[36..44].copy_from_slice(&dmar_pa.to_le_bytes());
+        acpi_fix_checksum(&mut xsdt, 9);
+        write_mock_phys(xsdt_pa, &xsdt);
+
+        let mut rsdp = [0u8; 36];
+        rsdp[0..8].copy_from_slice(b"RSD PTR ");
+        rsdp[15] = 2;
+        rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
+        rsdp[24..32].copy_from_slice(&xsdt_pa.to_le_bytes());
+        acpi_fix_checksum(&mut rsdp[..20], 8);
+        acpi_fix_checksum(&mut rsdp, 32);
+        write_mock_phys(rsdp_pa, &rsdp);
+
+        let regions = [
+            PhysMemRegion {
+                base: 0x0010_0000,
+                len: 0x0004_0000,
+                kind: PhysRegionKind::KernelAndModules,
+            },
+            PhysMemRegion {
+                base: 0xFD00_0000,
+                len: 0x0030_0000,
+                kind: PhysRegionKind::Framebuffer,
+            },
+        ];
+
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &regions,
+            framebuffer: None,
+            acpi_rsdp_phys: Some(rsdp_pa),
+            dtb_phys: None,
+        };
+
+        let rep = run_step12b_iommu_boot_test::<MockHal>(&handoff)
+            .expect("Step 12B IOMMU boot self-test failed");
+        assert!(rep.acpi_rsdp_valid);
+        assert!(!rep.fdt_valid);
+        assert_eq!(rep.units_found, 1);
+        assert_eq!(rep.primary_kind, Some(IommuKind::IntelVtd));
+        assert_eq!(rep.primary_mmio_base, 0xFED9_0000);
+        assert_eq!(rep.policy_mode, DmaPolicyMode::DefaultDenyEnforced);
+        assert_eq!(rep.protected_regions, 3);
+        assert!(rep.default_deny_blocked);
+        assert!(rep.protected_secret_blocked);
+        assert_eq!(rep.revoked_domain_caps, 2);
+        assert!(rep.lockdown_verified);
+    }
+
 }
