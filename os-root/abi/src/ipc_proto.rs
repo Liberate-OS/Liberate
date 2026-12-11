@@ -369,3 +369,48 @@ pub struct GlobalMenuCommandInvoke {
     pub window_id: u32,
     pub command_id: u16,
 }
+
+
+/// 雙層語言與方言設定 IPC 封包：
+/// - `written_locale`：標準書面顯示語系（如 `zh-HK`、`ko-KR`、`ja-JP`、`en-US`），確保 GUI 與第三方 App 維持標準書面寫法
+/// - `spoken_dialect`：口語方言標籤（如 `yue-HK`、`jje-KR`、`ja-kansai`），專供語音助理、STT/TTS 與 AI 對答模型使用
+/// - `dictate_to_standard_written`：語音聽寫時以方言辨識，並自動轉寫為標準書面語輸出
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LanguageProfilePayload {
+    pub written_locale: [u8; 8],
+    pub spoken_dialect: [u8; 12],
+    pub dictate_to_standard_written: bool,
+}
+
+impl LanguageProfilePayload {
+    pub const fn new(
+        written_locale: [u8; 8],
+        spoken_dialect: [u8; 12],
+        dictate_to_standard_written: bool,
+    ) -> Self {
+        Self {
+            written_locale,
+            spoken_dialect,
+            dictate_to_standard_written,
+        }
+    }
+
+    pub fn written_str(&self) -> &str {
+        let len = self
+            .written_locale
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.written_locale.len());
+        core::str::from_utf8(&self.written_locale[..len]).unwrap_or("")
+    }
+
+    pub fn dialect_str(&self) -> &str {
+        let len = self
+            .spoken_dialect
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.spoken_dialect.len());
+        core::str::from_utf8(&self.spoken_dialect[..len]).unwrap_or("")
+    }
+}
