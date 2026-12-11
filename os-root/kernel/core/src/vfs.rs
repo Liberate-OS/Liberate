@@ -639,6 +639,17 @@ impl VfsManager {
         Ok(written)
     }
 
+    pub fn stream_len(
+        &self,
+        store: &CowObjectStore,
+        cspace: &CSpace,
+        stream_cap: CapHandle,
+    ) -> Result<usize, VfsError> {
+        let (_inode_idx, _fork_slot, cow_id) =
+            self.resolve_stream_cap(cspace, stream_cap, CapRights::READ)?;
+        Ok(store.stream_info(cow_id)?.logical_len)
+    }
+
     pub fn read_stream<H: ArchHal>(
         &self,
         store: &CowObjectStore,
