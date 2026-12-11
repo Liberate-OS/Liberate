@@ -171,6 +171,190 @@ pub trait ArchHal {
     /// - x86_64: FS=0/GS=0 + IA32_FS_BASE (native_tls) + GS_BASE (personality_tls)
     /// - AArch64: TPIDR_EL0 (native_tls) + TPIDRRO_EL0 & x18 (personality_tls)
     /// - RISC-V 64: tp/x4 (native_tls) + gp/x3 (personality_tls)
+    /// 啟用硬體 Write-Combining 頁表屬性（x86_64 IA32_PAT PA1=0x01 WC；AArch64 MAIR_EL1 Attr2=0x44 Normal-NC）
+    fn enable_write_combining_support() {
+        if Self::user_code_arch_id() == 0 {
+            HAL_MOCK_WC_ENABLED.store(true, core::sync::atomic::Ordering::Release);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            let (lo, hi): (u32, u32);
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") 0x277u32,
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+            // 僅將 PA1 (bits 15:8, 對應 PWT=1, PCD=0, PAT=0) 設為 0x01 (Write-Combining)
+            let new_lo = (lo & !0xFF00u32) | 0x0100u32;
+            core::arch::asm!(
+                "wrmsr",
+                in("ecx") 0x277u32,
+                in("eax") new_lo,
+                in("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            let mut mair: u64;
+            core::arch::asm!("mrs {m}, mair_el1", m = out(reg) mair, options(nomem, nostack, preserves_flags));
+            // Attr2 (bits 23:16) = 0x44 (Inner/Outer Normal Non-Cacheable = Write-Combining)
+            mair = (mair & !(0xFFu64 << 16)) | (0x44u64 << 16);
+            core::arch::asm!(
+                "msr mair_el1, {m}",
+                "isb",
+                m = in(reg) mair,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// 排空 CPU Write-Combining 寫入合併緩衝區，確保像素即時推送至顯存匯流排
+    fn flush_write_combining_buffer() {
+        if Self::user_code_arch_id() == 0 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("sfence", options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+        }
+    }
+
+    /// 取得當前硬體高半核頁表根實體位址（x86_64 CR3 / AArch64 TTBR1_EL1 / RISC-V satp）
+    #[allow(unreachable_code)]
+    fn kernel_high_pt_root() -> Option<PhysAddr> {
+        if Self::user_code_arch_id() == 0 {
+            return None;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            let cr3: u64;
+            core::arch::asm!("mov {c}, cr3", c = out(reg) cr3, options(nomem, nostack, preserves_flags));
+            return Some(cr3 & 0x000F_FFFF_FFFF_F000);
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            let ttbr1: u64;
+            core::arch::asm!("mrs {t}, ttbr1_el1", t = out(reg) ttbr1, options(nomem, nostack, preserves_flags));
+            return Some(ttbr1 & 0x0000_FFFF_FFFF_F000);
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        unsafe {
+            let satp: u64;
+            core::arch::asm!("csrr {s}, satp", s = out(reg) satp, options(nomem, nostack, preserves_flags));
+            return Some((satp & 0x0FFF_FFFF_FFFF) << 12);
+        }
+        None
+    }
+
+    /// 刷新單一虛擬頁之硬體 TLB 快取
+    fn flush_tlb_vaddr(vaddr: u64) {
+        let _ = vaddr;
+        if Self::user_code_arch_id() == 0 {
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("invlpg [{v}]", v = in(reg) vaddr, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            let page_op = (vaddr >> 12) & 0x0000_0FFF_FFFF_FFFF;
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vaae1is, {p}",
+                "dsb ish",
+                "isb",
+                p = in(reg) page_op,
+                options(nostack, preserves_flags)
+            );
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("sfence.vma {v}, zero", v = in(reg) vaddr, options(nostack, preserves_flags));
+        }
+    }
+
+    /// 經由已建立之 4KB Write-Combining 虛擬視窗安全寫入顯存片段（宿主測試環境自動轉發至 MockHal 實體頁）
+    #[allow(unreachable_code)]
+    fn write_wc_aperture_bytes(
+        wc_page_vaddr: u64,
+        mock_page_paddr: PhysAddr,
+        in_page_off: usize,
+        src: &[u8],
+    ) -> Result<(), HalError> {
+        let _ = (wc_page_vaddr, mock_page_paddr);
+        if (wc_page_vaddr & 0xFFF) != 0
+            || (mock_page_paddr & 0xFFF) != 0
+            || in_page_off.saturating_add(src.len()) > 4096
+        {
+            return Err(HalError::UnsupportedFeature);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        if Self::user_code_arch_id() == 0 {
+            return Self::with_phys_frame_mut(mock_page_paddr, 12, |buf| {
+                buf[in_page_off..in_page_off + src.len()].copy_from_slice(src);
+            });
+        }
+        #[cfg(target_os = "none")]
+        unsafe {
+            let dst = (wc_page_vaddr + (in_page_off as u64)) as *mut u8;
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// 經由已建立之 4KB Write-Combining 虛擬視窗安全讀回顯存片段（供像素完整性自檢使用）
+    #[allow(unreachable_code)]
+    fn read_wc_aperture_bytes(
+        wc_page_vaddr: u64,
+        mock_page_paddr: PhysAddr,
+        in_page_off: usize,
+        dst: &mut [u8],
+    ) -> Result<(), HalError> {
+        let _ = (wc_page_vaddr, mock_page_paddr);
+        if (wc_page_vaddr & 0xFFF) != 0
+            || (mock_page_paddr & 0xFFF) != 0
+            || in_page_off.saturating_add(dst.len()) > 4096
+        {
+            return Err(HalError::UnsupportedFeature);
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if Self::user_code_arch_id() == 0 {
+            return Self::with_phys_frame_mut(mock_page_paddr, 12, |buf| {
+                dst.copy_from_slice(&buf[in_page_off..in_page_off + dst.len()]);
+            });
+        }
+        #[cfg(target_os = "none")]
+        unsafe {
+            let src = (wc_page_vaddr + (in_page_off as u64)) as *const u8;
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+            return Ok(());
+        }
+        Ok(())
+    }
+
     fn bind_dual_tls_context(
         ctx: &mut UserContext,
         native_tls: u64,
@@ -248,6 +432,10 @@ pub trait ArchHal {
     }
 }
 
+#[allow(dead_code)]
+#[allow(dead_code)]
+static HAL_MOCK_WC_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 #[allow(dead_code)]
 static HAL_MOCK_NATIVE_TLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
