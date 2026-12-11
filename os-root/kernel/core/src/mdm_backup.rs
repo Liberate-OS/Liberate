@@ -14,6 +14,7 @@ use crate::vfs::{VfsError, VfsManager, VfsOpenFlags, VFS_MANAGER};
 use crate::vmm::{FrameAllocator, PageTableWalker, Vmar, VmarFlags};
 use abi::branding::LiberatePalette;
 use abi::ipc_proto::LayoutProfileTag;
+use services_i18n::{DialectId, LanguageProfile, LocaleId};
 use kernel_hal::{ArchHal, PhysAddr};
 
 pub const MDM_STATE_MAGIC: [u8; 8] = *b"LIBMDM01";
@@ -23,7 +24,7 @@ pub const BACKUP_VFS_MAIN_PATH: &str = "/sys/cloud.bak";
 pub const BACKUP_VFS_WALLPAPER_PATH: &str = "/sys/cloud.bak:wallpaper";
 pub const BACKUP_VFS_DIGEST_PATH: &str = "/sys/cloud.bak:digest";
 const MDM_STATE_WIRE_LEN: usize = 108;
-const BACKUP_HDR_WIRE_LEN: usize = 66;
+const BACKUP_HDR_WIRE_LEN: usize = 79;
 const BACKUP_ICON_WIRE_LEN: usize = 46;
 const BACKUP_TAIL_WIRE_LEN: usize = 69;
 const BACKUP_DIGEST_WIRE_LEN: usize = 40;
@@ -367,7 +368,9 @@ pub enum WallpaperFitMode {
 /// 系統層設定（納入備份；不保存暫存 PID / 執行期控制碼）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SystemSettingsState {
-    pub locale_code: [u8; 8],     // 例如 b"zh-HK\0\0\0"
+    pub locale_code: [u8; 8],     // 書面顯示語言，例如 b"zh-HK\0\0\0" / b"ko-KR\0\0\0" / b"ja-JP\0\0\0"
+    pub dialect_code: [u8; 12],   // 語音與 AI 方言，例如 b"yue-HK\0..." / b"jje-KR\0..." / b"ja-kansai\0.."
+    pub dictate_to_standard_written: bool,
     pub ui_scale_percent: u16,  // 例如 100 / 125 / 150 / 200
     pub auto_lock_seconds: u32,
     pub notifications_enabled: bool,
@@ -382,19 +385,29 @@ impl Default for SystemSettingsState {
 
 impl SystemSettingsState {
     pub const fn new() -> Self {
-        let mut locale_code = [0u8; 8];
-        locale_code[0] = b'e';
-        locale_code[1] = b'n';
-        locale_code[2] = b'-';
-        locale_code[3] = b'U';
-        locale_code[4] = b'S';
         Self {
-            locale_code,
+            locale_code: LocaleId::ZhHk.to_locale_bytes(),
+            dialect_code: DialectId::YueHk.to_dialect_bytes(),
+            dictate_to_standard_written: true,
             ui_scale_percent: 100,
             auto_lock_seconds: 300,
             notifications_enabled: true,
             font_smoothing: true,
         }
+    }
+
+    pub fn language_profile(&self) -> LanguageProfile {
+        LanguageProfile::from_wire_bytes(
+            &self.locale_code,
+            &self.dialect_code,
+            self.dictate_to_standard_written,
+        )
+    }
+
+    pub fn set_language_profile(&mut self, profile: LanguageProfile) {
+        self.locale_code = profile.written.to_locale_bytes();
+        self.dialect_code = profile.dialect.to_dialect_bytes();
+        self.dictate_to_standard_written = profile.dictate_to_standard_written;
     }
 }
 
@@ -627,6 +640,8 @@ impl SystemBackupSnapshot {
         push(&mut raw, &mut pos, &self.backup_id.to_le_bytes());
         push(&mut raw, &mut pos, &self.created_epoch.to_le_bytes());
         push(&mut raw, &mut pos, &self.settings.locale_code);
+        push(&mut raw, &mut pos, &self.settings.dialect_code);
+        push(&mut raw, &mut pos, &[self.settings.dictate_to_standard_written as u8]);
         push(&mut raw, &mut pos, &self.settings.ui_scale_percent.to_le_bytes());
         push(&mut raw, &mut pos, &self.settings.auto_lock_seconds.to_le_bytes());
         push(&mut raw, &mut pos, &[self.settings.notifications_enabled as u8, self.settings.font_smoothing as u8]);
@@ -1104,6 +1119,8 @@ pub fn save_backup_bundle_to_vfs<H: ArchHal, A: FrameAllocator>(
         hdr[61] = s.desktop_layout.icon_count as u8;
         hdr[62..65].copy_from_slice(&s.personalization.primary_rgb);
         hdr[65] = s.desktop_layout.profile_tag as u8;
+        hdr[66..78].copy_from_slice(&s.settings.dialect_code);
+        hdr[78] = s.settings.dictate_to_standard_written as u8;
 
         let mut off = 0usize;
         vfs.write_stream::<H, A>(store, cspace, main_cap, off, &hdr, alloc)?;
@@ -1267,6 +1284,8 @@ pub fn restore_backup_bundle_from_vfs<H: ArchHal>(
             hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23], hdr[24], hdr[25],
         ]);
         s.settings.locale_code.copy_from_slice(&hdr[26..34]);
+        s.settings.dialect_code.copy_from_slice(&hdr[66..78]);
+        s.settings.dictate_to_standard_written = hdr[78] != 0;
         s.settings.ui_scale_percent = u16::from_le_bytes([hdr[34], hdr[35]]);
         s.settings.auto_lock_seconds = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
         s.settings.notifications_enabled = hdr[40] != 0;
@@ -2134,6 +2153,97 @@ mod tests {
         assert_eq!(car_restored.wallpaper.bytes(), b"LIBERATE-TWILIGHT-WP");
         assert_eq!(car_restored.desktop_layout.profile_tag, LayoutProfileTag::AutomotiveHmi);
         assert_eq!(car_restored.desktop_layout.icon_count, 0);
+    }
+
+
+    #[test]
+    fn verify_language_and_dialect_cloud_backup_vfs_roundtrip() {
+        use kernel_hal::MockHal;
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let _c = COW_TEST_MUTEX.lock();
+        let mut alloc = Step11BumpAlloc {
+            next: 0x01A2_0000,
+            freed: 0,
+        };
+
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let mut store = COW_STORE.lock();
+        store.reset();
+        store.init_volume_kek::<MockHal>(b"dialect-cloud-backup-kek-v1", 1);
+        let mut vfs = VFS_MANAGER.lock();
+        vfs.reset();
+        let root_cap = vfs
+            .mount(
+                &mut rt.cspaces[0],
+                0,
+                CapRights::READ
+                    .union(CapRights::WRITE)
+                    .union(CapRights::DERIVE)
+                    .union(CapRights::GRANT)
+                    .union(CapRights::REVOKE),
+            )
+            .unwrap();
+
+        // 測試 1：儲存韓文書面語 (ko-KR) + 濟州語方言 (jje-KR) 至加密 CoW VFS 並讀回
+        let mut settings = SystemSettingsState::new();
+        settings.set_language_profile(LanguageProfile::new(LocaleId::KoKr, DialectId::JjeKr));
+        let snap_ko = SystemBackupSnapshot {
+            backup_id: 8801,
+            created_epoch: 1765450000,
+            settings,
+            personalization: PersonalizationState::new(),
+            desktop_layout: DesktopLayoutState::new(1920, 1080),
+            wallpaper: WallpaperAsset::new(WallpaperFitMode::Fill, b"JEJU-AURORA-WP"),
+        };
+        let bundle_ko = BackupBundle::seal(snap_ko);
+        save_backup_bundle_to_vfs::<MockHal, _>(
+            &bundle_ko,
+            &mut vfs,
+            &mut store,
+            &mut rt.cspaces[0],
+            root_cap,
+            &mut alloc,
+        )
+        .unwrap();
+
+        let restored_ko = restore_backup_bundle_from_vfs::<MockHal>(
+            &mut vfs,
+            &mut store,
+            &mut rt.cspaces[0],
+            root_cap,
+            1024,
+            768,
+        )
+        .unwrap();
+        assert_eq!(
+            restored_ko.settings.language_profile(),
+            LanguageProfile::new(LocaleId::KoKr, DialectId::JjeKr)
+        );
+
+        // 測試 2：覆寫儲存日文書面語 (ja-JP) + 關西腔方言 (ja-kansai) 並跨組態還原至車載介面
+        let mut settings_ja = SystemSettingsState::new();
+        settings_ja.set_language_profile(LanguageProfile::new(LocaleId::JaJp, DialectId::JaKansai));
+        let bundle_ja = BackupBundle::seal(SystemBackupSnapshot {
+            backup_id: 8802,
+            created_epoch: 1765450200,
+            settings: settings_ja,
+            personalization: PersonalizationState::new(),
+            desktop_layout: DesktopLayoutState::new(1920, 1080),
+            wallpaper: WallpaperAsset::new(WallpaperFitMode::Fill, b"OSAKA-NIGHT-WP"),
+        });
+        let car_ja = bundle_ja
+            .verify_and_restore_for_profile(1280, 480, LayoutProfileTag::AutomotiveHmi)
+            .unwrap();
+        assert_eq!(
+            car_ja.settings.language_profile(),
+            LanguageProfile::new(LocaleId::JaJp, DialectId::JaKansai)
+        );
+
+        store.reset_and_reclaim::<MockHal, _>(&mut alloc);
+        vfs.reset();
+        rt.reset();
     }
 
 }
