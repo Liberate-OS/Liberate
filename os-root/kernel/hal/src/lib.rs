@@ -3253,6 +3253,12 @@ mod mock_ram {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(not(target_os = "none"))]
+
+    const MOCK_SLOTS: usize = 2048;
+
+    #[cfg(target_os = "none")]
+
     const MOCK_SLOTS: usize = 256;
 
     struct MockRamPool {
