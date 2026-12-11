@@ -1105,6 +1105,17 @@ impl WxJitCodeCache {
         zeroize_bytes(&mut self.scratch);
     }
 
+    pub fn reset_and_reclaim<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) {
+        for i in 0..self.page_count {
+            let p = self.code_frames[i];
+            if p != 0 {
+                let _ = H::with_phys_frame_mut(p, 12, |buf| zeroize_bytes(buf));
+                alloc.free_frame_4k(p);
+            }
+        }
+        self.reset();
+    }
+
     pub const fn total_seals(&self) -> u64 {
         self.total_seals
     }
