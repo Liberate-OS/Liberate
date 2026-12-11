@@ -318,6 +318,7 @@ pub trait ArchHal {
         }
     }
 
+    #[allow(unreachable_code)]
     fn kernel_high_pt_root() -> Option<PhysAddr> {
         if Self::user_code_arch_id() == 0 {
             return None;
