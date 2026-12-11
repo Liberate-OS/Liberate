@@ -70,6 +70,7 @@ pub struct MapPerms(u16);
 
 impl MapPerms {
     pub const READ: Self = Self(1 << 0);
+    pub const WRITE_COMBINE: Self = Self(1 << 6);
     pub const WRITE: Self = Self(1 << 1);
     pub const EXEC: Self = Self(1 << 2);
     pub const USER: Self = Self(1 << 3);
@@ -235,6 +236,60 @@ impl Vmar {
             m.granule = PageGranule::Page4K;
             m.perms = MapPerms::READ;
         }
+    }
+
+    /// 將連續實體顯存區間以 Write-Combining (嚴格 W^X) 掛載進使用者 VMAR（不消耗 4 頁 VmoSlot 上限）
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_phys_wc_aperture<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        phys_base: PhysAddr,
+        vaddr: u64,
+        len: u64,
+        perms: MapPerms,
+        pt_root: PhysAddr,
+        mode: VmmMmuMode,
+        alloc: &mut A,
+    ) -> Result<(), VmmError> {
+        if len == 0
+            || (vaddr & (PAGE_4K - 1)) != 0
+            || (phys_base & (PAGE_4K - 1)) != 0
+            || (len & (PAGE_4K - 1)) != 0
+            || perms.contains(MapPerms::EXEC)
+        {
+            return Err(VmmError::InvalidVmo);
+        }
+        let end = vaddr.checked_add(len).ok_or(VmmError::InvalidVmo)?;
+        if vaddr < self.base || end > self.base.saturating_add(self.size) || self.overlaps(vaddr, end) {
+            return Err(VmmError::InvalidVmo);
+        }
+        if vaddr == 0 && !self.flags.contains(VmarFlags::ALLOW_ZERO_PAGE) {
+            return Err(VmmError::InvalidVmo);
+        }
+        let slot_idx = self
+            .mappings
+            .iter()
+            .position(|m| !m.active)
+            .ok_or(VmmError::OutOfMemory)?;
+        let pages = (len / PAGE_4K) as usize;
+        let wc_perms = perms.union(MapPerms::WRITE_COMBINE);
+        map_contiguous_wc_pages::<H, A>(
+            pt_root,
+            mode,
+            vaddr,
+            phys_base,
+            pages,
+            wc_perms.contains(MapPerms::USER),
+            alloc,
+        )?;
+        let m = &mut self.mappings[slot_idx];
+        m.active = true;
+        m.vaddr = vaddr;
+        m.len = len;
+        m.vmo_id = VmoId(0);
+        m.vmo_offset = 0;
+        m.granule = PageGranule::Page4K;
+        m.perms = wc_perms;
+        Ok(())
     }
 
     pub fn query_perms(&self, vaddr: u64) -> Option<MapPerms> {
@@ -686,7 +741,142 @@ pub struct VmmBootReport {
 }
 
 /// 開機 VMM 自檢：於 ARM64 正式映射 PL011 Device-nGnRnE，並於三大架構驗證零頁、16KB 與硬體 Aliasing
-#[inline(never)]
+
+
+pub type VmmMmuMode = ArchMmuMode;
+pub const AARCH64_MAIR_WC_ATTR_IDX: u64 = 2;
+
+fn walk_and_patch_4k<H: ArchHal>(
+    pt_root: PhysAddr,
+    vaddr: u64,
+    shifts: &[u32],
+    arch_kind: u8,
+) -> Result<(), VmmError> {
+    let mut table = pt_root;
+    for (i, &sh) in shifts.iter().enumerate() {
+        let idx = ((vaddr >> sh) & 0x1FF) as usize;
+        let off = idx * 8;
+        let is_leaf = i + 1 == shifts.len();
+        if !is_leaf {
+            let entry = H::with_phys_frame_mut(table, 12, |buf| {
+                u64::from_le_bytes([
+                    buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                    buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+                ])
+            })
+            .map_err(VmmError::Hal)?;
+            let valid = match arch_kind {
+                1 => (entry & 1) != 0,
+                2 => (entry & 0b11) == 0b11,
+                _ => (entry & 1) != 0 && (entry & 0b1110) == 0,
+            };
+            if !valid {
+                return Err(VmmError::InvalidVmo);
+            }
+            table = match arch_kind {
+                1 => entry & 0x000F_FFFF_FFFF_F000,
+                2 => entry & 0x0000_FFFF_FFFF_F000,
+                _ => ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
+            };
+        } else {
+            H::with_phys_frame_mut(table, 12, |buf| {
+                let mut pte = u64::from_le_bytes([
+                    buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                    buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+                ]);
+                match arch_kind {
+                    1 => {
+                        // x86_64: PWT=1 (bit 3), PCD=0 (bit 4), PAT=0 (bit 7) -> IA32_PAT PA1 (0x01 WC), NX=1
+                        pte = (pte & !((1u64 << 4) | (1u64 << 7))) | (1u64 << 3) | (1u64 << 63);
+                    }
+                    2 => {
+                        // AArch64: AttrIndx=2 (MAIR_EL1 0x44 Normal-NC), SH=0b10 (Outer Shareable), UXN=1, PXN=1
+                        pte = (pte & !((0b111u64 << 2) | (0b11u64 << 8)))
+                            | (AARCH64_MAIR_WC_ATTR_IDX << 2)
+                            | (0b10u64 << 8)
+                            | (1u64 << 54)
+                            | (1u64 << 53);
+                    }
+                    _ => {
+                        // RISC-V Sv39/Sv48: PBMT[62:61]=0 (相容無 Svpbmt CPU), X=0 (嚴守 W^X)
+                        pte &= !((0b11u64 << 61) | (1u64 << 3));
+                    }
+                }
+                buf[off..off + 8].copy_from_slice(&pte.to_le_bytes());
+            })
+            .map_err(VmmError::Hal)?;
+        }
+    }
+    H::flush_tlb_vaddr(vaddr);
+    Ok(())
+}
+
+#[allow(unreachable_patterns)]
+pub fn apply_wc_leaf_pte_4k<H: ArchHal>(
+    pt_root: PhysAddr,
+    mode: VmmMmuMode,
+    vaddr: u64,
+) -> Result<(), VmmError> {
+    match mode {
+        VmmMmuMode::X86_64 { .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[39, 30, 21, 12], 1)?,
+        VmmMmuMode::Aarch64 { .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[39, 30, 21, 12], 2)?,
+        VmmMmuMode::Riscv64 { levels: 4, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[39, 30, 21, 12], 3)?,
+        VmmMmuMode::Riscv64 { levels: 5, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[48, 39, 30, 21, 12], 3)?,
+        VmmMmuMode::Riscv64 { .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[30, 21, 12], 3)?,
+        _ => return Err(VmmError::InvalidVmo),
+    }
+    Ok(())
+}
+
+/// 將連續實體裝置區間（GOP / VBE / ramfb Linear Framebuffer）以 4KB Write-Combining 映射至指定虛擬視窗
+#[allow(clippy::too_many_arguments)]
+pub fn map_contiguous_wc_pages<H: ArchHal, A: FrameAllocator>(
+    pt_root: PhysAddr,
+    mode: VmmMmuMode,
+    virt_base: u64,
+    phys_base: PhysAddr,
+    page_count: usize,
+    user_accessible: bool,
+    alloc: &mut A,
+) -> Result<(), VmmError> {
+    if page_count == 0 || (virt_base & (PAGE_4K - 1)) != 0 || (phys_base & (PAGE_4K - 1)) != 0 {
+        return Err(VmmError::InvalidVmo);
+    }
+    let mut perms = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::WRITE_COMBINE);
+    if user_accessible {
+        perms = perms.union(MapPerms::USER);
+    }
+    for i in 0..page_count {
+        let va = virt_base + ((i as u64) * PAGE_4K);
+        let pa = phys_base + ((i as u64) * PAGE_4K);
+        PageTableWalker::map_4k::<H, A>(
+            pt_root,
+            mode,
+            va,
+            pa,
+            perms,
+            alloc,
+        )?;
+        apply_wc_leaf_pte_4k::<H>(pt_root, mode, va)?;
+    }
+    Ok(())
+}
+
+/// 卸載連續裝置虛擬視窗並刷新 TLB（絕不將顯存實體頁誤退回 PMM 一般記憶體池）
+pub fn unmap_contiguous_wc_pages<H: ArchHal>(
+    pt_root: PhysAddr,
+    mode: VmmMmuMode,
+    virt_base: u64,
+    page_count: usize,
+) -> Result<(), VmmError> {
+    for i in 0..page_count {
+        let va = virt_base + ((i as u64) * PAGE_4K);
+        PageTableWalker::unmap_4k::<H>(pt_root, mode, va)?;
+        H::flush_tlb_vaddr(va);
+    }
+    Ok(())
+}
+
 pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<VmmBootReport, VmmError> {
