@@ -863,6 +863,210 @@ pub fn map_contiguous_wc_pages<H: ArchHal, A: FrameAllocator>(
 }
 
 /// 卸載連續裝置虛擬視窗並刷新 TLB（絕不將顯存實體頁誤退回 PMM 一般記憶體池）
+
+fn copy_pt_frame_128b_chunks<H: ArchHal>(src: PhysAddr, dst: PhysAddr) -> Result<(), VmmError> {
+    let mut chunk = [0u8; 128];
+    let mut off = 0usize;
+    while off < 4096 {
+        H::with_phys_frame_mut(src, 12, |sbuf| {
+            chunk.copy_from_slice(&sbuf[off..off + 128]);
+        })
+        .map_err(VmmError::Hal)?;
+        H::with_phys_frame_mut(dst, 12, |dbuf| {
+            dbuf[off..off + 128].copy_from_slice(&chunk);
+        })
+        .map_err(VmmError::Hal)?;
+        off += 128;
+    }
+    Ok(())
+}
+
+fn shifts_for_paging_levels(levels: u8) -> Result<&'static [u32], VmmError> {
+    match levels {
+        5 => Ok(&[48, 39, 30, 21, 12]),
+        4 => Ok(&[39, 30, 21, 12]),
+        3 => Ok(&[30, 21, 12]),
+        _ => Err(VmmError::InvalidVmo),
+    }
+}
+
+/// 以 CoW 脊柱複製方式將連續線性顯存映射至高半核 WC 視窗（零寫入 Limine 唯讀啟動頁表，支援 3/4/5 層頁表）
+pub fn install_kernel_wc_aperture_cow<H: ArchHal, A: FrameAllocator>(
+    old_root: PhysAddr,
+    levels: u8,
+    virt_base: u64,
+    phys_base: PhysAddr,
+    page_count: usize,
+    alloc: &mut A,
+) -> Result<PhysAddr, VmmError> {
+    if page_count == 0 || (virt_base & (PAGE_4K - 1)) != 0 || (phys_base & (PAGE_4K - 1)) != 0 {
+        return Err(VmmError::InvalidVmo);
+    }
+    let shifts = shifts_for_paging_levels(levels)?;
+    let arch_id = H::user_code_arch_id();
+
+    let new_root = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
+    copy_pt_frame_128b_chunks::<H>(old_root, new_root)?;
+
+    let mut owned = [0 as PhysAddr; 32];
+    owned[0] = new_root;
+    let mut owned_len = 1usize;
+
+    for i in 0..page_count {
+        let va = virt_base + ((i as u64) * PAGE_4K);
+        let pa = phys_base + ((i as u64) * PAGE_4K);
+        let mut table = new_root;
+
+        for (lvl_idx, &sh) in shifts.iter().enumerate() {
+            let idx = ((va >> sh) & 0x1FF) as usize;
+            let off = idx * 8;
+            let is_leaf = lvl_idx + 1 == shifts.len();
+
+            if !is_leaf {
+                let entry = H::with_phys_frame_mut(table, 12, |buf| {
+                    u64::from_le_bytes([
+                        buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                        buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+                    ])
+                })
+                .map_err(VmmError::Hal)?;
+
+                let (is_valid, is_huge, orig_child) = match arch_id {
+                    1 => (
+                        (entry & 1) != 0,
+                        (entry & (1u64 << 7)) != 0,
+                        entry & 0x000F_FFFF_FFFF_F000,
+                    ),
+                    2 => (
+                        (entry & 1) != 0,
+                        (entry & 0b11) == 0b01,
+                        entry & 0x0000_FFFF_FFFF_F000,
+                    ),
+                    _ => (
+                        (entry & 1) != 0,
+                        (entry & 1) != 0 && (entry & 0b1110) != 0,
+                        ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
+                    ),
+                };
+
+                if is_valid && is_huge {
+                    return Err(VmmError::InvalidVmo);
+                }
+
+                let next_table = if !is_valid {
+                    let fresh = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
+                    H::with_phys_frame_mut(fresh, 12, |b| b.fill(0)).map_err(VmmError::Hal)?;
+                    if owned_len < owned.len() {
+                        owned[owned_len] = fresh;
+                        owned_len += 1;
+                    }
+                    let new_desc = match arch_id {
+                        1 => (fresh & 0x000F_FFFF_FFFF_F000) | 0b11,
+                        2 => (fresh & 0x0000_FFFF_FFFF_F000) | 0b11,
+                        _ => (((fresh >> 12) & 0x0FFF_FFFF_FFFF) << 10) | 0b0001,
+                    };
+                    H::with_phys_frame_mut(table, 12, |buf| {
+                        buf[off..off + 8].copy_from_slice(&new_desc.to_le_bytes());
+                    })
+                    .map_err(VmmError::Hal)?;
+                    fresh
+                } else if owned[..owned_len].contains(&orig_child) {
+                    orig_child
+                } else {
+                    let cloned = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
+                    copy_pt_frame_128b_chunks::<H>(orig_child, cloned)?;
+                    if owned_len < owned.len() {
+                        owned[owned_len] = cloned;
+                        owned_len += 1;
+                    }
+                    let new_desc = match arch_id {
+                        1 => (cloned & 0x000F_FFFF_FFFF_F000) | 0b11,
+                        2 => (cloned & 0x0000_FFFF_FFFF_F000) | 0b11,
+                        _ => (((cloned >> 12) & 0x0FFF_FFFF_FFFF) << 10) | 0b0001,
+                    };
+                    H::with_phys_frame_mut(table, 12, |buf| {
+                        buf[off..off + 8].copy_from_slice(&new_desc.to_le_bytes());
+                    })
+                    .map_err(VmmError::Hal)?;
+                    cloned
+                };
+                table = next_table;
+            } else {
+                let leaf_pte = match arch_id {
+                    1 => {
+                        // x86_64: Present(0)=1, RW(1)=1, PWT(3)=1 (PA1=WC), NX(63)=1 (W^X)
+                        (pa & 0x000F_FFFF_FFFF_F000) | 0b11 | (1u64 << 3) | (1u64 << 63)
+                    }
+                    2 => {
+                        // AArch64: L3 Page(0b11), AttrIndx=2 (WC), SH=0b10, AF(10)=1, PXN(53)=1, UXN(54)=1
+                        (pa & 0x0000_FFFF_FFFF_F000)
+                            | 0b11
+                            | (AARCH64_MAIR_WC_ATTR_IDX << 2)
+                            | (0b10u64 << 8)
+                            | (1u64 << 10)
+                            | (1u64 << 53)
+                            | (1u64 << 54)
+                    }
+                    _ => {
+                        // RISC-V: V(0)|R(1)|W(2), X(3)=0 (W^X), A(6)=1, D(7)=1, PBMT=0
+                        (((pa >> 12) & 0x0FFF_FFFF_FFFF) << 10) | 0b0111 | (1u64 << 6) | (1u64 << 7)
+                    }
+                };
+                H::with_phys_frame_mut(table, 12, |buf| {
+                    buf[off..off + 8].copy_from_slice(&leaf_pte.to_le_bytes());
+                })
+                .map_err(VmmError::Hal)?;
+            }
+        }
+    }
+    Ok(new_root)
+}
+
+/// 按指定硬體層數查驗高半核 4KB 葉節點之 (實體位址, 原始 PTE)
+pub fn translate_kernel_high_4k<H: ArchHal>(
+    pt_root: PhysAddr,
+    levels: u8,
+    vaddr: u64,
+) -> Result<(PhysAddr, u64), VmmError> {
+    let shifts = shifts_for_paging_levels(levels)?;
+    let arch_id = H::user_code_arch_id();
+    let mut table = pt_root;
+    for (i, &sh) in shifts.iter().enumerate() {
+        let idx = ((vaddr >> sh) & 0x1FF) as usize;
+        let off = idx * 8;
+        let entry = H::with_phys_frame_mut(table, 12, |buf| {
+            u64::from_le_bytes([
+                buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7],
+            ])
+        })
+        .map_err(VmmError::Hal)?;
+        if i + 1 < shifts.len() {
+            let valid = match arch_id {
+                1 => (entry & 1) != 0 && (entry & (1u64 << 7)) == 0,
+                2 => (entry & 0b11) == 0b11,
+                _ => (entry & 1) != 0 && (entry & 0b1110) == 0,
+            };
+            if !valid {
+                return Err(VmmError::InvalidVmo);
+            }
+            table = match arch_id {
+                1 => entry & 0x000F_FFFF_FFFF_F000,
+                2 => entry & 0x0000_FFFF_FFFF_F000,
+                _ => ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
+            };
+        } else {
+            let paddr = match arch_id {
+                1 => entry & 0x000F_FFFF_FFFF_F000,
+                2 => entry & 0x0000_FFFF_FFFF_F000,
+                _ => ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
+            };
+            return Ok((paddr, entry));
+        }
+    }
+    Err(VmmError::InvalidVmo)
+}
+
 pub fn unmap_contiguous_wc_pages<H: ArchHal>(
     pt_root: PhysAddr,
     mode: VmmMmuMode,
