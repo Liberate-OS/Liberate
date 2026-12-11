@@ -32,6 +32,68 @@ static MEMORY_MAP_REQUEST: MemmapRequest = MemmapRequest::new();
 #[unsafe(link_section = ".requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
 
+
+const LIMINE_COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawFirmwareTypeResponse {
+    revision: u64,
+    firmware_type: u64,
+}
+
+#[repr(C)]
+struct RawFirmwareTypeRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawFirmwareTypeResponse>,
+}
+
+// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
+unsafe impl Sync for RawFirmwareTypeRequest {}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawEfiSystemTableResponse {
+    revision: u64,
+    address: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawEfiSystemTableRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawEfiSystemTableResponse>,
+}
+
+unsafe impl Sync for RawEfiSystemTableRequest {}
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_FIRMWARE_TYPE_REQ: RawFirmwareTypeRequest = RawFirmwareTypeRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0x8c2f_75d9_0bef_28a8,
+        0x7045_a468_8eac_00c3,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_EFI_SYSTBL_REQ: RawEfiSystemTableRequest = RawEfiSystemTableRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0x5ceb_a516_3eaa_f6d6,
+        0x0a69_8161_0cf6_5fcc,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
@@ -54,32 +116,68 @@ impl Write for HalDebugWriter {
     }
 }
 
-fn collect_framebuffer(hhdm_offset: usize) -> Option<FramebufferInfo> {
-    let fb_resp = FRAMEBUFFER_REQUEST.response()?;
-    let fb = fb_resp.framebuffers().first().copied()?;
+fn detect_boot_firmware() -> abi::BootFirmwareKind {
+    // SAFETY: 透過 volatile 讀取 UnsafeCell 內由 Limine 填寫之回應指標，防止 LTO 將靜態空指標常數摺疊
+    unsafe {
+        let ft_resp = core::ptr::read_volatile(RAW_FIRMWARE_TYPE_REQ.response.get());
+        if !ft_resp.is_null() {
+            let ft = core::ptr::read_volatile(core::ptr::addr_of!((*ft_resp).firmware_type));
+            return match ft {
+                0 => abi::BootFirmwareKind::X86LegacyBios,
+                1 => abi::BootFirmwareKind::Uefi32,
+                2 => abi::BootFirmwareKind::Uefi64,
+                3 => abi::BootFirmwareKind::Sbi,
+                _ => abi::BootFirmwareKind::Unknown,
+            };
+        }
 
-    if fb.bpp == 32 {
-        let base = fb.address();
-        let width = fb.width as usize;
-        let height = (fb.height as usize).min(16);
-        let pitch = fb.pitch as usize;
-
-        for y in 0..height {
-            for x in 0..width {
-                // SAFETY: 寫入 Limine 映射之 32-bit Framebuffer 頂部狀態橫幅
-                unsafe {
-                    let pixel = base.add(y * pitch + x * 4).cast::<u32>();
-                    pixel.write_volatile(0x00_00_E5_A3);
-                }
+        let efi_resp = core::ptr::read_volatile(RAW_EFI_SYSTBL_REQ.response.get());
+        if !efi_resp.is_null() {
+            let sys_tbl = core::ptr::read_volatile(core::ptr::addr_of!((*efi_resp).address));
+            if !sys_tbl.is_null() {
+                return abi::BootFirmwareKind::Uefi64;
             }
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        abi::BootFirmwareKind::X86LegacyBios
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        abi::BootFirmwareKind::Sbi
+    }
+}
+
+fn collect_framebuffer(hhdm_offset: usize, memmap_fb_phys: Option<u64>) -> Option<FramebufferInfo> {
+    let fb_resp = FRAMEBUFFER_REQUEST.response()?;
+    let fb = fb_resp.framebuffers().first().copied()?;
+
     let fb_virt = fb.address().addr();
-    let fb_phys = if hhdm_offset != 0 && fb_virt >= hhdm_offset {
+    let fb_phys = if let Some(exact_pa) = memmap_fb_phys {
+        exact_pa
+    } else if hhdm_offset != 0 && fb_virt >= hhdm_offset {
         (fb_virt - hhdm_offset) as u64
     } else {
         fb_virt as u64
+    };
+
+    let firmware = detect_boot_firmware();
+
+    let (r_sz, r_sh, g_sz, g_sh, b_sz, b_sh) = if fb.red_mask_size != 0 || fb.green_mask_size != 0 {
+        (
+            fb.red_mask_size,
+            fb.red_mask_shift,
+            fb.green_mask_size,
+            fb.green_mask_shift,
+            fb.blue_mask_size,
+            fb.blue_mask_shift,
+        )
+    } else if fb.bpp == 16 {
+        (5, 11, 6, 5, 5, 0)
+    } else {
+        (8, 16, 8, 8, 8, 0)
     };
 
     Some(FramebufferInfo {
@@ -88,6 +186,13 @@ fn collect_framebuffer(hhdm_offset: usize) -> Option<FramebufferInfo> {
         height: fb.height as u32,
         pitch: fb.pitch as u32,
         bpp: fb.bpp,
+        red_mask_size: r_sz,
+        red_mask_shift: r_sh,
+        green_mask_size: g_sz,
+        green_mask_shift: g_sh,
+        blue_mask_size: b_sz,
+        blue_mask_shift: b_sh,
+        firmware,
     })
 }
 
@@ -96,6 +201,8 @@ pub extern "C" fn _start() -> ! {
     SelectedHal::early_init();
 
     black_box(&_START_MARKER);
+    black_box(&RAW_FIRMWARE_TYPE_REQ);
+    black_box(&RAW_EFI_SYSTBL_REQ);
     black_box(&_END_MARKER);
 
     let rev_ok = BASE_REVISION.is_supported()
@@ -121,8 +228,12 @@ pub extern "C" fn _start() -> ! {
         kind: PhysRegionKind::Reserved,
     }; MAX_BOOT_MEM_REGIONS];
     let mut region_count = 0usize;
+    let mut memmap_fb_phys: Option<u64> = None;
 
     for entry in mm_resp.entries() {
+        if entry.type_ == memmap::MEMMAP_FRAMEBUFFER && memmap_fb_phys.is_none() {
+            memmap_fb_phys = Some(entry.base);
+        }
         if region_count >= MAX_BOOT_MEM_REGIONS {
             break;
         }
@@ -148,7 +259,7 @@ pub extern "C" fn _start() -> ! {
         region_count += 1;
     }
 
-    let fb_info = collect_framebuffer(hhdm_offset);
+    let fb_info = collect_framebuffer(hhdm_offset, memmap_fb_phys);
 
     let handoff = BootHandOff {
         phys_strategy: PhysAccessStrategy::LinearHhdm {
