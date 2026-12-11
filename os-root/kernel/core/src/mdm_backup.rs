@@ -12,6 +12,8 @@ use crate::syscall::{KernelRuntime, BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE};
 use crate::vfs::{VfsError, VfsManager, VfsOpenFlags, VFS_MANAGER};
 use crate::vmm::{FrameAllocator, PageTableWalker, Vmar, VmarFlags};
+use abi::branding::LiberatePalette;
+use abi::ipc_proto::LayoutProfileTag;
 use kernel_hal::{ArchHal, PhysAddr};
 
 pub const MDM_STATE_MAGIC: [u8; 8] = *b"LIBMDM01";
@@ -21,7 +23,7 @@ pub const BACKUP_VFS_MAIN_PATH: &str = "/sys/cloud.bak";
 pub const BACKUP_VFS_WALLPAPER_PATH: &str = "/sys/cloud.bak:wallpaper";
 pub const BACKUP_VFS_DIGEST_PATH: &str = "/sys/cloud.bak:digest";
 const MDM_STATE_WIRE_LEN: usize = 108;
-const BACKUP_HDR_WIRE_LEN: usize = 62;
+const BACKUP_HDR_WIRE_LEN: usize = 66;
 const BACKUP_ICON_WIRE_LEN: usize = 46;
 const BACKUP_TAIL_WIRE_LEN: usize = 69;
 const BACKUP_DIGEST_WIRE_LEN: usize = 40;
@@ -400,6 +402,7 @@ impl SystemSettingsState {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PersonalizationState {
     pub theme: ThemeMode,
+    pub primary_rgb: [u8; 3],
     pub accent_rgb: [u8; 3],
     pub show_seconds_on_clock: bool,
     pub dock_auto_hide: bool,
@@ -414,8 +417,9 @@ impl Default for PersonalizationState {
 impl PersonalizationState {
     pub const fn new() -> Self {
         Self {
-            theme: ThemeMode::SystemAuto,
-            accent_rgb: [0x00, 0x99, 0xFF],
+            theme: ThemeMode::Dark,
+            primary_rgb: LiberatePalette::PRIMARY.to_array(),
+            accent_rgb: LiberatePalette::SECONDARY.to_array(),
             show_seconds_on_clock: false,
             dock_auto_hide: false,
         }
@@ -479,6 +483,7 @@ impl DesktopIconSlot {
 /// 桌面格局（網格、圖示座標與工作區版面）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DesktopLayoutState {
+    pub profile_tag: LayoutProfileTag,
     pub screen_width: u32,
     pub screen_height: u32,
     pub grid_cols: u16,
@@ -497,6 +502,7 @@ impl Default for DesktopLayoutState {
 impl DesktopLayoutState {
     pub const fn new(screen_width: u32, screen_height: u32) -> Self {
         Self {
+            profile_tag: LayoutProfileTag::DesktopFreeform,
             screen_width,
             screen_height,
             grid_cols: 12,
@@ -626,9 +632,11 @@ impl SystemBackupSnapshot {
         push(&mut raw, &mut pos, &[self.settings.notifications_enabled as u8, self.settings.font_smoothing as u8]);
 
         push(&mut raw, &mut pos, &[self.personalization.theme as u8]);
+        push(&mut raw, &mut pos, &self.personalization.primary_rgb);
         push(&mut raw, &mut pos, &self.personalization.accent_rgb);
         push(&mut raw, &mut pos, &[self.personalization.show_seconds_on_clock as u8, self.personalization.dock_auto_hide as u8]);
 
+        push(&mut raw, &mut pos, &[self.desktop_layout.profile_tag as u8]);
         push(&mut raw, &mut pos, &self.desktop_layout.screen_width.to_le_bytes());
         push(&mut raw, &mut pos, &self.desktop_layout.screen_height.to_le_bytes());
         push(&mut raw, &mut pos, &self.desktop_layout.grid_cols.to_le_bytes());
@@ -684,6 +692,20 @@ impl BackupBundle {
         target_display_width: u32,
         target_display_height: u32,
     ) -> Result<SystemBackupSnapshot, BackupError> {
+        self.verify_and_restore_for_profile(
+            target_display_width,
+            target_display_height,
+            self.snapshot.desktop_layout.profile_tag,
+        )
+    }
+
+    /// 跨裝置形態還原：同步設定、#363559/#FFDE59 主題與桌布；若目標為手機／TV／車機則自動隔離傳統桌面圖示
+    pub fn verify_and_restore_for_profile(
+        &self,
+        target_display_width: u32,
+        target_display_height: u32,
+        target_profile: LayoutProfileTag,
+    ) -> Result<SystemBackupSnapshot, BackupError> {
         if self.magic != BACKUP_MAGIC {
             return Err(BackupError::InvalidMagic);
         }
@@ -702,9 +724,23 @@ impl BackupBundle {
         }
 
         let mut restored = self.snapshot;
-        restored.desktop_layout = restored
-            .desktop_layout
-            .clamped_for_display(target_display_width, target_display_height);
+        if restored.desktop_layout.profile_tag != target_profile
+            && matches!(
+                target_profile,
+                LayoutProfileTag::HandheldCompact
+                    | LayoutProfileTag::TenFootTv
+                    | LayoutProfileTag::AutomotiveHmi
+            )
+        {
+            let mut clean_layout = DesktopLayoutState::new(target_display_width, target_display_height);
+            clean_layout.profile_tag = target_profile;
+            restored.desktop_layout = clean_layout;
+        } else {
+            restored.desktop_layout = restored
+                .desktop_layout
+                .clamped_for_display(target_display_width, target_display_height);
+            restored.desktop_layout.profile_tag = target_profile;
+        }
         Ok(restored)
     }
 }
@@ -1066,6 +1102,8 @@ pub fn save_backup_bundle_to_vfs<H: ArchHal, A: FrameAllocator>(
         hdr[58..60].copy_from_slice(&s.desktop_layout.grid_rows.to_le_bytes());
         hdr[60] = s.desktop_layout.active_workspace;
         hdr[61] = s.desktop_layout.icon_count as u8;
+        hdr[62..65].copy_from_slice(&s.personalization.primary_rgb);
+        hdr[65] = s.desktop_layout.profile_tag as u8;
 
         let mut off = 0usize;
         vfs.write_stream::<H, A>(store, cspace, main_cap, off, &hdr, alloc)?;
@@ -1235,6 +1273,7 @@ pub fn restore_backup_bundle_from_vfs<H: ArchHal>(
         s.settings.font_smoothing = hdr[41] != 0;
 
         s.personalization.theme = decode_theme_mode(hdr[42]).ok_or(BackupError::SchemaMismatch)?;
+        s.personalization.primary_rgb.copy_from_slice(&hdr[62..65]);
         s.personalization.accent_rgb.copy_from_slice(&hdr[43..46]);
         s.personalization.show_seconds_on_clock = hdr[46] != 0;
         s.personalization.dock_auto_hide = hdr[47] != 0;
@@ -1244,6 +1283,7 @@ pub fn restore_backup_bundle_from_vfs<H: ArchHal>(
         s.desktop_layout.grid_cols = u16::from_le_bytes([hdr[56], hdr[57]]);
         s.desktop_layout.grid_rows = u16::from_le_bytes([hdr[58], hdr[59]]);
         s.desktop_layout.active_workspace = hdr[60];
+        s.desktop_layout.profile_tag = LayoutProfileTag::from_u8(hdr[65]).ok_or(BackupError::SchemaMismatch)?;
         s.desktop_layout.icon_count = icon_count;
 
         let mut off = BACKUP_HDR_WIRE_LEN;
@@ -2060,6 +2100,40 @@ mod tests {
         assert_eq!(rep.restored_clamp_y, 0);
         assert!(rep.wallpaper_tamper_blocked);
         assert!(rep.frames_reclaimed);
+    }
+
+
+    #[test]
+    fn verify_step13a_liberate_palette_defaults_and_cross_profile_layout_tag() {
+        let perso = PersonalizationState::new();
+        assert_eq!(perso.primary_rgb, [0x36, 0x35, 0x59]);
+        assert_eq!(perso.accent_rgb, [0xFF, 0xDE, 0x59]);
+
+        let mut pc_layout = DesktopLayoutState::new(1920, 1080);
+        pc_layout.profile_tag = LayoutProfileTag::DesktopFreeform;
+        pc_layout
+            .add_icon(DesktopIconSlot::from_label("VisualStudio", 2, 1, 320, 180).unwrap())
+            .unwrap();
+
+        let snap = SystemBackupSnapshot {
+            backup_id: 1301,
+            created_epoch: 1765400000,
+            settings: SystemSettingsState::new(),
+            personalization: perso,
+            desktop_layout: pc_layout,
+            wallpaper: WallpaperAsset::new(WallpaperFitMode::Fill, b"LIBERATE-TWILIGHT-WP"),
+        };
+        let bundle = BackupBundle::seal(snap);
+
+        // 還原至車載 HMI 組態時：保留 #363559/#FFDE59 品牌配色與桌布，但自動隔離傳統桌面圖示
+        let car_restored = bundle
+            .verify_and_restore_for_profile(1280, 480, LayoutProfileTag::AutomotiveHmi)
+            .unwrap();
+        assert_eq!(car_restored.personalization.primary_rgb, [0x36, 0x35, 0x59]);
+        assert_eq!(car_restored.personalization.accent_rgb, [0xFF, 0xDE, 0x59]);
+        assert_eq!(car_restored.wallpaper.bytes(), b"LIBERATE-TWILIGHT-WP");
+        assert_eq!(car_restored.desktop_layout.profile_tag, LayoutProfileTag::AutomotiveHmi);
+        assert_eq!(car_restored.desktop_layout.icon_count, 0);
     }
 
 }
