@@ -166,7 +166,156 @@ pub trait ArchHal {
         Self::run_user_context(&mut ctx, user_pt_root)
     }
     fn wait_for_interrupt();
+
+    /// 綁定跨架構硬體雙 TLS 暫存器與 UserContext：
+    /// - x86_64: FS=0/GS=0 + IA32_FS_BASE (native_tls) + GS_BASE (personality_tls)
+    /// - AArch64: TPIDR_EL0 (native_tls) + TPIDRRO_EL0 & x18 (personality_tls)
+    /// - RISC-V 64: tp/x4 (native_tls) + gp/x3 (personality_tls)
+    fn bind_dual_tls_context(
+        ctx: &mut UserContext,
+        native_tls: u64,
+        personality_tls: u64,
+    ) {
+        if Self::user_code_arch_id() == 0 {
+            HAL_MOCK_NATIVE_TLS.store(native_tls, core::sync::atomic::Ordering::Release);
+            HAL_MOCK_PERSONALITY_TLS.store(personality_tls, core::sync::atomic::Ordering::Release);
+            ctx.gpr[18] = personality_tls;
+            ctx.gpr[4] = native_tls;
+            ctx.gpr[3] = personality_tls;
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            let _ = ctx;
+            hal_apply_x64_fs_gs_msrs(native_tls, personality_tls);
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        {
+            ctx.gpr[18] = personality_tls;
+            unsafe {
+                core::arch::asm!(
+                    "msr tpidr_el0, {nat}",
+                    "msr tpidrro_el0, {per}",
+                    "isb",
+                    nat = in(reg) native_tls,
+                    per = in(reg) personality_tls,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        {
+            ctx.gpr[4] = native_tls;
+            ctx.gpr[3] = personality_tls;
+        }
+    }
+
+    /// 讀回當前硬體／UserContext 雙 TLS 暫存器基底 `(native_tls, personality_tls)`
+    #[allow(unreachable_code)]
+    fn read_dual_tls_context(ctx: &UserContext) -> (u64, u64) {
+        let _ = ctx;
+        if Self::user_code_arch_id() == 0 {
+            return (
+                HAL_MOCK_NATIVE_TLS.load(core::sync::atomic::Ordering::Acquire),
+                HAL_MOCK_PERSONALITY_TLS.load(core::sync::atomic::Ordering::Acquire),
+            );
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        {
+            let _ = ctx;
+            return hal_read_x64_fs_gs_msrs();
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        {
+            let _ = ctx;
+            let (nat, per): (u64, u64);
+            unsafe {
+                core::arch::asm!(
+                    "mrs {nat}, tpidr_el0",
+                    "mrs {per}, tpidrro_el0",
+                    nat = out(reg) nat,
+                    per = out(reg) per,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            return (nat, per);
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        {
+            return (ctx.gpr[4], ctx.gpr[3]);
+        }
+        (0, 0)
+    }
 }
+
+#[allow(dead_code)]
+static HAL_MOCK_NATIVE_TLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[allow(dead_code)]
+static HAL_MOCK_PERSONALITY_TLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+fn hal_apply_x64_fs_gs_msrs(fs_base: u64, gs_base: u64) {
+    let fs_clean = if (fs_base >> 47) == 0 { fs_base } else { 0 };
+    let gs_clean = if (gs_base >> 47) == 0 { gs_base } else { 0 };
+    let fs_lo = fs_clean as u32;
+    let fs_hi = (fs_clean >> 32) as u32;
+    let gs_lo = gs_clean as u32;
+    let gs_hi = (gs_clean >> 32) as u32;
+    unsafe {
+        core::arch::asm!(
+            "xor eax, eax",
+            "mov fs, ax",
+            "mov gs, ax",
+            out("eax") _,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0100u32,
+            in("eax") fs_lo,
+            in("edx") fs_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") 0xC000_0101u32,
+            in("eax") gs_lo,
+            in("edx") gs_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline]
+fn hal_read_x64_fs_gs_msrs() -> (u64, u64) {
+    let (fs_lo, fs_hi): (u32, u32);
+    let (gs_lo, gs_hi): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0100u32,
+            out("eax") fs_lo,
+            out("edx") fs_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0101u32,
+            out("eax") gs_lo,
+            out("edx") gs_hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    (
+        ((fs_hi as u64) << 32) | (fs_lo as u64),
+        ((gs_hi as u64) << 32) | (gs_lo as u64),
+    )
+}
+
 
 
 /// 跨架構硬體分頁模式描述（供 kernel/core 零 unsafe 頁表遍歷器使用）
