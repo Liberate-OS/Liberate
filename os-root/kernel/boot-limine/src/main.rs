@@ -94,6 +94,66 @@ static RAW_EFI_SYSTBL_REQ: RawEfiSystemTableRequest = RawEfiSystemTableRequest {
     response: core::cell::UnsafeCell::new(core::ptr::null()),
 };
 
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawRsdpResponse {
+    revision: u64,
+    address: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawRsdpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawRsdpResponse>,
+}
+
+// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
+unsafe impl Sync for RawRsdpRequest {}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawDtbResponse {
+    revision: u64,
+    dtb_ptr: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawDtbRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawDtbResponse>,
+}
+
+unsafe impl Sync for RawDtbRequest {}
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_RSDP_REQ: RawRsdpRequest = RawRsdpRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0xc5e7_7b6b_397e_7b43,
+        0x2763_7845_accd_cf3c,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_DTB_REQ: RawDtbRequest = RawDtbRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0xb40d_db48_fb54_bac7,
+        0x5450_8149_3f81_ffb7,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
@@ -150,6 +210,42 @@ fn detect_boot_firmware() -> abi::BootFirmwareKind {
     }
 }
 
+#[inline]
+fn normalize_limine_phys(addr: usize, hhdm_offset: usize) -> Option<u64> {
+    if addr == 0 {
+        return None;
+    }
+    if hhdm_offset != 0 && addr >= hhdm_offset {
+        Some((addr - hhdm_offset) as u64)
+    } else {
+        Some(addr as u64)
+    }
+}
+
+fn collect_acpi_rsdp_phys(hhdm_offset: usize) -> Option<u64> {
+    // SAFETY: 透過 volatile 讀取 Limine 填入之 RSDP 回應指標，防止編譯器常數摺疊
+    unsafe {
+        let resp = core::ptr::read_volatile(RAW_RSDP_REQ.response.get());
+        if resp.is_null() {
+            return None;
+        }
+        let ptr = core::ptr::read_volatile(core::ptr::addr_of!((*resp).address));
+        normalize_limine_phys(ptr.addr(), hhdm_offset)
+    }
+}
+
+fn collect_dtb_phys(hhdm_offset: usize) -> Option<u64> {
+    // SAFETY: 透過 volatile 讀取 Limine 填入之 DTB 回應指標，防止編譯器常數摺疊
+    unsafe {
+        let resp = core::ptr::read_volatile(RAW_DTB_REQ.response.get());
+        if resp.is_null() {
+            return None;
+        }
+        let ptr = core::ptr::read_volatile(core::ptr::addr_of!((*resp).dtb_ptr));
+        normalize_limine_phys(ptr.addr(), hhdm_offset)
+    }
+}
+
 fn collect_framebuffer(hhdm_offset: usize, memmap_fb_phys: Option<u64>) -> Option<FramebufferInfo> {
     let fb_resp = FRAMEBUFFER_REQUEST.response()?;
     let fb = fb_resp.framebuffers().first().copied()?;
@@ -203,6 +299,8 @@ pub extern "C" fn _start() -> ! {
     black_box(&_START_MARKER);
     black_box(&RAW_FIRMWARE_TYPE_REQ);
     black_box(&RAW_EFI_SYSTBL_REQ);
+    black_box(&RAW_RSDP_REQ);
+    black_box(&RAW_DTB_REQ);
     black_box(&_END_MARKER);
 
     let rev_ok = BASE_REVISION.is_supported()
@@ -267,8 +365,8 @@ pub extern "C" fn _start() -> ! {
         },
         memory_map: &regions[..region_count],
         framebuffer: fb_info,
-        acpi_rsdp_phys: None,
-        dtb_phys: None,
+        acpi_rsdp_phys: collect_acpi_rsdp_phys(hhdm_offset),
+        dtb_phys: collect_dtb_phys(hhdm_offset),
     };
 
     kernel_core::kernel_main::<SelectedHal>(&handoff)
