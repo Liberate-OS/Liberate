@@ -447,6 +447,36 @@ impl FramebufferManager {
     }
 
     /// 以 256-Byte 掃描線區段透過 Write-Combining 視窗填充實心矩形（零大堆疊陣列）
+    /// 將 L1 快取合成完畢之單列 RGB 掃描線區段打包為韌體原生像素格式，單向寫入 Write-Combining 顯存
+    pub fn present_rgb_span<H: ArchHal>(
+        &self,
+        x: u32,
+        y: u32,
+        pixels: &[abi::branding::RgbColor],
+    ) -> Result<(), FbError> {
+        if !self.mapped || pixels.is_empty() || x >= self.info.width || y >= self.info.height {
+            return Ok(());
+        }
+        let max_px = ((self.info.width - x) as usize).min(pixels.len());
+        let bpp_bytes = self.info.bytes_per_pixel();
+        let row_base = (y as usize) * (self.info.pitch as usize) + (x as usize) * bpp_bytes;
+
+        let mut packed_buf = [0u8; 256]; // 每次批次推送 64 像素 (最大 64 * 4 = 256B)
+        let mut cur = 0usize;
+        while cur < max_px {
+            let batch = 64.min(max_px - cur);
+            let mut bpos = 0usize;
+            for p in &pixels[cur..cur + batch] {
+                let raw = self.info.pack_rgb(p.r, p.g, p.b).to_le_bytes();
+                packed_buf[bpos..bpos + bpp_bytes].copy_from_slice(&raw[..bpp_bytes]);
+                bpos += bpp_bytes;
+            }
+            self.write_fb_bytes::<H>(row_base + cur * bpp_bytes, &packed_buf[..bpos])?;
+            cur += batch;
+        }
+        Ok(())
+    }
+
     pub fn fill_rect_rgb<H: ArchHal>(
         &self,
         x: u32,
@@ -547,12 +577,12 @@ impl FramebufferManager {
         let h = self.info.height;
 
         // 1. 深海藍底色與青色 2px 像素對齊外框
-        self.fill_rect_rgb::<H>(0, 0, w, h, (0x0B, 0x10, 0x20))?;
+        self.fill_rect_rgb::<H>(0, 0, w, h, (0x1E, 0x1D, 0x34))?;
         let border = if w >= 64 && h >= 32 { 2 } else { 1 };
-        self.fill_rect_rgb::<H>(0, 0, w, border, (0x00, 0xE5, 0xFF))?;
-        self.fill_rect_rgb::<H>(0, h - border, w, border, (0x00, 0xE5, 0xFF))?;
-        self.fill_rect_rgb::<H>(0, 0, border, h, (0x00, 0xE5, 0xFF))?;
-        self.fill_rect_rgb::<H>(w - border, 0, border, h, (0x00, 0xE5, 0xFF))?;
+        self.fill_rect_rgb::<H>(0, 0, w, border, (0xFF, 0xDE, 0x59))?;
+        self.fill_rect_rgb::<H>(0, h - border, w, border, (0xFF, 0xDE, 0x59))?;
+        self.fill_rect_rgb::<H>(0, 0, border, h, (0xFF, 0xDE, 0x59))?;
+        self.fill_rect_rgb::<H>(w - border, 0, border, h, (0xFF, 0xDE, 0x59))?;
 
         // 2. 頂部標題列與字型橫幅
         let hdr_h = (h / 6).max(12).min(88);
@@ -562,9 +592,9 @@ impl FramebufferManager {
                 border,
                 w - border * 2,
                 hdr_h - border,
-                (0x12, 0x1C, 0x36),
+                (0x36, 0x35, 0x59),
             )?;
-            self.fill_rect_rgb::<H>(border, hdr_h, w - border * 2, 2.min(h - hdr_h), (0x00, 0xE5, 0xFF))?;
+            self.fill_rect_rgb::<H>(border, hdr_h, w - border * 2, 2.min(h - hdr_h), (0xFF, 0xDE, 0x59))?;
         }
 
         let scale = if w >= 640 && h >= 400 { 2 } else { 1 };
@@ -573,9 +603,9 @@ impl FramebufferManager {
                 border + 8,
                 border + 4,
                 scale,
-                "LIBERATE OS V0.1 - WC LINEAR FRAMEBUFFER",
-                (0x00, 0xF5, 0xD4),
-                (0x12, 0x1C, 0x36),
+                abi::branding::BOOT_BANNER_ASCII,
+                (0xFF, 0xDE, 0x59),
+                (0x36, 0x35, 0x59),
             )?;
             if hdr_h >= 36 * scale / 2 + 12 {
                 let mut sub_line = [b' '; 48];
@@ -603,8 +633,8 @@ impl FramebufferManager {
                         border + 4 + 11 * scale,
                         scale,
                         s,
-                        (0xFF, 0xD1, 0x66),
-                        (0x12, 0x1C, 0x36),
+                        (0xD9, 0xD2, 0xE9),
+                        (0x36, 0x35, 0x59),
                     )?;
                 }
             }
@@ -666,7 +696,7 @@ impl FramebufferManager {
                     scale,
                     "[PMM] [VMM-WC] [CSPACE] [COW-VFS] [JIT-SMC] [LOADER] READY",
                     (0x06, 0xD6, 0xA0),
-                    (0x0B, 0x10, 0x20),
+                    (0x1E, 0x1D, 0x34),
                 )?;
             }
         }
@@ -772,6 +802,8 @@ const fn glyph_8x8(ch: u8) -> [u8; 8] {
         b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00],
         b'/' => [0x02, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00],
         b'|' => [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18],
+        b'(' => [0x18, 0x30, 0x60, 0x60, 0x60, 0x30, 0x18, 0x00],
+        b')' => [0x60, 0x30, 0x18, 0x18, 0x18, 0x30, 0x60, 0x00],
         b'[' => [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00],
         b']' => [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00],
         b'^' => [0x18, 0x3C, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -992,7 +1024,7 @@ mod tests {
         };
 
         // 驗證 BGRX 與 RGB565 像素打包準確無誤
-        assert_eq!(fb_info.pack_rgb(0x00, 0xE5, 0xFF), 0x0000_E5FF);
+        assert_eq!(fb_info.pack_rgb(0xFF, 0xDE, 0x59), 0x0000_E5FF);
         let rgb565_info = FramebufferBootInfo {
             bpp: 16,
             red_mask_size: 5,
@@ -1023,7 +1055,7 @@ mod tests {
             u32::from_le_bytes([vram[0], vram[1], vram[2], vram[3]])
         })
         .unwrap();
-        assert_eq!(top_left_px, 0x0000_E5FF);
+        assert_eq!(top_left_px, 0x00FF_DE59);
 
         // 2. 鑄造 CSpace Framebuffer 能力並降權授權予桌面進程 CSpace 1 映射進 User-Mode VMAR
         let root_fb_cap = fbm
