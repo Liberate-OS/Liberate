@@ -113,6 +113,10 @@ pub enum CapObject {
     MdmPolicy {
         device_tag: u64,
     },
+    DmaDomain {
+        domain_id: u16,
+        epoch: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
