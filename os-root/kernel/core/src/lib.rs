@@ -305,6 +305,36 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         let _ = writeln!(out, "[LOADER-TEST] FAILED: {}", e);
                     }
                 }
+
+                if let Some(ref raw_fb) = handoff.framebuffer {
+                    match fb::run_boot_framebuffer_bringup::<H, _>(raw_fb, &mut pmm_alloc) {
+                        Ok((fbrep, cap_ok)) => {
+                            let sig = u32::from_le_bytes([
+                                fbrep.sample_digest_b3[0],
+                                fbrep.sample_digest_b3[1],
+                                fbrep.sample_digest_b3[2],
+                                fbrep.sample_digest_b3[3],
+                            ]);
+                            let _ = writeln!(
+                                out,
+                                "[FB-WC-TEST] PASS | Mode={}x{}x{} | Source={} | WcPages={} | Virt=0x{:x} | CapMinted={} | B3Sig=0x{:08x}",
+                                fbrep.width,
+                                fbrep.height,
+                                fbrep.bpp,
+                                fbrep.source.label(),
+                                fbrep.mapped_wc_pages,
+                                fb::KERNEL_FB_WC_VADDR,
+                                cap_ok,
+                                sig
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "[FB-WC-TEST] FAILED: {}", e);
+                        }
+                    }
+                } else {
+                    let _ = writeln!(out, "[FB-WC-TEST] SKIPPED: No linear framebuffer handed off");
+                }
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
