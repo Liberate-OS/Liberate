@@ -1,0 +1,8 @@
+[package]
+name = "services-desktop-shell"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+abi = { path = "../../abi" }
+services-compositor = { path = "../compositor" }
