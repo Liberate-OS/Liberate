@@ -2,3 +2,6 @@
 name = "services-i18n"
 version = "0.1.0"
 edition = "2021"
+
+[dependencies]
+abi = { path = "../../abi" }
