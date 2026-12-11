@@ -17,6 +17,7 @@ pub mod jit_runtime;
 pub mod loader;
 pub mod fb;
 pub mod mdm_backup;
+pub mod iommu;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
