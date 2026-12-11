@@ -110,6 +110,9 @@ pub enum CapObject {
         width: u16,
         height: u16,
     },
+    MdmPolicy {
+        device_tag: u64,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
