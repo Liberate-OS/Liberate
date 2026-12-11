@@ -1,5 +1,8 @@
 // abi/src/lib.rs
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+
+pub mod branding;
+pub mod ipc_proto;
 
 use bitflags::bitflags;
 
@@ -136,4 +139,70 @@ pub struct TrapEvent {
     pub instruction_ptr: u64,
     pub fault_vaddr: u64,
     pub instruction_len: u8,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BootFirmwareKind {
+    Unknown = 0,
+    X86LegacyBios = 1,
+    Uefi32 = 2,
+    Uefi64 = 3,
+    Sbi = 4,
+}
+
+impl BootFirmwareKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::X86LegacyBios => "LegacyBIOS-VBE",
+            Self::Uefi32 => "UEFI32-GOP",
+            Self::Uefi64 => "UEFI64-GOP",
+            Self::Sbi => "RISCV-SBI",
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BootFramebufferInfo {
+    pub present: bool,
+    pub is_hhdm_vaddr: bool,
+    pub bpp: u16,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub addr: u64,
+    pub size_bytes: u64,
+    pub red_mask_size: u8,
+    pub red_mask_shift: u8,
+    pub green_mask_size: u8,
+    pub green_mask_shift: u8,
+    pub blue_mask_size: u8,
+    pub blue_mask_shift: u8,
+    pub memory_model: u8,
+    pub _pad: u8,
+}
+
+impl BootFramebufferInfo {
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            is_hhdm_vaddr: false,
+            bpp: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            addr: 0,
+            size_bytes: 0,
+            red_mask_size: 8,
+            red_mask_shift: 16,
+            green_mask_size: 8,
+            green_mask_shift: 8,
+            blue_mask_size: 8,
+            blue_mask_shift: 0,
+            memory_model: 1,
+            _pad: 0,
+        }
+    }
 }
