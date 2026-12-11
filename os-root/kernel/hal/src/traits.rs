@@ -29,11 +29,18 @@ pub enum PhysAccessStrategy {
 /// 引導層傳入嘅 Framebuffer 顯示參數（供螢幕文字主控台與日後 Recovery GUI 使用）
 #[derive(Copy, Clone, Debug)]
 pub struct FramebufferInfo {
-    pub phys_addr: PhysAddr,
+    pub phys_addr: u64,
     pub width: u32,
     pub height: u32,
     pub pitch: u32,
     pub bpp: u16,
+    pub red_mask_size: u8,
+    pub red_mask_shift: u8,
+    pub green_mask_size: u8,
+    pub green_mask_shift: u8,
+    pub blue_mask_size: u8,
+    pub blue_mask_shift: u8,
+    pub firmware: abi::BootFirmwareKind,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -238,6 +245,79 @@ pub trait ArchHal {
 
     /// 取得當前硬體高半核頁表根實體位址（x86_64 CR3 / AArch64 TTBR1_EL1 / RISC-V satp）
     #[allow(unreachable_code)]
+    /// 讀取當前 CPU 硬體實際啟用之高半核分頁層數（動態適配 LA48/LA57、ARM64 T1SZ 與 RISC-V Sv39/Sv48/Sv57）
+    #[allow(unreachable_code)]
+    fn active_kernel_paging_levels() -> u8 {
+        if Self::user_code_arch_id() == 0 {
+            return 4;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            let cr4: u64;
+            core::arch::asm!("mov {c}, cr4", c = out(reg) cr4, options(nomem, nostack, preserves_flags));
+            return if (cr4 & (1u64 << 12)) != 0 { 5 } else { 4 };
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            let tcr: u64;
+            core::arch::asm!("mrs {t}, tcr_el1", t = out(reg) tcr, options(nomem, nostack, preserves_flags));
+            let t1sz = (tcr >> 16) & 0x3F;
+            return if t1sz <= 16 { 4 } else { 3 };
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        unsafe {
+            let satp: u64;
+            core::arch::asm!("csrr {s}, satp", s = out(reg) satp, options(nomem, nostack, preserves_flags));
+            return match satp >> 60 {
+                10 => 5,
+                9 => 4,
+                _ => 3,
+            };
+        }
+        4
+    }
+
+    /// 原子切換高半核頁表根至新建立之可寫頁表（保留 ARM64 ASID/CnP 與 RISC-V Sv 模式位元）
+    fn activate_kernel_high_pt_root(new_root: PhysAddr) {
+        let _ = new_root;
+        if Self::user_code_arch_id() == 0 {
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        unsafe {
+            let clean = new_root & 0x000F_FFFF_FFFF_F000;
+            core::arch::asm!("mov cr3, {c}", c = in(reg) clean, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+        unsafe {
+            let old_ttbr1: u64;
+            core::arch::asm!("mrs {t}, ttbr1_el1", t = out(reg) old_ttbr1, options(nomem, nostack, preserves_flags));
+            let val = (old_ttbr1 & !0x0000_FFFF_FFFF_F000) | (new_root & 0x0000_FFFF_FFFF_F000);
+            core::arch::asm!(
+                "dsb ishst",
+                "msr ttbr1_el1, {t}",
+                "isb",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                t = in(reg) val,
+                options(nostack, preserves_flags)
+            );
+        }
+        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        unsafe {
+            let old_satp: u64;
+            core::arch::asm!("csrr {s}, satp", s = out(reg) old_satp, options(nomem, nostack, preserves_flags));
+            let val = (old_satp & 0xFFFF_0000_0000_0000) | ((new_root >> 12) & 0x0FFF_FFFF_FFFF);
+            core::arch::asm!(
+                "csrw satp, {s}",
+                "sfence.vma zero, zero",
+                s = in(reg) val,
+                options(nostack, preserves_flags)
+            );
+        }
+    }
+
     fn kernel_high_pt_root() -> Option<PhysAddr> {
         if Self::user_code_arch_id() == 0 {
             return None;
