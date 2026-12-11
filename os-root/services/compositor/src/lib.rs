@@ -1511,11 +1511,13 @@ mod tests {
 
         // 驗證 UTF-8 繁體中文字串真實寬度量度與 256 階抗鋸齒渲染（絕不退化成亂碼或全空）
         let w_zh = measure_text_width("所有應用程式", 1);
-        assert!(w_zh >= 60, "Traditional Chinese UTF-8 width must cover 6 CJK glyphs");
+        let w_ko = measure_text_width("제주어", 1);
+        let w_ja = measure_text_width("関西弁", 1);
+        assert!(w_zh >= 60 && w_ko >= 28 && w_ja >= 30, "CJK, Hangul, and Japanese glyphs must all measure non-empty");
 
         let mut sink = MemorySurfaceSink::new();
         let mut scene = SceneBuilder::new(LiberatePalette::PRIMARY);
-        scene.text(2, 4, 1, "系統設定", LiberatePalette::PURE_WHITE);
+        scene.text(2, 4, 1, "繁粵한제日関", LiberatePalette::PURE_WHITE);
         let mut dirty = DirtyRegionSet::new(64, 32);
         dirty.mark_full();
         scene.present_dirty(&dirty, &mut sink).unwrap();
