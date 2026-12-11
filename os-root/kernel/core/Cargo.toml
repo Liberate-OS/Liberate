@@ -8,5 +8,7 @@ license.workspace = true
 services-compositor = { path = "../../services/compositor" }
 services-desktop-shell = { path = "../../services/desktop-shell" }
 services-i18n = { path = "../../services/i18n" }
+services-virtio-core = { path = "../../services/virtio-core" }
+services-drv-virtio-input = { path = "../../services/drv-virtio-input" }
 abi = { workspace = true }
 kernel-hal = { workspace = true }
