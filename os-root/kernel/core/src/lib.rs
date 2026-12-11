@@ -357,6 +357,33 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         let _ = writeln!(out, "[MDM-BKUP-TEST] FAILED: {}", e);
                     }
                 }
+
+                match iommu::run_step12b_iommu_boot_test::<H>(handoff) {
+                    Ok(irep) => {
+                        let primary_lbl = match irep.primary_kind {
+                            Some(k) => k.label(),
+                            None => "NONE",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "[IOMMU-TEST] PASS | Acpi={} | Fdt={} | Units={} | Primary={}@0x{:x} | Mode={} | Prot={} | DenyBlk={} | SecretBlk={} | Revoked={} | Lockdown={}",
+                            irep.acpi_rsdp_valid,
+                            irep.fdt_valid,
+                            irep.units_found,
+                            primary_lbl,
+                            irep.primary_mmio_base,
+                            irep.policy_mode.label(),
+                            irep.protected_regions,
+                            irep.default_deny_blocked,
+                            irep.protected_secret_blocked,
+                            irep.revoked_domain_caps,
+                            irep.lockdown_verified
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[IOMMU-TEST] FAILED: {}", e);
+                    }
+                }
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
