@@ -18,6 +18,7 @@ pub mod loader;
 pub mod fb;
 pub mod mdm_backup;
 pub mod iommu;
+pub mod shell_boot;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -382,6 +383,24 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[IOMMU-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match shell_boot::run_step13a_shell_boot_test::<H>() {
+                    Ok(srep) => {
+                        let _ = writeln!(
+                            out,
+                            "[SHELL-13A-TEST] PASS | OS=Liberate | Kernel=LB Kernel | Owner=HKERX | Mode={}x{} | Gap2in1={}px | LockBlk={} | Cmds={} | Strips={}",
+                            srep.width,
+                            srep.height,
+                            srep.two_in_one_gap_px,
+                            srep.overlay_lock_blocked_input,
+                            srep.final_scene_cmds,
+                            srep.strips_flushed
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[SHELL-13A-TEST] FAILED: {}", e);
                     }
                 }
             }
