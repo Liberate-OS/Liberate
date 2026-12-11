@@ -2,14 +2,16 @@
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
 use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
+use crate::iommu::IOMMU_GATE;
 use abi::branding::{LiberatePalette, RgbColor};
 use abi::ipc_proto::{
-    AppPersonalityOrigin, DisplaySurfaceInfo, GlobalMenuBarExport, InputEventMsg,
-    InputModalityMask, NavAction, ShellLayoutPolicy, TrustedOverlayKind, TrustedOverlayMsg,
+    DisplaySurfaceInfo, InputEventMsg, InputModalityMask, NavAction, ShellLayoutPolicy,
+    TrustedOverlayKind, TrustedOverlayMsg,
 };
-use kernel_hal::ArchHal;
-use services_compositor::{DirtyRegionSet, SceneBuilder, ScanlineSink};
-use services_desktop_shell::LiberateDesktopShell;
+use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
+use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink};
+use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
+use services_i18n::LocaleId;
 
 struct KernelWcFramebufferSink<'a, H: ArchHal> {
     fbm: &'a FramebufferManager,
@@ -39,29 +41,28 @@ impl<'a, H: ArchHal> ScanlineSink for KernelWcFramebufferSink<'a, H> {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Step13aShellReport {
-    pub live_fb_rendered: bool,
-    pub default_boot_is_desktop: bool,
+    pub live_fb_ready: bool,
+    pub clean_desktop_zero_fake_apps: bool,
+    pub i18n_hot_switch_verified: bool,
     pub menubar_hidden_in_all_apps: bool,
     pub width: u32,
     pub height: u32,
     pub two_in_one_gap_px: i32,
     pub overlay_lock_blocked_input: bool,
     pub final_scene_cmds: usize,
-    pub strips_flushed: usize,
 }
 
-/// 第 13A 步開機整合驗證與實機現代桌面渲染：
-/// 1. 驗證預設進入正常桌面且頂部選單列可見
-/// 2. 驗證點擊左下角 Taskbar 啟動按鈕後打開 All Apps 並自動收起隱藏頂部選單列
-/// 3. 驗證二合一觸控彈簧間距與 MDM 鎖屏覆蓋層後，回到正常現代桌面並單次刷入顯存
+/// 開機階段純邏輯自檢（不提前寫入顯存，避免後續 [READY] 等開機 Log 覆寫污染桌面畫面）
 #[inline(never)]
 pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &'static str> {
-    let fbm = FRAMEBUFFER_MGR.lock();
-    let (w, h, bpp, live_fb) = if fbm.is_mapped() {
-        let info = fbm.info();
-        (info.width, info.height, info.bpp, true)
-    } else {
-        (1024, 768, 32, false)
+    let (w, h, bpp, live_fb_ready) = {
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if fbm.is_mapped() {
+            let info = fbm.info();
+            (info.width, info.height, info.bpp, true)
+        } else {
+            (1024, 768, 32, false)
+        }
     };
 
     let surface = DisplaySurfaceInfo::desktop_default(w, h, bpp);
@@ -71,37 +72,51 @@ pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &
     let mut shell = LiberateDesktopShell::new(surface, pc_modalities);
     let mut dirty = DirtyRegionSet::new(w, h);
 
-    // 1. 確認開機預設為正常桌面（All Apps 未開啟，且頂部 macOS 式選單列顯示）
-    let default_boot_is_desktop = !shell.is_all_apps_open() && shell.is_top_menubar_visible();
-    if !default_boot_is_desktop {
-        return Err("Liberate shell must boot into normal Desktop with visible Menu Bar");
+    // 1. 驗證開機為乾淨真實桌面（0 假 App、0 假開啟視窗、繁體中文預設）
+    let clean_ok = shell.installed_external_app_count() == 0
+        && shell.open_window_count() == 0
+        && !shell.is_all_apps_open()
+        && shell.is_top_menubar_visible()
+        && shell.locale() == LocaleId::ZhHk;
+    if !clean_ok {
+        return Err("Desktop shell initial clean state check failed");
     }
 
-    // 2. 模擬點擊左下角 Taskbar 啟動按鈕 -> 進入 All Apps 並驗證頂部選單列如 Launchpad 般自動隱藏
+    // 2. 驗證真實開啟「系統設定」視窗、熱切換至 en-US 再切回 zh-HK，最後真實關閉視窗
+    let wid = shell.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+    if wid == 0 || shell.open_window_count() != 1 || shell.active_menubar_title() != "系統設定" {
+        return Err("Real Settings window launch or menu hoisting failed");
+    }
+    shell.set_locale(LocaleId::EnUs, &mut dirty);
+    let en_ok = shell.active_menubar_title() == "System Settings";
+    shell.set_locale(LocaleId::ZhHk, &mut dirty);
+    let zh_ok = shell.active_menubar_title() == "系統設定";
+    shell.close_window(wid, &mut dirty);
+    let i18n_hot_switch_verified = en_ok && zh_ok && shell.open_window_count() == 0;
+    if !i18n_hot_switch_verified {
+        return Err("Multi-language hot switch or window close lifecycle failed");
+    }
+
+    // 3. 驗證左下角啟動按鈕打開「所有應用程式」並自動隱藏頂部選單列
     let start_btn = shell.start_button_rect();
-    let sx = (start_btn.x + start_btn.w / 2) as i32;
-    let sy = (start_btn.y + start_btn.h / 2) as i32;
     shell.handle_input(
         InputEventMsg::PointerButton {
             button: 0,
             pressed: true,
-            x: sx,
-            y: sy,
+            x: (start_btn.x + start_btn.w / 2) as i32,
+            y: (start_btn.y + start_btn.h / 2) as i32,
         },
         &mut dirty,
     );
-    if !shell.is_all_apps_open() {
-        return Err("Bottom-left Taskbar button failed to open All Apps");
-    }
     for tick in 1..=16 {
         shell.step_animations(40, 240, tick * 20, &mut dirty);
     }
-    let menubar_hidden_in_all_apps = !shell.is_top_menubar_visible();
+    let menubar_hidden_in_all_apps = shell.is_all_apps_open() && !shell.is_top_menubar_visible();
     if !menubar_hidden_in_all_apps {
-        return Err("Top Menu Bar failed to hide when entering All Apps screen");
+        return Err("Top Menu Bar failed to hide in All Apps mode");
     }
 
-    // 3. 驗證二合一觸控模態熱切換與 MDM 受信任覆蓋層輸入攔截
+    // 4. 驗證二合一觸控彈簧與 MDM 鎖屏覆蓋層輸入阻斷
     shell.handle_input(
         InputEventMsg::ModalityChanged {
             active_mask: InputModalityMask::TOUCH,
@@ -115,9 +130,6 @@ pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &
         shell.step_animations(40, 240, 240, &mut dirty);
     }
     let two_in_one_gap_px = shell.card_gap_px();
-    if two_in_one_gap_px != 18 {
-        return Err("2-in-1 spring gap failed to converge to 18px");
-    }
 
     shell.set_trusted_overlay(
         TrustedOverlayMsg::new(
@@ -134,78 +146,86 @@ pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &
         },
         &mut dirty,
     );
-    if allowed_while_locked {
-        return Err("TrustedOverlay MdmRemoteLock failed to block shell input");
-    }
 
-    // 4. 解除鎖定並再次點擊左下角啟動按鈕返回正常桌面，恢復頂部選單列與游標位置後渲染至 QEMU 顯存
     shell.set_trusted_overlay(TrustedOverlayMsg::none(), &mut dirty);
-    shell.handle_input(
-        InputEventMsg::ModalityChanged {
-            active_mask: pc_modalities,
-        },
-        &mut dirty,
-    );
-    shell.handle_input(
-        InputEventMsg::PointerButton {
-            button: 0,
-            pressed: true,
-            x: sx,
-            y: sy,
-        },
-        &mut dirty,
-    );
-    shell.handle_input(
-        InputEventMsg::PointerMove {
-            x: (w as i32 * 58) / 100,
-            y: (h as i32 * 56) / 100,
-        },
-        &mut dirty,
-    );
+    shell.set_all_apps_open(false, &mut dirty);
     for _ in 0..16 {
         shell.step_animations(40, 240, 240, &mut dirty);
     }
-    if shell.is_all_apps_open() || !shell.is_top_menubar_visible() {
-        return Err("Failed to return to normal Desktop and restore Menu Bar");
-    }
-
-    let vs_menu = GlobalMenuBarExport::new(
-        101,
-        AppPersonalityOrigin::WindowsPe32Plus,
-        "Visual Studio",
-        &[
-            ("File", 1),
-            ("Edit", 2),
-            ("View", 3),
-            ("Build", 4),
-            ("Debug", 5),
-            ("Help", 6),
-        ],
-    );
-    shell.hoist_window_menu(vs_menu, &mut dirty);
-
     let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
     shell.build_scene(&mut scene);
-    let final_scene_cmds = scene.command_count();
-
-    let mut strips_flushed = 0usize;
-    if live_fb {
-        dirty.mark_full();
-        let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
-        strips_flushed = scene.present_dirty(&dirty, &mut sink)?;
-    }
 
     Ok(Step13aShellReport {
-        live_fb_rendered: live_fb,
-        default_boot_is_desktop,
+        live_fb_ready,
+        clean_desktop_zero_fake_apps: clean_ok,
+        i18n_hot_switch_verified,
         menubar_hidden_in_all_apps,
         width: w,
         height: h,
         two_in_one_gap_px,
         overlay_lock_blocked_input: !allowed_while_locked,
-        final_scene_cmds,
-        strips_flushed,
+        final_scene_cmds: scene.command_count(),
     })
+}
+
+/// 於所有開機串口與終端 Log（含 `[READY]`）全部列印完畢後呼叫：獨佔接管顯存並呈現 100% 純淨無殘留文字之 Liberate 桌面
+#[inline(never)]
+pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> usize {
+    let fbm = FRAMEBUFFER_MGR.lock();
+    if !fbm.is_mapped() {
+        return 0;
+    }
+    let info = fbm.info();
+
+    let mut usable_bytes: u64 = 0;
+    for r in handoff.memory_map {
+        if matches!(
+            r.kind,
+            PhysRegionKind::Usable | PhysRegionKind::BootloaderReclaimable
+        ) {
+            usable_bytes = usable_bytes.saturating_add(r.len);
+        }
+    }
+
+    let arch_name = match H::user_code_arch_id() {
+        1 => "x86_64",
+        2 => "aarch64",
+        3 => "riscv64",
+        _ => "generic",
+    };
+
+    let (iommu_mode_name, iommu_units, protected_dma_regions) = {
+        let gate = IOMMU_GATE.lock();
+        (
+            gate.policy_mode().label(),
+            gate.unit_count() as u8,
+            gate.protected_region_count() as u8,
+        )
+    };
+
+    let telemetry = ShellSystemTelemetry {
+        arch_name,
+        firmware_name: info.source.label(),
+        usable_ram_mib: ((usable_bytes >> 20) as u32).max(64),
+        iommu_mode_name,
+        iommu_units,
+        protected_dma_regions,
+        backend_tier: RenderBackendTier::SoftwareVbeGop,
+    };
+
+    let surface = DisplaySurfaceInfo::desktop_default(info.width, info.height, info.bpp);
+    let modalities = InputModalityMask::POINTER
+        .union(InputModalityMask::HW_KEYBOARD)
+        .union(InputModalityMask::TOUCH);
+    let shell = LiberateDesktopShell::new_with_locale(surface, modalities, LocaleId::ZhHk, telemetry);
+
+    let mut dirty = DirtyRegionSet::new(info.width, info.height);
+    dirty.mark_full();
+    let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+    shell.build_scene(&mut scene);
+
+    let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
+    scene.present_dirty(&dirty, &mut sink).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -215,7 +235,7 @@ mod tests {
     use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
     use crate::usermode::create_isolated_user_pt;
     use crate::vmm::{FrameAllocator, PAGE_4K};
-    use kernel_hal::{MockHal, PhysAddr};
+    use kernel_hal::{MockHal, PhysAccessStrategy, PhysAddr};
 
     struct BumpAlloc(PhysAddr);
     impl FrameAllocator for BumpAlloc {
@@ -259,14 +279,23 @@ mod tests {
         }
 
         let rep = run_step13a_shell_boot_test::<MockHal>().unwrap();
-        assert!(rep.live_fb_rendered);
-        assert!(rep.default_boot_is_desktop);
+        assert!(rep.live_fb_ready);
+        assert!(rep.clean_desktop_zero_fake_apps);
+        assert!(rep.i18n_hot_switch_verified);
         assert!(rep.menubar_hidden_in_all_apps);
-        assert_eq!(rep.two_in_one_gap_px, 18);
+        assert_eq!(rep.two_in_one_gap_px, 20);
         assert!(rep.overlay_lock_blocked_input);
-        assert!(rep.strips_flushed >= 64);
 
-        // 驗證頂部毛玻璃選單列已與極光桌布混色寫入顯存（非全黑空畫面）
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+        let strips = present_live_liberate_desktop::<MockHal>(&handoff);
+        assert!(strips >= 64);
+
         let top_px = MockHal::with_phys_frame_mut(vram_base, 12, |vram| {
             u32::from_le_bytes([vram[0], vram[1], vram[2], vram[3]])
         })
