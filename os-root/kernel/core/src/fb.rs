@@ -1024,7 +1024,8 @@ mod tests {
         };
 
         // 驗證 BGRX 與 RGB565 像素打包準確無誤
-        assert_eq!(fb_info.pack_rgb(0xFF, 0xDE, 0x59), 0x0000_E5FF);
+        assert_eq!(fb_info.pack_rgb(0x36, 0x35, 0x59), 0x0036_3559);
+        assert_eq!(fb_info.pack_rgb(0xFF, 0xDE, 0x59), 0x00FF_DE59);
         let rgb565_info = FramebufferBootInfo {
             bpp: 16,
             red_mask_size: 5,
