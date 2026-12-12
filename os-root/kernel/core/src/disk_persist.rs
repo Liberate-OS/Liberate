@@ -477,7 +477,7 @@ fn seal_slot_into(
     // 計算 Encrypt-then-MAC 標籤 (AAD 0..48 || Ciphertext 80..80+payload_len)
     let mut mh = Blake2s256::new_keyed(&mac_key);
     mh.update(&out_slot[0..48]);
-    mh.update(&out_slot[SLOT_HDR_LEN..SLOT_HDR_LEN + payload_len]);
+    mh.update(&out_slot[SLOT_HDR_LEN..DISK_SLOT_BYTES]);
     let tag = mh.finalize();
     out_slot[48..80].copy_from_slice(&tag);
     Ok(())
@@ -519,7 +519,7 @@ fn verify_and_open_slot(
 
     let mut mh = Blake2s256::new_keyed(&mac_key);
     mh.update(&raw_slot[0..48]);
-    mh.update(&raw_slot[SLOT_HDR_LEN..SLOT_HDR_LEN + payload_len]);
+    mh.update(&raw_slot[SLOT_HDR_LEN..DISK_SLOT_BYTES]);
     let computed_tag = mh.finalize();
     if !ct_eq_32(&stored_tag, &computed_tag) {
         return None;
