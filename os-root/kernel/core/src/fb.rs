@@ -461,15 +461,53 @@ impl FramebufferManager {
         let bpp_bytes = self.info.bytes_per_pixel();
         let row_base = (y as usize) * (self.info.pitch as usize) + (x as usize) * bpp_bytes;
 
-        let mut packed_buf = [0u8; 256]; // 每次批次推送 64 像素 (最大 64 * 4 = 256B)
+        let is_bgrx32 = bpp_bytes == 4
+            && self.info.red_mask_size == 8
+            && self.info.green_mask_size == 8
+            && self.info.blue_mask_size == 8
+            && self.info.red_mask_shift == 16
+            && self.info.green_mask_shift == 8
+            && self.info.blue_mask_shift == 0;
+        let is_rgbx32 = bpp_bytes == 4
+            && self.info.red_mask_size == 8
+            && self.info.green_mask_size == 8
+            && self.info.blue_mask_size == 8
+            && self.info.red_mask_shift == 0
+            && self.info.green_mask_shift == 8
+            && self.info.blue_mask_shift == 16;
+
+        let mut packed_buf = [0u8; 2048]; // 每次批次推送 512 像素 (512 * 4 = 2048B)，減少 8 倍顯存寫入呼叫
         let mut cur = 0usize;
         while cur < max_px {
-            let batch = 64.min(max_px - cur);
-            let mut bpos = 0usize;
-            for p in &pixels[cur..cur + batch] {
-                let raw = self.info.pack_rgb(p.r, p.g, p.b).to_le_bytes();
-                packed_buf[bpos..bpos + bpp_bytes].copy_from_slice(&raw[..bpp_bytes]);
-                bpos += bpp_bytes;
+            let batch = 512.min(max_px - cur);
+            let bpos = batch * bpp_bytes;
+            if is_bgrx32 {
+                for (dst, p) in packed_buf[..bpos]
+                    .chunks_exact_mut(4)
+                    .zip(&pixels[cur..cur + batch])
+                {
+                    dst[0] = p.b;
+                    dst[1] = p.g;
+                    dst[2] = p.r;
+                    dst[3] = 0;
+                }
+            } else if is_rgbx32 {
+                for (dst, p) in packed_buf[..bpos]
+                    .chunks_exact_mut(4)
+                    .zip(&pixels[cur..cur + batch])
+                {
+                    dst[0] = p.r;
+                    dst[1] = p.g;
+                    dst[2] = p.b;
+                    dst[3] = 0;
+                }
+            } else {
+                let mut off = 0usize;
+                for p in &pixels[cur..cur + batch] {
+                    let raw = self.info.pack_rgb(p.r, p.g, p.b).to_le_bytes();
+                    packed_buf[off..off + bpp_bytes].copy_from_slice(&raw[..bpp_bytes]);
+                    off += bpp_bytes;
+                }
             }
             self.write_fb_bytes::<H>(row_base + cur * bpp_bytes, &packed_buf[..bpos])?;
             cur += batch;
