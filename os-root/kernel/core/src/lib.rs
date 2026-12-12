@@ -409,10 +409,11 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | IommuDmaOk={} | OobBlk={}",
+                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | IommuDmaOk={} | OobBlk={}",
                             vrep.pci_functions_seen,
                             vrep.mmio_magic_slots,
                             vrep.active_virtio_devs,
+                            vrep.bound_input_devs,
                             vrep.iommu_dma_authorized,
                             vrep.out_of_bounds_dma_blocked
                         );
@@ -471,9 +472,12 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     kernel_bootstrap_once::<H>(handoff);
     // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
-    let _ = shell_boot::present_live_liberate_desktop::<H>(handoff);
+    let mut desktop_session = shell_boot::start_live_liberate_desktop::<H>(handoff);
     loop {
-        H::wait_for_interrupt();
+        if let Some(ref mut sess) = desktop_session {
+            let _ = sess.tick::<H>();
+        }
+        core::hint::spin_loop();
     }
 }
 
