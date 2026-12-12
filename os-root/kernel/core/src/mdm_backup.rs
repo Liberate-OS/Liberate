@@ -13,7 +13,7 @@ use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE};
 use crate::vfs::{VfsError, VfsManager, VfsOpenFlags, VFS_MANAGER};
 use crate::vmm::{FrameAllocator, PageTableWalker, Vmar, VmarFlags};
 use abi::branding::LiberatePalette;
-use abi::ipc_proto::LayoutProfileTag;
+use abi::ipc_proto::{LayoutProfileTag, VisualEffectsConfig};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 use kernel_hal::{ArchHal, PhysAddr};
 
@@ -24,7 +24,7 @@ pub const BACKUP_VFS_MAIN_PATH: &str = "/sys/cloud.bak";
 pub const BACKUP_VFS_WALLPAPER_PATH: &str = "/sys/cloud.bak:wallpaper";
 pub const BACKUP_VFS_DIGEST_PATH: &str = "/sys/cloud.bak:digest";
 const MDM_STATE_WIRE_LEN: usize = 108;
-const BACKUP_HDR_WIRE_LEN: usize = 79;
+const BACKUP_HDR_WIRE_LEN: usize = 80;
 const BACKUP_ICON_WIRE_LEN: usize = 46;
 const BACKUP_TAIL_WIRE_LEN: usize = 69;
 const BACKUP_DIGEST_WIRE_LEN: usize = 40;
@@ -419,6 +419,7 @@ pub struct PersonalizationState {
     pub accent_rgb: [u8; 3],
     pub show_seconds_on_clock: bool,
     pub dock_auto_hide: bool,
+    pub visual_effects: VisualEffectsConfig,
 }
 
 impl Default for PersonalizationState {
@@ -435,6 +436,7 @@ impl PersonalizationState {
             accent_rgb: LiberatePalette::SECONDARY.to_array(),
             show_seconds_on_clock: false,
             dock_auto_hide: false,
+            visual_effects: VisualEffectsConfig::core_solo_full(),
         }
     }
 }
@@ -1121,6 +1123,7 @@ pub fn save_backup_bundle_to_vfs<H: ArchHal, A: FrameAllocator>(
         hdr[65] = s.desktop_layout.profile_tag as u8;
         hdr[66..78].copy_from_slice(&s.settings.dialect_code);
         hdr[78] = s.settings.dictate_to_standard_written as u8;
+        hdr[79] = s.personalization.visual_effects.to_bits();
 
         let mut off = 0usize;
         vfs.write_stream::<H, A>(store, cspace, main_cap, off, &hdr, alloc)?;
@@ -1286,6 +1289,7 @@ pub fn restore_backup_bundle_from_vfs<H: ArchHal>(
         s.settings.locale_code.copy_from_slice(&hdr[26..34]);
         s.settings.dialect_code.copy_from_slice(&hdr[66..78]);
         s.settings.dictate_to_standard_written = hdr[78] != 0;
+        s.personalization.visual_effects = VisualEffectsConfig::from_bits(hdr[79]);
         s.settings.ui_scale_percent = u16::from_le_bytes([hdr[34], hdr[35]]);
         s.settings.auto_lock_seconds = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
         s.settings.notifications_enabled = hdr[40] != 0;
