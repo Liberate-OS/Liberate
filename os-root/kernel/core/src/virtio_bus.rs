@@ -985,14 +985,15 @@ pub fn poll_all_live_virtio_inputs<H: ArchHal>(
     out_msgs: &mut [InputEventMsg],
 ) -> usize {
     let mut pool = LIVE_VIRTIO_INPUTS.lock();
+    let count = pool.count;
     let mut total = 0usize;
     let mut cursor = current_cursor;
 
-    for slot in &mut pool.devices[..pool.count] {
+    for slot in &mut pool.devices[..count] {
         if total >= out_msgs.len() {
             break;
         }
-        if let Some(ref mut bound) = slot {
+        if let Some(bound) = slot {
             bound.driver.set_cursor_pos(cursor.0, cursor.1);
             let n = poll_bound_virtio_input::<H>(bound, &mut out_msgs[total..]);
             if n > 0 {
@@ -1075,8 +1076,9 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                         scr_h,
                         alloc,
                     ) {
-                        pool.devices[pool.count] = Some(b);
-                        pool.count += 1;
+                        let idx = pool.count;
+                        pool.devices[idx] = Some(b);
+                        pool.count = idx + 1;
                         bound_input_devs += 1;
                     }
                 }
@@ -1163,7 +1165,7 @@ mod tests {
         assert_eq!(disc.pci_functions_seen, 1);
         assert_eq!(disc.active_count, 1);
 
-        let mut transport = disc.transports[0].take().unwrap();
+        let transport = disc.transports[0].take().unwrap();
         assert_eq!(transport.device_id(), VIRTIO_DEV_INPUT);
 
         // 透過 IOMMU_GATE 授權真實 4KB DMA 頁並綁定 VirtioInputDriver
