@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod jelly_bank;
+
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
     derive_shell_layout_policy, AppPersonalityOrigin, DisplaySurfaceInfo, GlobalMenuBarExport,
