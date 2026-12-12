@@ -414,3 +414,120 @@ impl LanguageProfilePayload {
         core::str::from_utf8(&self.spoken_dialect[..len]).unwrap_or("")
     }
 }
+
+
+/// 開機硬件圖形與算力評估等級（決定預設開啟之視覺效果組合）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HardwarePerfTier {
+    /// 低於 Pentium III 或極低記憶體嵌入式 (< 64 MiB RAM 或掃描線延遲極高)：預設關閉特效以保反應速度
+    EmbeddedMinimal = 0,
+    /// Pentium III 級別經典硬體 (~450MHz-1.1GHz / 64-255 MiB RAM)：預設開啟流暢動畫、SWAR 半透明與局部果凍懸浮，省去全畫面重度模糊陰影
+    Pentium3Class = 1,
+    /// Intel Core Solo 或以上現代硬體 (>= 1.2GHz / >= 256 MiB RAM 或具硬體 GPU)：預設全開所有全畫面特效與柔和環境陰影
+    CoreSoloOrAbove = 2,
+}
+
+/// 系統視覺與動畫效果開關設定（可由硬件評估自動初始化，並於「系統設定」由用戶自由開關）
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VisualEffectsConfig {
+    /// 開啟／關閉視窗、縮小放大視窗及 Start Screen 分頁過渡非線性動畫
+    pub animations: bool,
+    /// 毛玻璃半透明混色效果（關閉時自動退回高對比純色表面）
+    pub translucency: bool,
+    /// 按鈕滑鼠懸浮放大與接近邊緣時之磁吸果凍拉扯變形效果
+    pub hover_jelly: bool,
+    /// 全畫面多層柔和環境陰影（Core Solo 或以上預設開啟；Pentium III 預設精簡以保 60 FPS）
+    pub ambient_shadows: bool,
+}
+
+impl Default for VisualEffectsConfig {
+    fn default() -> Self {
+        Self::core_solo_full()
+    }
+}
+
+impl VisualEffectsConfig {
+    pub const BIT_ANIMATIONS: u8 = 1 << 0;
+    pub const BIT_TRANSLUCENCY: u8 = 1 << 1;
+    pub const BIT_HOVER_JELLY: u8 = 1 << 2;
+    pub const BIT_AMBIENT_SHADOWS: u8 = 1 << 3;
+
+    pub const fn core_solo_full() -> Self {
+        Self {
+            animations: true,
+            translucency: true,
+            hover_jelly: true,
+            ambient_shadows: true,
+        }
+    }
+
+    pub const fn pentium3_smooth() -> Self {
+        Self {
+            animations: true,
+            translucency: true,
+            hover_jelly: true,
+            ambient_shadows: false,
+        }
+    }
+
+    pub const fn minimal_fast() -> Self {
+        Self {
+            animations: false,
+            translucency: false,
+            hover_jelly: false,
+            ambient_shadows: false,
+        }
+    }
+
+    pub const fn to_bits(self) -> u8 {
+        let mut b = 0u8;
+        if self.animations {
+            b |= Self::BIT_ANIMATIONS;
+        }
+        if self.translucency {
+            b |= Self::BIT_TRANSLUCENCY;
+        }
+        if self.hover_jelly {
+            b |= Self::BIT_HOVER_JELLY;
+        }
+        if self.ambient_shadows {
+            b |= Self::BIT_AMBIENT_SHADOWS;
+        }
+        b
+    }
+
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            animations: (bits & Self::BIT_ANIMATIONS) != 0,
+            translucency: (bits & Self::BIT_TRANSLUCENCY) != 0,
+            hover_jelly: (bits & Self::BIT_HOVER_JELLY) != 0,
+            ambient_shadows: (bits & Self::BIT_AMBIENT_SHADOWS) != 0,
+        }
+    }
+}
+
+/// 依據可用記憶體、單條 1024px 掃描線微基準耗時 (微秒) 與是否具備硬體 GPU，自動評估預設特效組合
+pub const fn assess_hardware_visual_tier(
+    usable_ram_mib: u32,
+    bench_1024px_scanline_us: u32,
+    has_hw_gpu: bool,
+) -> (HardwarePerfTier, VisualEffectsConfig) {
+    if has_hw_gpu || (usable_ram_mib >= 256 && bench_1024px_scanline_us <= 22) {
+        (
+            HardwarePerfTier::CoreSoloOrAbove,
+            VisualEffectsConfig::core_solo_full(),
+        )
+    } else if usable_ram_mib >= 64 && bench_1024px_scanline_us <= 95 {
+        (
+            HardwarePerfTier::Pentium3Class,
+            VisualEffectsConfig::pentium3_smooth(),
+        )
+    } else {
+        (
+            HardwarePerfTier::EmbeddedMinimal,
+            VisualEffectsConfig::minimal_fast(),
+        )
+    }
+}
