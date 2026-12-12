@@ -441,7 +441,7 @@ impl LiberateDesktopShell {
             trusted_overlay: TrustedOverlayMsg::none(),
             start_screen_elapsed_ms: 0,
             enter_progress_q16: Q16_ONE,
-            tab_slide_spring: Spring1D::new_custom(0, 480, 44),
+            tab_slide_spring: Spring1D::new_custom(0, 800, 53),
             menubar_offset_spring: Spring1D::new_custom(0, 520, 46),
             scroll_x_spring: Spring1D::new_custom(0, 460, 43),
             card_gap_spring: Spring1D::new_custom(init_gap, 460, 43),
