@@ -2,7 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
-use abi::ipc_proto::LanguageProfilePayload;
+use abi::ipc_proto::{HardwarePerfTier, LanguageProfilePayload};
 
 /// 第 1 層：書面顯示語言（控制整個 OS 介面與第三方 App 標準語系，維持標準書面寫法）
 #[repr(u8)]
@@ -465,6 +465,16 @@ pub enum TextKey {
     SettingsImeSwitchAction,
     SettingsFormFactorLabel,
     SettingsBackendLabel,
+    SettingsVisualSection,
+    PerfTierCoreSolo,
+    PerfTierPentium3,
+    PerfTierMinimal,
+    VfxAnimations,
+    VfxTranslucency,
+    VfxHoverJelly,
+    VfxAmbientShadows,
+    ToggleOn,
+    ToggleOff,
     FilesVfsHeader,
     FilesStreamEncrypted,
     SecurityIommuHeader,
@@ -515,6 +525,16 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SettingsImeSwitchAction,
     TextKey::SettingsFormFactorLabel,
     TextKey::SettingsBackendLabel,
+    TextKey::SettingsVisualSection,
+    TextKey::PerfTierCoreSolo,
+    TextKey::PerfTierPentium3,
+    TextKey::PerfTierMinimal,
+    TextKey::VfxAnimations,
+    TextKey::VfxTranslucency,
+    TextKey::VfxHoverJelly,
+    TextKey::VfxAmbientShadows,
+    TextKey::ToggleOn,
+    TextKey::ToggleOff,
     TextKey::FilesVfsHeader,
     TextKey::FilesStreamEncrypted,
     TextKey::SecurityIommuHeader,
@@ -567,6 +587,16 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsImeSwitchAction => "切換輸入法",
             TextKey::SettingsFormFactorLabel => "組態與輸入策略",
             TextKey::SettingsBackendLabel => "圖形合成後端",
+            TextKey::SettingsVisualSection => "視覺效果與硬件性能評級",
+            TextKey::PerfTierCoreSolo => "Core Solo+ 全特效",
+            TextKey::PerfTierPentium3 => "Pentium III 流暢加速",
+            TextKey::PerfTierMinimal => "精簡極速",
+            TextKey::VfxAnimations => "視窗與分頁動畫",
+            TextKey::VfxTranslucency => "毛玻璃半透明",
+            TextKey::VfxHoverJelly => "懸浮放大與果凍",
+            TextKey::VfxAmbientShadows => "柔和環境陰影",
+            TextKey::ToggleOn => "開",
+            TextKey::ToggleOff => "關",
             TextKey::FilesVfsHeader => "已掛載 CoW 加密檔案系統資料流",
             TextKey::FilesStreamEncrypted => "BLAKE3 + 信封加密正常",
             TextKey::SecurityIommuHeader => "IOMMU 預設拒絕 DMA 防護閘門",
@@ -616,6 +646,16 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsImeSwitchAction => "Switch Input",
             TextKey::SettingsFormFactorLabel => "Form-Factor & Input Policy",
             TextKey::SettingsBackendLabel => "Graphics Compositor Tier",
+            TextKey::SettingsVisualSection => "Visual Effects & Hardware Tier",
+            TextKey::PerfTierCoreSolo => "Core Solo+ Full VFX",
+            TextKey::PerfTierPentium3 => "Pentium III Smooth",
+            TextKey::PerfTierMinimal => "Minimal Fast",
+            TextKey::VfxAnimations => "UI Animations",
+            TextKey::VfxTranslucency => "Translucency",
+            TextKey::VfxHoverJelly => "Hover & Jelly",
+            TextKey::VfxAmbientShadows => "Ambient Shadows",
+            TextKey::ToggleOn => "ON",
+            TextKey::ToggleOff => "OFF",
             TextKey::FilesVfsHeader => "Mounted Encrypted CoW VFS Streams",
             TextKey::FilesStreamEncrypted => "BLAKE3 + Envelope Encryption Active",
             TextKey::SecurityIommuHeader => "IOMMU Default-Deny DMA Gate",
@@ -665,6 +705,16 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsImeSwitchAction => "입력기 전환",
             TextKey::SettingsFormFactorLabel => "폼팩터 및 입력 정책",
             TextKey::SettingsBackendLabel => "그래픽 컴포지터 백엔드",
+            TextKey::SettingsVisualSection => "시각 효과 및 하드웨어 등급",
+            TextKey::PerfTierCoreSolo => "Core Solo+ 전체 효과",
+            TextKey::PerfTierPentium3 => "Pentium III 가속",
+            TextKey::PerfTierMinimal => "최소 고속",
+            TextKey::VfxAnimations => "UI 애니메이션",
+            TextKey::VfxTranslucency => "반투명 유리",
+            TextKey::VfxHoverJelly => "호버 및 젤리",
+            TextKey::VfxAmbientShadows => "부드러운 그림자",
+            TextKey::ToggleOn => "켜짐",
+            TextKey::ToggleOff => "꺼짐",
             TextKey::FilesVfsHeader => "마운트된 암호화 CoW VFS 스트림",
             TextKey::FilesStreamEncrypted => "BLAKE3 + 봉투 암호화 활성화됨",
             TextKey::SecurityIommuHeader => "IOMMU 기본 거부 DMA 보호 게이트",
@@ -714,6 +764,16 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsImeSwitchAction => "入力切替",
             TextKey::SettingsFormFactorLabel => "フォームファクタと入力方式",
             TextKey::SettingsBackendLabel => "グラフィックス合成バックエンド",
+            TextKey::SettingsVisualSection => "視覚効果とハードウェア評価",
+            TextKey::PerfTierCoreSolo => "Core Solo+ フル効果",
+            TextKey::PerfTierPentium3 => "Pentium III 高速",
+            TextKey::PerfTierMinimal => "ミニマル高速",
+            TextKey::VfxAnimations => "アニメーション",
+            TextKey::VfxTranslucency => "半透明ガラス",
+            TextKey::VfxHoverJelly => "ホバー・ゼリー",
+            TextKey::VfxAmbientShadows => "環境シャドウ",
+            TextKey::ToggleOn => "ON",
+            TextKey::ToggleOff => "OFF",
             TextKey::FilesVfsHeader => "マウント済み暗号化 CoW VFS ストリーム",
             TextKey::FilesStreamEncrypted => "BLAKE3 + エンベロープ暗号化 有効",
             TextKey::SecurityIommuHeader => "IOMMU デフォルト拒否 DMA ゲート",
@@ -725,6 +785,15 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::OverlaySafetyTitle => "Liberate 安全重要オーバーレイ",
             TextKey::OverlaySystemTitle => "Liberate システムオーバーレイ",
         },
+    }
+}
+
+
+pub const fn perf_tier_key(tier: HardwarePerfTier) -> TextKey {
+    match tier {
+        HardwarePerfTier::CoreSoloOrAbove => TextKey::PerfTierCoreSolo,
+        HardwarePerfTier::Pentium3Class => TextKey::PerfTierPentium3,
+        HardwarePerfTier::EmbeddedMinimal => TextKey::PerfTierMinimal,
     }
 }
 
