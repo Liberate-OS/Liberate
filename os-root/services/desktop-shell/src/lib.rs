@@ -654,6 +654,31 @@ impl LiberateDesktopShell {
         self.lang_profile.to_ipc_payload()
     }
 
+    pub fn set_language_profile(
+        &mut self,
+        profile: LanguageProfile,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        if self.lang_profile != profile {
+            self.lang_profile = profile;
+            dirty.mark_full();
+        }
+    }
+
+    pub fn set_input_method(&mut self, ime: InputMethodId, dirty: &mut DirtyRegionSet) {
+        if self.input_method != ime {
+            self.input_method = ime;
+            if self.is_top_menubar_visible() {
+                dirty.mark_dirty(self.top_menubar_rect());
+            }
+            for w in &self.windows {
+                if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                    dirty.mark_dirty(w.current_display_rect());
+                }
+            }
+        }
+    }
+
     pub fn set_locale(&mut self, locale: LocaleId, dirty: &mut DirtyRegionSet) {
         if self.lang_profile.written != locale {
             self.lang_profile.set_written_locale(locale);
