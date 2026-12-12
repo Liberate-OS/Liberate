@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+use core::hint::black_box;
 use core::sync::atomic::{fence, Ordering};
 
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
@@ -183,20 +184,22 @@ impl SplitVirtqueue16 {
         fence(Ordering::Release);
         self.avail_idx = self.avail_idx.wrapping_add(1);
         wr_u16_le(dma_page, AVAIL_OFFSET + 2, self.avail_idx);
+        black_box(&*dma_page);
         fence(Ordering::SeqCst);
         Ok(())
     }
 
     pub fn pop_used(&mut self, dma_page: &[u8; 4096]) -> Option<(u16, u32)> {
         fence(Ordering::Acquire);
-        let dev_used_idx = rd_u16_le(dma_page, USED_OFFSET + 2);
+        let page = black_box(dma_page);
+        let dev_used_idx = rd_u16_le(page, USED_OFFSET + 2);
         if self.last_used_idx == dev_used_idx {
             return None;
         }
         let slot = (self.last_used_idx % QUEUE_SIZE_16) as usize;
         let elem_off = USED_OFFSET + 4 + slot * 8;
-        let desc_id = rd_u32_le(dma_page, elem_off) as u16;
-        let written_len = rd_u32_le(dma_page, elem_off + 4);
+        let desc_id = rd_u32_le(page, elem_off) as u16;
+        let written_len = rd_u32_le(page, elem_off + 4);
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
         Some((desc_id, written_len))
     }
