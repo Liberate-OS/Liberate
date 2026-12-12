@@ -263,8 +263,10 @@ pub struct LiveDesktopSession {
     mdm_demo_locked: bool,
     persisted: PersistedSystemRecord,
     persist_dirty: bool,
+    disk_sectors: u64,
     disk_generation: u64,
     disk_sync_count: u32,
+    terminal_sync_feedback: bool,
 }
 
 impl LiveDesktopSession {
@@ -282,6 +284,17 @@ impl LiveDesktopSession {
 
     pub const fn persisted_record(&self) -> PersistedSystemRecord {
         self.persisted
+    }
+
+    fn sync_shell_storage_telemetry(&mut self) {
+        self.shell.set_storage_telemetry(
+            self.disk_sectors,
+            self.disk_generation,
+            self.disk_sync_count,
+            self.persisted.cow_vfs_epoch,
+            self.mdm_demo_locked,
+            self.persisted.mdm_policy_seq,
+        );
     }
 
     /// 將硬碟載入之 `PersistedSystemRecord` 套用至當前桌面（語言、方言、輸入法、視覺特效與 MDM 鎖屏）
@@ -313,6 +326,7 @@ impl LiveDesktopSession {
         }
         self.persisted = rec;
         self.persist_dirty = false;
+        self.sync_shell_storage_telemetry();
     }
 
     /// 供實機與冷重開機測試使用：從指定區塊裝置還原最新完好加密槽位
@@ -320,6 +334,7 @@ impl LiveDesktopSession {
         &mut self,
         dev: &mut D,
     ) -> Result<u64, DiskPersistError> {
+        self.disk_sectors = dev.capacity_sectors();
         let loaded = load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, None)?;
         self.disk_generation = loaded.generation;
         self.apply_persisted_record(loaded.record);
@@ -337,9 +352,15 @@ impl LiveDesktopSession {
             &self.persisted,
             b"/sys/cloud.bak:live-cow-sync",
         )?;
+        self.disk_sectors = dev.capacity_sectors();
         self.persist_dirty = false;
         self.disk_generation = new_gen;
         self.disk_sync_count = self.disk_sync_count.saturating_add(1);
+        self.sync_shell_storage_telemetry();
+        if self.terminal_sync_feedback {
+            self.terminal_sync_feedback = false;
+            self.shell.notify_terminal_sync_done(new_gen, &mut self.dirty);
+        }
         Ok(new_gen)
     }
 
@@ -351,11 +372,17 @@ impl LiveDesktopSession {
         if live_blk_capacity_sectors() < MIN_PERSIST_DISK_SECTORS {
             return;
         }
+        self.disk_sectors = live_blk_capacity_sectors();
         if let Ok((_slot, new_gen)) =
             live_commit_persisted_state::<H>(&self.persisted, b"/sys/cloud.bak:live-cow-sync")
         {
             self.disk_generation = new_gen;
             self.disk_sync_count = self.disk_sync_count.saturating_add(1);
+            self.sync_shell_storage_telemetry();
+            if self.terminal_sync_feedback {
+                self.terminal_sync_feedback = false;
+                self.shell.notify_terminal_sync_done(new_gen, &mut self.dirty);
+            }
         }
     }
 
@@ -438,6 +465,12 @@ impl LiveDesktopSession {
             self.persisted.cow_vfs_epoch = self.persisted.cow_vfs_epoch.saturating_add(1);
             self.persist_dirty = true;
         }
+        if self.shell.take_terminal_sync_request() {
+            self.persisted.cow_vfs_epoch = self.persisted.cow_vfs_epoch.saturating_add(1);
+            self.persist_dirty = true;
+            self.terminal_sync_feedback = true;
+        }
+        self.sync_shell_storage_telemetry();
     }
 
     /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
@@ -638,8 +671,10 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
         mdm_demo_locked: false,
         persisted: default_rec,
         persist_dirty: false,
+        disk_sectors: live_blk_capacity_sectors(),
         disk_generation: 0,
         disk_sync_count: 0,
+        terminal_sync_feedback: false,
     };
 
     if let Ok(loaded) = live_load_persisted_state::<H>(None) {
@@ -647,6 +682,7 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
         session.apply_persisted_record(loaded.record);
     }
 
+    session.sync_shell_storage_telemetry();
     let _ = session.tick::<H>();
     Some(session)
 }
@@ -985,6 +1021,98 @@ mod tests {
             assert_eq!(s3.shell().input_method(), InputMethodId::Cangjie);
             assert_eq!(s3.shell().visual_effects().ambient_shadows, expected_shadows);
         }
+
+        FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
+    }
+
+
+    #[test]
+    fn verify_step14a2_live_session_terminal_sync_commits_to_disk() {
+        use services_desktop_shell::terminal::{evdev_to_ascii, KEY_ENTER};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct TermDisk([[u8; SECTOR_SIZE]; 64]);
+        impl BlockDeviceIo for TermDisk {
+            fn capacity_sectors(&self) -> u64 { self.0.len() as u64 }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                for (i, ch) in dst.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+                    ch.copy_from_slice(&self.0[(start_lba as usize) + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                for (i, ch) in src.chunks_exact(SECTOR_SIZE).enumerate() {
+                    self.0[(start_lba as usize) + i].copy_from_slice(ch);
+                }
+                Ok(())
+            }
+        }
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        let mut alloc = BumpAlloc(0x01CC_0000);
+        let vram_base: PhysAddr = 0xFD50_0000;
+        for p in 0..8 {
+            MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        {
+            let mut fbm = FRAMEBUFFER_MGR.lock();
+            let info = FramebufferBootInfo {
+                phys_base: vram_base,
+                width: 1024,
+                height: 768,
+                pitch: 4096,
+                bpp: 32,
+                red_mask_size: 8,
+                red_mask_shift: 16,
+                green_mask_size: 8,
+                green_mask_shift: 8,
+                blue_mask_size: 8,
+                blue_mask_shift: 0,
+                source: FramebufferFirmwareSource::UefiGop,
+            };
+            fbm.init_and_map_wc::<MockHal, _>(info, Some(pt_root), KERNEL_FB_WC_VADDR, &mut alloc)
+                .unwrap();
+        }
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+
+        let mut disk = TermDisk([[0u8; SECTOR_SIZE]; 64]);
+        let mut sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+        sess.disk_sectors = 64;
+        sess.sync_shell_storage_telemetry();
+
+        // 點擊桌面第 2 個圖示 (idx=1: Terminal) 開啟終端機視窗
+        let term_ic = sess.shell().desktop_icon_rect(1);
+        sess.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (term_ic.x + 20) as i32,
+            y: (term_ic.y + 20) as i32,
+        }]);
+
+        // 輸入 "sync" + Enter 並透過模擬磁碟落盤，確認終端機收到 gen=1 確認訊息
+        for b in b"sync" {
+            let kc = (2u16..=57).find(|&k| evdev_to_ascii(k, false) == Some(*b)).unwrap();
+            sess.apply_input_batch(&[InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }]);
+        }
+        sess.apply_input_batch(&[InputEventMsg::KeyInput { keycode: KEY_ENTER, modifiers: 0, pressed: true }]);
+        assert!(sess.persist_dirty);
+        assert_eq!(sess.sync_to_block_device(&mut disk).unwrap(), 1);
+        assert_eq!(sess.disk_generation(), 1);
+
+        let last_line = sess
+            .shell()
+            .terminal()
+            .line(sess.shell().terminal().line_count() - 1)
+            .unwrap();
+        assert!(last_line.as_str().contains("gen=1"));
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
     }
