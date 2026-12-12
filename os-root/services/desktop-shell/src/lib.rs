@@ -178,6 +178,7 @@ impl ManagedWindow {
         Self {
             open: false,
             minimized: false,
+            maximized: false,
             window_id: 0,
             app: SystemAppId::Files,
             rect: Rect::EMPTY,
