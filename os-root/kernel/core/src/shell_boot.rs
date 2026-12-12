@@ -5,14 +5,13 @@ use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
 use crate::iommu::IOMMU_GATE;
 use crate::virtio_bus::poll_all_live_virtio_inputs;
 use kernel_hal::virtio_mmio_pio::monotonic_micros;
-use abi::branding::{LiberatePalette, RgbColor};
+use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
     DisplaySurfaceInfo, InputEventMsg, InputModalityMask, NavAction, ShellLayoutPolicy,
-    TrustedOverlayKind, TrustedOverlayMsg,
-};
+    TrustedOverlayKind, TrustedOverlayMsg, assess_hardware_visual_tier};
 use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
-use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink, WallpaperCache};
+use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink, WallpaperCache, Rect};
 use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
@@ -353,6 +352,65 @@ impl LiveDesktopSession {
     }
 }
 
+
+/// 執行單條 1024px 掃描線微基準量測（回傳單條 1024px 掃描線耗時微秒數，供開機硬件性能分級使用）
+#[inline(never)]
+fn measure_1024px_scanline_micros() -> u32 {
+    let mut cache = WALLPAPER_CACHE.lock();
+    cache.ensure_baked(112);
+
+    let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+    scene.aurora_backdrop(Rect::new(0, 0, 1024, 768), 0);
+    scene.alpha_rect(Rect::new(0, 0, 1024, 30), RgbaColor::rgba(0x21, 0x20, 0x3A, 192));
+    scene.rounded_rect(
+        Rect::new(120, 140, 280, 180),
+        12,
+        RgbaColor::rgba(0x1D, 0x1C, 0x32, 225),
+    );
+    scene.text(140, 160, 1, "Liberate OS · 系統效能基準", LiberatePalette::PURE_WHITE);
+
+    struct BenchSink;
+    impl ScanlineSink for BenchSink {
+        fn write_rgb_strip(
+            &mut self,
+            _x: u32,
+            _y: u32,
+            _pixels: &[RgbColor],
+        ) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn flush(&mut self) {}
+    }
+
+    let mut sink = BenchSink;
+    let mut dirty = DirtyRegionSet::new(1024, 768);
+    let iterations: u32 = 8;
+
+    #[cfg(test)]
+    let elapsed_us: u64 = {
+        let t0 = std::time::Instant::now();
+        for row in 0..iterations {
+            dirty.clear();
+            dirty.mark_dirty(Rect::new(0, 140 + row * 8, 1024, 1));
+            let _ = scene.present_dirty_with_cache(&dirty, &mut sink, &mut cache);
+        }
+        t0.elapsed().as_micros() as u64
+    };
+
+    #[cfg(not(test))]
+    let elapsed_us: u64 = {
+        let t0 = monotonic_micros();
+        for row in 0..iterations {
+            dirty.clear();
+            dirty.mark_dirty(Rect::new(0, 140 + row * 8, 1024, 1));
+            let _ = scene.present_dirty_with_cache(&dirty, &mut sink, &mut cache);
+        }
+        monotonic_micros().saturating_sub(t0)
+    };
+
+    ((elapsed_us / (iterations as u64)) as u32).max(1)
+}
+
 /// 初始化並立即刷出首幀純淨 Liberate 桌面，回傳可持續輪詢互動之 `LiveDesktopSession`
 #[inline(never)]
 pub fn start_live_liberate_desktop<H: ArchHal>(
@@ -407,15 +465,26 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
     let modalities = InputModalityMask::POINTER
         .union(InputModalityMask::HW_KEYBOARD)
         .union(InputModalityMask::TOUCH);
-    let shell = LiberateDesktopShell::new_with_profile(
+    let mut shell = LiberateDesktopShell::new_with_profile(
         surface,
         modalities,
         LanguageProfile::new(LocaleId::ZhHk, DialectId::YueHk),
         telemetry,
     );
 
+    let usable_ram_mib = if handoff.memory_map.is_empty() {
+        telemetry.usable_ram_mib
+    } else {
+        (usable_bytes >> 20) as u32
+    };
+    let bench_us = measure_1024px_scanline_micros();
+    let (assessed_tier, recommended_vfx) =
+        assess_hardware_visual_tier(usable_ram_mib, bench_us, false);
+
     let mut dirty = DirtyRegionSet::new(w, h);
     dirty.mark_full();
+    shell.apply_hardware_assessment(assessed_tier, recommended_vfx, &mut dirty);
+
     let mut session = LiveDesktopSession {
         shell,
         dirty,
@@ -584,6 +653,51 @@ mod tests {
         }]);
         let _ = sess.tick::<MockHal>();
         assert_eq!(sess.shell().open_window_count(), 1);
+
+        FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
+    }
+
+
+    #[test]
+    fn verify_step13b5c3_boot_hardware_assessment_applies_default_vfx() {
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        let mut alloc = BumpAlloc(0x01C4_0000);
+        let vram_base: PhysAddr = 0xFD30_0000;
+        for p in 0..8 {
+            MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        {
+            let mut fbm = FRAMEBUFFER_MGR.lock();
+            let info = FramebufferBootInfo {
+                phys_base: vram_base,
+                width: 1024,
+                height: 768,
+                pitch: 4096,
+                bpp: 32,
+                red_mask_size: 8,
+                red_mask_shift: 16,
+                green_mask_size: 8,
+                green_mask_shift: 8,
+                blue_mask_size: 8,
+                blue_mask_shift: 0,
+                source: FramebufferFirmwareSource::UefiGop,
+            };
+            fbm.init_and_map_wc::<MockHal, _>(info, Some(pt_root), KERNEL_FB_WC_VADDR, &mut alloc)
+                .unwrap();
+        }
+
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+        let sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+        let vfx = sess.shell().visual_effects();
+        assert!(vfx.animations && vfx.translucency && vfx.hover_jelly);
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
     }
