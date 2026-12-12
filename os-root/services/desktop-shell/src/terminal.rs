@@ -502,12 +502,14 @@ impl TerminalState {
                 TerminalKeyOutcome::Redraw
             }
             "locale" | "lang" => {
+                let loc_b = ctx.lang_profile.written.to_locale_bytes();
+                let dia_b = ctx.lang_profile.dialect.to_dialect_bytes();
                 let mut l1 = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l1,
                     "UI: {} | Dialect: {}",
-                    ctx.lang_profile.written.tag(),
-                    ctx.lang_profile.dialect.tag(),
+                    wire_tag_str(&loc_b),
+                    wire_tag_str(&dia_b),
                 );
                 self.push_line(l1);
                 let mut l2 = TermLine::with_tone(TermLineTone::Muted);
@@ -661,24 +663,28 @@ impl TerminalState {
                 self.push_line(l);
             }
             "/sys/cloud.bak" | "sys/cloud.bak" => {
+                let loc_b = ctx.lang_profile.written.to_locale_bytes();
+                let dia_b = ctx.lang_profile.dialect.to_dialect_bytes();
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
                     "cow_epoch={} disk_gen={} locale={} dialect={}",
                     ctx.cow_vfs_epoch,
                     ctx.disk_generation,
-                    ctx.lang_profile.written.tag(),
-                    ctx.lang_profile.dialect.tag()
+                    wire_tag_str(&loc_b),
+                    wire_tag_str(&dia_b)
                 );
                 self.push_line(l);
             }
             "/etc/locale.conf" | "etc/locale.conf" => {
+                let loc_b = ctx.lang_profile.written.to_locale_bytes();
+                let dia_b = ctx.lang_profile.dialect.to_dialect_bytes();
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
                     "LANG={} VOICE_DIALECT={} IME={}",
-                    ctx.lang_profile.written.tag(),
-                    ctx.lang_profile.dialect.tag(),
+                    wire_tag_str(&loc_b),
+                    wire_tag_str(&dia_b),
                     ctx.input_method.menubar_badge()
                 );
                 self.push_line(l);
@@ -798,6 +804,11 @@ impl TerminalState {
             self.push_line(err);
         }
     }
+}
+
+fn wire_tag_str(raw: &[u8]) -> &str {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    core::str::from_utf8(&raw[..end]).unwrap_or("unknown").trim()
 }
 
 #[inline]
