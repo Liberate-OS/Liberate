@@ -2,6 +2,8 @@
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
 use crate::cspace::{CSpace, CapHandle, CapRights};
+use crate::fb::FRAMEBUFFER_MGR;
+use kernel_hal::sync::SpinLock;
 use crate::iommu::{DmaPerms, IommuError, IOMMU_GATE};
 use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::{FrameAllocator, PAGE_4K};
@@ -530,6 +532,10 @@ fn parse_virtio_pci_caps<H: ArchHal, A: FrameAllocator>(
                 0
             };
 
+            if read_pci_bar_phys(bus, dev, func, bar).is_none() {
+                ptr = next;
+                continue;
+            }
             let loc = RawPciCapLoc {
                 bar,
                 offset,
@@ -950,8 +956,57 @@ pub fn release_bound_virtio_input<A: FrameAllocator>(
     alloc.free_frame_4k(bound.dma_phys);
 }
 
+pub const MAX_LIVE_INPUT_DEVICES: usize = 4;
+
+struct LiveInputPool {
+    count: usize,
+    devices: [Option<BoundVirtioInput>; MAX_LIVE_INPUT_DEVICES],
+}
+
+impl LiveInputPool {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            devices: [None, None, None, None],
+        }
+    }
+}
+
+static LIVE_VIRTIO_INPUTS: SpinLock<LiveInputPool> = SpinLock::new(LiveInputPool::new());
+
+pub fn live_bound_input_count() -> usize {
+    LIVE_VIRTIO_INPUTS.lock().count
+}
+
+/// 同步當前游標基準並輪詢所有已綁定之 VirtIO 鍵盤／滑鼠／平板裝置
+#[inline(never)]
+pub fn poll_all_live_virtio_inputs<H: ArchHal>(
+    current_cursor: (i32, i32),
+    out_msgs: &mut [InputEventMsg],
+) -> usize {
+    let mut pool = LIVE_VIRTIO_INPUTS.lock();
+    let mut total = 0usize;
+    let mut cursor = current_cursor;
+
+    for slot in &mut pool.devices[..pool.count] {
+        if total >= out_msgs.len() {
+            break;
+        }
+        if let Some(ref mut bound) = slot {
+            bound.driver.set_cursor_pos(cursor.0, cursor.1);
+            let n = poll_bound_virtio_input::<H>(bound, &mut out_msgs[total..]);
+            if n > 0 {
+                cursor = bound.driver.cursor_pos();
+                total += n;
+            }
+        }
+    }
+    total
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Step13b2VirtioBusReport {
+    pub bound_input_devs: usize,
     pub pci_functions_seen: usize,
     pub mmio_magic_slots: usize,
     pub active_virtio_devs: usize,
@@ -965,7 +1020,7 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
     handoff: &BootHandOff<'_>,
     alloc: &mut A,
 ) -> Result<Step13b2VirtioBusReport, &'static str> {
-    let disc = discover_virtio_transports::<H, A>(handoff, alloc);
+    let mut disc = discover_virtio_transports::<H, A>(handoff, alloc);
 
     let _b = BOOT_TEST_MUTEX.lock();
     let mut rt = KERNEL_RUNTIME.lock();
@@ -993,7 +1048,44 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
         return Err("IOMMU VirtIO DMA page whitelist or out-of-bounds check failed");
     }
 
+    let (scr_w, scr_h) = {
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if fbm.is_mapped() {
+            (fbm.info().width, fbm.info().height)
+        } else {
+            (1024, 768)
+        }
+    };
+
+    let mut bound_input_devs = 0usize;
+    {
+        let mut pool = LIVE_VIRTIO_INPUTS.lock();
+        pool.count = 0;
+        pool.devices = [None, None, None, None];
+        for slot in &mut disc.transports[..disc.active_count] {
+            if pool.count >= MAX_LIVE_INPUT_DEVICES {
+                break;
+            }
+            if let Some(tr) = slot.take() {
+                if tr.device_id() == VIRTIO_DEV_INPUT {
+                    if let Ok(b) = bind_virtio_input_device::<H, A>(
+                        &mut rt.cspaces[0],
+                        tr,
+                        scr_w,
+                        scr_h,
+                        alloc,
+                    ) {
+                        pool.devices[pool.count] = Some(b);
+                        pool.count += 1;
+                        bound_input_devs += 1;
+                    }
+                }
+            }
+        }
+    }
+
     Ok(Step13b2VirtioBusReport {
+        bound_input_devs,
         pci_functions_seen: disc.pci_functions_seen,
         mmio_magic_slots: disc.mmio_magic_slots,
         active_virtio_devs: disc.active_count,
