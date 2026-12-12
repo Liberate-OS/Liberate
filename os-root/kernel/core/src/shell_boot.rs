@@ -301,11 +301,8 @@ impl LiveDesktopSession {
                 continue;
             }
 
-            let prev_all_apps = self.shell.is_all_apps_open();
             self.shell.handle_input(msg, &mut self.dirty);
-            if self.shell.is_all_apps_open() != prev_all_apps
-                || matches!(msg, InputEventMsg::ModalityChanged { .. })
-            {
+            if self.shell.has_active_animations() && !self.animating {
                 self.animating = true;
                 self.anim_elapsed_ms = 0;
                 self.last_frame_us = monotonic_micros();
