@@ -50,7 +50,7 @@ impl GlyphProvider for BuiltinFontAtlasProvider {
 pub const Q16_ONE: i32 = 65_536;
 pub const MAX_DIRTY_RECTS: usize = 8;
 pub const MAX_SCENE_CMDS: usize = 192;
-const L1_STRIP_WIDTH: usize = 128;
+const L1_STRIP_WIDTH: usize = 1024;
 
 // ============================================================================
 // 1. 非線性動畫引擎（Windows 8 Quartic Ease-Out + Cubic-Bezier + 可中斷阻尼彈簧）
@@ -344,6 +344,71 @@ pub enum UiIconKind {
     PointerCursor = 14,// 現代抗鋸齒深色白邊游標
 }
 
+pub const AURORA_LUT_SIZE: usize = 256;
+
+/// 預烘焙 256x256 極光桌布 RAM 快取（存放於 .bss，開機首次渲染初始化一次後每幀零數學開銷）
+pub struct WallpaperCache {
+    ready: bool,
+    cached_dim_alpha: u8,
+    normal: [[RgbColor; AURORA_LUT_SIZE]; AURORA_LUT_SIZE],
+    dimmed: [[RgbColor; AURORA_LUT_SIZE]; AURORA_LUT_SIZE],
+}
+
+impl Default for WallpaperCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WallpaperCache {
+    pub const fn new() -> Self {
+        Self {
+            ready: false,
+            cached_dim_alpha: 112,
+            normal: [[RgbColor::rgb(0, 0, 0); AURORA_LUT_SIZE]; AURORA_LUT_SIZE],
+            dimmed: [[RgbColor::rgb(0, 0, 0); AURORA_LUT_SIZE]; AURORA_LUT_SIZE],
+        }
+    }
+
+    pub fn ensure_baked(&mut self, dim_alpha: u8) {
+        let target_dim = if dim_alpha == 0 { self.cached_dim_alpha } else { dim_alpha };
+        if self.ready && (dim_alpha == 0 || self.cached_dim_alpha == target_dim) {
+            return;
+        }
+        let rect = Rect::new(0, 0, AURORA_LUT_SIZE as u32, AURORA_LUT_SIZE as u32);
+        if !self.ready {
+            for y in 0..AURORA_LUT_SIZE {
+                rasterize_aurora_strip(
+                    rect,
+                    0,
+                    0,
+                    AURORA_LUT_SIZE as u32,
+                    y as u32,
+                    &mut self.normal[y],
+                );
+            }
+        }
+        let overlay = RgbaColor::rgba(0x12, 0x11, 0x22, target_dim);
+        for y in 0..AURORA_LUT_SIZE {
+            for x in 0..AURORA_LUT_SIZE {
+                self.dimmed[y][x] = overlay.blend_over(self.normal[y][x]);
+            }
+        }
+        self.cached_dim_alpha = target_dim;
+        self.ready = true;
+    }
+
+    #[inline]
+    fn sample_row(&self, ny: usize, dim_alpha: u8) -> &[RgbColor; AURORA_LUT_SIZE] {
+        let clamped_y = ny.min(AURORA_LUT_SIZE - 1);
+        if dim_alpha > 0 {
+            &self.dimmed[clamped_y]
+        } else {
+            &self.normal[clamped_y]
+        }
+    }
+}
+
 pub trait ScanlineSink {
     fn write_rgb_strip(&mut self, x: u32, y: u32, pixels: &[RgbColor]) -> Result<(), &'static str>;
     fn flush(&mut self);
@@ -607,6 +672,30 @@ impl<'a> SceneBuilder<'a> {
         dirty: &DirtyRegionSet,
         sink: &mut S,
     ) -> Result<usize, &'static str> {
+        self.present_dirty_internal(dirty, sink, None)
+    }
+
+    pub fn present_dirty_with_cache<S: ScanlineSink>(
+        &self,
+        dirty: &DirtyRegionSet,
+        sink: &mut S,
+        cache: &mut WallpaperCache,
+    ) -> Result<usize, &'static str> {
+        for cmd in &self.cmds[..self.count] {
+            if let DrawCmd::AuroraBackdrop { dim_alpha, .. } = *cmd {
+                cache.ensure_baked(dim_alpha);
+                break;
+            }
+        }
+        self.present_dirty_internal(dirty, sink, Some(cache))
+    }
+
+    fn present_dirty_internal<S: ScanlineSink>(
+        &self,
+        dirty: &DirtyRegionSet,
+        sink: &mut S,
+        cache: Option<&WallpaperCache>,
+    ) -> Result<usize, &'static str> {
         let mut strips_written = 0usize;
         let mut strip = [self.bg_color; L1_STRIP_WIDTH];
         let mut active_indices = [0u16; MAX_SCENE_CMDS];
@@ -639,6 +728,7 @@ impl<'a> SceneBuilder<'a> {
                             sx_end,
                             y,
                             &mut strip[..sw],
+                            cache,
                         );
                     }
 
@@ -937,33 +1027,60 @@ fn rasterize_drop_shadow_strip(
         0
     };
 
-    for px in ox0..ox1 {
-        let px2 = 2 * px + 1;
-        let qx = if px2 < core_x0 {
-            (core_x0 - px2) as u32
-        } else if px2 > core_x1 {
-            (px2 - core_x1) as u32
-        } else {
-            0
-        };
+    let max_dist2 = (r2 as u32) + blur2;
+    let max_dist2_sq = max_dist2 * max_dist2;
 
-        let dist2 = if qx == 0 {
-            qy
-        } else if qy == 0 {
-            qx
-        } else {
-            isqrt_u32(qx * qx + qy * qy)
-        };
+    // 拆分為左圓角段、中間直線常數段（qx == 0）與右圓角段，省去 90% 逐像素開方與除法
+    let mid_px0 = ((core_x0 + 1) >> 1).clamp(ox0, ox1);
+    let mid_px1 = (core_x1 >> 1).clamp(mid_px0, ox1);
 
-        let over2 = dist2.saturating_sub(r2 as u32);
-        if over2 >= blur2 {
-            continue;
+    for range in [ox0..mid_px0, mid_px1..ox1] {
+        for px in range {
+            let px2 = 2 * px + 1;
+            let qx = if px2 < core_x0 {
+                (core_x0 - px2) as u32
+            } else if px2 > core_x1 {
+                (px2 - core_x1) as u32
+            } else {
+                0
+            };
+            let dist2 = if qy == 0 {
+                qx
+            } else if qx == 0 {
+                qy
+            } else {
+                let d_sq = qx * qx + qy * qy;
+                if d_sq >= max_dist2_sq {
+                    continue;
+                }
+                isqrt_u32(d_sq)
+            };
+            let over2 = dist2.saturating_sub(r2 as u32);
+            if over2 >= blur2 {
+                continue;
+            }
+            let t = blur2 - over2;
+            let alpha = ((color.a as u32 * t * t) / blur2_sq) as u8;
+            if alpha > 0 {
+                let idx = (px as u32 - sx) as usize;
+                strip[idx] = RgbaColor::rgba(color.r, color.g, color.b, alpha).blend_over(strip[idx]);
+            }
         }
-        let t = blur2 - over2;
-        let alpha = ((color.a as u32 * t * t) / blur2_sq) as u8;
-        if alpha > 0 {
-            let idx = (px as u32 - sx) as usize;
-            strip[idx] = RgbaColor::rgba(color.r, color.g, color.b, alpha).blend_over(strip[idx]);
+    }
+
+    if mid_px1 > mid_px0 {
+        let over2 = qy.saturating_sub(r2 as u32);
+        if over2 < blur2 {
+            let t = blur2 - over2;
+            let alpha = ((color.a as u32 * t * t) / blur2_sq) as u8;
+            if alpha > 0 {
+                let span_c = RgbaColor::rgba(color.r, color.g, color.b, alpha);
+                let i0 = (mid_px0 as u32 - sx) as usize;
+                let i1 = (mid_px1 as u32 - sx) as usize;
+                for dst in &mut strip[i0..i1] {
+                    *dst = span_c.blend_over(*dst);
+                }
+            }
         }
     }
 }
@@ -1132,15 +1249,49 @@ fn rasterize_icon_on_strip(
     }
 }
 
+fn rasterize_aurora_cached_strip(
+    rect: Rect,
+    dim_alpha: u8,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+    cache: &WallpaperCache,
+) {
+    let ox0 = rect.x.max(sx);
+    let ox1 = rect.right().min(sx_end);
+    if ox1 <= ox0 {
+        return;
+    }
+    let w = rect.w.max(1);
+    let h = rect.h.max(1);
+    let ny = (((y - rect.y) * (AURORA_LUT_SIZE as u32)) / h) as usize;
+    let lut_row = cache.sample_row(ny, dim_alpha);
+
+    let x_step_q8 = (((AURORA_LUT_SIZE as u64) << 8) / (w as u64)) as u32;
+    let mut nx_q8 = ((ox0 - rect.x) * x_step_q8) + 128;
+    for dst in &mut strip[(ox0 - sx) as usize..(ox1 - sx) as usize] {
+        *dst = lut_row[((nx_q8 >> 8) as usize) & (AURORA_LUT_SIZE - 1)];
+        nx_q8 = nx_q8.wrapping_add(x_step_q8);
+    }
+}
+
 fn rasterize_cmd_on_strip(
     cmd: &DrawCmd<'_>,
     sx: u32,
     sx_end: u32,
     y: u32,
     strip: &mut [RgbColor],
+    cache: Option<&WallpaperCache>,
 ) {
     match *cmd {
         DrawCmd::AuroraBackdrop { rect, dim_alpha } => {
+            if let Some(c) = cache {
+                if c.ready {
+                    rasterize_aurora_cached_strip(rect, dim_alpha, sx, sx_end, y, strip, c);
+                    return;
+                }
+            }
             rasterize_aurora_strip(rect, dim_alpha, sx, sx_end, y, strip);
         }
         DrawCmd::SolidRect { rect, color } => {
