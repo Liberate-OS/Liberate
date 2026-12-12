@@ -144,6 +144,7 @@ pub struct LiberateDesktopShell {
     focused_group: u8,
     cursor_x: i32,
     cursor_y: i32,
+    dragging_win: Option<(u32, i32, i32)>,
     windows: [ManagedWindow; MAX_OPEN_WINDOWS],
     z_order: [u8; MAX_OPEN_WINDOWS],
     z_len: usize,
@@ -207,6 +208,7 @@ impl LiberateDesktopShell {
             focused_group: 0,
             cursor_x: (surface.width as i32) / 2,
             cursor_y: (surface.height as i32) / 2,
+            dragging_win: None,
             windows: [ManagedWindow::empty(); MAX_OPEN_WINDOWS],
             z_order: [0; MAX_OPEN_WINDOWS],
             z_len: 0,
@@ -273,6 +275,10 @@ impl LiberateDesktopShell {
         self.all_apps_open
     }
 
+    pub const fn is_widgets_tab_active(&self) -> bool {
+        self.widgets_tab_active
+    }
+
     pub fn is_top_menubar_visible(&self) -> bool {
         let bar_h = self.menubar_height() as i32;
         if self.all_apps_open && self.menubar_offset_spring.is_settled() {
@@ -283,6 +289,10 @@ impl LiberateDesktopShell {
 
     pub const fn card_gap_px(&self) -> i32 {
         self.card_gap_spring.position_px()
+    }
+
+    pub const fn cursor_pos(&self) -> (i32, i32) {
+        (self.cursor_x, self.cursor_y)
     }
 
     pub const fn installed_external_app_count(&self) -> usize {
@@ -495,6 +505,89 @@ impl LiberateDesktopShell {
         Rect::new(win.rect.x + 22, win.rect.y + 142, win.rect.w.saturating_sub(44), 34)
     }
 
+    pub fn taskbar_app_pill_rect(&self, target_idx: usize) -> Rect {
+        if target_idx >= BUILTIN_APPS.len() {
+            return Rect::EMPTY;
+        }
+        let bot_bar = self.bottom_taskbar_rect();
+        if bot_bar.h < 26 || bot_bar.w < 480 {
+            return Rect::EMPTY;
+        }
+        let start_r = self.start_button_rect();
+        let search_r = Rect::new(start_r.right() + 10, bot_bar.y + 6, 132, bot_bar.h - 12);
+        let mut tx = search_r.right() + 14;
+        let loc = self.locale();
+
+        for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
+            let title = tr(loc, app.title_key());
+            let pill_w = measure_text_width(title, 1) + 44;
+            if tx + pill_w + 150 >= bot_bar.right() {
+                return Rect::EMPTY;
+            }
+            let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
+            if idx == target_idx {
+                return pr;
+            }
+            tx += pill_w + 8;
+        }
+        Rect::EMPTY
+    }
+
+    pub fn all_apps_builtin_item_rect(&self, app: SystemAppId) -> Rect {
+        let (x0, y0, w, _) = self.surface.usable_rect();
+        let bot = self.bottom_taskbar_rect();
+        let h = bot.y.saturating_sub(y0);
+        let pad_x = (w / 24).max(24);
+        let hdr_y = y0 + (h / 20).max(22);
+        let h_lh = line_height_for_scale(2);
+        let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
+        let grid_top = hdr_y + h_lh + 26;
+        let bottom_nav_h = 56u32;
+        let grid_h = h.saturating_sub((grid_top - y0) + bottom_nav_h + 10);
+        if grid_h < 140 {
+            return Rect::EMPTY;
+        }
+        let col_w = ((w.saturating_sub(pad_x * 2 + gap * 2)) / 3).clamp(220, 320);
+        let slide_offset = lerp_i32_q16(44, 0, self.enter_progress_q16).max(0) as u32;
+
+        let (cidx, ridx): (u32, u32) = match app {
+            SystemAppId::Files => (0, 0),
+            SystemAppId::Terminal => (0, 1),
+            SystemAppId::Settings => (0, 2),
+            SystemAppId::Security => (1, 0),
+        };
+        let stagger = cidx * (slide_offset / 3);
+        let cx = x0 + pad_x + cidx * (col_w + gap) + slide_offset + stagger;
+        let iy = grid_top + 48 + ridx * 38;
+        Rect::new(cx + 12, iy.saturating_sub(4), col_w.saturating_sub(24), 34)
+    }
+
+    #[inline]
+    fn window_visual_bounds(r: Rect) -> Rect {
+        Rect::new(
+            r.x.saturating_sub(18),
+            r.y.saturating_sub(14),
+            r.w.saturating_add(36),
+            r.h.saturating_add(38),
+        )
+    }
+
+    fn all_apps_tab_rects(&self) -> (Rect, Rect) {
+        let (x0, y0, w, _) = self.surface.usable_rect();
+        let bot = self.bottom_taskbar_rect();
+        let h = bot.y.saturating_sub(y0);
+        let pad_x = (w / 24).max(24);
+        let hdr_y = y0 + (h / 20).max(22);
+        let h_lh = line_height_for_scale(2);
+        let loc = self.locale();
+        let t1_w = measure_text_width(tr(loc, TextKey::AllAppsTab), 2);
+        let t2_w = measure_text_width(tr(loc, TextKey::WidgetsTab), 2);
+        (
+            Rect::new(x0 + pad_x, hdr_y, t1_w, h_lh + 8),
+            Rect::new(x0 + pad_x + t1_w + 32, hdr_y, t2_w, h_lh + 8),
+        )
+    }
+
     fn all_apps_back_home_rects(&self) -> (Rect, Rect) {
         let (ux, _, uw, _) = self.surface.usable_rect();
         let bot = self.bottom_taskbar_rect();
@@ -581,6 +674,54 @@ impl LiberateDesktopShell {
                 let new_r = Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22);
                 dirty.mark_dirty(old_r);
                 dirty.mark_dirty(new_r);
+
+                if let Some((wid, grab_dx, grab_dy)) = self.dragging_win {
+                    if let Some(slot) = self.windows.iter().position(|w| w.open && w.window_id == wid) {
+                        let old_rect = self.windows[slot].rect;
+                        let (ux, uy, uw, _) = self.surface.usable_rect();
+                        let min_y = (uy + self.menubar_height()) as i32;
+                        let max_y = (self.bottom_taskbar_rect().y.saturating_sub(38)) as i32;
+                        let max_x = (ux + uw).saturating_sub(old_rect.w) as i32;
+                        let nx = (self.cursor_x - grab_dx).clamp(ux as i32, max_x.max(ux as i32)) as u32;
+                        let ny = (self.cursor_y - grab_dy).clamp(min_y, max_y.max(min_y)) as u32;
+                        if nx != old_rect.x || ny != old_rect.y {
+                            let new_rect = Rect::new(nx, ny, old_rect.w, old_rect.h);
+                            self.windows[slot].rect = new_rect;
+                            dirty.mark_dirty(Self::window_visual_bounds(old_rect));
+                            dirty.mark_dirty(Self::window_visual_bounds(new_rect));
+                        }
+                    }
+                }
+                true
+            }
+            InputEventMsg::PointerButton {
+                pressed: false,
+                x,
+                y,
+                ..
+            } => {
+                let old_r = Rect::new(self.cursor_x.max(0) as u32, self.cursor_y.max(0) as u32, 22, 22);
+                self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                self.dragging_win = None;
+                dirty.mark_dirty(old_r);
+                dirty.mark_dirty(Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22));
+                true
+            }
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x,
+                y,
+            } => {
+                self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                // 右鍵點擊頂部選單列語系膠囊 -> 直接循環切換當前語言下轄之口語方言
+                if self.is_top_menubar_visible()
+                    && self.menubar_locale_pill_rect().contains_point(x, y)
+                {
+                    self.cycle_dialect(dirty);
+                }
                 true
             }
             InputEventMsg::PointerButton {
@@ -589,14 +730,35 @@ impl LiberateDesktopShell {
                 x,
                 y,
             } => {
+                let old_cur = Rect::new(self.cursor_x.max(0) as u32, self.cursor_y.max(0) as u32, 22, 22);
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                dirty.mark_dirty(old_cur);
+                self.dragging_win = None;
 
+                // 1. 左下角 Taskbar 啟動按鈕 -> 切換 All Apps 並自動收起／滑出頂部選單列
                 if self.start_button_rect().contains_point(x, y) {
                     self.set_all_apps_open(!self.all_apps_open, dirty);
                     return true;
                 }
 
+                // 2. 底部 Taskbar 應用程式膠囊按鈕 -> 啟動、聚焦或最小化切換
+                for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
+                    if self.taskbar_app_pill_rect(idx).contains_point(x, y) {
+                        if !self.all_apps_open {
+                            if let Some(fw) = self.focused_window().copied() {
+                                if fw.app == app {
+                                    self.minimize_window(fw.window_id, dirty);
+                                    return true;
+                                }
+                            }
+                        }
+                        self.launch_or_focus_app(app, dirty);
+                        return true;
+                    }
+                }
+
+                // 3. 頂部選單列語系膠囊左鍵點擊 -> 切換書面顯示語言
                 if self.is_top_menubar_visible()
                     && self.menubar_locale_pill_rect().contains_point(x, y)
                 {
@@ -604,7 +766,27 @@ impl LiberateDesktopShell {
                     return true;
                 }
 
+                // 4. All Apps 總覽頁面互動（分頁切換、點擊卡片內應用程式啟動、返回／主頁）
                 if self.all_apps_open {
+                    let (t1_r, t2_r) = self.all_apps_tab_rects();
+                    if t1_r.contains_point(x, y) && self.widgets_tab_active {
+                        self.widgets_tab_active = false;
+                        dirty.mark_full();
+                        return true;
+                    }
+                    if t2_r.contains_point(x, y) && !self.widgets_tab_active {
+                        self.widgets_tab_active = true;
+                        dirty.mark_full();
+                        return true;
+                    }
+                    if !self.widgets_tab_active {
+                        for &app in &BUILTIN_APPS {
+                            if self.all_apps_builtin_item_rect(app).contains_point(x, y) {
+                                self.launch_or_focus_app(app, dirty);
+                                return true;
+                            }
+                        }
+                    }
                     let (back_r, home_r) = self.all_apps_back_home_rects();
                     if back_r.contains_point(x, y) || home_r.contains_point(x, y) {
                         self.set_all_apps_open(false, dirty);
@@ -613,6 +795,7 @@ impl LiberateDesktopShell {
                     return true;
                 }
 
+                // 5. 已開啟視窗互動（關閉、最小化、標題列拖曳、系統設定語言與方言按鈕）
                 let mut zi = self.z_len;
                 while zi > 0 {
                     zi -= 1;
@@ -630,7 +813,13 @@ impl LiberateDesktopShell {
                         return true;
                     }
                     self.promote_slot_to_top(slot as u8);
-                    if wcopy.app == SystemAppId::Settings {
+                    if y < (wcopy.rect.y + 38) as i32 {
+                        self.dragging_win = Some((
+                            wcopy.window_id,
+                            x - wcopy.rect.x as i32,
+                            y - wcopy.rect.y as i32,
+                        ));
+                    } else if wcopy.app == SystemAppId::Settings {
                         if Self::settings_language_button_rect(&wcopy).contains_point(x, y) {
                             let next_loc = self.locale().toggle_next();
                             self.lang_profile.set_written_locale(next_loc);
@@ -642,6 +831,7 @@ impl LiberateDesktopShell {
                     return true;
                 }
 
+                // 6. 桌面左側系統圖示點擊 -> 開啟視窗
                 for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
                     if self.desktop_icon_rect(idx).contains_point(x, y) {
                         self.launch_or_focus_app(app, dirty);
@@ -663,6 +853,14 @@ impl LiberateDesktopShell {
                     NavAction::Right | NavAction::Left if self.all_apps_open => {
                         self.focused_group ^= 1;
                         dirty.mark_full();
+                    }
+                    NavAction::Confirm if self.all_apps_open && !self.widgets_tab_active => {
+                        let app = if self.focused_group == 0 {
+                            SystemAppId::Settings
+                        } else {
+                            SystemAppId::Security
+                        };
+                        self.launch_or_focus_app(app, dirty);
                     }
                     _ => {}
                 }
@@ -1384,19 +1582,29 @@ impl LiberateDesktopShell {
         let widgets_str = tr(loc, TextKey::WidgetsTab);
         let h_lh = line_height_for_scale(2);
 
-        scene.text(x0 + pad_x, hdr_y, 2, all_apps_str, LiberatePalette::PURE_WHITE);
         let tab1_w = measure_text_width(all_apps_str, 2);
+        let tab2_w = measure_text_width(widgets_str, 2);
+        let (t1_fg, t2_fg, ul_x, ul_w) = if self.widgets_tab_active {
+            (
+                LiberatePalette::SURFACE_MIST,
+                LiberatePalette::PURE_WHITE,
+                x0 + pad_x + tab1_w + 32,
+                tab2_w,
+            )
+        } else {
+            (
+                LiberatePalette::PURE_WHITE,
+                LiberatePalette::SURFACE_MIST,
+                x0 + pad_x,
+                tab1_w,
+            )
+        };
+        scene.text(x0 + pad_x, hdr_y, 2, all_apps_str, t1_fg);
+        scene.text(x0 + pad_x + tab1_w + 32, hdr_y, 2, widgets_str, t2_fg);
         scene.rounded_rect(
-            Rect::new(x0 + pad_x, hdr_y + h_lh + 4, tab1_w, 4),
+            Rect::new(ul_x, hdr_y + h_lh + 4, ul_w, 4),
             2,
             RgbaColor::from_rgb(LiberatePalette::SECONDARY, 250),
-        );
-        scene.text(
-            x0 + pad_x + tab1_w + 32,
-            hdr_y,
-            2,
-            widgets_str,
-            LiberatePalette::SURFACE_MIST,
         );
 
         if w >= 700 {
@@ -1425,6 +1633,46 @@ impl LiberateDesktopShell {
         let bottom_nav_h = 56u32;
         let grid_h = h.saturating_sub((grid_top - y0) + bottom_nav_h + 10);
         if grid_h < 140 {
+            return;
+        }
+        if self.widgets_tab_active {
+            let wcard = Rect::new(x0 + pad_x, grid_top, (w - pad_x * 2).min(460), 150);
+            scene.drop_shadow(wcard, 12, 12, 4, RgbaColor::rgba(0x08, 0x07, 0x13, 100));
+            scene.rounded_rect(wcard, 12, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 188));
+            scene.rounded_border(
+                wcard,
+                12,
+                1,
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 72),
+            );
+            scene.text(
+                wcard.x + 18,
+                wcard.y + 16,
+                1,
+                tr(loc, TextKey::WidgetsEmptyHint),
+                LiberatePalette::PURE_WHITE,
+            );
+            scene.text(
+                wcard.x + 18,
+                wcard.y + 48,
+                1,
+                self.telemetry.arch_name,
+                LiberatePalette::SECONDARY,
+            );
+            scene.text(
+                wcard.x + 104,
+                wcard.y + 48,
+                1,
+                self.telemetry.firmware_name,
+                LiberatePalette::SOFT_CREAM,
+            );
+            scene.text(
+                wcard.x + 18,
+                wcard.y + 78,
+                1,
+                self.telemetry.backend_tier.label(),
+                LiberatePalette::SURFACE_MIST,
+            );
             return;
         }
 
@@ -1871,4 +2119,68 @@ mod tests {
         scene.present_dirty(&dirty, &mut sink).unwrap();
         assert_eq!(sink.buf[0], LiberatePalette::ALERT_CRIMSON);
     }
+
+    #[test]
+    fn verify_step13b3_all_apps_card_launch_taskbar_toggle_and_window_drag() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 打開「所有應用程式」並直接點擊卡片內之「系統設定」啟動視窗
+        shell.set_all_apps_open(true, &mut dirty);
+        for _ in 0..16 {
+            shell.step_animations(40, 240, 240, &mut dirty);
+        }
+        let item_r = shell.all_apps_builtin_item_rect(SystemAppId::Settings);
+        shell.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (item_r.x + 24) as i32,
+                y: (item_r.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!shell.is_all_apps_open());
+        assert_eq!(shell.visible_window_count(), 1);
+
+        // 2. 按住視窗標題列向右下方拖曳 60px, 40px 並放開左鍵
+        let win0 = *shell.focused_window().unwrap();
+        let grab_x = (win0.rect.x + 80) as i32;
+        let grab_y = (win0.rect.y + 14) as i32;
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: grab_x, y: grab_y },
+            &mut dirty,
+        );
+        shell.handle_input(
+            InputEventMsg::PointerMove { x: grab_x + 60, y: grab_y + 40 },
+            &mut dirty,
+        );
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: grab_x + 60, y: grab_y + 40 },
+            &mut dirty,
+        );
+        let win1 = *shell.focused_window().unwrap();
+        assert_eq!(win1.rect.x, win0.rect.x + 60);
+        assert_eq!(win1.rect.y, win0.rect.y + 40);
+
+        // 3. 點擊底部 Taskbar 對應膠囊按鈕可最小化視窗，再點一次恢復顯示
+        let tb_pill = shell.taskbar_app_pill_rect(2);
+        let px = (tb_pill.x + 20) as i32;
+        let py = (tb_pill.y + 12) as i32;
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: px, y: py },
+            &mut dirty,
+        );
+        assert_eq!(shell.visible_window_count(), 0);
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: px, y: py },
+            &mut dirty,
+        );
+        assert_eq!(shell.visible_window_count(), 1);
+    }
+
 }
