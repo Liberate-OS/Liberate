@@ -10,8 +10,9 @@ use abi::ipc_proto::{
     DisplaySurfaceInfo, InputEventMsg, InputModalityMask, NavAction, ShellLayoutPolicy,
     TrustedOverlayKind, TrustedOverlayMsg,
 };
+use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
-use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink};
+use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink, WallpaperCache};
 use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
@@ -239,9 +240,12 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
     shell.build_scene(&mut scene);
 
     let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
-    scene.present_dirty(&dirty, &mut sink).unwrap_or(0)
+    let mut wp_cache = WALLPAPER_CACHE.lock();
+    scene.present_dirty_with_cache(&dirty, &mut sink, &mut wp_cache).unwrap_or(0)
 }
 
+
+static WALLPAPER_CACHE: SpinLock<WallpaperCache> = SpinLock::new(WallpaperCache::new());
 
 const KEY_F12_MDM_TOGGLE: u16 = 88;
 
@@ -320,14 +324,15 @@ impl LiveDesktopSession {
         }
 
         let now_us = monotonic_micros();
-        if self.animating && now_us.saturating_sub(self.last_frame_us) >= 16_000 {
+        if self.animating && now_us.saturating_sub(self.last_frame_us) >= 8_000 {
+            // 使用真實牆上流逝毫秒推進時間軸（自動跳幀，杜絕軟體模擬下慢動作拖泥帶水）
             let dt_ms = ((now_us.saturating_sub(self.last_frame_us)) / 1_000)
-                .clamp(1, 50) as u32;
+                .clamp(1, 250) as u32;
             self.last_frame_us = now_us;
             self.anim_elapsed_ms = self.anim_elapsed_ms.saturating_add(dt_ms);
             self.animating =
                 self.shell
-                    .step_animations(dt_ms, 240, self.anim_elapsed_ms, &mut self.dirty);
+                    .step_animations(dt_ms, 150, self.anim_elapsed_ms, &mut self.dirty);
         }
 
         if self.dirty.is_empty() {
@@ -342,7 +347,10 @@ impl LiveDesktopSession {
         let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
         self.shell.build_scene(&mut scene);
         let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
-        let strips = scene.present_dirty(&self.dirty, &mut sink).unwrap_or(0);
+        let mut wp_cache = WALLPAPER_CACHE.lock();
+        let strips = scene
+            .present_dirty_with_cache(&self.dirty, &mut sink, &mut wp_cache)
+            .unwrap_or(0);
         self.dirty.clear();
         strips
     }
