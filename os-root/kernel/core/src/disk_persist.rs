@@ -30,7 +30,7 @@ pub const MAX_VFS_BLOB_LEN: usize = 1024;
 const MAX_PLAINTEXT_LEN: usize = RECORD_WIRE_LEN + 2 + MAX_VFS_BLOB_LEN;
 
 /// 預設裝置持久化主金鑰種子（日後可由 TPM / 硬件 eFuse 取代）
-const DEFAULT_DISK_VOLUME_KEY: [u8; 32] = *b"LB-COWVFS-DISK-AEAD-KEY-HKERX-V1";
+pub const DEFAULT_DISK_VOLUME_KEY: [u8; 32] = *b"LB-COWVFS-DISK-AEAD-KEY-HKERX-V1";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DiskPersistError {
