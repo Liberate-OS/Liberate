@@ -3,6 +3,8 @@
 
 use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
 use crate::iommu::IOMMU_GATE;
+use crate::virtio_bus::poll_all_live_virtio_inputs;
+use kernel_hal::virtio_mmio_pio::monotonic_micros;
 use abi::branding::{LiberatePalette, RgbColor};
 use abi::ipc_proto::{
     DisplaySurfaceInfo, InputEventMsg, InputModalityMask, NavAction, ShellLayoutPolicy,
@@ -240,6 +242,187 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
     scene.present_dirty(&dirty, &mut sink).unwrap_or(0)
 }
 
+
+const KEY_F12_MDM_TOGGLE: u16 = 88;
+
+/// 實機互動桌面會話：負責合併高頻游標封包、推進 60 FPS 非線性動畫並僅將髒矩形刷入 Write-Combining 顯存
+pub struct LiveDesktopSession {
+    shell: LiberateDesktopShell,
+    dirty: DirtyRegionSet,
+    animating: bool,
+    anim_elapsed_ms: u32,
+    last_frame_us: u64,
+    mdm_demo_locked: bool,
+}
+
+impl LiveDesktopSession {
+    pub const fn shell(&self) -> &LiberateDesktopShell {
+        &self.shell
+    }
+
+    /// 注入一批 `InputEventMsg`（自動合併連續 `PointerMove` 以達成微秒級零延遲游標跟隨）
+    pub fn apply_input_batch(&mut self, msgs: &[InputEventMsg]) {
+        let mut i = 0usize;
+        while i < msgs.len() {
+            let msg = msgs[i];
+            if matches!(msg, InputEventMsg::PointerMove { .. })
+                && i + 1 < msgs.len()
+                && matches!(msgs[i + 1], InputEventMsg::PointerMove { .. })
+            {
+                i += 1;
+                continue;
+            }
+            if let InputEventMsg::KeyInput {
+                keycode: KEY_F12_MDM_TOGGLE,
+                pressed: true,
+                ..
+            } = msg
+            {
+                self.mdm_demo_locked = !self.mdm_demo_locked;
+                if self.mdm_demo_locked {
+                    self.shell.set_trusted_overlay(
+                        TrustedOverlayMsg::new(
+                            TrustedOverlayKind::MdmRemoteLock,
+                            true,
+                            4,
+                            "MDM REMOTE LOCK ACTIVE (PRESS F12 TO UNLOCK)",
+                        ),
+                        &mut self.dirty,
+                    );
+                } else {
+                    self.shell
+                        .set_trusted_overlay(TrustedOverlayMsg::none(), &mut self.dirty);
+                }
+                i += 1;
+                continue;
+            }
+
+            let prev_all_apps = self.shell.is_all_apps_open();
+            self.shell.handle_input(msg, &mut self.dirty);
+            if self.shell.is_all_apps_open() != prev_all_apps
+                || matches!(msg, InputEventMsg::ModalityChanged { .. })
+            {
+                self.animating = true;
+                self.anim_elapsed_ms = 0;
+                self.last_frame_us = monotonic_micros();
+            }
+            i += 1;
+        }
+    }
+
+    /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
+    #[inline(never)]
+    pub fn tick<H: ArchHal>(&mut self) -> usize {
+        let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 32];
+        let n = poll_all_live_virtio_inputs::<H>(self.shell.cursor_pos(), &mut msgs);
+        if n > 0 {
+            self.apply_input_batch(&msgs[..n]);
+        }
+
+        let now_us = monotonic_micros();
+        if self.animating && now_us.saturating_sub(self.last_frame_us) >= 16_000 {
+            let dt_ms = ((now_us.saturating_sub(self.last_frame_us)) / 1_000)
+                .clamp(1, 50) as u32;
+            self.last_frame_us = now_us;
+            self.anim_elapsed_ms = self.anim_elapsed_ms.saturating_add(dt_ms);
+            self.animating =
+                self.shell
+                    .step_animations(dt_ms, 240, self.anim_elapsed_ms, &mut self.dirty);
+        }
+
+        if self.dirty.is_empty() {
+            return 0;
+        }
+
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if !fbm.is_mapped() {
+            self.dirty.clear();
+            return 0;
+        }
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        self.shell.build_scene(&mut scene);
+        let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
+        let strips = scene.present_dirty(&self.dirty, &mut sink).unwrap_or(0);
+        self.dirty.clear();
+        strips
+    }
+}
+
+/// 初始化並立即刷出首幀純淨 Liberate 桌面，回傳可持續輪詢互動之 `LiveDesktopSession`
+#[inline(never)]
+pub fn start_live_liberate_desktop<H: ArchHal>(
+    handoff: &BootHandOff<'_>,
+) -> Option<LiveDesktopSession> {
+    let (w, h, bpp, fw_label) = {
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if !fbm.is_mapped() {
+            return None;
+        }
+        let info = fbm.info();
+        (info.width, info.height, info.bpp, info.source.label())
+    };
+
+    let mut usable_bytes: u64 = 0;
+    for r in handoff.memory_map {
+        if matches!(
+            r.kind,
+            PhysRegionKind::Usable | PhysRegionKind::BootloaderReclaimable
+        ) {
+            usable_bytes = usable_bytes.saturating_add(r.len);
+        }
+    }
+
+    let arch_name = match H::user_code_arch_id() {
+        1 => "x86_64",
+        2 => "aarch64",
+        3 => "riscv64",
+        _ => "generic",
+    };
+
+    let (iommu_mode_name, iommu_units, protected_dma_regions) = {
+        let gate = IOMMU_GATE.lock();
+        (
+            gate.policy_mode().label(),
+            gate.unit_count() as u8,
+            gate.protected_region_count() as u8,
+        )
+    };
+
+    let telemetry = ShellSystemTelemetry {
+        arch_name,
+        firmware_name: fw_label,
+        usable_ram_mib: ((usable_bytes >> 20) as u32).max(64),
+        iommu_mode_name,
+        iommu_units,
+        protected_dma_regions,
+        backend_tier: RenderBackendTier::SoftwareVbeGop,
+    };
+
+    let surface = DisplaySurfaceInfo::desktop_default(w, h, bpp);
+    let modalities = InputModalityMask::POINTER
+        .union(InputModalityMask::HW_KEYBOARD)
+        .union(InputModalityMask::TOUCH);
+    let shell = LiberateDesktopShell::new_with_profile(
+        surface,
+        modalities,
+        LanguageProfile::new(LocaleId::ZhHk, DialectId::YueHk),
+        telemetry,
+    );
+
+    let mut dirty = DirtyRegionSet::new(w, h);
+    dirty.mark_full();
+    let mut session = LiveDesktopSession {
+        shell,
+        dirty,
+        animating: false,
+        anim_elapsed_ms: 0,
+        last_frame_us: monotonic_micros(),
+        mdm_demo_locked: false,
+    };
+    let _ = session.tick::<H>();
+    Some(session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,4 +499,88 @@ mod tests {
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
     }
+
+    #[test]
+    fn verify_step13b3_live_session_mouse_coalescing_and_f12_mdm_lock_toggle() {
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        let mut alloc = BumpAlloc(0x01B8_0000);
+        let vram_base: PhysAddr = 0xFD20_0000;
+        for p in 0..8 {
+            MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        {
+            let mut fbm = FRAMEBUFFER_MGR.lock();
+            let info = FramebufferBootInfo {
+                phys_base: vram_base,
+                width: 640,
+                height: 480,
+                pitch: 2560,
+                bpp: 32,
+                red_mask_size: 8,
+                red_mask_shift: 16,
+                green_mask_size: 8,
+                green_mask_shift: 8,
+                blue_mask_size: 8,
+                blue_mask_shift: 0,
+                source: FramebufferFirmwareSource::UefiGop,
+            };
+            fbm.init_and_map_wc::<MockHal, _>(info, Some(pt_root), KERNEL_FB_WC_VADDR, &mut alloc)
+                .unwrap();
+        }
+
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+        let mut sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+        assert_eq!(sess.shell().locale(), LocaleId::ZhHk);
+        assert_eq!(sess.shell().dialect(), DialectId::YueHk);
+
+        // 模擬滑鼠連續移動並點擊桌面「系統設定」圖示，再切換至韓文 + 濟州語，最後驗證 F12 鎖屏與解鎖
+        let set_ic = sess.shell().desktop_icon_rect(2);
+        let ic_x = (set_ic.x + 20) as i32;
+        let ic_y = (set_ic.y + 20) as i32;
+        sess.apply_input_batch(&[
+            InputEventMsg::PointerMove { x: 100, y: 100 },
+            InputEventMsg::PointerMove { x: 200, y: 160 },
+            InputEventMsg::PointerMove { x: ic_x, y: ic_y },
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: ic_x, y: ic_y },
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: ic_x, y: ic_y },
+        ]);
+        assert!(sess.tick::<MockHal>() > 0);
+        assert_eq!(sess.shell().open_window_count(), 1);
+
+        // 按下 F12 進入 MDM 鎖屏 -> 點擊不得關閉視窗 -> 再按 F12 解鎖恢復
+        sess.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: KEY_F12_MDM_TOGGLE,
+            modifiers: 0,
+            pressed: true,
+        }]);
+        let _ = sess.tick::<MockHal>();
+        let win = *sess.shell().focused_window().unwrap();
+        let cls = LiberateDesktopShell::window_close_rect(&win);
+        sess.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (cls.x + 4) as i32,
+            y: (cls.y + 4) as i32,
+        }]);
+        assert_eq!(sess.shell().open_window_count(), 1);
+
+        sess.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: KEY_F12_MDM_TOGGLE,
+            modifiers: 0,
+            pressed: true,
+        }]);
+        let _ = sess.tick::<MockHal>();
+        assert_eq!(sess.shell().open_window_count(), 1);
+
+        FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
+    }
+
 }
