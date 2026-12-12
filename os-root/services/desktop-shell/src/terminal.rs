@@ -634,7 +634,7 @@ impl TerminalState {
                     }
                 }
                 if count == 0 {
-                    self.push_text(TermLineTone::Muted, "(empty — use 'write <name> <text>')");
+                    self.push_text(TermLineTone::Muted, "(empty -- use 'write <name> <text>')");
                 } else {
                     self.push_line(line);
                 }
