@@ -10,6 +10,8 @@ members = [
     "services/i18n",
     "services/virtio-core",
     "services/drv-virtio-input",
+    "services/drv-virtio-blk",
+    "services/drv-virtio-gpu",
 ]
 
 [workspace.package]
