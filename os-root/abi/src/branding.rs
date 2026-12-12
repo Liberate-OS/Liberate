@@ -74,7 +74,7 @@ impl RgbaColor {
         }
     }
 
-    /// 純整數 Alpha 疊色（於 L1 Write-Back 快取內完成，零顯存讀取）
+    /// 零除法 32-bit SWAR Alpha 疊色（單暫存器並行混算 R/B 通道，Pentium III P6 ALU 友善）
     #[inline]
     pub const fn blend_over(self, dst: RgbColor) -> RgbColor {
         if self.a == 255 {
@@ -83,12 +83,16 @@ impl RgbaColor {
         if self.a == 0 {
             return dst;
         }
-        let a = self.a as u32;
-        let inv = 255 - a;
+        let a256 = (self.a as u32) + ((self.a as u32) >> 7); // 1..=256
+        let inv256 = 256 - a256;
+        let src_rb = ((self.r as u32) << 16) | (self.b as u32);
+        let dst_rb = ((dst.r as u32) << 16) | (dst.b as u32);
+        let rb = ((src_rb * a256 + dst_rb * inv256 + 0x0080_0080) >> 8) & 0x00FF_00FF;
+        let g = ((self.g as u32) * a256 + (dst.g as u32) * inv256 + 128) >> 8;
         RgbColor {
-            r: ((self.r as u32 * a + dst.r as u32 * inv + 127) / 255) as u8,
-            g: ((self.g as u32 * a + dst.g as u32 * inv + 127) / 255) as u8,
-            b: ((self.b as u32 * a + dst.b as u32 * inv + 127) / 255) as u8,
+            r: (rb >> 16) as u8,
+            g: g as u8,
+            b: (rb & 0xFF) as u8,
         }
     }
 }
