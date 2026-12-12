@@ -531,9 +531,54 @@ pub fn mmio_write_u32(slot: usize, offset: usize, val: u32) {
 pub fn monotonic_micros() -> u64 {
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     unsafe {
-        let (lo, hi): (u32, u32);
-        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-        (((hi as u64) << 32) | (lo as u64)) / 2_000
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static TSC_PER_US: AtomicU64 = AtomicU64::new(0);
+
+        #[inline(always)]
+        fn rdtsc64() -> u64 {
+            let (lo, hi): (u32, u32);
+            // SAFETY: Ring 0 唯讀查詢 x86_64 時間戳記計數器
+            unsafe {
+                core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+            }
+            ((hi as u64) << 32) | (lo as u64)
+        }
+
+        let mut rate = TSC_PER_US.load(Ordering::Relaxed);
+        if rate == 0 {
+            // 透過標準 8254 PIT Channel 2 靜音計時 2000us (2386 ticks @ 1.193182 MHz) 一次性校準真實 TSC 速率
+            let mut p61: u8;
+            core::arch::asm!("in al, 0x61", out("al") p61, options(nomem, nostack, preserves_flags));
+            rate = 1_000; // QEMU TCG 預設 1 GHz 虛擬 TSC 基準
+            if p61 != 0xFF {
+                let gate_on = (p61 & !0x02) | 0x01; // 強制關閉揚聲器音訊 (bit 1=0)，開啟計數閘門 (bit 0=1)
+                core::arch::asm!("out 0x61, al", in("al") gate_on, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("out 0x43, al", in("al") 0xB0u8, options(nomem, nostack, preserves_flags));
+                let reload: u16 = 2386;
+                core::arch::asm!("out 0x42, al", in("al") (reload as u8), options(nomem, nostack, preserves_flags));
+                core::arch::asm!("out 0x42, al", in("al") ((reload >> 8) as u8), options(nomem, nostack, preserves_flags));
+
+                let t0 = rdtsc64();
+                let mut spins = 0u32;
+                loop {
+                    let st: u8;
+                    core::arch::asm!("in al, 0x61", out("al") st, options(nomem, nostack, preserves_flags));
+                    if (st & 0x20) != 0 {
+                        let dt = rdtsc64().wrapping_sub(t0);
+                        rate = (dt / 2_000).clamp(100, 10_000);
+                        break;
+                    }
+                    spins += 1;
+                    if spins >= 2_000_000 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                core::arch::asm!("out 0x61, al", in("al") (p61 & !0x03), options(nomem, nostack, preserves_flags));
+            }
+            TSC_PER_US.store(rate, Ordering::Relaxed);
+        }
+        rdtsc64() / rate
     }
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     unsafe {
