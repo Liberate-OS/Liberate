@@ -101,6 +101,23 @@ pub const fn lerp_i32_q16(from: i32, to: i32, progress_q16: i32) -> i32 {
     from + ((((to - from) as i64) * p) >> 16) as i32
 }
 
+#[inline]
+pub const fn lerp_unclamped_i32_q16(from: i32, to: i32, progress_q16: i32) -> i32 {
+    from + ((((to - from) as i64) * (progress_q16 as i64)) >> 16) as i32
+}
+
+/// 視窗開啟微回彈曲線：模擬 macOS / iOS 視窗彈出之 ~2.7% 輕盈彈性過衝並柔和收斂至 1.0
+#[inline]
+pub const fn ease_out_back_subtle_q16(t_q16: i32) -> i32 {
+    if t_q16 <= 0 {
+        return 0;
+    }
+    if t_q16 >= Q16_ONE {
+        return Q16_ONE;
+    }
+    cubic_bezier_1d_q16(t_q16, 29_491, 77_332)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Spring1D {
     pos_q16: i64,
@@ -131,6 +148,14 @@ impl Spring1D {
             stiffness_k,
             damping_c,
         }
+    }
+
+    #[inline]
+    pub fn snap_to(&mut self, px: i32) {
+        let q = (px as i64) * (Q16_ONE as i64);
+        self.pos_q16 = q;
+        self.target_q16 = q;
+        self.vel_q16 = 0;
     }
 
     #[inline]
@@ -732,7 +757,7 @@ pub enum DrawCmd<'a> {
         y: u32,
         scale: u8,
         text: &'a str,
-        fg: RgbColor,
+        fg: RgbaColor,
     },
 }
 
@@ -964,11 +989,15 @@ impl<'a> SceneBuilder<'a> {
     }
 
     pub fn text(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbColor) {
-        if !text.is_empty() {
+        self.text_rgba(x, y, scale, text, RgbaColor::from_rgb(fg, 255));
+    }
+
+    pub fn text_rgba(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbaColor) {
+        if !text.is_empty() && fg.a > 0 {
             self.push(DrawCmd::Text {
                 x,
                 y,
-                scale: scale.max(1).min(3),
+                scale: scale.clamp(1, 3),
                 text,
                 fg,
             });
@@ -1913,7 +1942,7 @@ fn rasterize_smooth_text_on_strip(
     ty: u32,
     scale: u8,
     text: &str,
-    fg: RgbColor,
+    fg: RgbaColor,
     sx: u32,
     sx_end: u32,
     y: u32,
@@ -1953,7 +1982,7 @@ fn rasterize_smooth_text_on_strip(
                     let cov = FONT_PIXELS[row_base + col];
                     if cov > 0 {
                         let idx = (px - sx) as usize;
-                        strip[idx] = RgbaColor::from_rgb(fg, cov).blend_over(strip[idx]);
+                        strip[idx] = scale_rgba(fg, cov).blend_over(strip[idx]);
                     }
                 }
             }
