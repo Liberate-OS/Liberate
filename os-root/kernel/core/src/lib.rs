@@ -20,6 +20,7 @@ pub mod mdm_backup;
 pub mod iommu;
 pub mod shell_boot;
 pub mod virtio_bus;
+pub mod disk_persist;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -409,17 +410,35 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | IommuDmaOk={} | OobBlk={}",
+                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | IommuDmaOk={} | OobBlk={}",
                             vrep.pci_functions_seen,
                             vrep.mmio_magic_slots,
                             vrep.active_virtio_devs,
                             vrep.bound_input_devs,
+                            vrep.bound_blk_devs,
+                            vrep.blk_capacity_sectors,
                             vrep.iommu_dma_authorized,
                             vrep.out_of_bounds_dma_blocked
                         );
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[VIRTIO-BUS-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match disk_persist::run_step13c2_disk_persist_boot_test::<H>() {
+                    Ok(drep) => {
+                        let _ = writeln!(
+                            out,
+                            "[DISK-13C2-TEST] PASS | HwBlk={} ({}sec) | ActiveGen={} | AbCryptoOk={}",
+                            drep.hw_blk_present,
+                            drep.hw_blk_sectors,
+                            drep.hw_active_gen,
+                            drep.ab_powerloss_verified
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[DISK-13C2-TEST] FAILED: {}", e);
                     }
                 }
             }
