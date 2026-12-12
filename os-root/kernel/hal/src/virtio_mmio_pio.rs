@@ -436,8 +436,14 @@ fn validate_slot_off(slot: usize, offset: usize, size: usize) -> Option<u64> {
 
 pub fn mmio_read_u8(slot: usize, offset: usize) -> u8 {
     let Some(va) = validate_slot_off(slot, offset, 1) else { return 0; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    // SAFETY: 使用單暫存器 [Xn] 定址確保 Apple Silicon HVF Stage-2 MMIO 陷阱 100% 具 ESR_EL2.ISV=1
+    unsafe {
+        let out: u32;
+        core::arch::asm!("ldrb {0:w}, [{1}]", out(reg) out, in(reg) va, options(nostack, preserves_flags));
+        out as u8
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::read_volatile(va as *const u8) }
     #[cfg(not(target_os = "none"))]
     { let _ = va; HOST_MOCK_BUS.lock().mmio_pages[slot][offset] }
@@ -445,8 +451,11 @@ pub fn mmio_read_u8(slot: usize, offset: usize) -> u8 {
 
 pub fn mmio_write_u8(slot: usize, offset: usize, val: u8) {
     let Some(va) = validate_slot_off(slot, offset, 1) else { return; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        core::arch::asm!("strb {0:w}, [{1}]", in(reg) (val as u32), in(reg) va, options(nostack, preserves_flags));
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::write_volatile(va as *mut u8, val) }
     #[cfg(not(target_os = "none"))]
     { let _ = va; HOST_MOCK_BUS.lock().mmio_pages[slot][offset] = val; }
@@ -454,8 +463,13 @@ pub fn mmio_write_u8(slot: usize, offset: usize, val: u8) {
 
 pub fn mmio_read_u16(slot: usize, offset: usize) -> u16 {
     let Some(va) = validate_slot_off(slot, offset, 2) else { return 0; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過 2-Byte 對齊、已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        let out: u32;
+        core::arch::asm!("ldrh {0:w}, [{1}]", out(reg) out, in(reg) va, options(nostack, preserves_flags));
+        out as u16
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::read_volatile(va as *const u16) }
     #[cfg(not(target_os = "none"))]
     {
@@ -467,8 +481,11 @@ pub fn mmio_read_u16(slot: usize, offset: usize) -> u16 {
 
 pub fn mmio_write_u16(slot: usize, offset: usize, val: u16) {
     let Some(va) = validate_slot_off(slot, offset, 2) else { return; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過 2-Byte 對齊、已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        core::arch::asm!("strh {0:w}, [{1}]", in(reg) (val as u32), in(reg) va, options(nostack, preserves_flags));
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::write_volatile(va as *mut u16, val) }
     #[cfg(not(target_os = "none"))]
     {
@@ -479,8 +496,13 @@ pub fn mmio_write_u16(slot: usize, offset: usize, val: u16) {
 
 pub fn mmio_read_u32(slot: usize, offset: usize) -> u32 {
     let Some(va) = validate_slot_off(slot, offset, 4) else { return 0; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過 4-Byte 對齊、已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        let out: u32;
+        core::arch::asm!("ldr {0:w}, [{1}]", out(reg) out, in(reg) va, options(nostack, preserves_flags));
+        out
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::read_volatile(va as *const u32) }
     #[cfg(not(target_os = "none"))]
     {
@@ -492,12 +514,45 @@ pub fn mmio_read_u32(slot: usize, offset: usize) -> u32 {
 
 pub fn mmio_write_u32(slot: usize, offset: usize, val: u32) {
     let Some(va) = validate_slot_off(slot, offset, 4) else { return; };
-    #[cfg(target_os = "none")]
-    // SAFETY: va 已通過 4-Byte 對齊、已映射槽位與頁內邊界檢查
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        core::arch::asm!("str {0:w}, [{1}]", in(reg) val, in(reg) va, options(nostack, preserves_flags));
+    }
+    #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
     unsafe { core::ptr::write_volatile(va as *mut u32, val) }
     #[cfg(not(target_os = "none"))]
     {
         let _ = va;
         HOST_MOCK_BUS.lock().mmio_pages[slot][offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+/// 跨架構單調微秒時鐘（供桌面合成器推進 60 FPS 非線性彈簧與 Quartic Ease-Out 動畫）
+pub fn monotonic_micros() -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    unsafe {
+        let (lo, hi): (u32, u32);
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        (((hi as u64) << 32) | (lo as u64)) / 2_000
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    unsafe {
+        let (cnt, frq): (u64, u64);
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack, preserves_flags));
+        let f = (frq / 1_000_000).max(1);
+        cnt / f
+    }
+    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    unsafe {
+        let t: u64;
+        core::arch::asm!("csrr {}, time", out(reg) t, options(nomem, nostack, preserves_flags));
+        t / 10 // QEMU RISC-V virt timebase = 10 MHz
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static MOCK_US: AtomicU64 = AtomicU64::new(0);
+        MOCK_US.fetch_add(16_667, Ordering::Relaxed) + 16_667
     }
 }
