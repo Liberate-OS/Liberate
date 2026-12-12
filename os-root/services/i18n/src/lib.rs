@@ -356,6 +356,74 @@ impl LanguageProfile {
     }
 }
 
+
+/// 系統鍵盤輸入法（獨立於書面顯示語言與語音方言，對應頂部 macOS 式選單列輸入法切換器）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InputMethodId {
+    Quick = 0,        // 速成
+    Cangjie = 1,      // 倉頡
+    Jyutping = 2,     // 香港粵拼
+    Abc = 3,          // English (ABC)
+    Korean2Set = 4,   // 한국어 (두벌식)
+    JapaneseKana = 5, // 日本語 (ローマ字)
+}
+
+pub const ALL_INPUT_METHODS: [InputMethodId; 6] = [
+    InputMethodId::Quick,
+    InputMethodId::Cangjie,
+    InputMethodId::Jyutping,
+    InputMethodId::Abc,
+    InputMethodId::Korean2Set,
+    InputMethodId::JapaneseKana,
+];
+
+impl InputMethodId {
+    pub const fn default_for_locale(locale: LocaleId) -> Self {
+        match locale {
+            LocaleId::ZhHk => Self::Quick,
+            LocaleId::EnUs => Self::Abc,
+            LocaleId::KoKr => Self::Korean2Set,
+            LocaleId::JaJp => Self::JapaneseKana,
+        }
+    }
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Quick => Self::Cangjie,
+            Self::Cangjie => Self::Jyutping,
+            Self::Jyutping => Self::Abc,
+            Self::Abc => Self::Korean2Set,
+            Self::Korean2Set => Self::JapaneseKana,
+            Self::JapaneseKana => Self::Quick,
+        }
+    }
+
+    /// 頂部選單列右側輸入法圖示字樣（仿效 macOS 輸入法選單）
+    pub const fn menubar_badge(self) -> &'static str {
+        match self {
+            Self::Quick => "速",
+            Self::Cangjie => "倉",
+            Self::Jyutping => "粵",
+            Self::Abc => "ABC",
+            Self::Korean2Set => "한",
+            Self::JapaneseKana => "あ",
+        }
+    }
+
+    /// 於「系統設定」顯示之完整輸入法名稱
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Quick => "速成 (Quick)",
+            Self::Cangjie => "倉頡 (Cangjie)",
+            Self::Jyutping => "香港粵拼 (Jyutping)",
+            Self::Abc => "ABC (English)",
+            Self::Korean2Set => "한국어 (두벌식)",
+            Self::JapaneseKana => "日本語 (ローマ字 · あ)",
+        }
+    }
+}
+
 /// 語意化多語言書面字串鍵值（GUI 元件嚴禁硬編碼顯示文字）
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -393,6 +461,8 @@ pub enum TextKey {
     SettingsDialectLabel,
     SettingsDialectSwitchAction,
     SettingsDialectNote,
+    SettingsImeLabel,
+    SettingsImeSwitchAction,
     SettingsFormFactorLabel,
     SettingsBackendLabel,
     FilesVfsHeader,
@@ -441,6 +511,8 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::SettingsDialectLabel,
     TextKey::SettingsDialectSwitchAction,
     TextKey::SettingsDialectNote,
+    TextKey::SettingsImeLabel,
+    TextKey::SettingsImeSwitchAction,
     TextKey::SettingsFormFactorLabel,
     TextKey::SettingsBackendLabel,
     TextKey::FilesVfsHeader,
@@ -491,6 +563,8 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsDialectLabel => "語音助理及 AI 方言",
             TextKey::SettingsDialectSwitchAction => "切換方言",
             TextKey::SettingsDialectNote => "僅用於語音助理、聽寫與 AI 對答；介面維持標準書面語",
+            TextKey::SettingsImeLabel => "鍵盤輸入法（與頂部選單列同步）",
+            TextKey::SettingsImeSwitchAction => "切換輸入法",
             TextKey::SettingsFormFactorLabel => "組態與輸入策略",
             TextKey::SettingsBackendLabel => "圖形合成後端",
             TextKey::FilesVfsHeader => "已掛載 CoW 加密檔案系統資料流",
@@ -538,6 +612,8 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsDialectLabel => "Voice Assistant & AI Dialect",
             TextKey::SettingsDialectSwitchAction => "Change",
             TextKey::SettingsDialectNote => "Applies to Voice & AI only; UI stays in standard written text",
+            TextKey::SettingsImeLabel => "Input Source (Synced with Menu Bar)",
+            TextKey::SettingsImeSwitchAction => "Switch Input",
             TextKey::SettingsFormFactorLabel => "Form-Factor & Input Policy",
             TextKey::SettingsBackendLabel => "Graphics Compositor Tier",
             TextKey::FilesVfsHeader => "Mounted Encrypted CoW VFS Streams",
@@ -585,6 +661,8 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsDialectLabel => "음성 비서 및 AI 방언",
             TextKey::SettingsDialectSwitchAction => "방언 변경",
             TextKey::SettingsDialectNote => "음성 비서·받아쓰기·AI 전용 (UI는 표준 문어체 유지)",
+            TextKey::SettingsImeLabel => "키보드 입력기 (메뉴 막대와 동기화)",
+            TextKey::SettingsImeSwitchAction => "입력기 전환",
             TextKey::SettingsFormFactorLabel => "폼팩터 및 입력 정책",
             TextKey::SettingsBackendLabel => "그래픽 컴포지터 백엔드",
             TextKey::FilesVfsHeader => "마운트된 암호화 CoW VFS 스트림",
@@ -632,6 +710,8 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsDialectLabel => "音声アシスタント・AI方言",
             TextKey::SettingsDialectSwitchAction => "方言切替",
             TextKey::SettingsDialectNote => "音声認識とAI応答のみに適用（UIは標準語を維持）",
+            TextKey::SettingsImeLabel => "キーボード入力ソース（メニューバーと連動）",
+            TextKey::SettingsImeSwitchAction => "入力切替",
             TextKey::SettingsFormFactorLabel => "フォームファクタと入力方式",
             TextKey::SettingsBackendLabel => "グラフィックス合成バックエンド",
             TextKey::FilesVfsHeader => "マウント済み暗号化 CoW VFS ストリーム",
@@ -696,4 +776,18 @@ mod tests {
         assert_eq!(ja_prof.to_ipc_payload().dialect_str(), "ja-kansai");
         assert_eq!(tr(ja_prof.written, TextKey::AppSettings), "システム設定");
     }
+
+    #[test]
+    fn verify_input_method_cycling_is_independent_of_display_language() {
+        let mut ime = InputMethodId::default_for_locale(LocaleId::ZhHk);
+        assert_eq!(ime, InputMethodId::Quick);
+        assert_eq!(ime.menubar_badge(), "速");
+        ime = ime.cycle_next();
+        assert_eq!(ime.menubar_badge(), "倉");
+        for &m in &ALL_INPUT_METHODS {
+            assert!(!m.menubar_badge().is_empty());
+            assert!(!m.display_name().is_empty());
+        }
+    }
+
 }
