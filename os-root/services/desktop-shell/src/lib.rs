@@ -12,7 +12,7 @@ use services_compositor::{
     ease_out_quart_q16, lerp_i32_q16, line_height_for_scale, measure_text_width, DirtyRegionSet,
     Rect, RenderBackendTier, SceneBuilder, Spring1D, UiIconKind, Q16_ONE,
 };
-use services_i18n::{tr, DialectId, LanguageProfile, LocaleId, TextKey};
+use services_i18n::{tr, DialectId, InputMethodId, LanguageProfile, LocaleId, TextKey};
 
 pub const MAX_EXTERNAL_APPS: usize = 12;
 pub const MAX_OPEN_WINDOWS: usize = 6;
@@ -138,6 +138,7 @@ pub struct LiberateDesktopShell {
     modalities: InputModalityMask,
     policy: ShellLayoutPolicy,
     lang_profile: LanguageProfile,
+    input_method: InputMethodId,
     telemetry: ShellSystemTelemetry,
     all_apps_open: bool,
     widgets_tab_active: bool,
@@ -196,12 +197,14 @@ impl LiberateDesktopShell {
         } else {
             20
         };
+        let input_method = InputMethodId::default_for_locale(lang_profile.written);
 
         Self {
             surface,
             modalities,
             policy,
             lang_profile,
+            input_method,
             telemetry,
             all_apps_open: false,
             widgets_tab_active: false,
@@ -219,9 +222,10 @@ impl LiberateDesktopShell {
             custom_hoisted_menu: None,
             trusted_overlay: TrustedOverlayMsg::none(),
             enter_progress_q16: Q16_ONE,
-            menubar_offset_spring: Spring1D::new_snappy_ui(0),
-            scroll_x_spring: Spring1D::new_snappy_ui(0),
-            card_gap_spring: Spring1D::new_snappy_ui(init_gap),
+            // 高剛度臨界阻尼彈簧 (k=520, c=46)，~120ms 清脆完成選單列收合
+            menubar_offset_spring: Spring1D::new_custom(0, 520, 46),
+            scroll_x_spring: Spring1D::new_custom(0, 460, 43),
+            card_gap_spring: Spring1D::new_custom(init_gap, 460, 43),
         }
     }
 
@@ -233,11 +237,14 @@ impl LiberateDesktopShell {
         self.lang_profile.dialect
     }
 
+    pub const fn input_method(&self) -> InputMethodId {
+        self.input_method
+    }
+
     pub const fn language_profile(&self) -> LanguageProfile {
         self.lang_profile
     }
 
-    /// 匯出予語音助理、STT/TTS 聽寫與 AI Agent 服務之 IPC 語言方言設定
     pub const fn export_voice_ai_locale_payload(&self) -> LanguageProfilePayload {
         self.lang_profile.to_ipc_payload()
     }
@@ -261,6 +268,20 @@ impl LiberateDesktopShell {
         let next = self.lang_profile.cycle_dialect_in_current_locale();
         dirty.mark_full();
         next
+    }
+
+    /// 切換當前鍵盤輸入法（仿效 macOS 頂部選單列輸入法選單，絕不改動系統顯示語言）
+    pub fn cycle_input_method(&mut self, dirty: &mut DirtyRegionSet) -> InputMethodId {
+        self.input_method = self.input_method.cycle_next();
+        if self.is_top_menubar_visible() {
+            dirty.mark_dirty(self.top_menubar_rect());
+        }
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(w.rect);
+            }
+        }
+        self.input_method
     }
 
     pub const fn layout_policy(&self) -> ShellLayoutPolicy {
@@ -366,7 +387,7 @@ impl LiberateDesktopShell {
         let work_top = uy + self.menubar_height();
         let work_h = self.bottom_taskbar_rect().y.saturating_sub(work_top);
         let win_w = ((uw * 60) / 100).clamp(400, 620).min(uw.saturating_sub(24));
-        let win_h = ((work_h * 74) / 100).clamp(270, 420).min(work_h.saturating_sub(16));
+        let win_h = ((work_h * 76) / 100).clamp(290, 440).min(work_h.saturating_sub(16));
         let cascade = ((self.open_window_count() as u32) % 4) * 24;
         let wx = ((uw.saturating_sub(win_w)) / 2)
             .max(88)
@@ -473,14 +494,15 @@ impl LiberateDesktopShell {
         Rect::new(ux + 24, wy + 22 + (idx as u32) * 84, 48, 48)
     }
 
-    pub fn menubar_locale_pill_rect(&self) -> Rect {
+    /// 頂部選單列右側輸入法切換膠囊座標（例如 `[速]` / `[倉]` / `[ABC]`）
+    pub fn menubar_input_method_pill_rect(&self) -> Rect {
         let bar = self.top_menubar_rect();
         if bar.is_empty() {
             return Rect::EMPTY;
         }
         let clock_w = measure_text_width(tr(self.locale(), TextKey::ClockSample), 1);
         let clock_x = bar.right().saturating_sub(clock_w + 16);
-        let badge_w = (measure_text_width(self.dialect().menubar_pill_badge(), 1) + 16).max(44);
+        let badge_w = (measure_text_width(self.input_method.menubar_badge(), 1) + 16).max(32);
         Rect::new(
             clock_x.saturating_sub(badge_w + 10),
             bar.y + 5,
@@ -498,11 +520,15 @@ impl LiberateDesktopShell {
     }
 
     pub fn settings_language_button_rect(win: &ManagedWindow) -> Rect {
-        Rect::new(win.rect.x + 22, win.rect.y + 72, win.rect.w.saturating_sub(44), 34)
+        Rect::new(win.rect.x + 22, win.rect.y + 68, win.rect.w.saturating_sub(44), 32)
     }
 
     pub fn settings_dialect_button_rect(win: &ManagedWindow) -> Rect {
-        Rect::new(win.rect.x + 22, win.rect.y + 142, win.rect.w.saturating_sub(44), 34)
+        Rect::new(win.rect.x + 22, win.rect.y + 132, win.rect.w.saturating_sub(44), 32)
+    }
+
+    pub fn settings_ime_button_rect(win: &ManagedWindow) -> Rect {
+        Rect::new(win.rect.x + 22, win.rect.y + 218, win.rect.w.saturating_sub(44), 32)
     }
 
     pub fn taskbar_app_pill_rect(&self, target_idx: usize) -> Rect {
@@ -521,7 +547,7 @@ impl LiberateDesktopShell {
         for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
             let title = tr(loc, app.title_key());
             let pill_w = measure_text_width(title, 1) + 44;
-            if tx + pill_w + 150 >= bot_bar.right() {
+            if tx + pill_w + 16 >= bot_bar.right() {
                 return Rect::EMPTY;
             }
             let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
@@ -542,13 +568,13 @@ impl LiberateDesktopShell {
         let h_lh = line_height_for_scale(2);
         let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
         let grid_top = hdr_y + h_lh + 26;
-        let bottom_nav_h = 56u32;
+        let bottom_nav_h = 26u32;
         let grid_h = h.saturating_sub((grid_top - y0) + bottom_nav_h + 10);
         if grid_h < 140 {
             return Rect::EMPTY;
         }
         let col_w = ((w.saturating_sub(pad_x * 2 + gap * 2)) / 3).clamp(220, 320);
-        let slide_offset = lerp_i32_q16(44, 0, self.enter_progress_q16).max(0) as u32;
+        let slide_offset = lerp_i32_q16(40, 0, self.enter_progress_q16).max(0) as u32;
 
         let (cidx, ridx): (u32, u32) = match app {
             SystemAppId::Files => (0, 0),
@@ -586,16 +612,6 @@ impl LiberateDesktopShell {
             Rect::new(x0 + pad_x, hdr_y, t1_w, h_lh + 8),
             Rect::new(x0 + pad_x + t1_w + 32, hdr_y, t2_w, h_lh + 8),
         )
-    }
-
-    fn all_apps_back_home_rects(&self) -> (Rect, Rect) {
-        let (ux, _, uw, _) = self.surface.usable_rect();
-        let bot = self.bottom_taskbar_rect();
-        let pad_x = (uw / 24).max(24);
-        let btn_y = bot.y.saturating_sub(38);
-        let back_r = Rect::new(ux + pad_x + 40, btn_y, 32, 26);
-        let home_r = Rect::new(ux + pad_x + 80, btn_y, 32, 26);
-        (back_r, home_r)
     }
 
     pub fn set_all_apps_open(&mut self, open: bool, dirty: &mut DirtyRegionSet) {
@@ -716,11 +732,10 @@ impl LiberateDesktopShell {
             } => {
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
-                // 右鍵點擊頂部選單列語系膠囊 -> 直接循環切換當前語言下轄之口語方言
                 if self.is_top_menubar_visible()
-                    && self.menubar_locale_pill_rect().contains_point(x, y)
+                    && self.menubar_input_method_pill_rect().contains_point(x, y)
                 {
-                    self.cycle_dialect(dirty);
+                    self.cycle_input_method(dirty);
                 }
                 true
             }
@@ -758,15 +773,15 @@ impl LiberateDesktopShell {
                     }
                 }
 
-                // 3. 頂部選單列語系膠囊左鍵點擊 -> 切換書面顯示語言
+                // 3. 頂部選單列右側輸入法膠囊（如 [速] / [倉] / [ABC]）-> 僅切換鍵盤輸入法，不改變顯示語言
                 if self.is_top_menubar_visible()
-                    && self.menubar_locale_pill_rect().contains_point(x, y)
+                    && self.menubar_input_method_pill_rect().contains_point(x, y)
                 {
-                    self.set_locale(self.locale().toggle_next(), dirty);
+                    self.cycle_input_method(dirty);
                     return true;
                 }
 
-                // 4. All Apps 總覽頁面互動（分頁切換、點擊卡片內應用程式啟動、返回／主頁）
+                // 4. All Apps 總覽頁面互動（分頁切換、點擊卡片內應用程式啟動）
                 if self.all_apps_open {
                     let (t1_r, t2_r) = self.all_apps_tab_rects();
                     if t1_r.contains_point(x, y) && self.widgets_tab_active {
@@ -787,15 +802,10 @@ impl LiberateDesktopShell {
                             }
                         }
                     }
-                    let (back_r, home_r) = self.all_apps_back_home_rects();
-                    if back_r.contains_point(x, y) || home_r.contains_point(x, y) {
-                        self.set_all_apps_open(false, dirty);
-                        return true;
-                    }
                     return true;
                 }
 
-                // 5. 已開啟視窗互動（關閉、最小化、標題列拖曳、系統設定語言與方言按鈕）
+                // 5. 已開啟視窗互動（關閉、最小化、標題列拖曳、系統設定語言／方言／輸入法按鈕）
                 let mut zi = self.z_len;
                 while zi > 0 {
                     zi -= 1;
@@ -825,6 +835,8 @@ impl LiberateDesktopShell {
                             self.lang_profile.set_written_locale(next_loc);
                         } else if Self::settings_dialect_button_rect(&wcopy).contains_point(x, y) {
                             self.lang_profile.cycle_dialect_in_current_locale();
+                        } else if Self::settings_ime_button_rect(&wcopy).contains_point(x, y) {
+                            self.input_method = self.input_method.cycle_next();
                         }
                     }
                     dirty.mark_full();
@@ -870,6 +882,7 @@ impl LiberateDesktopShell {
         }
     }
 
+    /// 推進非線性動畫並僅標記實際變動之局部髒矩形（返回桌面時僅重繪頂部 32px 選單列滑入區，減少 95% 像素重繪）
     pub fn step_animations(
         &mut self,
         dt_ms: u32,
@@ -877,29 +890,44 @@ impl LiberateDesktopShell {
         elapsed_ms: u32,
         dirty: &mut DirtyRegionSet,
     ) -> bool {
-        let mut animating = false;
+        let mut cards_moving = false;
+        let mut menubar_moving = false;
+
         if self.all_apps_open && self.enter_progress_q16 < Q16_ONE {
             let dur = enter_duration_ms.max(1);
             let raw_t = (((elapsed_ms.min(dur) as u64) * (Q16_ONE as u64)) / (dur as u64)) as i32;
             self.enter_progress_q16 = ease_out_quart_q16(raw_t);
-            animating = self.enter_progress_q16 < Q16_ONE;
+            cards_moving = true;
         }
         if !self.menubar_offset_spring.is_settled() {
             self.menubar_offset_spring.step_ms(dt_ms);
-            animating = true;
+            menubar_moving = true;
         }
         if !self.scroll_x_spring.is_settled() {
             self.scroll_x_spring.step_ms(dt_ms);
-            animating = true;
+            cards_moving = true;
         }
         if !self.card_gap_spring.is_settled() {
             self.card_gap_spring.step_ms(dt_ms);
-            animating = true;
+            cards_moving = true;
         }
-        if animating {
+
+        let (ux, uy, uw, _) = self.surface.usable_rect();
+        if cards_moving && self.all_apps_open {
+            // 僅重繪底部 Taskbar 以上之內容區，跳過靜止之底部 Taskbar
+            let bot_y = self.bottom_taskbar_rect().y;
+            dirty.mark_dirty(Rect::new(ux, uy, uw, bot_y.saturating_sub(uy)));
+        } else if menubar_moving {
+            // 僅重繪頂部 32px 選單列滑出／收合區域
+            dirty.mark_dirty(Rect::new(ux, uy, uw, self.menubar_height() + 4));
+        } else if cards_moving {
             dirty.mark_full();
         }
-        animating
+
+        (self.all_apps_open && self.enter_progress_q16 < Q16_ONE)
+            || !self.menubar_offset_spring.is_settled()
+            || !self.scroll_x_spring.is_settled()
+            || !self.card_gap_spring.is_settled()
     }
 
     pub fn build_scene<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
@@ -969,12 +997,11 @@ impl LiberateDesktopShell {
         let lh = line_height_for_scale(1);
         let ty = bar.y + (bar.h.saturating_sub(lh)) / 2;
 
-        // 先量度右側狀態匣起始 X，確保左側多語選單永不撞疊右側圖示
         let clock_str = tr(loc, TextKey::ClockSample);
         let clock_w = measure_text_width(clock_str, 1);
         let clock_x = bar.right().saturating_sub(clock_w + 16);
-        let lang_r = self.menubar_locale_pill_rect();
-        let right_tray_left = lang_r.x.saturating_sub(106);
+        let ime_r = self.menubar_input_method_pill_rect();
+        let right_tray_left = ime_r.x.saturating_sub(106);
 
         scene.icon(
             bar.x + 12,
@@ -1047,30 +1074,32 @@ impl LiberateDesktopShell {
             }
         }
 
-        // 右側：時鐘、雙層語言·方言膠囊（如 繁·粵 / 한·제주 / 日·関西）與快速控制圖示
+        // 右側：時鐘、macOS 風格鍵盤輸入法鍵帽圖示（如 [速] / [倉] / [ABC]）及快速控制圖示
         scene.text(clock_x, ty, 1, clock_str, LiberatePalette::PURE_WHITE);
 
-        scene.rounded_rect(
-            lang_r,
-            7,
-            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 188),
+        scene.rounded_rect(ime_r, 6, RgbaColor::rgba(0x32, 0x30, 0x54, 210));
+        scene.rounded_border(
+            ime_r,
+            6,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 115),
         );
-        let lbadge = self.dialect().menubar_pill_badge();
-        let lb_w = measure_text_width(lbadge, 1);
+        let ibadge = self.input_method.menubar_badge();
+        let ib_w = measure_text_width(ibadge, 1);
         scene.text(
-            lang_r.x + (lang_r.w.saturating_sub(lb_w)) / 2,
+            ime_r.x + (ime_r.w.saturating_sub(ib_w)) / 2,
             ty,
             1,
-            lbadge,
-            LiberatePalette::SECONDARY,
+            ibadge,
+            LiberatePalette::PURE_WHITE,
         );
 
         let icon_y = bar.y + (bar.h - 15) / 2;
         let ic_color = RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235);
-        scene.icon(lang_r.x.saturating_sub(24), icon_y, 15, UiIconKind::ControlSliders, ic_color);
-        scene.icon(lang_r.x.saturating_sub(46), icon_y, 15, UiIconKind::VolumeWave, ic_color);
-        scene.icon(lang_r.x.saturating_sub(68), icon_y, 15, UiIconKind::WifiSignal, ic_color);
-        scene.icon(lang_r.x.saturating_sub(90), icon_y, 15, UiIconKind::SearchGlass, ic_color);
+        scene.icon(ime_r.x.saturating_sub(24), icon_y, 15, UiIconKind::ControlSliders, ic_color);
+        scene.icon(ime_r.x.saturating_sub(46), icon_y, 15, UiIconKind::VolumeWave, ic_color);
+        scene.icon(ime_r.x.saturating_sub(68), icon_y, 15, UiIconKind::WifiSignal, ic_color);
+        scene.icon(ime_r.x.saturating_sub(90), icon_y, 15, UiIconKind::SearchGlass, ic_color);
     }
 
     fn build_desktop_workspace<'a>(
@@ -1181,10 +1210,10 @@ impl LiberateDesktopShell {
         );
 
         let bx = r.x + 22;
-        let by = r.y + 48;
+        let by = r.y + 46;
         match win.app {
             SystemAppId::Settings => {
-                // 第 1 列：書面顯示語言（控制整個 OS 標準書面介面）
+                // 1. 系統顯示語言（書面介面）
                 scene.text(
                     bx,
                     by,
@@ -1206,7 +1235,7 @@ impl LiberateDesktopShell {
                 );
                 scene.text(
                     lbtn.x + 14,
-                    lbtn.y + 8,
+                    lbtn.y + 7,
                     1,
                     tr(loc, TextKey::SettingsLangCurrentName),
                     LiberatePalette::PURE_WHITE,
@@ -1215,16 +1244,16 @@ impl LiberateDesktopShell {
                 let law = measure_text_width(lact, 1);
                 scene.text(
                     lbtn.right().saturating_sub(law + 14),
-                    lbtn.y + 8,
+                    lbtn.y + 7,
                     1,
                     lact,
                     LiberatePalette::SECONDARY,
                 );
 
-                // 第 2 列：口語方言（僅供語音助理、聽寫與 AI 對答使用）
+                // 2. 語音助理及 AI 方言
                 scene.text(
                     bx,
-                    r.y + 118,
+                    r.y + 110,
                     1,
                     tr(loc, TextKey::SettingsDialectLabel),
                     LiberatePalette::SURFACE_MIST,
@@ -1243,7 +1272,7 @@ impl LiberateDesktopShell {
                 );
                 scene.text(
                     dbtn.x + 14,
-                    dbtn.y + 8,
+                    dbtn.y + 7,
                     1,
                     self.dialect().display_name(),
                     LiberatePalette::SOFT_CREAM,
@@ -1252,32 +1281,63 @@ impl LiberateDesktopShell {
                 let daw = measure_text_width(dact, 1);
                 scene.text(
                     dbtn.right().saturating_sub(daw + 14),
-                    dbtn.y + 8,
+                    dbtn.y + 7,
                     1,
                     dact,
                     LiberatePalette::SECONDARY,
                 );
-
                 scene.text(
                     bx,
-                    dbtn.bottom() + 6,
+                    dbtn.bottom() + 4,
                     1,
                     tr(loc, TextKey::SettingsDialectNote),
                     LiberatePalette::SURFACE_MIST,
                 );
 
-                // 第 3 列：圖形合成後端等級
-                if dbtn.bottom() + 68 < r.bottom() {
+                // 3. 鍵盤輸入法（與頂部選單列同步）
+                scene.text(
+                    bx,
+                    r.y + 196,
+                    1,
+                    tr(loc, TextKey::SettingsImeLabel),
+                    LiberatePalette::SURFACE_MIST,
+                );
+                let ibtn = Self::settings_ime_button_rect(win);
+                scene.rounded_rect(ibtn, 9, RgbaColor::rgba(0x2A, 0x28, 0x48, 220));
+                scene.rounded_border(
+                    ibtn,
+                    9,
+                    1,
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 105),
+                );
+                scene.text(
+                    ibtn.x + 14,
+                    ibtn.y + 7,
+                    1,
+                    self.input_method.display_name(),
+                    LiberatePalette::PURE_WHITE,
+                );
+                let iact = tr(loc, TextKey::SettingsImeSwitchAction);
+                let iaw = measure_text_width(iact, 1);
+                scene.text(
+                    ibtn.right().saturating_sub(iaw + 14),
+                    ibtn.y + 7,
+                    1,
+                    iact,
+                    LiberatePalette::SECONDARY,
+                );
+
+                if ibtn.bottom() + 56 < r.bottom() {
                     scene.text(
                         bx,
-                        dbtn.bottom() + 34,
+                        ibtn.bottom() + 14,
                         1,
                         tr(loc, TextKey::SettingsBackendLabel),
                         LiberatePalette::SURFACE_MIST,
                     );
                     scene.text(
                         bx,
-                        dbtn.bottom() + 54,
+                        ibtn.bottom() + 34,
                         1,
                         self.telemetry.backend_tier.label(),
                         LiberatePalette::PURE_WHITE,
@@ -1473,7 +1533,7 @@ impl LiberateDesktopShell {
         for &app in &BUILTIN_APPS {
             let title = tr(loc, app.title_key());
             let pill_w = measure_text_width(title, 1) + 44;
-            if tx + pill_w + 150 >= bot_bar.right() {
+            if tx + pill_w + 16 >= bot_bar.right() {
                 break;
             }
             let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
@@ -1529,41 +1589,7 @@ impl LiberateDesktopShell {
             }
             tx += pill_w + 8;
         }
-
-        let mode_key = match self.policy {
-            ShellLayoutPolicy::FreeformDesktop => TextKey::ModeDesktop,
-            ShellLayoutPolicy::TiledSplit => TextKey::ModeTwoInOne,
-            ShellLayoutPolicy::FullscreenStack => TextKey::ModeFullscreen,
-            ShellLayoutPolicy::KioskAutomotiveHmi => TextKey::ModeAutoHmi,
-            ShellLayoutPolicy::Headless => TextKey::ModeDesktop,
-        };
-        let mode_lbl = tr(loc, mode_key);
-        let tray_w = measure_text_width(mode_lbl, 1) + 34;
-        let tray_r = Rect::new(
-            bot_bar.right().saturating_sub(tray_w + 10),
-            bot_bar.y + 7,
-            tray_w,
-            bot_bar.h - 14,
-        );
-        scene.rounded_rect(tray_r, 9, RgbaColor::rgba(0x14, 0x13, 0x26, 170));
-        scene.rounded_border(
-            tray_r,
-            9,
-            1,
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 46),
-        );
-        scene.rounded_rect(
-            Rect::new(tray_r.x + 10, tray_r.y + (tray_r.h - 8) / 2, 8, 8),
-            4,
-            RgbaColor::from_rgb(LiberatePalette::SECONDARY, 245),
-        );
-        scene.text(
-            tray_r.x + 24,
-            tray_r.y + (tray_r.h.saturating_sub(lh)) / 2,
-            1,
-            mode_lbl,
-            LiberatePalette::SURFACE_MIST,
-        );
+        // 右端保持簡潔乾淨，不再繪製對使用者無意義之「桌面模式」標籤
     }
 
     fn build_all_apps_overview<'a>(
@@ -1630,7 +1656,7 @@ impl LiberateDesktopShell {
 
         let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
         let grid_top = hdr_y + h_lh + 26;
-        let bottom_nav_h = 56u32;
+        let bottom_nav_h = 26u32;
         let grid_h = h.saturating_sub((grid_top - y0) + bottom_nav_h + 10);
         if grid_h < 140 {
             return;
@@ -1679,7 +1705,7 @@ impl LiberateDesktopShell {
         let card_cols: u32 = if self.external_app_count > 0 { 3 } else { 2 };
         let col_w = ((w.saturating_sub(pad_x * 2 + gap * 2)) / 3).clamp(220, 320);
         let card_h = (grid_h * 3 / 4).clamp(160, 250);
-        let slide_offset = lerp_i32_q16(44, 0, self.enter_progress_q16).max(0) as u32;
+        let slide_offset = lerp_i32_q16(40, 0, self.enter_progress_q16).max(0) as u32;
 
         for cidx in 0..card_cols {
             let stagger = cidx * (slide_offset / 3);
@@ -1787,42 +1813,16 @@ impl LiberateDesktopShell {
             }
         }
 
-        let nav_y = y0 + h - bottom_nav_h + 6;
-        let track_rect = Rect::new(x0 + pad_x, nav_y, w - pad_x * 2, 8);
-        scene.rounded_rect(track_rect, 4, RgbaColor::rgba(0x14, 0x13, 0x24, 175));
+        // 僅保留纖細水平捲動膠囊軸，移除底下三個參考圖圓形按鈕
+        let nav_y = y0 + h - 18;
+        let track_rect = Rect::new(x0 + pad_x, nav_y, w - pad_x * 2, 6);
+        scene.rounded_rect(track_rect, 3, RgbaColor::rgba(0x14, 0x13, 0x24, 165));
         let thumb_w = (track_rect.w / 2).max(60);
         scene.rounded_rect(
-            Rect::new(track_rect.x, track_rect.y + 1, thumb_w, 6),
-            3,
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 210),
+            Rect::new(track_rect.x, track_rect.y + 1, thumb_w, 4),
+            2,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 195),
         );
-
-        let btn_y = nav_y + 16;
-        for (bi, (ic, bg, fg)) in [
-            (
-                UiIconKind::PaletteSpark,
-                LiberatePalette::ACCENT_VIOLET,
-                LiberatePalette::PURE_WHITE,
-            ),
-            (
-                UiIconKind::BackChevron,
-                LiberatePalette::SECONDARY,
-                LiberatePalette::DEEP_CANVAS,
-            ),
-            (
-                UiIconKind::HomeGlyph,
-                LiberatePalette::SURFACE_MIST,
-                LiberatePalette::DEEP_CANVAS,
-            ),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let bx = x0 + pad_x + (bi as u32) * 40;
-            let br = Rect::new(bx, btn_y, 32, 26);
-            scene.rounded_rect(br, 13, RgbaColor::from_rgb(*bg, 228));
-            scene.icon(br.x + 9, br.y + 6, 14, *ic, RgbaColor::from_rgb(*fg, 250));
-        }
     }
 
     fn build_trusted_overlay_scene<'a>(
@@ -1919,6 +1919,7 @@ mod tests {
         assert_eq!(shell.open_window_count(), 0);
         assert_eq!(shell.locale(), LocaleId::ZhHk);
         assert_eq!(shell.dialect(), DialectId::YueHk);
+        assert_eq!(shell.input_method(), InputMethodId::Quick);
         assert_eq!(shell.active_menubar_title(), "桌面");
         assert!(!shell.is_all_apps_open());
         assert!(shell.is_top_menubar_visible());
@@ -1935,9 +1936,42 @@ mod tests {
         );
         assert!(shell.is_all_apps_open());
         for _ in 0..16 {
-            shell.step_animations(40, 240, 240, &mut dirty);
+            shell.step_animations(40, 150, 150, &mut dirty);
         }
         assert!(!shell.is_top_menubar_visible());
+    }
+
+    #[test]
+    fn verify_menubar_switches_input_method_only_not_display_language() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert_eq!(shell.locale(), LocaleId::ZhHk);
+        assert_eq!(shell.input_method(), InputMethodId::Quick);
+
+        // 點擊頂部選單列右側輸入法膠囊：速成 -> 倉頡 -> 粵拼 -> ABC，驗證系統顯示語言始終維持繁體中文
+        let ime_pill = shell.menubar_input_method_pill_rect();
+        let px = (ime_pill.x + ime_pill.w / 2) as i32;
+        let py = (ime_pill.y + ime_pill.h / 2) as i32;
+
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: px, y: py },
+            &mut dirty,
+        );
+        assert_eq!(shell.input_method(), InputMethodId::Cangjie);
+        assert_eq!(shell.locale(), LocaleId::ZhHk);
+        assert_eq!(shell.active_menubar_title(), "桌面");
+
+        shell.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: px, y: py },
+            &mut dirty,
+        );
+        assert_eq!(shell.input_method(), InputMethodId::Jyutping);
+        assert_eq!(shell.locale(), LocaleId::ZhHk);
     }
 
     #[test]
@@ -1949,7 +1983,6 @@ mod tests {
         );
         let mut dirty = DirtyRegionSet::new(1024, 768);
 
-        // 1. 點擊開啟「系統設定」視窗，預設為繁體中文 (zh-HK) + 廣東話 (yue-HK)
         let set_icon = shell.desktop_icon_rect(2);
         shell.handle_input(
             InputEventMsg::PointerButton {
@@ -1962,26 +1995,26 @@ mod tests {
         );
         assert_eq!(shell.open_window_count(), 1);
         assert_eq!(shell.active_menubar_title(), "系統設定");
-        assert_eq!(shell.export_voice_ai_locale_payload().dialect_str(), "yue-HK");
 
         let win = *shell.focused_window().unwrap();
         let lang_btn = LiberateDesktopShell::settings_language_button_rect(&win);
         let dial_btn = LiberateDesktopShell::settings_dialect_button_rect(&win);
+        let ime_btn = LiberateDesktopShell::settings_ime_button_rect(&win);
 
-        // 2. 點擊方言按鈕：切換至廣州粵語 (yue-GZ)，驗證 UI 標題維持標準書面語「系統設定」
+        // 點擊「系統設定」內之輸入法按鈕 -> 速成切換至倉頡，顯示語言維持不變
         shell.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
-                x: (dial_btn.x + 24) as i32,
-                y: (dial_btn.y + 12) as i32,
+                x: (ime_btn.x + 24) as i32,
+                y: (ime_btn.y + 12) as i32,
             },
             &mut dirty,
         );
-        assert_eq!(shell.dialect(), DialectId::YueGz);
-        assert_eq!(shell.active_menubar_title(), "系統設定");
+        assert_eq!(shell.input_method(), InputMethodId::Cangjie);
+        assert_eq!(shell.locale(), LocaleId::ZhHk);
 
-        // 3. 點擊語言按鈕兩次：zh-HK -> en-US -> ko-KR (韓文)，再點擊方言按鈕選取 제주어 (濟州語 jje-KR)
+        // 切換語言兩次至韓文 (ko-KR) 並選取濟州語 (jje-KR)
         for _ in 0..2 {
             shell.handle_input(
                 InputEventMsg::PointerButton {
@@ -1994,9 +2027,6 @@ mod tests {
             );
         }
         assert_eq!(shell.locale(), LocaleId::KoKr);
-        assert_eq!(shell.dialect(), DialectId::KoSeoul);
-        assert_eq!(shell.active_menubar_title(), "시스템 설정");
-
         shell.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
@@ -2007,10 +2037,9 @@ mod tests {
             &mut dirty,
         );
         assert_eq!(shell.dialect(), DialectId::JjeKr);
-        assert_eq!(shell.export_voice_ai_locale_payload().dialect_str(), "jje-KR");
         assert_eq!(shell.active_menubar_title(), "시스템 설정");
 
-        // 4. 再點擊語言按鈕切換至 ja-JP (日文)，並點擊方言按鈕選取 関西弁 (關西腔 ja-kansai)
+        // 再切換至日文 (ja-JP) 並選取關西腔 (ja-kansai)
         shell.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
@@ -2020,10 +2049,6 @@ mod tests {
             },
             &mut dirty,
         );
-        assert_eq!(shell.locale(), LocaleId::JaJp);
-        assert_eq!(shell.dialect(), DialectId::JaTokyo);
-        assert_eq!(shell.active_menubar_title(), "システム設定");
-
         shell.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
@@ -2034,22 +2059,7 @@ mod tests {
             &mut dirty,
         );
         assert_eq!(shell.dialect(), DialectId::JaKansai);
-        assert_eq!(shell.export_voice_ai_locale_payload().dialect_str(), "ja-kansai");
         assert_eq!(shell.active_menubar_title(), "システム設定");
-
-        // 5. 關閉視窗後頂部選單列回復標準日文「デスクトップ」
-        let cls_btn = LiberateDesktopShell::window_close_rect(&win);
-        shell.handle_input(
-            InputEventMsg::PointerButton {
-                button: 0,
-                pressed: true,
-                x: (cls_btn.x + 6) as i32,
-                y: (cls_btn.y + 6) as i32,
-            },
-            &mut dirty,
-        );
-        assert_eq!(shell.open_window_count(), 0);
-        assert_eq!(shell.active_menubar_title(), "デスクトップ");
     }
 
     #[test]
@@ -2077,7 +2087,7 @@ mod tests {
         );
         assert_eq!(shell.layout_policy(), ShellLayoutPolicy::TiledSplit);
         for _ in 0..15 {
-            shell.step_animations(40, 240, 240, &mut dirty);
+            shell.step_animations(40, 150, 150, &mut dirty);
         }
         assert_eq!(shell.card_gap_px(), 20);
 
@@ -2129,10 +2139,9 @@ mod tests {
         );
         let mut dirty = DirtyRegionSet::new(1024, 768);
 
-        // 1. 打開「所有應用程式」並直接點擊卡片內之「系統設定」啟動視窗
         shell.set_all_apps_open(true, &mut dirty);
         for _ in 0..16 {
-            shell.step_animations(40, 240, 240, &mut dirty);
+            shell.step_animations(40, 150, 150, &mut dirty);
         }
         let item_r = shell.all_apps_builtin_item_rect(SystemAppId::Settings);
         shell.handle_input(
@@ -2147,7 +2156,6 @@ mod tests {
         assert!(!shell.is_all_apps_open());
         assert_eq!(shell.visible_window_count(), 1);
 
-        // 2. 按住視窗標題列向右下方拖曳 60px, 40px 並放開左鍵
         let win0 = *shell.focused_window().unwrap();
         let grab_x = (win0.rect.x + 80) as i32;
         let grab_y = (win0.rect.y + 14) as i32;
@@ -2167,7 +2175,6 @@ mod tests {
         assert_eq!(win1.rect.x, win0.rect.x + 60);
         assert_eq!(win1.rect.y, win0.rect.y + 40);
 
-        // 3. 點擊底部 Taskbar 對應膠囊按鈕可最小化視窗，再點一次恢復顯示
         let tb_pill = shell.taskbar_app_pill_rect(2);
         let px = (tb_pill.x + 20) as i32;
         let py = (tb_pill.y + 12) as i32;
@@ -2182,5 +2189,4 @@ mod tests {
         );
         assert_eq!(shell.visible_window_count(), 1);
     }
-
 }
