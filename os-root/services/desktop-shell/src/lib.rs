@@ -1549,11 +1549,11 @@ impl LiberateDesktopShell {
                     }
 
                     self.promote_slot_to_top(slot as u8);
-                    if y < (vis_r.y + 38) as i32 {
+                    if y < (wcopy.rect.y + 38) as i32 {
                         self.dragging_win = Some(DragState {
                             window_id: wcopy.window_id,
-                            grab_dx: x - vis_r.x as i32,
-                            grab_dy: y - vis_r.y as i32,
+                            grab_dx: x - wcopy.rect.x as i32,
+                            grab_dy: y - wcopy.rect.y as i32,
                             press_x: x,
                             press_y: y,
                         });
