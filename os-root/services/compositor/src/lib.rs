@@ -49,7 +49,7 @@ impl GlyphProvider for BuiltinFontAtlasProvider {
 
 pub const Q16_ONE: i32 = 65_536;
 pub const MAX_DIRTY_RECTS: usize = 8;
-pub const MAX_SCENE_CMDS: usize = 192;
+pub const MAX_SCENE_CMDS: usize = 320;
 const L1_STRIP_WIDTH: usize = 1024;
 
 // ============================================================================
@@ -174,6 +174,235 @@ impl Spring1D {
             self.vel_q16 = 0;
         }
         self.position_px()
+    }
+}
+
+
+/// 按鈕懸浮放大與接近邊緣時之非對稱果凍拉扯幾何參數（純整數定點運算）
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct JellyParams {
+    /// 懸浮等比放大千分比 (1000 = 1.00x, 1080 = 1.08x)
+    pub scale_permille: u16,
+    /// 整體磁吸微位移 (像素)
+    pub shift_x: i16,
+    pub shift_y: i16,
+    /// 朝向滑鼠邊緣之非對稱果凍弧形拉扯量 (像素，正值向右/下凸出，負值向左/上凸出)
+    pub pull_x: i16,
+    pub pull_y: i16,
+    /// 滑鼠焦點座標（決定果凍弧形凸起之波峰位置）
+    pub focus_x: i16,
+    pub focus_y: i16,
+}
+
+impl JellyParams {
+    pub const IDENTITY: Self = Self {
+        scale_permille: 1000,
+        shift_x: 0,
+        shift_y: 0,
+        pull_x: 0,
+        pull_y: 0,
+        focus_x: 0,
+        focus_y: 0,
+    };
+
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.scale_permille == 1000
+            && self.shift_x == 0
+            && self.shift_y == 0
+            && self.pull_x == 0
+            && self.pull_y == 0
+    }
+}
+
+/// 計算包含懸浮放大與果凍拉扯最大外擴邊界之安全髒矩形（供局部重繪零殘影更新）
+#[inline]
+pub fn jelly_outer_bounds(rect: Rect, jp: JellyParams) -> Rect {
+    if rect.is_empty() {
+        return Rect::EMPTY;
+    }
+    let scale_pad_x = ((rect.w * 14) / 100).max(6);
+    let scale_pad_y = ((rect.h * 14) / 100).max(6);
+    let pad_x = scale_pad_x + (jp.shift_x.unsigned_abs() as u32) + (jp.pull_x.unsigned_abs() as u32) + 3;
+    let pad_y = scale_pad_y + (jp.shift_y.unsigned_abs() as u32) + (jp.pull_y.unsigned_abs() as u32) + 3;
+    Rect::new(
+        rect.x.saturating_sub(pad_x),
+        rect.y.saturating_sub(pad_y),
+        rect.w.saturating_add(pad_x * 2),
+        rect.h.saturating_add(pad_y * 2),
+    )
+}
+
+/// 單一互動按鈕之欠阻尼果凍彈簧追蹤器（k=420, c=22，滑鼠離開邊緣時具真實果凍回彈感）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct JellySlot {
+    scale_spring: Spring1D,
+    shift_x_spring: Spring1D,
+    shift_y_spring: Spring1D,
+    pull_x_spring: Spring1D,
+    pull_y_spring: Spring1D,
+    focus_x: i16,
+    focus_y: i16,
+    engaged: bool,
+}
+
+impl Default for JellySlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JellySlot {
+    pub const PROXIMITY_PX: i32 = 14;
+
+    pub const fn new() -> Self {
+        Self {
+            scale_spring: Spring1D::new_custom(1000, 420, 24),
+            shift_x_spring: Spring1D::new_custom(0, 420, 22),
+            shift_y_spring: Spring1D::new_custom(0, 420, 22),
+            pull_x_spring: Spring1D::new_custom(0, 440, 20),
+            pull_y_spring: Spring1D::new_custom(0, 440, 20),
+            focus_x: 0,
+            focus_y: 0,
+            engaged: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    #[inline]
+    pub const fn params(&self) -> JellyParams {
+        JellyParams {
+            scale_permille: self.scale_spring.position_px().clamp(850, 1250) as u16,
+            shift_x: self.shift_x_spring.position_px().clamp(-12, 12) as i16,
+            shift_y: self.shift_y_spring.position_px().clamp(-12, 12) as i16,
+            pull_x: self.pull_x_spring.position_px().clamp(-14, 14) as i16,
+            pull_y: self.pull_y_spring.position_px().clamp(-12, 12) as i16,
+            focus_x: self.focus_x,
+            focus_y: self.focus_y,
+        }
+    }
+
+    #[inline]
+    pub const fn is_active_or_settling(&self) -> bool {
+        self.engaged
+            || !self.scale_spring.is_settled()
+            || !self.shift_x_spring.is_settled()
+            || !self.shift_y_spring.is_settled()
+            || !self.pull_x_spring.is_settled()
+            || !self.pull_y_spring.is_settled()
+    }
+
+    /// 根據滑鼠座標 `(mx, my)` 與按鈕原始 `rect` 更新懸浮放大與邊緣果凍拉扯目標（回傳是否需要追蹤重繪）
+    pub fn update_pointer(&mut self, rect: Rect, mx: i32, my: i32, enabled: bool) -> bool {
+        if !enabled || rect.is_empty() {
+            let was_active = !self.params().is_identity();
+            if was_active {
+                self.reset();
+            }
+            return was_active;
+        }
+
+        let rx0 = rect.x as i32;
+        let ry0 = rect.y as i32;
+        let rx1 = rect.right() as i32;
+        let ry1 = rect.bottom() as i32;
+
+        let dx_out = if mx < rx0 {
+            rx0 - mx
+        } else if mx >= rx1 {
+            mx - rx1 + 1
+        } else {
+            0
+        };
+        let dy_out = if my < ry0 {
+            ry0 - my
+        } else if my >= ry1 {
+            my - ry1 + 1
+        } else {
+            0
+        };
+        let out_dist = dx_out.max(dy_out);
+
+        if out_dist >= Self::PROXIMITY_PX {
+            let was_engaged = self.engaged;
+            self.engaged = false;
+            self.scale_spring.set_target(1000);
+            self.shift_x_spring.set_target(0);
+            self.shift_y_spring.set_target(0);
+            self.pull_x_spring.set_target(0);
+            self.pull_y_spring.set_target(0);
+            return was_engaged || !self.scale_spring.is_settled() || !self.pull_x_spring.is_settled();
+        }
+
+        self.engaged = true;
+        self.focus_x = mx.clamp(-16_000, 16_000) as i16;
+        self.focus_y = my.clamp(-16_000, 16_000) as i16;
+
+        // 接近度權重 (0..=256)：位於按鈕內部為 256，外部 14px 磁吸圈內平滑遞增
+        let prox_q8 = ((Self::PROXIMITY_PX - out_dist) * 256) / Self::PROXIMITY_PX;
+        let max_dim = rect.w.max(rect.h);
+        let max_scale_boost: i32 = if max_dim <= 64 {
+            88 // 小圖示／圓鈕放大 ~8.8%
+        } else if max_dim <= 190 {
+            56 // 中型膠囊按鈕放大 ~5.6%
+        } else {
+            24 // 寬幅設定列放大 ~2.4%
+        };
+        let inside_bonus = if out_dist == 0 { 256 } else { (prox_q8 * 3) / 4 };
+        self.scale_spring
+            .set_target(1000 + ((max_scale_boost * inside_bonus) >> 8));
+
+        let cx = rx0 + (rect.w as i32) / 2;
+        let cy = ry0 + (rect.h as i32) / 2;
+        let hw = ((rect.w as i32) / 2).max(1);
+        let hh = ((rect.h as i32) / 2).max(1);
+
+        // 正規化中心偏移 (-340..=340；|n| ≈ 256 代表正處於按鈕邊緣，此時果凍拉扯感最強)
+        let nx_q8 = (((mx - cx) * 256) / hw).clamp(-340, 340);
+        let ny_q8 = (((my - cy) * 256) / hh).clamp(-340, 340);
+
+        let shift_x = ((((nx_q8 * 3) / 256) * prox_q8) + 128) >> 8;
+        let shift_y = ((((ny_q8 * 3) / 256) * prox_q8) + 128) >> 8;
+        self.shift_x_spring.set_target(shift_x);
+        self.shift_y_spring.set_target(shift_y);
+
+        // 二次邊緣親和力曲線：中心處接近 0，愈貼近四邊與外圍磁吸圈拉扯愈明顯（最高 ±6px）
+        let edge_x_q8 = (nx_q8 * nx_q8.abs()) >> 8;
+        let edge_y_q8 = (ny_q8 * ny_q8.abs()) >> 8;
+        let pull_x = ((((edge_x_q8 * 6) / 256) * prox_q8) / 256).clamp(-7, 7);
+        let pull_y = ((((edge_y_q8 * 5) / 256) * prox_q8) / 256).clamp(-6, 6);
+        self.pull_x_spring.set_target(pull_x);
+        self.pull_y_spring.set_target(pull_y);
+        true
+    }
+
+    pub fn step_ms(&mut self, dt_ms: u32) -> bool {
+        let mut moving = false;
+        if !self.scale_spring.is_settled() {
+            self.scale_spring.step_ms(dt_ms);
+            moving = true;
+        }
+        if !self.shift_x_spring.is_settled() {
+            self.shift_x_spring.step_ms(dt_ms);
+            moving = true;
+        }
+        if !self.shift_y_spring.is_settled() {
+            self.shift_y_spring.step_ms(dt_ms);
+            moving = true;
+        }
+        if !self.pull_x_spring.is_settled() {
+            self.pull_x_spring.step_ms(dt_ms);
+            moving = true;
+        }
+        if !self.pull_y_spring.is_settled() {
+            self.pull_y_spring.step_ms(dt_ms);
+            moving = true;
+        }
+        moving
     }
 }
 
@@ -342,6 +571,10 @@ pub enum UiIconKind {
     BackChevron = 12,  // 返回箭咀
     PaletteSpark = 13, // 個人化主題圖示
     PointerCursor = 14,// 現代抗鋸齒深色白邊游標
+    WinMinimize = 15,  // 視窗縮小橫線圖示
+    WinMaximize = 16,  // 視窗放大方框圖示
+    WinRestore = 17,   // 視窗還原雙疊框圖示
+    WinClose = 18,     // 視窗關閉叉號圖示
 }
 
 pub const AURORA_LUT_SIZE: usize = 256;
@@ -463,6 +696,19 @@ pub enum DrawCmd<'a> {
         thickness: u16,
         color: RgbaColor,
     },
+    JellyRoundedRect {
+        rect: Rect,
+        radius: u16,
+        color: RgbaColor,
+        jelly: JellyParams,
+    },
+    JellyRoundedBorder {
+        rect: Rect,
+        radius: u16,
+        thickness: u16,
+        color: RgbaColor,
+        jelly: JellyParams,
+    },
     Icon {
         x: u32,
         y: u32,
@@ -491,6 +737,11 @@ impl<'a> DrawCmd<'a> {
             | Self::RoundedRect { rect, .. }
             | Self::RoundedGradient { rect, .. }
             | Self::RoundedBorder { rect, .. } => (rect.y, rect.bottom()),
+            Self::JellyRoundedRect { rect, jelly, .. }
+            | Self::JellyRoundedBorder { rect, jelly, .. } => {
+                let b = jelly_outer_bounds(rect, jelly);
+                (b.y, b.bottom())
+            }
             Self::DropShadow {
                 caster,
                 blur,
@@ -643,6 +894,52 @@ impl<'a> SceneBuilder<'a> {
         }
     }
 
+    pub fn jelly_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radius: u16,
+        color: RgbaColor,
+        jelly: JellyParams,
+    ) {
+        if rect.is_empty() || color.a == 0 {
+            return;
+        }
+        if jelly.is_identity() {
+            self.rounded_rect(rect, radius, color);
+        } else {
+            self.push(DrawCmd::JellyRoundedRect {
+                rect,
+                radius,
+                color,
+                jelly,
+            });
+        }
+    }
+
+    pub fn jelly_rounded_border(
+        &mut self,
+        rect: Rect,
+        radius: u16,
+        thickness: u16,
+        color: RgbaColor,
+        jelly: JellyParams,
+    ) {
+        if rect.is_empty() || thickness == 0 || color.a == 0 {
+            return;
+        }
+        if jelly.is_identity() {
+            self.rounded_border(rect, radius, thickness, color);
+        } else {
+            self.push(DrawCmd::JellyRoundedBorder {
+                rect,
+                radius,
+                thickness,
+                color,
+                jelly,
+            });
+        }
+    }
+
     pub fn icon(&mut self, x: u32, y: u32, size: u16, kind: UiIconKind, color: RgbaColor) {
         if size > 0 && color.a > 0 {
             self.push(DrawCmd::Icon {
@@ -753,7 +1050,8 @@ const fn scale_rgba(c: RgbaColor, cov: u8) -> RgbaColor {
     if cov == 0 || c.a == 0 {
         return RgbaColor::rgba(c.r, c.g, c.b, 0);
     }
-    let a = ((c.a as u32 * cov as u32 + 127) / 255) as u8;
+    let c256 = (cov as u32) + ((cov as u32) >> 7);
+    let a = ((c.a as u32 * c256 + 128) >> 8) as u8;
     RgbaColor::rgba(c.r, c.g, c.b, a)
 }
 
@@ -1241,6 +1539,35 @@ fn rasterize_icon_on_strip(
                 if d <= 5 && !(nx == 8 && ny == 8) { 245 } else { 0 }
             }
             UiIconKind::PointerCursor => 0,
+            UiIconKind::WinMinimize => {
+                if (4..=11).contains(&nx) && (7..=8).contains(&ny) { 245 } else { 0 }
+            }
+            UiIconKind::WinMaximize => {
+                let on_box = (4..=11).contains(&nx)
+                    && (4..=11).contains(&ny)
+                    && (nx == 4 || nx == 11 || ny == 4 || ny == 11 || ny == 5);
+                if on_box { 245 } else { 0 }
+            }
+            UiIconKind::WinRestore => {
+                let front = (4..=9).contains(&nx)
+                    && (6..=11).contains(&ny)
+                    && (nx == 4 || nx == 9 || ny == 6 || ny == 11);
+                let back = ((6..=11).contains(&nx) && ny == 4)
+                    || (nx == 11 && (4..=9).contains(&ny));
+                if front || back { 245 } else { 0 }
+            }
+            UiIconKind::WinClose => {
+                let in_box = (4..=11).contains(&nx) && (4..=11).contains(&ny);
+                let d1 = (nx - ny).abs();
+                let d2 = ((nx + ny) - 15).abs();
+                if in_box && (d1 == 0 || d2 == 0) {
+                    245
+                } else if in_box && (d1 == 1 || d2 == 1) {
+                    85
+                } else {
+                    0
+                }
+            }
         };
 
         if cov > 0 {
@@ -1273,6 +1600,115 @@ fn rasterize_aurora_cached_strip(
     for dst in &mut strip[(ox0 - sx) as usize..(ox1 - sx) as usize] {
         *dst = lut_row[((nx_q8 >> 8) as usize) & (AURORA_LUT_SIZE - 1)];
         nx_q8 = nx_q8.wrapping_add(x_step_q8);
+    }
+}
+
+
+/// 計算單一掃描線 `y` 上經懸浮放大與邊緣果凍拉扯後之等效水平區間與圓角半徑（每列僅幾次整數乘法，零浮點）
+#[inline]
+fn compute_jelly_row_rect(base: Rect, radius: u16, jp: JellyParams, y: u32) -> Option<(Rect, u16)> {
+    let sc = (jp.scale_permille as i32).clamp(750, 1350);
+    let new_w = (((base.w as i32) * sc + 500) / 1000).max(4);
+    let new_h = (((base.h as i32) * sc + 500) / 1000).max(4);
+
+    let cx2 = (base.x as i32) * 2 + (base.w as i32) + (jp.shift_x as i32) * 2;
+    let cy2 = (base.y as i32) * 2 + (base.h as i32) + (jp.shift_y as i32) * 2;
+    let mut x0 = (cx2 - new_w) / 2;
+    let mut x1 = x0 + new_w;
+    let mut y0 = (cy2 - new_h) / 2;
+    let mut y1 = y0 + new_h;
+
+    let py = (jp.pull_y as i32).clamp(-12, 12);
+    if py < 0 {
+        y0 += py;
+        y1 += py / 4;
+    } else if py > 0 {
+        y1 += py;
+        y0 += py / 4;
+    }
+
+    let yi = y as i32;
+    if yi < y0 || yi >= y1 {
+        return None;
+    }
+
+    let px = (jp.pull_x as i32).clamp(-14, 14);
+    if px != 0 {
+        let ry = new_h.max(24);
+        let dy = (yi - (jp.focus_y as i32)).abs();
+        if dy < ry {
+            let t = ((ry - dy) * 256) / ry;
+            let wy = (t * t) >> 8; // 0..=256 平滑鐘形包絡
+            if px > 0 {
+                x1 += (px * wy + 128) >> 8;
+                x0 += (px * wy) >> 10;
+            } else {
+                let apx = -px;
+                x0 -= (apx * wy + 128) >> 8;
+                x1 -= (apx * wy) >> 10;
+            }
+        }
+    }
+
+    let rx0 = x0.max(0) as u32;
+    let rx1 = x1.max((rx0 as i32) + 2) as u32;
+    let ry0 = y0.max(0) as u32;
+    let ry1 = y1.max((ry0 as i32) + 2) as u32;
+    let eff_r = (((radius as u32) * (sc as u32) + 500) / 1000).min(64) as u16;
+    Some((Rect::new(rx0, ry0, rx1 - rx0, ry1 - ry0), eff_r))
+}
+
+fn rasterize_rounded_border_strip(
+    rect: Rect,
+    radius: u16,
+    thickness: u16,
+    color: RgbaColor,
+    sx: u32,
+    sx_end: u32,
+    y: u32,
+    strip: &mut [RgbColor],
+) {
+    let ox0 = rect.x.max(sx);
+    let ox1 = rect.right().min(sx_end);
+    if ox1 <= ox0 {
+        return;
+    }
+    let t = thickness as u32;
+    let inner = rect.inset(t);
+    let inner_r = radius.saturating_sub(thickness);
+    let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
+
+    if y >= rect.y + r && y < rect.bottom().saturating_sub(r) && !inner.is_empty() {
+        let lx1 = inner.x.min(ox1);
+        if lx1 > ox0 {
+            for px in &mut strip[(ox0 - sx) as usize..(lx1 - sx) as usize] {
+                *px = color.blend_over(*px);
+            }
+        }
+        let rx0 = inner.right().max(ox0);
+        if ox1 > rx0 {
+            for px in &mut strip[(rx0 - sx) as usize..(ox1 - sx) as usize] {
+                *px = color.blend_over(*px);
+            }
+        }
+        return;
+    }
+
+    for px in ox0..ox1 {
+        let cov_out = rounded_rect_coverage_2x(px as i32, y as i32, rect, radius);
+        if cov_out == 0 {
+            continue;
+        }
+        let cov_in = if inner.is_empty() {
+            0
+        } else {
+            rounded_rect_coverage_2x(px as i32, y as i32, inner, inner_r)
+        };
+        let cov = cov_out.saturating_sub(cov_in);
+        if cov > 0 {
+            let i = (px - sx) as usize;
+            strip[i] = scale_rgba(color, cov).blend_over(strip[i]);
+        }
     }
 }
 
@@ -1379,48 +1815,27 @@ fn rasterize_cmd_on_strip(
             thickness,
             color,
         } => {
-            let ox0 = rect.x.max(sx);
-            let ox1 = rect.right().min(sx_end);
-            if ox1 <= ox0 {
-                return;
+            rasterize_rounded_border_strip(rect, radius, thickness, color, sx, sx_end, y, strip);
+        }
+        DrawCmd::JellyRoundedRect {
+            rect,
+            radius,
+            color,
+            jelly,
+        } => {
+            if let Some((row_r, eff_rad)) = compute_jelly_row_rect(rect, radius, jelly, y) {
+                rasterize_rounded_fill_strip(row_r, eff_rad, color, sx, sx_end, y, strip);
             }
-            let t = thickness as u32;
-            let inner = rect.inset(t);
-            let inner_r = radius.saturating_sub(thickness);
-            let r = (radius as u32).min(rect.w / 2).min(rect.h / 2);
-
-            // 中間直線邊框列快速路徑：直接跳過內部空白區段
-            if y >= rect.y + r && y < rect.bottom().saturating_sub(r) && !inner.is_empty() {
-                let lx1 = inner.x.min(ox1);
-                if lx1 > ox0 {
-                    for px in &mut strip[(ox0 - sx) as usize..(lx1 - sx) as usize] {
-                        *px = color.blend_over(*px);
-                    }
-                }
-                let rx0 = inner.right().max(ox0);
-                if ox1 > rx0 {
-                    for px in &mut strip[(rx0 - sx) as usize..(ox1 - sx) as usize] {
-                        *px = color.blend_over(*px);
-                    }
-                }
-                return;
-            }
-
-            for px in ox0..ox1 {
-                let cov_out = rounded_rect_coverage_2x(px as i32, y as i32, rect, radius);
-                if cov_out == 0 {
-                    continue;
-                }
-                let cov_in = if inner.is_empty() {
-                    0
-                } else {
-                    rounded_rect_coverage_2x(px as i32, y as i32, inner, inner_r)
-                };
-                let cov = cov_out.saturating_sub(cov_in);
-                if cov > 0 {
-                    let i = (px - sx) as usize;
-                    strip[i] = scale_rgba(color, cov).blend_over(strip[i]);
-                }
+        }
+        DrawCmd::JellyRoundedBorder {
+            rect,
+            radius,
+            thickness,
+            color,
+            jelly,
+        } => {
+            if let Some((row_r, eff_rad)) = compute_jelly_row_rect(rect, radius, jelly, y) {
+                rasterize_rounded_border_strip(row_r, eff_rad, thickness, color, sx, sx_end, y, strip);
             }
         }
         DrawCmd::Icon {
@@ -1679,6 +2094,52 @@ mod tests {
             .filter(|&&c| c != LiberatePalette::PRIMARY)
             .count();
         assert!(changed_px > 40, "CJK glyphs must rasterize visible anti-aliased strokes");
+    }
+
+
+    #[test]
+    fn verify_step13b5a_hw_perf_tiers_pentium3_coresolo_and_jelly_edge_pull() {
+        use abi::ipc_proto::{assess_hardware_visual_tier, HardwarePerfTier};
+
+        // 1. 硬件性能自動評估：Pentium III (128MB, 48us/scanline) 與 Core Solo+ (512MB, 8us/scanline)
+        let (p3_tier, p3_vfx) = assess_hardware_visual_tier(128, 48, false);
+        assert_eq!(p3_tier, HardwarePerfTier::Pentium3Class);
+        assert!(p3_vfx.animations && p3_vfx.translucency && p3_vfx.hover_jelly);
+        assert!(!p3_vfx.ambient_shadows);
+
+        let (cs_tier, cs_vfx) = assess_hardware_visual_tier(512, 8, false);
+        assert_eq!(cs_tier, HardwarePerfTier::CoreSoloOrAbove);
+        assert!(cs_vfx.animations && cs_vfx.translucency && cs_vfx.hover_jelly && cs_vfx.ambient_shadows);
+
+        let (emb_tier, emb_vfx) = assess_hardware_visual_tier(32, 180, false);
+        assert_eq!(emb_tier, HardwarePerfTier::EmbeddedMinimal);
+        assert!(!emb_vfx.animations && !emb_vfx.translucency);
+
+        // 2. 果凍邊緣拉扯與懸浮放大測試：滑鼠接近按鈕右邊緣 (x=43, y=16) 時，右側中段掃描線明顯向右弧形凸出
+        let btn = Rect::new(16, 8, 24, 16); // x: 16..40, y: 8..24
+        let mut slot = JellySlot::new();
+        assert!(slot.update_pointer(btn, 43, 16, true));
+        for _ in 0..10 {
+            slot.step_ms(16);
+        }
+        let jp = slot.params();
+        assert!(jp.scale_permille > 1000);
+        assert!(jp.pull_x > 0, "right-edge proximity must pull right edge outward");
+
+        let mut sink = MemorySurfaceSink::new();
+        let mut scene = SceneBuilder::new(LiberatePalette::PRIMARY);
+        scene.jelly_rounded_rect(
+            btn,
+            5,
+            RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+            jp,
+        );
+        let mut dirty = DirtyRegionSet::new(64, 32);
+        dirty.mark_dirty(jelly_outer_bounds(btn, jp));
+        scene.present_dirty(&dirty, &mut sink).unwrap();
+
+        // 原始右邊界為 x=39；經懸浮放大與右邊緣果凍拉扯後，中線 y=16 於 x=42 處必須已被果凍弧面覆蓋
+        assert_eq!(sink.pixels[16 * 64 + 42], LiberatePalette::SECONDARY);
     }
 
 }
