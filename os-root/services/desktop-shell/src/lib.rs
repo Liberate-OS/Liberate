@@ -4,18 +4,23 @@
 
 pub mod jelly_bank;
 
+use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
+
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
     derive_shell_layout_policy, AppPersonalityOrigin, DisplaySurfaceInfo, GlobalMenuBarExport,
     InputEventMsg, InputModalityMask, LanguageProfilePayload, NavAction, ShellLayoutPolicy,
-    TrustedOverlayKind, TrustedOverlayMsg, VisualEffectsConfig,
+    HardwarePerfTier, TrustedOverlayKind, TrustedOverlayMsg, VisualEffectsConfig,
 };
 use services_compositor::{
     ease_out_back_subtle_q16, ease_out_quart_q16, lerp_i32_q16, lerp_unclamped_i32_q16,
-    line_height_for_scale, measure_text_width, DirtyRegionSet, Rect, RenderBackendTier,
+    line_height_for_scale, measure_text_width, DirtyRegionSet, JellyParams, Rect,
+    RenderBackendTier,
     SceneBuilder, Spring1D, UiIconKind, Q16_ONE,
 };
-use services_i18n::{tr, DialectId, InputMethodId, LanguageProfile, LocaleId, TextKey};
+use services_i18n::{
+    perf_tier_key, tr, DialectId, InputMethodId, LanguageProfile, LocaleId, TextKey,
+};
 
 pub const MAX_EXTERNAL_APPS: usize = 12;
 pub const MAX_OPEN_WINDOWS: usize = 6;
@@ -353,6 +358,7 @@ pub struct LiberateDesktopShell {
     policy: ShellLayoutPolicy,
     lang_profile: LanguageProfile,
     input_method: InputMethodId,
+    perf_tier: HardwarePerfTier,
     vfx: VisualEffectsConfig,
     telemetry: ShellSystemTelemetry,
     all_apps_open: bool,
@@ -377,6 +383,7 @@ pub struct LiberateDesktopShell {
     menubar_offset_spring: Spring1D,
     scroll_x_spring: Spring1D,
     card_gap_spring: Spring1D,
+    jelly: JellyBank,
 }
 
 impl LiberateDesktopShell {
@@ -423,6 +430,7 @@ impl LiberateDesktopShell {
             policy,
             lang_profile,
             input_method,
+            perf_tier: HardwarePerfTier::CoreSoloOrAbove,
             vfx: VisualEffectsConfig::core_solo_full(),
             telemetry,
             all_apps_open: false,
@@ -447,7 +455,23 @@ impl LiberateDesktopShell {
             menubar_offset_spring: Spring1D::new_custom(0, 520, 46),
             scroll_x_spring: Spring1D::new_custom(0, 460, 43),
             card_gap_spring: Spring1D::new_custom(init_gap, 460, 43),
+            jelly: JellyBank::new(),
         }
+    }
+
+    pub const fn hardware_perf_tier(&self) -> HardwarePerfTier {
+        self.perf_tier
+    }
+
+    pub fn apply_hardware_assessment(
+        &mut self,
+        tier: HardwarePerfTier,
+        recommended_vfx: VisualEffectsConfig,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.perf_tier = tier;
+        self.set_visual_effects(recommended_vfx, dirty);
+        dirty.mark_full();
     }
 
     pub const fn visual_effects(&self) -> VisualEffectsConfig {
@@ -463,6 +487,9 @@ impl LiberateDesktopShell {
             return;
         }
         self.vfx = vfx;
+        if !vfx.hover_jelly {
+            self.jelly.reset_all(dirty);
+        }
         if !vfx.animations {
             self.enter_progress_q16 = Q16_ONE;
             let bar_h = self.menubar_height() as i32;
@@ -491,6 +518,112 @@ impl LiberateDesktopShell {
                 .iter()
                 .any(|w| w.open && !w.minimized && w.is_animating())
             || self.ghosts.iter().any(|g| g.active)
+            || (self.vfx.hover_jelly && self.jelly.has_active())
+    }
+
+    #[inline]
+    pub fn jelly_params(&self, id: JellyBtnId) -> JellyParams {
+        if self.vfx.hover_jelly {
+            self.jelly.params(id)
+        } else {
+            JellyParams::IDENTITY
+        }
+    }
+
+    fn collect_jelly_targets(&self) -> JellyTargetSet {
+        let mut t = JellyTargetSet::empty();
+        if self.policy == ShellLayoutPolicy::Headless
+            || self.trusted_overlay.kind != TrustedOverlayKind::None
+            || self.dragging_win.is_some()
+        {
+            return t;
+        }
+        let (_, _, uw, uh) = self.surface.usable_rect();
+        if uw < 480 || uh < 320 {
+            return t;
+        }
+        t.set(JellyBtnId::StartButton, self.start_button_rect());
+        for idx in 0..BUILTIN_APPS.len() {
+            if let Some(id) = JellyBtnId::taskbar_pill(idx) {
+                t.set(id, self.taskbar_app_pill_rect(idx));
+            }
+        }
+        if self.is_top_menubar_visible() {
+            t.set(JellyBtnId::MenuBarIme, self.menubar_input_method_pill_rect());
+        }
+        if self.all_apps_open {
+            let (t1_r, t2_r) = self.all_apps_tab_rects();
+            t.set(JellyBtnId::StartTabApps, t1_r);
+            t.set(JellyBtnId::StartTabWidgets, t2_r);
+            if !self.widgets_tab_active {
+                for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
+                    if let Some(id) = JellyBtnId::start_app_item(idx) {
+                        t.set(id, self.all_apps_builtin_item_rect(app));
+                    }
+                }
+            }
+        } else {
+            if let Some(fw) = self.focused_window() {
+                if !fw.is_animating() {
+                    let vr = fw.current_display_rect();
+                    if vr.w >= 170 && vr.h >= 34 {
+                        t.set(JellyBtnId::WinMinimize, Self::minimize_rect_for(vr));
+                        t.set(JellyBtnId::WinMaximize, Self::maximize_rect_for(vr));
+                        t.set(JellyBtnId::WinClose, Self::close_rect_for(vr));
+                    }
+                    if fw.app == SystemAppId::Settings && vr.w >= 340 && vr.h >= 260 {
+                        let lbtn = Self::settings_language_button_rect_for(vr);
+                        if lbtn.bottom() + 8 < vr.bottom() {
+                            t.set(JellyBtnId::SettingsLang, lbtn);
+                        }
+                        let dbtn = Self::settings_dialect_button_rect_for(vr);
+                        if dbtn.bottom() + 16 < vr.bottom() {
+                            t.set(JellyBtnId::SettingsDialect, dbtn);
+                        }
+                        let ibtn = Self::settings_ime_button_rect_for(vr);
+                        if ibtn.bottom() + 8 < vr.bottom() {
+                            t.set(JellyBtnId::SettingsIme, ibtn);
+                        }
+                        for i in 0..4 {
+                            if let Some(vid) = JellyBtnId::settings_vfx_toggle(i) {
+                                let tr_btn = Self::settings_vfx_toggle_rect_for(vr, i);
+                                if tr_btn.bottom() + 6 < vr.bottom() {
+                                    t.set(vid, tr_btn);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let cursor_in_win = self.windows.iter().any(|w| {
+                w.open
+                    && !w.minimized
+                    && (w.maximized
+                        || w.current_display_rect()
+                            .contains_point(self.cursor_x, self.cursor_y))
+            });
+            if !cursor_in_win {
+                for idx in 0..BUILTIN_APPS.len() {
+                    if let Some(id) = JellyBtnId::desktop_icon(idx) {
+                        t.set(id, self.desktop_icon_rect(idx));
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    #[inline]
+    fn sync_jelly_hover(&mut self, dirty: &mut DirtyRegionSet) {
+        let targets = self.collect_jelly_targets();
+        self.jelly.sync_pointer(
+            &targets,
+            self.cursor_x,
+            self.cursor_y,
+            self.vfx.hover_jelly,
+            dirty,
+        );
     }
 
     pub fn active_ghost_count(&self) -> usize {
@@ -723,8 +856,9 @@ impl LiberateDesktopShell {
         };
 
         let ws = self.workspace_usable_rect();
-        let win_w = ((ws.w * 60) / 100).clamp(400, 620).min(ws.w.saturating_sub(24));
-        let win_h = ((ws.h * 76) / 100).clamp(290, 440).min(ws.h.saturating_sub(16));
+        let min_h = if app == SystemAppId::Settings { 380 } else { 290 };
+        let win_w = ((ws.w * 60) / 100).clamp(420, 620).min(ws.w.saturating_sub(24));
+        let win_h = ((ws.h * 78) / 100).clamp(min_h, 448).min(ws.h.saturating_sub(12));
         let cascade = ((self.open_window_count() as u32) % 4) * 24;
         let wx = (ws.x + (ws.w.saturating_sub(win_w)) / 2)
             .max(ws.x + 88)
@@ -968,16 +1102,49 @@ impl LiberateDesktopShell {
         Self::minimize_rect_for(win.rect)
     }
 
+    #[inline]
+    fn settings_language_button_rect_for(r: Rect) -> Rect {
+        Rect::new(r.x + 22, r.y + 64, r.w.saturating_sub(44), 30)
+    }
+
+    #[inline]
+    fn settings_dialect_button_rect_for(r: Rect) -> Rect {
+        Rect::new(r.x + 22, r.y + 120, r.w.saturating_sub(44), 30)
+    }
+
+    #[inline]
+    fn settings_ime_button_rect_for(r: Rect) -> Rect {
+        Rect::new(r.x + 22, r.y + 198, r.w.saturating_sub(44), 30)
+    }
+
+    #[inline]
+    fn settings_vfx_toggle_rect_for(r: Rect, idx: usize) -> Rect {
+        if idx >= 4 {
+            return Rect::EMPTY;
+        }
+        let full_w = r.w.saturating_sub(44);
+        let cell_w = full_w.saturating_sub(12) / 2;
+        let col = (idx % 2) as u32;
+        let row = (idx / 2) as u32;
+        let x = r.x + 22 + col * (cell_w + 12);
+        let y = r.y + 264 + row * 36;
+        Rect::new(x, y, cell_w, 30)
+    }
+
     pub fn settings_language_button_rect(win: &ManagedWindow) -> Rect {
-        Rect::new(win.rect.x + 22, win.rect.y + 68, win.rect.w.saturating_sub(44), 32)
+        Self::settings_language_button_rect_for(win.rect)
     }
 
     pub fn settings_dialect_button_rect(win: &ManagedWindow) -> Rect {
-        Rect::new(win.rect.x + 22, win.rect.y + 132, win.rect.w.saturating_sub(44), 32)
+        Self::settings_dialect_button_rect_for(win.rect)
     }
 
     pub fn settings_ime_button_rect(win: &ManagedWindow) -> Rect {
-        Rect::new(win.rect.x + 22, win.rect.y + 218, win.rect.w.saturating_sub(44), 32)
+        Self::settings_ime_button_rect_for(win.rect)
+    }
+
+    pub fn settings_vfx_toggle_rect(win: &ManagedWindow, idx: usize) -> Rect {
+        Self::settings_vfx_toggle_rect_for(win.rect, idx)
     }
 
     pub fn taskbar_app_pill_rect(&self, target_idx: usize) -> Rect {
@@ -1084,6 +1251,7 @@ impl LiberateDesktopShell {
             return;
         }
         self.all_apps_open = open;
+        self.jelly.reset_all(dirty);
         let bar_h = self.menubar_height() as i32;
         if open {
             self.start_screen_elapsed_ms = 0;
@@ -1224,6 +1392,8 @@ impl LiberateDesktopShell {
                             dirty.mark_dirty(Self::window_visual_bounds(new_rect));
                         }
                     }
+                } else {
+                    self.sync_jelly_hover(dirty);
                 }
                 true
             }
@@ -1237,6 +1407,7 @@ impl LiberateDesktopShell {
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
                 self.dragging_win = None;
+                self.sync_jelly_hover(dirty);
                 dirty.mark_dirty(old_r);
                 dirty.mark_dirty(Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22));
                 true
@@ -1369,8 +1540,26 @@ impl LiberateDesktopShell {
                             self.lang_profile.cycle_dialect_in_current_locale();
                         } else if Self::settings_ime_button_rect(&wcopy).contains_point(x, y) {
                             self.input_method = self.input_method.cycle_next();
+                        } else {
+                            for vfx_idx in 0..4 {
+                                if Self::settings_vfx_toggle_rect(&wcopy, vfx_idx)
+                                    .contains_point(x, y)
+                                {
+                                    let mut next_vfx = self.vfx;
+                                    match vfx_idx {
+                                        0 => next_vfx.animations = !next_vfx.animations,
+                                        1 => next_vfx.translucency = !next_vfx.translucency,
+                                        2 => next_vfx.hover_jelly = !next_vfx.hover_jelly,
+                                        _ => next_vfx.ambient_shadows = !next_vfx.ambient_shadows,
+                                    }
+                                    self.set_visual_effects(next_vfx, dirty);
+                                    self.sync_jelly_hover(dirty);
+                                    return true;
+                                }
+                            }
                         }
                     }
+                    self.sync_jelly_hover(dirty);
                     dirty.mark_full();
                     return true;
                 }
@@ -1452,6 +1641,10 @@ impl LiberateDesktopShell {
         if !self.card_gap_spring.is_settled() {
             self.card_gap_spring.step_ms(dt_ms);
             start_screen_moving = true;
+        }
+        if self.vfx.hover_jelly && self.jelly.has_active() {
+            let targets = self.collect_jelly_targets();
+            self.jelly.step_ms(&targets, dt_ms, dirty);
         }
 
         // 推進所有開啟中／放大還原中之視窗幾何動畫（僅重繪該視窗前後邊界聯集）
@@ -1639,22 +1832,39 @@ impl LiberateDesktopShell {
 
         scene.text(clock_x, ty, 1, clock_str, LiberatePalette::PURE_WHITE);
 
-        scene.rounded_rect(
+        let ime_jp = self.jelly_params(JellyBtnId::MenuBarIme);
+        let ime_hov = ime_jp.scale_permille > 1005;
+        scene.jelly_rounded_rect(
             ime_r,
             6,
-            RgbaColor::rgba(0x32, 0x30, 0x54, self.surface_alpha(210, 255)),
+            RgbaColor::rgba(
+                if ime_hov { 0x48 } else { 0x32 },
+                if ime_hov { 0x41 } else { 0x30 },
+                if ime_hov { 0x78 } else { 0x54 },
+                self.surface_alpha(if ime_hov { 236 } else { 210 }, 255),
+            ),
+            ime_jp,
         );
-        scene.rounded_border(
+        scene.jelly_rounded_border(
             ime_r,
             6,
             1,
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 115),
+            RgbaColor::from_rgb(
+                if ime_hov {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::SURFACE_MIST
+                },
+                if ime_hov { 210 } else { 115 },
+            ),
+            ime_jp,
         );
         let ibadge = self.input_method.menubar_badge();
         let ib_w = measure_text_width(ibadge, 1);
+        let (iox, ioy) = ime_jp.content_offset();
         scene.text(
-            ime_r.x + (ime_r.w.saturating_sub(ib_w)) / 2,
-            ty,
+            ((ime_r.x + (ime_r.w.saturating_sub(ib_w)) / 2) as i32 + iox).max(0) as u32,
+            (ty as i32 + ioy).max(0) as u32,
             1,
             ibadge,
             LiberatePalette::PURE_WHITE,
@@ -1686,28 +1896,42 @@ impl LiberateDesktopShell {
             if self.vfx.ambient_shadows {
                 scene.drop_shadow(sq, 12, 8, 3, RgbaColor::rgba(0x09, 0x08, 0x14, 96));
             }
-            scene.rounded_gradient(
+            let d_jp = JellyBtnId::desktop_icon(idx)
+                .map(|id| self.jelly_params(id))
+                .unwrap_or(JellyParams::IDENTITY);
+            let d_hov = d_jp.scale_permille > 1008;
+            scene.jelly_rounded_gradient(
                 sq,
                 12,
-                tint.lerp(LiberatePalette::PURE_WHITE, 36),
+                tint.lerp(LiberatePalette::PURE_WHITE, if d_hov { 64 } else { 36 }),
                 tint,
-                self.surface_alpha(236, 255),
+                self.surface_alpha(if d_hov { 248 } else { 236 }, 255),
+                d_jp,
             );
-            scene.rounded_border(
+            scene.jelly_rounded_border(
                 sq,
                 12,
                 1,
-                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 76),
+                RgbaColor::from_rgb(
+                    if d_hov {
+                        LiberatePalette::SECONDARY
+                    } else {
+                        LiberatePalette::PURE_WHITE
+                    },
+                    if d_hov { 180 } else { 76 },
+                ),
+                d_jp,
             );
             let glyph_c = if app == SystemAppId::Terminal {
                 LiberatePalette::SECONDARY
             } else {
                 LiberatePalette::PURE_WHITE
             };
+            let (gix, giy, gisz) = d_jp.transform_icon(sq.x + 13, sq.y + 13, 22);
             scene.icon(
-                sq.x + 13,
-                sq.y + 13,
-                22,
+                gix,
+                giy,
+                gisz,
                 app.icon_kind(),
                 RgbaColor::from_rgb(glyph_c, 250),
             );
@@ -1813,30 +2037,48 @@ impl LiberateDesktopShell {
                 let max_r = Self::maximize_rect_for(r);
                 let cls_r = Self::close_rect_for(r);
 
-                // 1. 縮小圓鈕 (#FFDE59 + 深色橫線)
-                scene.rounded_rect(
+                let win_jp = |id: JellyBtnId| -> JellyParams {
+                    if is_focused {
+                        self.jelly_params(id)
+                    } else {
+                        JellyParams::IDENTITY
+                    }
+                };
+                let min_jp = win_jp(JellyBtnId::WinMinimize);
+                let max_jp = win_jp(JellyBtnId::WinMaximize);
+                let cls_jp = win_jp(JellyBtnId::WinClose);
+
+                // 1. 縮小圓鈕 (#FFDE59 + 果凍懸浮放大)
+                scene.jelly_rounded_rect(
                     min_r,
                     8,
-                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, scale_a(232)),
+                    RgbaColor::from_rgb(
+                        LiberatePalette::SECONDARY,
+                        scale_a(if min_jp.scale_permille > 1008 { 255 } else { 232 }),
+                    ),
+                    min_jp,
                 );
+                let (mn_x, mn_y, mn_sz) = min_jp.transform_icon(min_r.x, min_r.y, 16);
                 scene.icon(
-                    min_r.x,
-                    min_r.y,
-                    16,
+                    mn_x,
+                    mn_y,
+                    mn_sz,
                     UiIconKind::WinMinimize,
                     RgbaColor::from_rgb(LiberatePalette::DEEP_CANVAS, scale_a(250)),
                 );
 
-                // 2. 放大／還原圓鈕 (#634FA2 + 單框/雙疊框向量圖示)
-                scene.rounded_rect(
-                    max_r,
-                    8,
-                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, scale_a(232)),
-                );
+                // 2. 放大／還原圓鈕 (#634FA2 + 果凍懸浮放大)
+                let max_c = if max_jp.scale_permille > 1008 {
+                    LiberatePalette::ACCENT_VIOLET.lerp(LiberatePalette::PURE_WHITE, 42)
+                } else {
+                    LiberatePalette::ACCENT_VIOLET
+                };
+                scene.jelly_rounded_rect(max_r, 8, RgbaColor::from_rgb(max_c, scale_a(236)), max_jp);
+                let (mx_x, mx_y, mx_sz) = max_jp.transform_icon(max_r.x, max_r.y, 16);
                 scene.icon(
-                    max_r.x,
-                    max_r.y,
-                    16,
+                    mx_x,
+                    mx_y,
+                    mx_sz,
                     if is_maximized {
                         UiIconKind::WinRestore
                     } else {
@@ -1845,16 +2087,18 @@ impl LiberateDesktopShell {
                     RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(250)),
                 );
 
-                // 3. 關閉圓鈕 (#EF1C22 + 白色叉號)
-                scene.rounded_rect(
-                    cls_r,
-                    8,
-                    RgbaColor::from_rgb(LiberatePalette::ALERT_CRIMSON, scale_a(236)),
-                );
+                // 3. 關閉圓鈕 (#EF1C22 + 果凍懸浮放大)
+                let cls_c = if cls_jp.scale_permille > 1008 {
+                    LiberatePalette::ALERT_CRIMSON.lerp(LiberatePalette::PURE_WHITE, 36)
+                } else {
+                    LiberatePalette::ALERT_CRIMSON
+                };
+                scene.jelly_rounded_rect(cls_r, 8, RgbaColor::from_rgb(cls_c, scale_a(240)), cls_jp);
+                let (cl_x, cl_y, cl_sz) = cls_jp.transform_icon(cls_r.x, cls_r.y, 16);
                 scene.icon(
-                    cls_r.x,
-                    cls_r.y,
-                    16,
+                    cl_x,
+                    cl_y,
+                    cl_sz,
                     UiIconKind::WinClose,
                     RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(250)),
                 );
@@ -1883,32 +2127,49 @@ impl LiberateDesktopShell {
 
                 match app {
                     SystemAppId::Settings => {
+                        let s_jp = |id: JellyBtnId| -> JellyParams {
+                            if is_focused {
+                                self.jelly_params(id)
+                            } else {
+                                JellyParams::IDENTITY
+                            }
+                        };
+
+                        // 1. 系統顯示語言（果凍按鈕）
                         scene.text_rgba(
                             bx,
-                            by,
+                            r.y + 44,
                             1,
                             tr(loc, TextKey::SettingsLangLabel),
                             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
                         );
-                        let lbtn = Rect::new(bx, r.y + 68, btn_w, 32);
+                        let lbtn = Self::settings_language_button_rect_for(r);
                         if lbtn.bottom() + 8 < r.bottom() {
-                            scene.rounded_rect(
+                            let ljp = s_jp(JellyBtnId::SettingsLang);
+                            let lhov = ljp.scale_permille > 1004;
+                            scene.jelly_rounded_rect(
                                 lbtn,
                                 9,
                                 RgbaColor::from_rgb(
                                     LiberatePalette::ACCENT_VIOLET,
-                                    self.surface_alpha(185, body_a),
+                                    self.surface_alpha(if lhov { 215 } else { 185 }, body_a),
                                 ),
+                                ljp,
                             );
-                            scene.rounded_border(
+                            scene.jelly_rounded_border(
                                 lbtn,
                                 9,
                                 1,
-                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(190)),
+                                RgbaColor::from_rgb(
+                                    LiberatePalette::SECONDARY,
+                                    ba(if lhov { 240 } else { 190 }),
+                                ),
+                                ljp,
                             );
+                            let (lox, loy) = ljp.content_offset();
                             scene.text_rgba(
-                                lbtn.x + 14,
-                                lbtn.y + 7,
+                                ((lbtn.x + 14) as i32 + lox).max(0) as u32,
+                                ((lbtn.y + 6) as i32 + loy).max(0) as u32,
                                 1,
                                 tr(loc, TextKey::SettingsLangCurrentName),
                                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
@@ -1916,40 +2177,57 @@ impl LiberateDesktopShell {
                             let lact = tr(loc, TextKey::SettingsSwitchAction);
                             let law = measure_text_width(lact, 1);
                             scene.text_rgba(
-                                lbtn.right().saturating_sub(law + 14),
-                                lbtn.y + 7,
+                                (lbtn.right().saturating_sub(law + 14) as i32 + lox).max(0) as u32,
+                                ((lbtn.y + 6) as i32 + loy).max(0) as u32,
                                 1,
                                 lact,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
                         }
 
-                        let dbtn = Rect::new(bx, r.y + 132, btn_w, 32);
-                        if dbtn.bottom() + 24 < r.bottom() {
+                        // 2. 語音助理及 AI 方言（果凍按鈕）
+                        let dbtn = Self::settings_dialect_button_rect_for(r);
+                        if dbtn.bottom() + 22 < r.bottom() {
+                            let djp = s_jp(JellyBtnId::SettingsDialect);
+                            let dhov = djp.scale_permille > 1004;
                             scene.text_rgba(
                                 bx,
-                                r.y + 110,
+                                r.y + 100,
                                 1,
                                 tr(loc, TextKey::SettingsDialectLabel),
                                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
                             );
-                            scene.rounded_rect(
+                            scene.jelly_rounded_rect(
                                 dbtn,
                                 9,
                                 RgbaColor::from_rgb(
-                                    LiberatePalette::PRIMARY,
-                                    self.surface_alpha(225, body_a),
+                                    if dhov {
+                                        LiberatePalette::PRIMARY.lerp(LiberatePalette::ACCENT_VIOLET, 80)
+                                    } else {
+                                        LiberatePalette::PRIMARY
+                                    },
+                                    self.surface_alpha(228, body_a),
                                 ),
+                                djp,
                             );
-                            scene.rounded_border(
+                            scene.jelly_rounded_border(
                                 dbtn,
                                 9,
                                 1,
-                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(115)),
+                                RgbaColor::from_rgb(
+                                    if dhov {
+                                        LiberatePalette::SECONDARY
+                                    } else {
+                                        LiberatePalette::SURFACE_MIST
+                                    },
+                                    ba(if dhov { 210 } else { 115 }),
+                                ),
+                                djp,
                             );
+                            let (dox, doy) = djp.content_offset();
                             scene.text_rgba(
-                                dbtn.x + 14,
-                                dbtn.y + 7,
+                                ((dbtn.x + 14) as i32 + dox).max(0) as u32,
+                                ((dbtn.y + 6) as i32 + doy).max(0) as u32,
                                 1,
                                 self.dialect().display_name(),
                                 RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
@@ -1957,44 +2235,62 @@ impl LiberateDesktopShell {
                             let dact = tr(loc, TextKey::SettingsDialectSwitchAction);
                             let daw = measure_text_width(dact, 1);
                             scene.text_rgba(
-                                dbtn.right().saturating_sub(daw + 14),
-                                dbtn.y + 7,
+                                (dbtn.right().saturating_sub(daw + 14) as i32 + dox).max(0) as u32,
+                                ((dbtn.y + 6) as i32 + doy).max(0) as u32,
                                 1,
                                 dact,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
                             scene.text_rgba(
                                 bx,
-                                dbtn.bottom() + 4,
+                                dbtn.bottom() + 3,
                                 1,
                                 tr(loc, TextKey::SettingsDialectNote),
                                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
                             );
                         }
 
-                        let ibtn = Rect::new(bx, r.y + 218, btn_w, 32);
-                        if ibtn.bottom() + 10 < r.bottom() {
+                        // 3. 鍵盤輸入法（果凍按鈕）
+                        let ibtn = Self::settings_ime_button_rect_for(r);
+                        if ibtn.bottom() + 8 < r.bottom() {
+                            let ijp = s_jp(JellyBtnId::SettingsIme);
+                            let ihov = ijp.scale_permille > 1004;
                             scene.text_rgba(
                                 bx,
-                                r.y + 196,
+                                r.y + 178,
                                 1,
                                 tr(loc, TextKey::SettingsImeLabel),
                                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
                             );
-                            scene.rounded_rect(
+                            scene.jelly_rounded_rect(
                                 ibtn,
                                 9,
-                                RgbaColor::rgba(0x2A, 0x28, 0x48, self.surface_alpha(220, body_a)),
+                                RgbaColor::rgba(
+                                    if ihov { 0x38 } else { 0x2A },
+                                    if ihov { 0x34 } else { 0x28 },
+                                    if ihov { 0x62 } else { 0x48 },
+                                    self.surface_alpha(225, body_a),
+                                ),
+                                ijp,
                             );
-                            scene.rounded_border(
+                            scene.jelly_rounded_border(
                                 ibtn,
                                 9,
                                 1,
-                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(105)),
+                                RgbaColor::from_rgb(
+                                    if ihov {
+                                        LiberatePalette::SECONDARY
+                                    } else {
+                                        LiberatePalette::SURFACE_MIST
+                                    },
+                                    ba(if ihov { 205 } else { 105 }),
+                                ),
+                                ijp,
                             );
+                            let (iox, ioy) = ijp.content_offset();
                             scene.text_rgba(
-                                ibtn.x + 14,
-                                ibtn.y + 7,
+                                ((ibtn.x + 14) as i32 + iox).max(0) as u32,
+                                ((ibtn.y + 6) as i32 + ioy).max(0) as u32,
                                 1,
                                 self.input_method.display_name(),
                                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
@@ -2002,28 +2298,181 @@ impl LiberateDesktopShell {
                             let iact = tr(loc, TextKey::SettingsImeSwitchAction);
                             let iaw = measure_text_width(iact, 1);
                             scene.text_rgba(
-                                ibtn.right().saturating_sub(iaw + 14),
-                                ibtn.y + 7,
+                                (ibtn.right().saturating_sub(iaw + 14) as i32 + iox).max(0) as u32,
+                                ((ibtn.y + 6) as i32 + ioy).max(0) as u32,
                                 1,
                                 iact,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
                         }
 
-                        if ibtn.bottom() + 56 < r.bottom() {
+                        // 4. 視覺效果與硬件性能評級徽章 + 2x2 視覺特效獨立果凍開關
+                        if r.y + 298 < r.bottom() {
                             scene.text_rgba(
                                 bx,
-                                ibtn.bottom() + 14,
+                                r.y + 238,
                                 1,
-                                tr(loc, TextKey::SettingsBackendLabel),
+                                tr(loc, TextKey::SettingsVisualSection),
+                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
+                            );
+
+                            let tier_txt = tr(loc, perf_tier_key(self.perf_tier));
+                            let tier_w = measure_text_width(tier_txt, 1) + 20;
+                            let tier_r = Rect::new(
+                                (bx + btn_w).saturating_sub(tier_w),
+                                r.y + 235,
+                                tier_w,
+                                22,
+                            );
+                            let (tier_bg, tier_fg) = match self.perf_tier {
+                                HardwarePerfTier::CoreSoloOrAbove => (
+                                    LiberatePalette::STATUS_FOREST,
+                                    LiberatePalette::SECONDARY,
+                                ),
+                                HardwarePerfTier::Pentium3Class => (
+                                    LiberatePalette::ACCENT_VIOLET,
+                                    LiberatePalette::SOFT_CREAM,
+                                ),
+                                HardwarePerfTier::EmbeddedMinimal => (
+                                    LiberatePalette::WARM_EARTH,
+                                    LiberatePalette::PURE_WHITE,
+                                ),
+                            };
+                            scene.rounded_rect(
+                                tier_r,
+                                11,
+                                RgbaColor::from_rgb(tier_bg, self.surface_alpha(210, body_a)),
+                            );
+                            scene.rounded_border(
+                                tier_r,
+                                11,
+                                1,
+                                RgbaColor::from_rgb(tier_fg, ba(165)),
+                            );
+                            scene.text_rgba(
+                                tier_r.x + 10,
+                                tier_r.y + 2,
+                                1,
+                                tier_txt,
+                                RgbaColor::from_rgb(tier_fg, body_a),
+                            );
+
+                            let vfx_specs = [
+                                (TextKey::VfxAnimations, self.vfx.animations),
+                                (TextKey::VfxTranslucency, self.vfx.translucency),
+                                (TextKey::VfxHoverJelly, self.vfx.hover_jelly),
+                                (TextKey::VfxAmbientShadows, self.vfx.ambient_shadows),
+                            ];
+                            for (vi, (vkey, is_on)) in vfx_specs.iter().enumerate() {
+                                let tr_btn = Self::settings_vfx_toggle_rect_for(r, vi);
+                                if tr_btn.bottom() + 6 >= r.bottom() {
+                                    continue;
+                                }
+                                let vjp = JellyBtnId::settings_vfx_toggle(vi)
+                                    .map(&s_jp)
+                                    .unwrap_or(JellyParams::IDENTITY);
+                                let vhov = vjp.scale_permille > 1004;
+                                let fill_c = if *is_on {
+                                    RgbaColor::from_rgb(
+                                        LiberatePalette::ACCENT_VIOLET,
+                                        self.surface_alpha(if vhov { 222 } else { 186 }, body_a),
+                                    )
+                                } else {
+                                    RgbaColor::rgba(
+                                        if vhov { 0x30 } else { 0x22 },
+                                        if vhov { 0x2E } else { 0x21 },
+                                        if vhov { 0x52 } else { 0x3B },
+                                        self.surface_alpha(195, body_a),
+                                    )
+                                };
+                                let border_c = if *is_on {
+                                    RgbaColor::from_rgb(
+                                        LiberatePalette::SECONDARY,
+                                        ba(if vhov { 235 } else { 170 }),
+                                    )
+                                } else {
+                                    RgbaColor::from_rgb(
+                                        LiberatePalette::SURFACE_MIST,
+                                        ba(if vhov { 155 } else { 72 }),
+                                    )
+                                };
+                                scene.jelly_rounded_rect(tr_btn, 9, fill_c, vjp);
+                                scene.jelly_rounded_border(tr_btn, 9, 1, border_c, vjp);
+
+                                let (vox, voy) = vjp.content_offset();
+                                scene.text_rgba(
+                                    ((tr_btn.x + 12) as i32 + vox).max(0) as u32,
+                                    ((tr_btn.y + 6) as i32 + voy).max(0) as u32,
+                                    1,
+                                    tr(loc, *vkey),
+                                    RgbaColor::from_rgb(
+                                        if *is_on {
+                                            LiberatePalette::PURE_WHITE
+                                        } else {
+                                            LiberatePalette::SURFACE_MIST
+                                        },
+                                        body_a,
+                                    ),
+                                );
+
+                                let st_txt = tr(
+                                    loc,
+                                    if *is_on {
+                                        TextKey::ToggleOn
+                                    } else {
+                                        TextKey::ToggleOff
+                                    },
+                                );
+                                let st_w = (measure_text_width(st_txt, 1) + 14).max(30);
+                                let pill_x =
+                                    (tr_btn.right().saturating_sub(st_w + 8) as i32 + vox).max(0)
+                                        as u32;
+                                let pill_y = ((tr_btn.y + 5) as i32 + voy).max(0) as u32;
+                                let st_pill = Rect::new(pill_x, pill_y, st_w, 20);
+                                scene.rounded_rect(
+                                    st_pill,
+                                    10,
+                                    if *is_on {
+                                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(238))
+                                    } else {
+                                        RgbaColor::rgba(0x15, 0x14, 0x26, ba(200))
+                                    },
+                                );
+                                let st_tw = measure_text_width(st_txt, 1);
+                                scene.text_rgba(
+                                    st_pill.x + (st_pill.w.saturating_sub(st_tw)) / 2,
+                                    st_pill.y + 1,
+                                    1,
+                                    st_txt,
+                                    RgbaColor::from_rgb(
+                                        if *is_on {
+                                            LiberatePalette::DEEP_CANVAS
+                                        } else {
+                                            LiberatePalette::SURFACE_MIST
+                                        },
+                                        body_a,
+                                    ),
+                                );
+                            }
+                        }
+
+                        // 5. 底部圖形合成後端資訊列
+                        if r.y + 364 < r.bottom() {
+                            let blbl = tr(loc, TextKey::SettingsBackendLabel);
+                            let blw = measure_text_width(blbl, 1);
+                            scene.text_rgba(
+                                bx,
+                                r.y + 342,
+                                1,
+                                blbl,
                                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
                             );
                             scene.text_rgba(
-                                bx,
-                                ibtn.bottom() + 34,
+                                bx + blw + 14,
+                                r.y + 342,
                                 1,
                                 self.telemetry.backend_tier.label(),
-                                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
                             );
                         }
                     }
@@ -2197,20 +2646,29 @@ impl LiberateDesktopShell {
                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
             )
         };
-        scene.rounded_rect(start_r, 9, start_bg);
-        scene.rounded_border(
+        let start_jp = self.jelly_params(JellyBtnId::StartButton);
+        let start_hov = start_jp.scale_permille > 1008;
+        scene.jelly_rounded_rect(start_r, 9, start_bg, start_jp);
+        scene.jelly_rounded_border(
             start_r,
             9,
             1,
-            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 72),
+            RgbaColor::from_rgb(
+                if start_hov {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::PURE_WHITE
+                },
+                if start_hov { 195 } else { 72 },
+            ),
+            start_jp,
         );
-        scene.icon(
+        let (six, siy, sisz) = start_jp.transform_icon(
             start_r.x + (start_r.w - 18) / 2,
             start_r.y + (start_r.h - 18) / 2,
             18,
-            UiIconKind::LiberateTiles,
-            start_ic,
         );
+        scene.icon(six, siy, sisz, UiIconKind::LiberateTiles, start_ic);
 
         let search_txt = tr(loc, TextKey::SearchPlaceholder);
         let search_r = Rect::new(start_r.right() + 10, bot_bar.y + 6, 132, bot_bar.h - 12);
@@ -2243,7 +2701,7 @@ impl LiberateDesktopShell {
         let mut tx = search_r.right() + 14;
         let focused_app = self.focused_window().map(|w| w.app);
 
-        for &app in &BUILTIN_APPS {
+        for (idx, &app) in BUILTIN_APPS.iter().enumerate() {
             let title = tr(loc, app.title_key());
             let pill_w = measure_text_width(title, 1) + 44;
             if tx + pill_w + 16 >= bot_bar.right() {
@@ -2252,34 +2710,59 @@ impl LiberateDesktopShell {
             let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
             let is_open = self.windows.iter().any(|w| w.open && w.app == app);
             let is_focused = !self.all_apps_open && focused_app == Some(app);
+            let p_jp = JellyBtnId::taskbar_pill(idx)
+                .map(|id| self.jelly_params(id))
+                .unwrap_or(JellyParams::IDENTITY);
+            let p_hov = p_jp.scale_permille > 1005;
 
             if is_focused {
-                scene.rounded_rect(
+                scene.jelly_rounded_rect(
                     pr,
                     9,
-                    RgbaColor::rgba(0x63, 0x4F, 0xA2, self.surface_alpha(148, 255)),
+                    RgbaColor::rgba(0x63, 0x4F, 0xA2, self.surface_alpha(if p_hov { 190 } else { 148 }, 255)),
+                    p_jp,
                 );
-                scene.rounded_border(
+                scene.jelly_rounded_border(
                     pr,
                     9,
                     1,
-                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 68),
+                    RgbaColor::from_rgb(
+                        if p_hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                        if p_hov { 150 } else { 68 },
+                    ),
+                    p_jp,
                 );
-            } else if is_open {
-                scene.rounded_rect(
+            } else if is_open || p_hov {
+                scene.jelly_rounded_rect(
                     pr,
                     9,
-                    RgbaColor::rgba(0x2C, 0x2B, 0x4B, self.surface_alpha(118, 255)),
+                    RgbaColor::rgba(
+                        if p_hov { 0x3D } else { 0x2C },
+                        if p_hov { 0x3A } else { 0x2B },
+                        if p_hov { 0x66 } else { 0x4B },
+                        self.surface_alpha(if p_hov { 156 } else { 118 }, 255),
+                    ),
+                    p_jp,
                 );
+                if p_hov {
+                    scene.jelly_rounded_border(
+                        pr,
+                        9,
+                        1,
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 110),
+                        p_jp,
+                    );
+                }
             }
 
+            let (pix, piy, pisz) = p_jp.transform_icon(pr.x + 11, pr.y + (pr.h - 16) / 2, 16);
             scene.icon(
-                pr.x + 11,
-                pr.y + (pr.h - 16) / 2,
-                16,
+                pix,
+                piy,
+                pisz,
                 app.icon_kind(),
                 RgbaColor::from_rgb(
-                    if is_focused {
+                    if is_focused || p_hov {
                         LiberatePalette::SECONDARY
                     } else {
                         LiberatePalette::SURFACE_MIST
@@ -2287,9 +2770,10 @@ impl LiberateDesktopShell {
                     245,
                 ),
             );
+            let (pox, poy) = p_jp.content_offset();
             scene.text(
-                pr.x + 33,
-                pr.y + (pr.h.saturating_sub(lh)) / 2,
+                (pr.x as i32 + 33 + pox).max(0) as u32,
+                ((pr.y + (pr.h.saturating_sub(lh)) / 2) as i32 + poy).max(0) as u32,
                 1,
                 title,
                 LiberatePalette::PURE_WHITE,
@@ -2349,8 +2833,30 @@ impl LiberateDesktopShell {
         let ul_x = (ul_base_x - stretch / 2).max(x0 as i32) as u32;
         let ul_w = (ul_base_w + stretch).max(16) as u32;
 
-        scene.text(tab1_x, hdr_y, 2, all_apps_str, t1_fg);
-        scene.text(tab2_x, hdr_y, 2, widgets_str, t2_fg);
+        let t1_jp = self.jelly_params(JellyBtnId::StartTabApps);
+        let t2_jp = self.jelly_params(JellyBtnId::StartTabWidgets);
+        if t1_jp.scale_permille > 1004 {
+            let bg1 = Rect::new(tab1_x.saturating_sub(10), hdr_y.saturating_sub(4), tab1_w + 20, h_lh + 8);
+            scene.jelly_rounded_rect(
+                bg1,
+                10,
+                RgbaColor::rgba(0x46, 0x3D, 0x74, self.surface_alpha(96, 255)),
+                t1_jp,
+            );
+        }
+        if t2_jp.scale_permille > 1004 {
+            let bg2 = Rect::new(tab2_x.saturating_sub(10), hdr_y.saturating_sub(4), tab2_w + 20, h_lh + 8);
+            scene.jelly_rounded_rect(
+                bg2,
+                10,
+                RgbaColor::rgba(0x46, 0x3D, 0x74, self.surface_alpha(96, 255)),
+                t2_jp,
+            );
+        }
+        let (t1_ox, t1_oy) = t1_jp.content_offset();
+        let (t2_ox, t2_oy) = t2_jp.content_offset();
+        scene.text((tab1_x as i32 + t1_ox).max(0) as u32, (hdr_y as i32 + t1_oy).max(0) as u32, 2, all_apps_str, t1_fg);
+        scene.text((tab2_x as i32 + t2_ox).max(0) as u32, (hdr_y as i32 + t2_oy).max(0) as u32, 2, widgets_str, t2_fg);
         scene.rounded_rect(
             Rect::new(ul_x, hdr_y + h_lh + 4, ul_w, 4),
             2,
@@ -2525,60 +3031,61 @@ impl LiberateDesktopShell {
                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, scale_a(52)),
             );
 
-            if cidx == 0 {
-                for (ri, app) in [
-                    SystemAppId::Files,
-                    SystemAppId::Terminal,
-                    SystemAppId::Settings,
-                ]
-                .iter()
-                .enumerate()
-                {
+            if cidx == 0 || cidx == 1 {
+                let slice: &[SystemAppId] = if cidx == 0 {
+                    &[SystemAppId::Files, SystemAppId::Terminal, SystemAppId::Settings]
+                } else {
+                    &[SystemAppId::Security]
+                };
+                for (ri, &app) in slice.iter().enumerate() {
                     let iy = grid_top + 48 + (ri as u32) * 38;
+                    let row_r = Rect::new(cx + 10, iy.saturating_sub(4), col_w.saturating_sub(20), 34);
+                    let i_jp = JellyBtnId::start_app_item(app.index())
+                        .map(|id| self.jelly_params(id))
+                        .unwrap_or(JellyParams::IDENTITY);
+                    let i_hov = i_jp.scale_permille > 1004;
+                    if i_hov {
+                        scene.jelly_rounded_rect(
+                            row_r,
+                            8,
+                            RgbaColor::rgba(0xFF, 0xFF, 0xFF, scale_a(34)),
+                            i_jp,
+                        );
+                        scene.jelly_rounded_border(
+                            row_r,
+                            8,
+                            1,
+                            RgbaColor::from_rgb(LiberatePalette::SECONDARY, scale_a(155)),
+                            i_jp,
+                        );
+                    }
                     let ibox = Rect::new(cx + 16, iy, 26, 26);
-                    scene.rounded_rect(
+                    scene.jelly_rounded_rect(
                         ibox,
                         7,
                         RgbaColor::from_rgb(app.accent_tint(), scale_a(235)),
+                        i_jp,
                     );
+                    let (aix, aiy, aisz) = i_jp.transform_icon(ibox.x + 5, ibox.y + 5, 16);
                     scene.icon(
-                        ibox.x + 5,
-                        ibox.y + 5,
-                        16,
+                        aix,
+                        aiy,
+                        aisz,
                         app.icon_kind(),
                         RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(250)),
                     );
+                    let (rox, roy) = i_jp.content_offset();
                     scene.text_rgba(
-                        cx + 52,
-                        iy + 4,
+                        ((cx + 52) as i32 + rox).max(0) as u32,
+                        ((iy + 4) as i32 + roy).max(0) as u32,
                         1,
                         tr(loc, app.title_key()),
-                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
+                        RgbaColor::from_rgb(
+                            if i_hov { LiberatePalette::SECONDARY } else { LiberatePalette::PURE_WHITE },
+                            layer_alpha,
+                        ),
                     );
                 }
-            } else if cidx == 1 {
-                let app = SystemAppId::Security;
-                let iy = grid_top + 48;
-                let ibox = Rect::new(cx + 16, iy, 26, 26);
-                scene.rounded_rect(
-                    ibox,
-                    7,
-                    RgbaColor::from_rgb(app.accent_tint(), scale_a(235)),
-                );
-                scene.icon(
-                    ibox.x + 5,
-                    ibox.y + 5,
-                    16,
-                    app.icon_kind(),
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(250)),
-                );
-                scene.text_rgba(
-                    cx + 52,
-                    iy + 4,
-                    1,
-                    tr(loc, app.title_key()),
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-                );
             } else {
                 for ei in 0..self.external_app_count.min(3) {
                     let ext = &self.external_apps[ei];
@@ -3228,4 +3735,145 @@ mod tests {
         assert_eq!(shell.start_screen_tab_blend_permille(), 0);
         assert!(!shell.has_active_animations());
     }
+
+    #[test]
+    fn verify_step13b5c2a_shell_buttons_hover_magnify_and_edge_jelly_pull() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 滑鼠移近左下角 Start 鍵右邊緣外側 3px：觸發懸浮放大與向右果凍拉扯
+        let sb = shell.start_button_rect();
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (sb.right() + 3) as i32,
+                y: (sb.y + sb.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(shell.has_active_animations());
+        for _ in 0..8 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        let jp_start = shell.jelly_params(JellyBtnId::StartButton);
+        assert!(jp_start.scale_permille > 1020);
+        assert!(jp_start.pull_x > 0);
+
+        // 2. 滑鼠移近桌面第 0 個圖示下邊緣：Start 鍵自動回彈，桌面圖示觸發向下果凍拉扯
+        let ic0 = shell.desktop_icon_rect(0);
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (ic0.x + ic0.w / 2) as i32,
+                y: (ic0.bottom() + 2) as i32,
+            },
+            &mut dirty,
+        );
+        for _ in 0..8 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        let jp_ic0 = shell.jelly_params(JellyBtnId::DesktopIcon0);
+        assert!(jp_ic0.scale_permille > 1020);
+        assert!(jp_ic0.pull_y > 0);
+
+        // 3. 關閉 hover_jelly 特效開關後，所有按鈕果凍參數立即歸零
+        let mut vfx = shell.visual_effects();
+        vfx.hover_jelly = false;
+        shell.set_visual_effects(vfx, &mut dirty);
+        assert!(shell.jelly_params(JellyBtnId::DesktopIcon0).is_identity());
+    }
+
+
+    #[test]
+    fn verify_step13b5c2b_window_controls_jelly_and_settings_vfx_toggles() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 套用 Pentium III 硬件評估預設：預設開啟動畫、半透明與果凍，並精簡環境陰影
+        shell.apply_hardware_assessment(
+            HardwarePerfTier::Pentium3Class,
+            VisualEffectsConfig::pentium3_smooth(),
+            &mut dirty,
+        );
+        assert_eq!(shell.hardware_perf_tier(), HardwarePerfTier::Pentium3Class);
+        assert!(shell.visual_effects().animations);
+        assert!(shell.visual_effects().hover_jelly);
+        assert!(!shell.visual_effects().ambient_shadows);
+
+        // 2. 開啟「系統設定」視窗並等待彈出動畫收斂
+        shell.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..12 {
+            shell.step_animations(20, 150, 150, &mut dirty);
+        }
+        let win = *shell.focused_window().unwrap();
+
+        // 3. 滑鼠移近視窗右上角「放大」圓鈕右邊緣：驗證標題列控制鈕觸發果凍放大與邊緣拉扯
+        let max_r = LiberateDesktopShell::window_maximize_rect(&win);
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (max_r.right() + 2) as i32,
+                y: (max_r.y + max_r.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        for _ in 0..8 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        let jp_max = shell.jelly_params(JellyBtnId::WinMaximize);
+        assert!(jp_max.scale_permille > 1020);
+        assert!(jp_max.pull_x > 0);
+
+        // 4. 滑鼠移至「柔和環境陰影」(idx=3) 開關並點擊 -> 手動開啟環境陰影
+        let sh_toggle = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 3);
+        let tx3 = (sh_toggle.x + sh_toggle.w / 2) as i32;
+        let ty3 = (sh_toggle.y + sh_toggle.h / 2) as i32;
+        shell.handle_input(InputEventMsg::PointerMove { x: tx3, y: ty3 }, &mut dirty);
+        for _ in 0..6 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        assert!(shell.jelly_params(JellyBtnId::SettingsVfxShadow).scale_permille > 1005);
+
+        shell.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: tx3,
+                y: ty3,
+            },
+            &mut dirty,
+        );
+        assert!(shell.visual_effects().ambient_shadows);
+
+        // 5. 點擊「視窗與分頁動畫」(idx=0) 與「毛玻璃半透明」(idx=1) 開關驗證即時切換
+        let anim_toggle = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 0);
+        shell.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (anim_toggle.x + 20) as i32,
+                y: (anim_toggle.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!shell.visual_effects().animations);
+
+        let glass_toggle = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 1);
+        shell.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (glass_toggle.x + 20) as i32,
+                y: (glass_toggle.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!shell.visual_effects().translucency);
+    }
+
 }
