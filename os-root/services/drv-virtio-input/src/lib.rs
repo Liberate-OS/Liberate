@@ -100,6 +100,11 @@ impl VirtioInputDriver {
         (self.cursor_x, self.cursor_y)
     }
 
+    pub fn set_cursor_pos(&mut self, x: i32, y: i32) {
+        self.cursor_x = x.clamp(0, (self.screen_w - 1) as i32);
+        self.cursor_y = y.clamp(0, (self.screen_h - 1) as i32);
+    }
+
     pub fn set_screen_bounds(&mut self, screen_w: u32, screen_h: u32) {
         self.screen_w = screen_w.max(1);
         self.screen_h = screen_h.max(1);
@@ -118,6 +123,22 @@ impl VirtioInputDriver {
             return Err(VirtioError::UnalignedDmaPage);
         }
         negotiate_device(transport, VIRTIO_DEV_INPUT, 0)?;
+
+        // 自動讀取裝置 VIRTIO_INPUT_CFG_ABS_INFO (select = 0x12) 校準平板絕對座標上限
+        for (subsel, dst_max) in [(ABS_X as u8, &mut self.abs_max_x), (ABS_Y as u8, &mut self.abs_max_y)] {
+            transport.write_config_u8(0, 0x12);
+            transport.write_config_u8(1, subsel);
+            if transport.read_config_u8(2) >= 8 {
+                let b0 = transport.read_config_u8(12);
+                let b1 = transport.read_config_u8(13);
+                let b2 = transport.read_config_u8(14);
+                let b3 = transport.read_config_u8(15);
+                let hw_max = u32::from_le_bytes([b0, b1, b2, b3]);
+                if hw_max >= 64 {
+                    *dst_max = hw_max;
+                }
+            }
+        }
 
         let max_q = transport.queue_max_size(0);
         if max_q == 0 {
