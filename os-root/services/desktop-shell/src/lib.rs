@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod jelly_bank;
+pub mod terminal;
 
 use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
 
