@@ -13,10 +13,11 @@ use kernel_hal::virtio_mmio_pio::{
 };
 use kernel_hal::{ArchHal, BootHandOff, PhysAddr};
 use abi::ipc_proto::InputEventMsg;
+use services_drv_virtio_blk::{BlkError, VirtioBlkDriver};
 use services_drv_virtio_input::VirtioInputDriver;
 use services_virtio_core::{
     VirtioError, VirtioTransport, AVAIL_OFFSET, DESC_OFFSET, QUEUE_ALIGN_V1, USED_OFFSET,
-    VIRTIO_DEV_INPUT, VIRTIO_MMIO_MAGIC,
+    VIRTIO_DEV_BLK, VIRTIO_DEV_INPUT, VIRTIO_MMIO_MAGIC,
 };
 
 pub const MAX_DISCOVERED_VIRTIO: usize = 8;
@@ -956,6 +957,116 @@ pub fn release_bound_virtio_input<A: FrameAllocator>(
     alloc.free_frame_4k(bound.dma_phys);
 }
 
+
+/// 已通過 IOMMU 單頁 DMA 白名單授權並完成容量探測之實機 VirtIO-Blk 磁碟實例
+pub struct BoundVirtioBlk {
+    pub transport: KernelVirtioTransport,
+    pub driver: VirtioBlkDriver,
+    pub dma_phys: PhysAddr,
+    pub iommu_domain_id: u16,
+    pub iommu_domain_cap: CapHandle,
+}
+
+pub const BLK_SYNC_POLL_LIMIT: u32 = 2_000_000;
+
+/// 為單一 `VIRTIO_DEV_BLK` 傳輸層配置 IOMMU 受控 4KB DMA 頁並初始化 `VirtioBlkDriver`
+pub fn bind_virtio_blk_device<H: ArchHal, A: FrameAllocator>(
+    cspace: &mut CSpace,
+    mut transport: KernelVirtioTransport,
+    alloc: &mut A,
+) -> Result<BoundVirtioBlk, &'static str> {
+    if transport.device_id() != VIRTIO_DEV_BLK {
+        return Err("transport is not VIRTIO_DEV_BLK");
+    }
+    let (dom_id, dom_cap, dma_phys) =
+        authorize_virtio_dma_page::<H, A>(cspace, transport.hw_device_tag(), alloc)
+            .map_err(|_| "authorize_virtio_dma_page for blk failed")?;
+
+    let mut driver = VirtioBlkDriver::new();
+    let init_res = H::with_phys_frame_mut(dma_phys, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err("invalid 4K frame slice length");
+        };
+        driver
+            .init_device(&mut transport, page_arr, dma_phys)
+            .map_err(|_| "VirtioBlkDriver::init_device failed")
+    });
+
+    match init_res {
+        Ok(Ok(_sectors)) => Ok(BoundVirtioBlk {
+            transport,
+            driver,
+            dma_phys,
+            iommu_domain_id: dom_id,
+            iommu_domain_cap: dom_cap,
+        }),
+        _ => {
+            let _ = IOMMU_GATE.lock().revoke_domain(cspace, dom_cap, dom_id);
+            alloc.free_frame_4k(dma_phys);
+            Err("failed to initialize BoundVirtioBlk")
+        }
+    }
+}
+
+pub fn release_bound_virtio_blk<A: FrameAllocator>(
+    cspace: &mut CSpace,
+    mut bound: BoundVirtioBlk,
+    alloc: &mut A,
+) {
+    bound.transport.write_status(0);
+    let _ = IOMMU_GATE
+        .lock()
+        .revoke_domain(cspace, bound.iommu_domain_cap, bound.iommu_domain_id);
+    alloc.free_frame_4k(bound.dma_phys);
+}
+
+static LIVE_VIRTIO_BLK: SpinLock<Option<BoundVirtioBlk>> = SpinLock::new(None);
+
+pub fn live_blk_capacity_sectors() -> u64 {
+    let guard = LIVE_VIRTIO_BLK.lock();
+    guard.as_ref().map(|b| b.driver.capacity_sectors()).unwrap_or(0)
+}
+
+#[inline(never)]
+pub fn live_blk_read_sectors<H: ArchHal>(start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+    let mut guard = LIVE_VIRTIO_BLK.lock();
+    let Some(bound) = guard.as_mut() else {
+        return Err(BlkError::NotInitialized);
+    };
+    let dma_pa = bound.dma_phys;
+    let driver = &mut bound.driver;
+    let transport = &mut bound.transport;
+    H::with_phys_frame_mut(dma_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(BlkError::IoError);
+        };
+        driver.read_sectors_sync(transport, page_arr, start_lba, dst, BLK_SYNC_POLL_LIMIT)
+    })
+    .map_err(|_| BlkError::IoError)?
+}
+
+#[inline(never)]
+pub fn live_blk_write_sectors_and_flush<H: ArchHal>(
+    start_lba: u64,
+    src: &[u8],
+) -> Result<(), BlkError> {
+    let mut guard = LIVE_VIRTIO_BLK.lock();
+    let Some(bound) = guard.as_mut() else {
+        return Err(BlkError::NotInitialized);
+    };
+    let dma_pa = bound.dma_phys;
+    let driver = &mut bound.driver;
+    let transport = &mut bound.transport;
+    H::with_phys_frame_mut(dma_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(BlkError::IoError);
+        };
+        driver.write_sectors_sync(transport, page_arr, start_lba, src, BLK_SYNC_POLL_LIMIT)?;
+        driver.flush_sync(transport, page_arr, BLK_SYNC_POLL_LIMIT)
+    })
+    .map_err(|_| BlkError::IoError)?
+}
+
 pub const MAX_LIVE_INPUT_DEVICES: usize = 4;
 
 struct LiveInputPool {
@@ -1008,6 +1119,8 @@ pub fn poll_all_live_virtio_inputs<H: ArchHal>(
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Step13b2VirtioBusReport {
     pub bound_input_devs: usize,
+    pub bound_blk_devs: usize,
+    pub blk_capacity_sectors: u64,
     pub pci_functions_seen: usize,
     pub mmio_magic_slots: usize,
     pub active_virtio_devs: usize,
@@ -1059,16 +1172,18 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
     };
 
     let mut bound_input_devs = 0usize;
+    let mut bound_blk_devs = 0usize;
+    let mut blk_capacity_sectors = 0u64;
     {
         let mut pool = LIVE_VIRTIO_INPUTS.lock();
+        let mut blk_slot = LIVE_VIRTIO_BLK.lock();
         pool.count = 0;
         pool.devices = [None, None, None, None];
+        *blk_slot = None;
+
         for slot in &mut disc.transports[..disc.active_count] {
-            if pool.count >= MAX_LIVE_INPUT_DEVICES {
-                break;
-            }
             if let Some(tr) = slot.take() {
-                if tr.device_id() == VIRTIO_DEV_INPUT {
+                if tr.device_id() == VIRTIO_DEV_INPUT && pool.count < MAX_LIVE_INPUT_DEVICES {
                     if let Ok(b) = bind_virtio_input_device::<H, A>(
                         &mut rt.cspaces[0],
                         tr,
@@ -1081,6 +1196,12 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                         pool.count = idx + 1;
                         bound_input_devs += 1;
                     }
+                } else if tr.device_id() == VIRTIO_DEV_BLK && blk_slot.is_none() {
+                    if let Ok(b) = bind_virtio_blk_device::<H, A>(&mut rt.cspaces[0], tr, alloc) {
+                        blk_capacity_sectors = b.driver.capacity_sectors();
+                        *blk_slot = Some(b);
+                        bound_blk_devs = 1;
+                    }
                 }
             }
         }
@@ -1088,6 +1209,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
 
     Ok(Step13b2VirtioBusReport {
         bound_input_devs,
+        bound_blk_devs,
+        blk_capacity_sectors,
         pci_functions_seen: disc.pci_functions_seen,
         mmio_magic_slots: disc.mmio_magic_slots,
         active_virtio_devs: disc.active_count,
