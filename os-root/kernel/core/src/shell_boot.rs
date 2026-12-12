@@ -3,7 +3,12 @@
 
 use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
 use crate::iommu::IOMMU_GATE;
-use crate::virtio_bus::poll_all_live_virtio_inputs;
+use crate::disk_persist::{
+    commit_record_atomic_to_disk, live_commit_persisted_state, live_load_persisted_state,
+    load_latest_record_from_disk, BlockDeviceIo, DiskPersistError, PersistedSystemRecord,
+    DEFAULT_DISK_VOLUME_KEY, MIN_PERSIST_DISK_SECTORS,
+};
+use crate::virtio_bus::{live_blk_capacity_sectors, poll_all_live_virtio_inputs};
 use kernel_hal::virtio_mmio_pio::monotonic_micros;
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
@@ -256,6 +261,10 @@ pub struct LiveDesktopSession {
     anim_elapsed_ms: u32,
     last_frame_us: u64,
     mdm_demo_locked: bool,
+    persisted: PersistedSystemRecord,
+    persist_dirty: bool,
+    disk_generation: u64,
+    disk_sync_count: u32,
 }
 
 impl LiveDesktopSession {
@@ -263,8 +272,99 @@ impl LiveDesktopSession {
         &self.shell
     }
 
+    pub const fn disk_generation(&self) -> u64 {
+        self.disk_generation
+    }
+
+    pub const fn disk_sync_count(&self) -> u32 {
+        self.disk_sync_count
+    }
+
+    pub const fn persisted_record(&self) -> PersistedSystemRecord {
+        self.persisted
+    }
+
+    /// 將硬碟載入之 `PersistedSystemRecord` 套用至當前桌面（語言、方言、輸入法、視覺特效與 MDM 鎖屏）
+    pub fn apply_persisted_record(&mut self, rec: PersistedSystemRecord) {
+        self.shell.set_language_profile(rec.lang_profile, &mut self.dirty);
+        self.shell.set_input_method(rec.input_method, &mut self.dirty);
+        if rec.vfx_user_overridden {
+            self.shell.set_visual_effects(rec.visual_effects, &mut self.dirty);
+        }
+        self.mdm_demo_locked = rec.mdm_locked;
+        if rec.mdm_locked {
+            let msg = if rec.mdm_lock_msg_str().is_empty() {
+                "MDM REMOTE LOCK ACTIVE (PRESS F12 TO UNLOCK)"
+            } else {
+                rec.mdm_lock_msg_str()
+            };
+            self.shell.set_trusted_overlay(
+                TrustedOverlayMsg::new(
+                    TrustedOverlayKind::MdmRemoteLock,
+                    true,
+                    rec.mdm_policy_seq.max(4) as _,
+                    msg,
+                ),
+                &mut self.dirty,
+            );
+        } else {
+            self.shell
+                .set_trusted_overlay(TrustedOverlayMsg::none(), &mut self.dirty);
+        }
+        self.persisted = rec;
+        self.persist_dirty = false;
+    }
+
+    /// 供實機與冷重開機測試使用：從指定區塊裝置還原最新完好加密槽位
+    pub fn restore_from_block_device<D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<u64, DiskPersistError> {
+        let loaded = load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, None)?;
+        self.disk_generation = loaded.generation;
+        self.apply_persisted_record(loaded.record);
+        Ok(loaded.generation)
+    }
+
+    /// 供實機與冷重開機測試使用：若狀態有異動則原子寫入非活動槽位並 FLUSH
+    pub fn sync_to_block_device<D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<u64, DiskPersistError> {
+        let (_slot, new_gen) = commit_record_atomic_to_disk(
+            dev,
+            &DEFAULT_DISK_VOLUME_KEY,
+            &self.persisted,
+            b"/sys/cloud.bak:live-cow-sync",
+        )?;
+        self.persist_dirty = false;
+        self.disk_generation = new_gen;
+        self.disk_sync_count = self.disk_sync_count.saturating_add(1);
+        Ok(new_gen)
+    }
+
+    fn flush_persisted_if_dirty<H: ArchHal>(&mut self) {
+        if !self.persist_dirty {
+            return;
+        }
+        self.persist_dirty = false;
+        if live_blk_capacity_sectors() < MIN_PERSIST_DISK_SECTORS {
+            return;
+        }
+        if let Ok((_slot, new_gen)) =
+            live_commit_persisted_state::<H>(&self.persisted, b"/sys/cloud.bak:live-cow-sync")
+        {
+            self.disk_generation = new_gen;
+            self.disk_sync_count = self.disk_sync_count.saturating_add(1);
+        }
+    }
+
     /// 注入一批 `InputEventMsg`（自動合併連續 `PointerMove` 以達成微秒級零延遲游標跟隨）
     pub fn apply_input_batch(&mut self, msgs: &[InputEventMsg]) {
+        let prev_profile = self.shell.language_profile();
+        let prev_ime = self.shell.input_method();
+        let prev_vfx = self.shell.visual_effects();
+        let prev_mdm = self.mdm_demo_locked;
         let mut i = 0usize;
         while i < msgs.len() {
             let msg = msgs[i];
@@ -308,6 +408,36 @@ impl LiveDesktopSession {
             }
             i += 1;
         }
+
+        let cur_profile = self.shell.language_profile();
+        let cur_ime = self.shell.input_method();
+        let cur_vfx = self.shell.visual_effects();
+        let cur_mdm = self.mdm_demo_locked;
+
+        if cur_profile != prev_profile
+            || cur_ime != prev_ime
+            || cur_vfx != prev_vfx
+            || cur_mdm != prev_mdm
+        {
+            self.persisted.lang_profile = cur_profile;
+            self.persisted.input_method = cur_ime;
+            if cur_vfx != prev_vfx {
+                self.persisted.visual_effects = cur_vfx;
+                self.persisted.vfx_user_overridden = true;
+            }
+            if cur_mdm != prev_mdm {
+                self.persisted.mdm_locked = cur_mdm;
+                self.persisted.mdm_policy_seq = self.persisted.mdm_policy_seq.saturating_add(1);
+                if cur_mdm {
+                    self.persisted
+                        .set_mdm_lock_msg("MDM REMOTE LOCK ACTIVE (PRESS F12 TO UNLOCK)");
+                } else {
+                    self.persisted.set_mdm_lock_msg("");
+                }
+            }
+            self.persisted.cow_vfs_epoch = self.persisted.cow_vfs_epoch.saturating_add(1);
+            self.persist_dirty = true;
+        }
     }
 
     /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
@@ -317,6 +447,9 @@ impl LiveDesktopSession {
         let n = poll_all_live_virtio_inputs::<H>(self.shell.cursor_pos(), &mut msgs);
         if n > 0 {
             self.apply_input_batch(&msgs[..n]);
+        }
+        if self.persist_dirty {
+            self.flush_persisted_if_dirty::<H>();
         }
 
         let now_us = monotonic_micros();
@@ -485,6 +618,11 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
     dirty.mark_full();
     shell.apply_hardware_assessment(assessed_tier, recommended_vfx, &mut dirty);
 
+    let mut default_rec = PersistedSystemRecord::new_defaults();
+    default_rec.lang_profile = shell.language_profile();
+    default_rec.input_method = shell.input_method();
+    default_rec.visual_effects = shell.visual_effects();
+
     let mut session = LiveDesktopSession {
         shell,
         dirty,
@@ -492,7 +630,17 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
         anim_elapsed_ms: 0,
         last_frame_us: monotonic_micros(),
         mdm_demo_locked: false,
+        persisted: default_rec,
+        persist_dirty: false,
+        disk_generation: 0,
+        disk_sync_count: 0,
     };
+
+    if let Ok(loaded) = live_load_persisted_state::<H>(None) {
+        session.disk_generation = loaded.generation;
+        session.apply_persisted_record(loaded.record);
+    }
+
     let _ = session.tick::<H>();
     Some(session)
 }
@@ -698,6 +846,136 @@ mod tests {
         let sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
         let vfx = sess.shell().visual_effects();
         assert!(vfx.animations && vfx.translucency && vfx.hover_jelly);
+
+        FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
+    }
+
+
+    #[test]
+    fn verify_step13c3_desktop_cold_reboot_persistence_roundtrip() {
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+        use services_i18n::InputMethodId;
+
+        struct ColdDisk([[u8; SECTOR_SIZE]; 64]);
+        impl BlockDeviceIo for ColdDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                for (i, ch) in dst.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+                    ch.copy_from_slice(&self.0[(start_lba as usize) + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                start_lba: u64,
+                src: &[u8],
+            ) -> Result<(), BlkError> {
+                for (i, ch) in src.chunks_exact(SECTOR_SIZE).enumerate() {
+                    self.0[(start_lba as usize) + i].copy_from_slice(ch);
+                }
+                Ok(())
+            }
+        }
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        let mut alloc = BumpAlloc(0x01C8_0000);
+        let vram_base: PhysAddr = 0xFD40_0000;
+        for p in 0..8 {
+            MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        {
+            let mut fbm = FRAMEBUFFER_MGR.lock();
+            let info = FramebufferBootInfo {
+                phys_base: vram_base,
+                width: 1024,
+                height: 768,
+                pitch: 4096,
+                bpp: 32,
+                red_mask_size: 8,
+                red_mask_shift: 16,
+                green_mask_size: 8,
+                green_mask_shift: 8,
+                blue_mask_size: 8,
+                blue_mask_shift: 0,
+                source: FramebufferFirmwareSource::UefiGop,
+            };
+            fbm.init_and_map_wc::<MockHal, _>(info, Some(pt_root), KERNEL_FB_WC_VADDR, &mut alloc)
+                .unwrap();
+        }
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+        let mut disk = ColdDisk([[0u8; SECTOR_SIZE]; 64]);
+
+        // 第 1 次開機：打開系統設定 -> 切換至韓文濟州語 + 倉頡輸入法 + 關閉環境陰影 + 按 F12 鎖屏 -> 原子落盤
+        {
+            let mut s1 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            let set_ic = s1.shell().desktop_icon_rect(2);
+            s1.apply_input_batch(&[InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (set_ic.x + 20) as i32,
+                y: (set_ic.y + 20) as i32,
+            }]);
+            let win = *s1.shell().focused_window().unwrap();
+            let lbtn = LiberateDesktopShell::settings_language_button_rect(&win);
+            let dbtn = LiberateDesktopShell::settings_dialect_button_rect(&win);
+            let ibtn = LiberateDesktopShell::settings_ime_button_rect(&win);
+            let sh_btn = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 3);
+
+            s1.apply_input_batch(&[
+                // 繁中 -> 英文 -> 韓文
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 10) as i32 },
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 10) as i32 },
+                // 首爾標準語 -> 濟州語
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (dbtn.x + 20) as i32, y: (dbtn.y + 10) as i32 },
+                // 速成 -> 倉頡
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (ibtn.x + 20) as i32, y: (ibtn.y + 10) as i32 },
+                // 切換柔和環境陰影開關
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (sh_btn.x + 20) as i32, y: (sh_btn.y + 10) as i32 },
+                // 按 F12 啟用 MDM 鎖屏
+                InputEventMsg::KeyInput { keycode: KEY_F12_MDM_TOGGLE, modifiers: 0, pressed: true },
+            ]);
+            assert_eq!(s1.sync_to_block_device(&mut disk).unwrap(), 1);
+        }
+
+        // 第 2 次冷重開機：全新桌面實例從硬碟還原，驗證所有設定與 MDM 鎖屏原封不動生效
+        {
+            let mut s2 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            assert_eq!(s2.restore_from_block_device(&mut disk).unwrap(), 1);
+            assert_eq!(s2.shell().locale(), LocaleId::KoKr);
+            assert_eq!(s2.shell().dialect(), DialectId::JjeKr);
+            assert_eq!(s2.shell().input_method(), InputMethodId::Cangjie);
+            assert!(!s2.shell().visual_effects().ambient_shadows);
+            assert!(s2.persisted_record().mdm_locked);
+
+            // 按 F12 解鎖並落盤至 Slot B (gen=2)
+            s2.apply_input_batch(&[InputEventMsg::KeyInput {
+                keycode: KEY_F12_MDM_TOGGLE,
+                modifiers: 0,
+                pressed: true,
+            }]);
+            assert_eq!(s2.sync_to_block_device(&mut disk).unwrap(), 2);
+        }
+
+        // 第 3 次冷重開機：驗證 MDM 已解鎖，而韓文濟州語、倉頡與自訂視覺特效繼續保留
+        {
+            let mut s3 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            assert_eq!(s3.restore_from_block_device(&mut disk).unwrap(), 2);
+            assert!(!s3.persisted_record().mdm_locked);
+            assert_eq!(s3.shell().locale(), LocaleId::KoKr);
+            assert_eq!(s3.shell().dialect(), DialectId::JjeKr);
+            assert_eq!(s3.shell().input_method(), InputMethodId::Cangjie);
+            assert!(!s3.shell().visual_effects().ambient_shadows);
+        }
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
     }
