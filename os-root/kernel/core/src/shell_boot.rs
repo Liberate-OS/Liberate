@@ -914,10 +914,12 @@ mod tests {
             dtb_phys: None,
         };
         let mut disk = ColdDisk([[0u8; SECTOR_SIZE]; 64]);
+        let expected_shadows;
 
-        // 第 1 次開機：打開系統設定 -> 切換至韓文濟州語 + 倉頡輸入法 + 關閉環境陰影 + 按 F12 鎖屏 -> 原子落盤
+        // 第 1 次開機：打開系統設定 -> 切換至韓文濟州語 + 倉頡輸入法 + 切換環境陰影 + 按 F12 鎖屏 -> 原子落盤
         {
             let mut s1 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            expected_shadows = !s1.shell().visual_effects().ambient_shadows;
             let set_ic = s1.shell().desktop_icon_rect(2);
             s1.apply_input_batch(&[InputEventMsg::PointerButton {
                 button: 0,
@@ -944,6 +946,7 @@ mod tests {
                 // 按 F12 啟用 MDM 鎖屏
                 InputEventMsg::KeyInput { keycode: KEY_F12_MDM_TOGGLE, modifiers: 0, pressed: true },
             ]);
+            assert_eq!(s1.shell().visual_effects().ambient_shadows, expected_shadows);
             assert_eq!(s1.sync_to_block_device(&mut disk).unwrap(), 1);
         }
 
@@ -954,7 +957,7 @@ mod tests {
             assert_eq!(s2.shell().locale(), LocaleId::KoKr);
             assert_eq!(s2.shell().dialect(), DialectId::JjeKr);
             assert_eq!(s2.shell().input_method(), InputMethodId::Cangjie);
-            assert!(!s2.shell().visual_effects().ambient_shadows);
+            assert_eq!(s2.shell().visual_effects().ambient_shadows, expected_shadows);
             assert!(s2.persisted_record().mdm_locked);
 
             // 按 F12 解鎖並落盤至 Slot B (gen=2)
@@ -974,7 +977,7 @@ mod tests {
             assert_eq!(s3.shell().locale(), LocaleId::KoKr);
             assert_eq!(s3.shell().dialect(), DialectId::JjeKr);
             assert_eq!(s3.shell().input_method(), InputMethodId::Cangjie);
-            assert!(!s3.shell().visual_effects().ambient_shadows);
+            assert_eq!(s3.shell().visual_effects().ambient_shadows, expected_shadows);
         }
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
