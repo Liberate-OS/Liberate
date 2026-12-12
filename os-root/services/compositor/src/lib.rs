@@ -274,13 +274,24 @@ impl JellySlot {
     }
 
     #[inline]
+    const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+        if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
+    }
+
+    #[inline]
     pub const fn params(&self) -> JellyParams {
         JellyParams {
-            scale_permille: self.scale_spring.position_px().clamp(850, 1250) as u16,
-            shift_x: self.shift_x_spring.position_px().clamp(-12, 12) as i16,
-            shift_y: self.shift_y_spring.position_px().clamp(-12, 12) as i16,
-            pull_x: self.pull_x_spring.position_px().clamp(-14, 14) as i16,
-            pull_y: self.pull_y_spring.position_px().clamp(-12, 12) as i16,
+            scale_permille: Self::clamp_i32(self.scale_spring.position_px(), 850, 1250) as u16,
+            shift_x: Self::clamp_i32(self.shift_x_spring.position_px(), -12, 12) as i16,
+            shift_y: Self::clamp_i32(self.shift_y_spring.position_px(), -12, 12) as i16,
+            pull_x: Self::clamp_i32(self.pull_x_spring.position_px(), -14, 14) as i16,
+            pull_y: Self::clamp_i32(self.pull_y_spring.position_px(), -12, 12) as i16,
             focus_x: self.focus_x,
             focus_y: self.focus_y,
         }
