@@ -6,6 +6,10 @@ pub mod jelly_bank;
 pub mod terminal;
 
 use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
+use terminal::{
+    TermLine, TermLineTone, TerminalKeyOutcome, TerminalRuntimeView, TerminalState,
+    KEY_DOWN, KEY_ESC, KEY_UP,
+};
 
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
@@ -375,7 +379,14 @@ pub struct LiberateDesktopShell {
     next_window_id: u32,
     external_apps: [InstalledExternalApp; MAX_EXTERNAL_APPS],
     external_app_count: usize,
-    terminal_last_cmd: &'static str,
+    terminal: TerminalState,
+    disk_sectors: u64,
+    disk_generation: u64,
+    disk_sync_count: u32,
+    cow_vfs_epoch: u64,
+    mdm_locked_view: bool,
+    mdm_policy_seq_view: u64,
+    terminal_sync_requested: bool,
     custom_hoisted_menu: Option<GlobalMenuBarExport>,
     trusted_overlay: TrustedOverlayMsg,
     start_screen_elapsed_ms: u32,
@@ -447,7 +458,14 @@ impl LiberateDesktopShell {
             next_window_id: 1,
             external_apps: [InstalledExternalApp::empty(); MAX_EXTERNAL_APPS],
             external_app_count: 0,
-            terminal_last_cmd: "uname -a",
+            terminal: TerminalState::new(),
+            disk_sectors: 0,
+            disk_generation: 0,
+            disk_sync_count: 0,
+            cow_vfs_epoch: 1,
+            mdm_locked_view: false,
+            mdm_policy_seq_view: 0,
+            terminal_sync_requested: false,
             custom_hoisted_menu: None,
             trusted_overlay: TrustedOverlayMsg::none(),
             start_screen_elapsed_ms: 0,
@@ -457,6 +475,81 @@ impl LiberateDesktopShell {
             scroll_x_spring: Spring1D::new_custom(0, 460, 43),
             card_gap_spring: Spring1D::new_custom(init_gap, 460, 43),
             jelly: JellyBank::new(),
+        }
+    }
+
+    pub fn set_storage_telemetry(
+        &mut self,
+        disk_sectors: u64,
+        disk_generation: u64,
+        disk_sync_count: u32,
+        cow_vfs_epoch: u64,
+        mdm_locked: bool,
+        mdm_policy_seq: u64,
+    ) {
+        self.disk_sectors = disk_sectors;
+        self.disk_generation = disk_generation;
+        self.disk_sync_count = disk_sync_count;
+        self.cow_vfs_epoch = cow_vfs_epoch;
+        self.mdm_locked_view = mdm_locked;
+        self.mdm_policy_seq_view = mdm_policy_seq;
+    }
+
+    pub fn take_terminal_sync_request(&mut self) -> bool {
+        let req = self.terminal_sync_requested;
+        self.terminal_sync_requested = false;
+        req
+    }
+
+    pub const fn terminal(&self) -> &TerminalState {
+        &self.terminal
+    }
+
+    pub fn notify_terminal_sync_done(&mut self, new_gen: u64, dirty: &mut DirtyRegionSet) {
+        let mut line = TermLine::with_tone(TermLineTone::Accent);
+        let _ = core::fmt::Write::write_fmt(
+            &mut line,
+            format_args!("sync: OK -> VirtIO-Blk A/B gen={} flushed", new_gen),
+        );
+        self.terminal.push_line(line);
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Terminal {
+                dirty.mark_dirty(w.current_display_rect());
+            }
+        }
+    }
+
+    fn terminal_runtime_view(&self) -> TerminalRuntimeView {
+        TerminalRuntimeView {
+            telemetry: self.telemetry,
+            lang_profile: self.lang_profile,
+            input_method: self.input_method,
+            perf_tier: self.perf_tier,
+            vfx: self.vfx,
+            disk_sectors: self.disk_sectors,
+            disk_generation: self.disk_generation,
+            disk_sync_count: self.disk_sync_count,
+            cow_vfs_epoch: self.cow_vfs_epoch,
+            mdm_locked: self.mdm_locked_view,
+            mdm_policy_seq: self.mdm_policy_seq_view,
+        }
+    }
+
+    fn apply_terminal_outcome(
+        &mut self,
+        win_rect: Rect,
+        outcome: TerminalKeyOutcome,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        match outcome {
+            TerminalKeyOutcome::Ignored => {}
+            TerminalKeyOutcome::Redraw => {
+                dirty.mark_dirty(win_rect);
+            }
+            TerminalKeyOutcome::RedrawAndSyncDisk => {
+                self.terminal_sync_requested = true;
+                dirty.mark_dirty(win_rect);
+            }
         }
     }
 
@@ -1601,7 +1694,57 @@ impl LiberateDesktopShell {
                 dirty.mark_dirty(Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22));
                 true
             }
+            InputEventMsg::KeyInput {
+                keycode,
+                modifiers,
+                pressed,
+            } => {
+                if !self.all_apps_open {
+                    if let Some(fw) = self.focused_window().copied() {
+                        if fw.app == SystemAppId::Terminal {
+                            let ctx = self.terminal_runtime_view();
+                            let out = self
+                                .terminal
+                                .handle_key_input(keycode, modifiers, pressed, &ctx);
+                            self.apply_terminal_outcome(fw.current_display_rect(), out, dirty);
+                        }
+                    }
+                }
+                true
+            }
             InputEventMsg::SemanticNav { action } => {
+                if !self.all_apps_open {
+                    if let Some(fw) = self.focused_window().copied() {
+                        if fw.app == SystemAppId::Terminal {
+                            let ctx = self.terminal_runtime_view();
+                            let vr = fw.current_display_rect();
+                            match action {
+                                NavAction::Confirm => {
+                                    let out = self.terminal.execute_current_input(&ctx);
+                                    self.apply_terminal_outcome(vr, out, dirty);
+                                    return true;
+                                }
+                                NavAction::Back => {
+                                    let out =
+                                        self.terminal.handle_key_input(KEY_ESC, 0, true, &ctx);
+                                    self.apply_terminal_outcome(vr, out, dirty);
+                                    return true;
+                                }
+                        NavAction::Up => {
+                            let out = self.terminal.handle_key_input(KEY_UP, 0, true, &ctx);
+                            self.apply_terminal_outcome(vr, out, dirty);
+                            return true;
+                        }
+                        NavAction::Down => {
+                            let out = self.terminal.handle_key_input(KEY_DOWN, 0, true, &ctx);
+                            self.apply_terminal_outcome(vr, out, dirty);
+                            return true;
+                        }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 match action {
                     NavAction::ToggleAllApps => {
                         self.set_all_apps_open(!self.all_apps_open, dirty);
@@ -2584,42 +2727,108 @@ impl LiberateDesktopShell {
                         }
                     }
                     SystemAppId::Terminal => {
-                        scene.text_rgba(
-                            bx,
-                            by,
-                            1,
-                            tr(loc, TextKey::TerminalWelcome),
-                            RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
+                        let term_box = Rect::new(
+                            r.x + 12,
+                            r.y + 44,
+                            r.w.saturating_sub(24),
+                            r.h.saturating_sub(56),
                         );
-                        scene.text_rgba(
-                            bx,
-                            by + 26,
-                            1,
-                            self.telemetry.arch_name,
-                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-                        );
-                        scene.text_rgba(
-                            bx + 90,
-                            by + 26,
-                            1,
-                            self.telemetry.firmware_name,
-                            RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
-                        );
-                        if by + 106 < r.bottom() {
-                            scene.text_rgba(
-                                bx,
-                                by + 56,
+                        if term_box.w >= 120 && term_box.h >= 64 {
+                            scene.rounded_rect(
+                                term_box,
+                                8,
+                                RgbaColor::rgba(
+                                    0x10,
+                                    0x0F,
+                                    0x1D,
+                                    self.surface_alpha(232, body_a),
+                                ),
+                            );
+                            scene.rounded_border(
+                                term_box,
+                                8,
                                 1,
-                                self.terminal_last_cmd,
+                                RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, ba(115)),
+                            );
+
+                            let lh = line_height_for_scale(1);
+                            let row_step = (lh + 3).max(17);
+                            let prompt_h = row_step + 8;
+                            let prompt_y = term_box.bottom().saturating_sub(prompt_h);
+
+                            scene.alpha_rect(
+                                Rect::new(
+                                    term_box.x + 6,
+                                    prompt_y.saturating_sub(2),
+                                    term_box.w.saturating_sub(12),
+                                    1,
+                                ),
+                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(44)),
+                            );
+
+                            let avail_h = prompt_y.saturating_sub(term_box.y + 10);
+                            let max_vis_rows = (avail_h / row_step) as usize;
+                            let total = self.terminal.line_count();
+                            let start_idx = total.saturating_sub(max_vis_rows);
+                            for (row_i, line_idx) in (start_idx..total).enumerate() {
+                                if let Some(line) = self.terminal.line(line_idx) {
+                                    let fg = match line.tone {
+                                        TermLineTone::Normal => LiberatePalette::PURE_WHITE,
+                                        TermLineTone::Prompt => LiberatePalette::SECONDARY,
+                                        TermLineTone::Accent => LiberatePalette::SOFT_CREAM,
+                                        TermLineTone::Muted => LiberatePalette::SURFACE_MIST,
+                                        TermLineTone::Error => LiberatePalette::ALERT_CRIMSON,
+                                    };
+                                    let ly = term_box.y + 6 + (row_i as u32) * row_step;
+                                    scene.text_rgba(
+                                        term_box.x + 10,
+                                        ly,
+                                        1,
+                                        line.as_str(),
+                                        RgbaColor::from_rgb(fg, body_a),
+                                    );
+                                }
+                            }
+
+                            let prompt_prefix = "lb@liberate:~$ ";
+                            let prefix_w = measure_text_width(prompt_prefix, 1);
+                            let px = term_box.x + 10;
+                            let py = prompt_y + 3;
+                            scene.text_rgba(
+                                px,
+                                py,
+                                1,
+                                prompt_prefix,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
-                            scene.text_rgba(
-                                bx,
-                                by + 82,
-                                1,
-                                tr(loc, TextKey::TerminalPromptHint),
-                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
-                            );
+                            let input_s = self.terminal.input_str();
+                            let input_x = px + prefix_w;
+                            if !input_s.is_empty() {
+                                scene.text_rgba(
+                                    input_x,
+                                    py,
+                                    1,
+                                    input_s,
+                                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                                );
+                            }
+                            let cur_x = (input_x + measure_text_width(input_s, 1) + 2)
+                                .min(term_box.right().saturating_sub(14));
+                            let cur_r = Rect::new(cur_x, py + 1, 8, lh.saturating_sub(2).max(12));
+                            if is_focused {
+                                scene.rounded_rect(
+                                    cur_r,
+                                    2,
+                                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(235)),
+                                );
+                            } else {
+                                scene.rounded_border(
+                                    cur_r,
+                                    2,
+                                    1,
+                                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(130)),
+                                );
+                            }
                         }
                     }
                 }
@@ -3900,6 +4109,77 @@ mod tests {
             &mut dirty,
         );
         assert!(!shell.visual_effects().translucency);
+    }
+
+
+    #[test]
+    fn verify_step14a2_shell_terminal_keyboard_routing_vfs_and_scene_build() {
+        use terminal::{evdev_to_ascii, KEY_ENTER, KEY_LEFTSHIFT};
+
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        shell.set_storage_telemetry(8192, 4, 3, 9, false, 1);
+
+        shell.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        for _ in 0..12 {
+            shell.step_animations(20, 150, 150, &mut dirty);
+        }
+
+        let send_str = |sh: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, s: &str| {
+            for b in s.bytes() {
+                let mut found = None;
+                for kc in 2u16..=57 {
+                    if evdev_to_ascii(kc, false) == Some(b) {
+                        found = Some((kc, false));
+                        break;
+                    }
+                    if evdev_to_ascii(kc, true) == Some(b) {
+                        found = Some((kc, true));
+                        break;
+                    }
+                }
+                let (kc, shift) = found.unwrap();
+                if shift {
+                    sh.handle_input(
+                        InputEventMsg::KeyInput { keycode: KEY_LEFTSHIFT, modifiers: 0, pressed: true },
+                        d,
+                    );
+                }
+                sh.handle_input(
+                    InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                    d,
+                );
+                if shift {
+                    sh.handle_input(
+                        InputEventMsg::KeyInput { keycode: KEY_LEFTSHIFT, modifiers: 0, pressed: false },
+                        d,
+                    );
+                }
+            }
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: KEY_ENTER, modifiers: 0, pressed: true },
+                d,
+            );
+        };
+
+        send_str(&mut shell, &mut dirty, "write demo.txt Hello_QEMU");
+        send_str(&mut shell, &mut dirty, "cat /tmp/demo.txt");
+        let last = shell.terminal().line(shell.terminal().line_count() - 1).unwrap();
+        assert_eq!(last.as_str(), "Hello_QEMU");
+
+        send_str(&mut shell, &mut dirty, "sync");
+        assert!(shell.take_terminal_sync_request());
+        shell.notify_terminal_sync_done(5, &mut dirty);
+        let done = shell.terminal().line(shell.terminal().line_count() - 1).unwrap();
+        assert!(done.as_str().contains("gen=5"));
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        shell.build_scene(&mut scene);
+        assert!(scene.command_count() > 10);
     }
 
 }
