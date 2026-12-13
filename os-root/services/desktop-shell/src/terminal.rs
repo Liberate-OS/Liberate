@@ -57,6 +57,11 @@ pub struct TerminalRuntimeView {
     pub cow_vfs_epoch: u64,
     pub mdm_locked: bool,
     pub mdm_policy_seq: u64,
+    pub gpu_active: bool,
+    pub gpu_width: u32,
+    pub gpu_height: u32,
+    pub gpu_extents: u16,
+    pub gpu_flushed_rects: u64,
 }
 
 impl Default for TerminalRuntimeView {
@@ -73,6 +78,11 @@ impl Default for TerminalRuntimeView {
             cow_vfs_epoch: 1,
             mdm_locked: false,
             mdm_policy_seq: 0,
+            gpu_active: false,
+            gpu_width: 0,
+            gpu_height: 0,
+            gpu_extents: 0,
+            gpu_flushed_rects: 0,
         }
     }
 }
@@ -192,8 +202,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 13] = [
-    "help", "uname", "sysinfo", "locale", "security", "disk", "ls", "cat", "write", "rm", "sync",
+const BUILTIN_CMDS: [&str; 14] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "ls", "cat", "write", "rm", "sync",
     "echo", "clear",
 ];
 
@@ -439,7 +449,7 @@ impl TerminalState {
             "help" | "?" => {
                 self.push_text(
                     TermLineTone::Accent,
-                    "System: uname | sysinfo | locale | security | disk | sync | ver",
+                    "System: uname | sysinfo | gpu | locale | security | disk | sync",
                 );
                 self.push_text(
                     TermLineTone::Normal,
@@ -543,6 +553,30 @@ impl TerminalState {
                 self.push_line(l2);
                 TerminalKeyOutcome::Redraw
             }
+            "gpu" => {
+                if ctx.gpu_active {
+                    let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+                    let _ = write!(
+                        l1,
+                        "VirtIO-GPU 2D: active ({}x{} BGRX) | SG Extents: {}",
+                        ctx.gpu_width, ctx.gpu_height, ctx.gpu_extents
+                    );
+                    self.push_line(l1);
+                    let mut l2 = TermLine::with_tone(TermLineTone::Muted);
+                    let _ = write!(
+                        l2,
+                        "Pipeline: DirtyRect TRANSFER_2D + FLUSH | Flushes: {}",
+                        ctx.gpu_flushed_rects
+                    );
+                    self.push_line(l2);
+                } else {
+                    self.push_text(
+                        TermLineTone::Muted,
+                        "VirtIO-GPU 2D: inactive (Software VBE/GOP WC scanline)",
+                    );
+                }
+                TerminalKeyOutcome::Redraw
+            }
             "disk" => {
                 let mut l1 = TermLine::with_tone(TermLineTone::Normal);
                 if ctx.disk_sectors == 0 {
@@ -619,7 +653,7 @@ impl TerminalState {
                 self.push_text(TermLineTone::Normal, "locale.conf   visual.conf");
             }
             "/proc" | "proc" => {
-                self.push_text(TermLineTone::Normal, "cpuinfo   iommu   disk");
+                self.push_text(TermLineTone::Normal, "cpuinfo   iommu   disk   gpu");
             }
             "/tmp" | "tmp" => {
                 let mut line = TermLine::with_tone(TermLineTone::Normal);
@@ -720,6 +754,19 @@ impl TerminalState {
                     ctx.telemetry.iommu_mode_name,
                     ctx.telemetry.iommu_units,
                     ctx.telemetry.protected_dma_regions
+                );
+                self.push_line(l);
+            }
+            "/proc/gpu" | "proc/gpu" => {
+                let mut l = TermLine::with_tone(TermLineTone::Normal);
+                let _ = write!(
+                    l,
+                    "virtio_gpu_2d={} res={}x{} sg_extents={} flushed_rects={}",
+                    ctx.gpu_active,
+                    ctx.gpu_width,
+                    ctx.gpu_height,
+                    ctx.gpu_extents,
+                    ctx.gpu_flushed_rects
                 );
                 self.push_line(l);
             }
