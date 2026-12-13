@@ -12,10 +12,12 @@ pub enum LocaleId {
     EnUs = 1, // English (Standard Written)
     KoKr = 2, // 한국어（標準書面韓文）
     JaJp = 3, // 日本語（標準書面日文）
+    ZhCn = 4, // 简体中文（标准书面语）
 }
 
-pub const ALL_LOCALES: [LocaleId; 4] = [
+pub const ALL_LOCALES: [LocaleId; 5] = [
     LocaleId::ZhHk,
+    LocaleId::ZhCn,
     LocaleId::EnUs,
     LocaleId::KoKr,
     LocaleId::JaJp,
@@ -24,7 +26,13 @@ pub const ALL_LOCALES: [LocaleId; 4] = [
 impl LocaleId {
     pub const fn from_locale_bytes(code: &[u8; 8]) -> Self {
         if (code[0] == b'z' || code[0] == b'Z') && (code[1] == b'h' || code[1] == b'H') {
-            Self::ZhHk
+            if ((code[3] == b'c' || code[3] == b'C') && (code[4] == b'n' || code[4] == b'N'))
+                || ((code[3] == b's' || code[3] == b'S') && (code[4] == b'g' || code[4] == b'G'))
+            {
+                Self::ZhCn
+            } else {
+                Self::ZhHk
+            }
         } else if (code[0] == b'k' || code[0] == b'K') && (code[1] == b'o' || code[1] == b'O') {
             Self::KoKr
         } else if (code[0] == b'j' || code[0] == b'J') && (code[1] == b'a' || code[1] == b'A') {
@@ -40,6 +48,7 @@ impl LocaleId {
             Self::EnUs => *b"en-US\0\0\0",
             Self::KoKr => *b"ko-KR\0\0\0",
             Self::JaJp => *b"ja-JP\0\0\0",
+            Self::ZhCn => *b"zh-CN\0\0\0",
         }
     }
 
@@ -48,7 +57,8 @@ impl LocaleId {
             Self::ZhHk => Self::EnUs,
             Self::EnUs => Self::KoKr,
             Self::KoKr => Self::JaJp,
-            Self::JaJp => Self::ZhHk,
+            Self::JaJp => Self::ZhCn,
+            Self::ZhCn => Self::ZhHk,
         }
     }
 
@@ -58,6 +68,7 @@ impl LocaleId {
             Self::EnUs => "EN",
             Self::KoKr => "한",
             Self::JaJp => "日",
+            Self::ZhCn => "简",
         }
     }
 
@@ -68,6 +79,7 @@ impl LocaleId {
             Self::EnUs => DialectId::EnUsGeneral,
             Self::KoKr => DialectId::KoSeoul,
             Self::JaJp => DialectId::JaTokyo,
+            Self::ZhCn => DialectId::CmnTw,
         }
     }
 
@@ -78,6 +90,7 @@ impl LocaleId {
             Self::EnUs => &EN_DIALECTS,
             Self::KoKr => &KO_DIALECTS,
             Self::JaJp => &JA_DIALECTS,
+            Self::ZhCn => &ZH_CN_DIALECTS,
         }
     }
 }
@@ -112,6 +125,13 @@ pub enum DialectId {
     JaTohoku = 33,   // 東北弁（東北腔）
     RyuOkinawa = 34, // 沖縄口（ウチナーグチ 沖繩語）
 }
+
+pub const ZH_CN_DIALECTS: [DialectId; 4] = [
+    DialectId::CmnTw,
+    DialectId::YueGz,
+    DialectId::Hak,
+    DialectId::YueHk,
+];
 
 pub const ZH_DIALECTS: [DialectId; 5] = [
     DialectId::YueHk,
@@ -271,6 +291,19 @@ impl DialectId {
             Self::RyuOkinawa => "日·沖縄",
         }
     }
+
+    /// 判斷此口語方言是否適用於指定書面語系（繁體中文與簡體中文共用華語系口語方言）
+    pub const fn supports_locale(self, locale: LocaleId) -> bool {
+        let avail = locale.available_dialects();
+        let mut i = 0usize;
+        while i < avail.len() {
+            if avail[i] as u8 == self as u8 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
 }
 
 /// 完整語言＋方言設定組合（供 OOBE 安裝精靈、桌面系統設定與雲端備份共用）
@@ -290,7 +323,7 @@ impl Default for LanguageProfile {
 impl LanguageProfile {
     /// 建立語言＋方言組合；若傳入不屬於該書面語言之方言，自動正規化為該語言預設方言
     pub fn new(written: LocaleId, dialect: DialectId) -> Self {
-        let valid_dialect = if dialect.parent_locale() == written {
+        let valid_dialect = if dialect.supports_locale(written) {
             dialect
         } else {
             written.default_dialect()
@@ -317,14 +350,14 @@ impl LanguageProfile {
     /// 切換書面顯示語言（若原方言不屬於新語言，自動切換至新語言之預設方言）
     pub fn set_written_locale(&mut self, written: LocaleId) {
         self.written = written;
-        if self.dialect.parent_locale() != written {
+        if !self.dialect.supports_locale(written) {
             self.dialect = written.default_dialect();
         }
     }
 
     /// 僅切換當前書面語言下轄之口語方言（不影響 UI 書面文字）
     pub fn set_dialect(&mut self, dialect: DialectId) -> bool {
-        if dialect.parent_locale() != self.written {
+        if !dialect.supports_locale(self.written) {
             return false;
         }
         self.dialect = dialect;
@@ -385,6 +418,7 @@ impl InputMethodId {
             LocaleId::EnUs => Self::Abc,
             LocaleId::KoKr => Self::Korean2Set,
             LocaleId::JaJp => Self::JapaneseKana,
+            LocaleId::ZhCn => Self::Quick,
         }
     }
 
@@ -549,6 +583,65 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
 
 pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
     match locale {
+        LocaleId::ZhCn => match key {
+            TextKey::DesktopContext => "桌面",
+            TextKey::MenuFile => "文件",
+            TextKey::MenuEdit => "编辑",
+            TextKey::MenuView => "视图",
+            TextKey::MenuWindow => "窗口",
+            TextKey::MenuHelp => "帮助",
+            TextKey::ClockSample => "12月13日 3:30 PM",
+            TextKey::SearchPlaceholder => "搜索...",
+            TextKey::AllAppsTab => "所有应用",
+            TextKey::WidgetsTab => "小组件",
+            TextKey::FindSystemAppsHint => "搜索已安装应用与系统工具...",
+            TextKey::WidgetsEmptyHint => "小组件面板就绪（尚未固定第三方小组件）",
+            TextKey::CatSystemTools => "系统与管理",
+            TextKey::CatSecurityAdmin => "安全与防护",
+            TextKey::CatInstalledApps => "已安装应用",
+            TextKey::ModeDesktop => "桌面模式",
+            TextKey::ModeTwoInOne => "二合一触控",
+            TextKey::ModeFullscreen => "全屏",
+            TextKey::ModeAutoHmi => "车载界面",
+            TextKey::AppFiles => "文件管理",
+            TextKey::AppTerminal => "终端",
+            TextKey::AppSettings => "系统设置",
+            TextKey::AppSecurity => "安全中心",
+            TextKey::BadgeNative => "原生",
+            TextKey::BadgeWin32 => "Win32",
+            TextKey::BadgeLinux => "Linux",
+            TextKey::BadgeMac68k => "Mac68k",
+            TextKey::SettingsLangLabel => "系统显示语言（标准书面界面）",
+            TextKey::SettingsLangCurrentName => "简体中文（标准书面语）",
+            TextKey::SettingsSwitchAction => "切换语言",
+            TextKey::SettingsDialectLabel => "语音助手及 AI 方言",
+            TextKey::SettingsDialectSwitchAction => "切换方言",
+            TextKey::SettingsDialectNote => "仅用于语音助手、听写与 AI 对话；界面维持标准书面语",
+            TextKey::SettingsImeLabel => "键盘输入法（与顶部菜单栏同步）",
+            TextKey::SettingsImeSwitchAction => "切换输入法",
+            TextKey::SettingsFormFactorLabel => "形态与输入策略",
+            TextKey::SettingsBackendLabel => "图形合成后端",
+            TextKey::SettingsVisualSection => "视觉效果与硬件性能评级",
+            TextKey::PerfTierCoreSolo => "Core Solo+ 全特效",
+            TextKey::PerfTierPentium3 => "Pentium III 流畅加速",
+            TextKey::PerfTierMinimal => "精简极速",
+            TextKey::VfxAnimations => "窗口与分页动画",
+            TextKey::VfxTranslucency => "毛玻璃半透明",
+            TextKey::VfxHoverJelly => "悬停放大与果冻",
+            TextKey::VfxAmbientShadows => "柔和环境阴影",
+            TextKey::ToggleOn => "开",
+            TextKey::ToggleOff => "关",
+            TextKey::FilesVfsHeader => "CoW 加密文件系统（Merkle 验证已启用）",
+            TextKey::FilesStreamEncrypted => "所有文件与数据流均以零拷贝加密存储",
+            TextKey::SecurityIommuHeader => "硬件 IOMMU 默认拒绝 DMA 防护",
+            TextKey::SecurityMdmHeader => "MDM 策略与双槽加密持久化",
+            TextKey::SecurityActiveEnforced => "隔离防护已强制启用",
+            TextKey::TerminalWelcome => "Liberate — LB Kernel 交互式终端",
+            TextKey::TerminalPromptHint => "输入 help 查看命令；Tab 自动补全",
+            TextKey::OverlayMdmLockTitle => "设备已由安全策略锁定",
+            TextKey::OverlaySafetyTitle => "系统安全警告",
+            TextKey::OverlaySystemTitle => "Liberate 系统通知",
+        },
         LocaleId::ZhHk => match key {
             TextKey::DesktopContext => "桌面",
             TextKey::MenuFile => "檔案",
@@ -805,7 +898,7 @@ mod tests {
     fn verify_four_written_locales_and_eighteen_dialects_hierarchy() {
         for &loc in &ALL_LOCALES {
             assert_eq!(LocaleId::from_locale_bytes(&loc.to_locale_bytes()), loc);
-            assert_eq!(loc.default_dialect().parent_locale(), loc);
+            assert!(loc.default_dialect().supports_locale(loc));
             assert!(!loc.available_dialects().is_empty());
             for &k in ALL_TEXT_KEYS {
                 assert!(!tr(loc, k).is_empty());
@@ -857,6 +950,17 @@ mod tests {
             assert!(!m.menubar_badge().is_empty());
             assert!(!m.display_name().is_empty());
         }
+    }
+
+
+    #[test]
+    fn verify_zh_cn_locale_roundtrip_and_translations() {
+        let b = LocaleId::ZhCn.to_locale_bytes();
+        assert_eq!(LocaleId::from_locale_bytes(&b), LocaleId::ZhCn);
+        assert_eq!(LocaleId::from_locale_bytes(b"zh-HK\0\0\0"), LocaleId::ZhHk);
+        assert_eq!(LocaleId::ZhCn.short_badge(), "简");
+        assert_eq!(tr(LocaleId::ZhCn, TextKey::AppSettings), "系统设置");
+        assert_eq!(tr(LocaleId::ZhCn, TextKey::SettingsLangCurrentName), "简体中文（标准书面语）");
     }
 
 }
