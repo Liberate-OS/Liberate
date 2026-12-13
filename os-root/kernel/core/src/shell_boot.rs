@@ -196,8 +196,9 @@ pub fn run_step13a_shell_boot_test<H: ArchHal>() -> Result<Step13aShellReport, &
 /// 於所有開機串口與終端 Log（含 `[READY]`）全部列印完畢後呼叫：獨佔接管顯存並呈現 100% 純淨無殘留文字之 Liberate 桌面
 #[inline(never)]
 pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> usize {
+    
     let fbm = FRAMEBUFFER_MGR.lock();
-    if !fbm.is_mapped() {
+    if !live_gpu_is_active() && !fbm.is_mapped() {
         return 0;
     }
     let info = fbm.info();
@@ -251,7 +252,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
 
     let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
     let mut wp_cache = WALLPAPER_CACHE.lock();
-    if live_gpu_is_active() { present_scene_to_live_virtio_gpu::<H>(&scene, &dirty, &mut wp_cache).map(|n| n as usize) } else { scene.present_dirty_with_cache(&dirty, &mut sink, &mut wp_cache) }.unwrap_or(0)
+    scene.present_dirty_with_cache(&dirty, &mut sink, &mut wp_cache).unwrap_or(0)
 }
 
 
@@ -559,14 +560,25 @@ impl LiveDesktopSession {
             return 0;
         }
 
+        if self.use_virtio_gpu && live_gpu_is_active() {
+            let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            self.sync_shell_gpu_telemetry();
+            self.shell.build_scene(&mut scene);
+            let res = {
+                let mut cache = WALLPAPER_CACHE.lock();
+                present_scene_to_live_virtio_gpu::<H>(&scene, &self.dirty, &mut cache)
+            };
+            let n = res.unwrap_or(0) as usize;
+            self.dirty.clear();
+            return n;
+        }
         let fbm = FRAMEBUFFER_MGR.lock();
         if !fbm.is_mapped() {
             self.dirty.clear();
             return 0;
         }
         let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
-        self.sync_shell_gpu_telemetry();
-            self.shell.build_scene(&mut scene);
+        self.shell.build_scene(&mut scene);
         let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
         let mut wp_cache = WALLPAPER_CACHE.lock();
         let strips = scene
@@ -644,12 +656,16 @@ fn measure_1024px_scanline_micros() -> u32 {
 
 /// 初始化並立即刷出首幀純淨 Liberate 桌面，回傳可持續輪詢互動之 `LiveDesktopSession`
 #[inline(never)]
-pub fn start_live_liberate_desktop<H: ArchHal>(
+fn build_live_liberate_desktop_no_tick<H: ArchHal>(
     handoff: &BootHandOff<'_>,
 ) -> Option<LiveDesktopSession> {
-    let (w, h, bpp, fw_label) = {
+    let (w, h, bpp, fw_label) = if let Some((gw, gh)) = live_gpu_dimensions() {
+        (gw, gh, 32, "VIRTIO-GPU-2D")
+    } else {
         let fbm = FRAMEBUFFER_MGR.lock();
-        if !live_gpu_is_active() && !fbm.is_mapped() { return None; }
+        if !live_gpu_is_active() && !fbm.is_mapped() {
+            return None;
+        }
         let info = fbm.info();
         (info.width, info.height, info.bpp, info.source.label())
     };
@@ -748,6 +764,15 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
 
     session.sync_shell_storage_telemetry();
     session.sync_shell_gpu_telemetry();
+    Some(session)
+}
+
+/// 建立桌面工作階段並立即執行首幀渲染（供宿主單元測試相容呼叫）
+#[inline(never)]
+pub fn start_live_liberate_desktop<H: ArchHal>(
+    handoff: &BootHandOff<'_>,
+) -> Option<LiveDesktopSession> {
+    let mut session = build_live_liberate_desktop_no_tick::<H>(handoff)?;
     let _ = session.tick::<H>();
     Some(session)
 }
@@ -803,6 +828,27 @@ pub fn start_custom_virtio_gpu_desktop(
         use_virtio_gpu: true,
     }
 }
+
+static LIVE_DESKTOP_SESSION: SpinLock<Option<LiveDesktopSession>> = SpinLock::new(None);
+
+/// 於 `.bss` 靜態槽位內初始化桌面工作階段（避免大型 `LiveDesktopSession` 結構體佔用裸機啟動堆疊）
+#[inline(never)]
+pub fn init_live_liberate_desktop_in_bss<H: ArchHal>(handoff: &BootHandOff<'_>) -> bool {
+    let sess = build_live_liberate_desktop_no_tick::<H>(handoff);
+    let ok = sess.is_some();
+    *LIVE_DESKTOP_SESSION.lock() = sess;
+    ok
+}
+
+/// 驅動常駐 `.bss` 之桌面工作階段單次事件與局部髒矩形刷幀
+#[inline(never)]
+pub fn tick_live_liberate_desktop_in_bss<H: ArchHal>() {
+    let mut guard = LIVE_DESKTOP_SESSION.lock();
+    if let Some(ref mut sess) = *guard {
+        let _ = sess.tick::<H>();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
