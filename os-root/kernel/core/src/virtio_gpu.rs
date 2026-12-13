@@ -860,6 +860,21 @@ pub fn live_gpu_flushed_rects() -> u64 {
 }
 
 /// 將 `SceneBuilder` 本幀之所有局部髒矩形直接渲染至 VirtIO-GPU Backing 並觸發硬體局部刷新
+/// 將 `SceneBuilder` 本幀之所有局部髒矩形直接渲染至指定 `BoundVirtioGpu` 並觸發硬體局部刷新
+#[inline(never)]
+pub fn present_scene_to_bound_gpu<H: ArchHal, T: VirtioTransport>(
+    gpu: &mut BoundVirtioGpu<T>,
+    backing: &mut GpuBackingStore,
+    scene: &SceneBuilder<'_>,
+    dirty: &DirtyRegionSet,
+    cache: &mut WallpaperCache,
+) -> Result<u32, &'static str> {
+    let mut sink = VirtioGpuScanlineSink::<H, T>::new(gpu, backing);
+    sink.set_dirty_regions(dirty);
+    scene.present_dirty_with_cache(dirty, &mut sink, cache)?;
+    Ok(sink.last_flushed_rects())
+}
+
 #[inline(never)]
 pub fn present_scene_to_live_virtio_gpu<H: ArchHal>(
     scene: &SceneBuilder<'_>,
@@ -871,10 +886,7 @@ pub fn present_scene_to_live_virtio_gpu<H: ArchHal>(
         return Err("no live VirtIO-GPU bound");
     };
     let mut backing = LIVE_GPU_BACKING.lock();
-    let mut sink = VirtioGpuScanlineSink::<H, KernelVirtioTransport>::new(gpu, &mut backing);
-    sink.set_dirty_regions(dirty);
-    scene.present_dirty_with_cache(dirty, &mut sink, cache)?;
-    Ok(sink.last_flushed_rects())
+    present_scene_to_bound_gpu::<H, KernelVirtioTransport>(gpu, &mut backing, scene, dirty, cache)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -918,7 +930,7 @@ pub fn run_step14b2_virtio_gpu_boot_test<H: ArchHal>() -> Result<Step14b2VirtioG
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use abi::branding::{LiberatePalette, RgbaColor};
     use kernel_hal::MockHal;
@@ -946,13 +958,13 @@ mod tests {
     impl LifoHoleAlloc {
         fn new() -> Self {
             let mut pool = Vec::new();
-            // 第一段連續區：0x01E0_0000 .. 0x01E2_8000 (40 頁 = 160 KB)
-            for i in 0..40u64 {
+            // 第一段連續區：0x01E0_0000 .. 0x01E0_C000 (12 頁 = 48 KB)
+            for i in 0..12u64 {
                 pool.push(0x01E0_0000 + i * PAGE_4K);
             }
-            // 中間跳過 16 頁模擬韌體保留洞，第二段連續區：0x01E3_8000 .. 0x01E6_0000 (40 頁 = 160 KB)
-            for i in 0..40u64 {
-                pool.push(0x01E3_8000 + i * PAGE_4K);
+            // 中間跳過 8 頁模擬韌體保留洞，第二段連續區：0x01E1_4000 .. 0x01E2_0000 (12 頁 = 48 KB)
+            for i in 0..12u64 {
+                pool.push(0x01E1_4000 + i * PAGE_4K);
             }
             Self { pool, freed: 0 }
         }
@@ -970,7 +982,7 @@ mod tests {
     }
 
     /// 直接透過 `MockHal` 實體頁框讀寫之模擬 QEMU VirtIO-GPU 2D 硬體傳輸層
-    struct MockHalGpuTransport {
+    pub(crate) struct MockHalGpuTransport {
         status: u8,
         ctrl_iova: u64,
         native_w: u32,
@@ -979,12 +991,12 @@ mod tests {
         res_w: u32,
         res_h: u32,
         extents: Vec<GpuMemEntry>,
-        host_monitor: Vec<u8>,
-        flushed_rects: Vec<GpuRect>,
+        pub(crate) host_monitor: Vec<u8>,
+        pub(crate) flushed_rects: Vec<GpuRect>,
     }
 
     impl MockHalGpuTransport {
-        fn new(native_w: u32, native_h: u32) -> Self {
+        pub(crate) fn new(native_w: u32, native_h: u32) -> Self {
             Self {
                 status: 0,
                 ctrl_iova: 0,
@@ -999,23 +1011,36 @@ mod tests {
             }
         }
 
-        fn read_guest_backing_byte(&self, linear_offset: u64) -> u8 {
-            let mut rem = linear_offset;
-            for ext in &self.extents {
-                if rem < ext.length as u64 {
-                    let target_pa = ext.addr + rem;
-                    let page_pa = target_pa & !0xFFFu64;
-                    let in_page = (target_pa & 0xFFFu64) as usize;
-                    let mut val = 0u8;
-                    MockHal::with_phys_frame_mut(page_pa, 12, |s| {
-                        val = s[in_page];
-                    })
-                    .unwrap();
-                    return val;
+        fn copy_guest_backing_span(
+            extents: &[GpuMemEntry],
+            mut linear_offset: u64,
+            mut dst: &mut [u8],
+        ) {
+            while !dst.is_empty() {
+                let mut rem = linear_offset;
+                let mut matched = false;
+                for ext in extents {
+                    let ext_len = ext.length as u64;
+                    if rem < ext_len {
+                        let target_pa = ext.addr + rem;
+                        let page_pa = target_pa & !0xFFFu64;
+                        let in_page = (target_pa & 0xFFFu64) as usize;
+                        let avail_ext = (ext_len - rem) as usize;
+                        let avail_page = 4096 - in_page;
+                        let take = dst.len().min(avail_ext).min(avail_page);
+                        MockHal::with_phys_frame_mut(page_pa, 12, |s| {
+                            dst[..take].copy_from_slice(&s[in_page..in_page + take]);
+                        })
+                        .unwrap();
+                        linear_offset += take as u64;
+                        dst = &mut dst[take..];
+                        matched = true;
+                        break;
+                    }
+                    rem -= ext_len;
                 }
-                rem -= ext.length as u64;
+                assert!(matched, "guest backing read out of attached SG bounds: {}", linear_offset);
             }
-            panic!("guest backing read out of attached SG bounds: {}", linear_offset);
         }
 
         fn process_ctrlq_in_mock_ram(&mut self) {
@@ -1124,13 +1149,15 @@ mod tests {
                         page_copy[req_off + 40..req_off + 48].try_into().unwrap(),
                     );
                     let stride = (self.res_w as u64) * 4;
+                    let row_bytes = (rw as usize) * 4;
                     for row in 0..(rh as u64) {
                         let src_row = offset + row * stride;
                         let dst_row = (((ry as u64) + row) * stride + (rx as u64) * 4) as usize;
-                        for b in 0..((rw * 4) as u64) {
-                            self.host_monitor[dst_row + (b as usize)] =
-                                self.read_guest_backing_byte(src_row + b);
-                        }
+                        Self::copy_guest_backing_span(
+                            &self.extents,
+                            src_row,
+                            &mut self.host_monitor[dst_row..dst_row + row_bytes],
+                        );
                     }
                 }
                 VIRTIO_GPU_CMD_RESOURCE_FLUSH => {
@@ -1216,7 +1243,7 @@ mod tests {
         let mut cspace = CSpace::new(1);
         let mut alloc = LifoHoleAlloc::new();
         let mut backing = TEST_GPU_BACKING.lock();
-        let tr = MockHalGpuTransport::new(320, 240);
+        let tr = MockHalGpuTransport::new(160, 120);
 
         // 1. 綁定 320x240x4 = 307,200B (75 個 4KB 頁)：
         //    LifoHoleAlloc 以逆序彈出且跨越 1 個記憶體洞 -> 升冪排序後必合併為剛好 2 段連續區段！
@@ -1232,19 +1259,19 @@ mod tests {
         )
         .expect("bind_virtio_gpu_with_tag_and_store must succeed");
 
-        assert_eq!((bound.width, bound.height), (320, 240));
-        assert_eq!(bound.backing_pages, 75);
+        assert_eq!((bound.width, bound.height), (160, 120));
+        assert_eq!(bound.backing_pages, 19);
         assert_eq!(bound.backing_extents, 2);
         assert_eq!(bound.transport.extents.len(), 2);
 
         // 2. 合成器繪製兩個分離局部髒矩形，驗證 VirtioGpuScanlineSink 僅刷新該 2 個局部矩形且跨頁像素零錯位
         let mut scene = SceneBuilder::new(LiberatePalette::PRIMARY);
         let r_gold = Rect::new(16, 18, 28, 20);
-        let r_red = Rect::new(220, 160, 24, 16);
+        let r_red = Rect::new(110, 80, 24, 16);
         scene.solid_rect(r_gold, LiberatePalette::SECONDARY);
         scene.alpha_rect(r_red, RgbaColor::from_rgb(LiberatePalette::ALERT_CRIMSON, 255));
 
-        let mut dirty = DirtyRegionSet::new(320, 240);
+        let mut dirty = DirtyRegionSet::new(160, 120);
         dirty.mark_dirty(r_gold);
         dirty.mark_dirty(r_red);
 
@@ -1261,10 +1288,10 @@ mod tests {
 
         assert_eq!(bound.transport.flushed_rects.len(), 2);
         assert_eq!(bound.transport.flushed_rects[0], GpuRect::new(16, 18, 28, 20));
-        assert_eq!(bound.transport.flushed_rects[1], GpuRect::new(220, 160, 24, 16));
+        assert_eq!(bound.transport.flushed_rects[1], GpuRect::new(110, 80, 24, 16));
 
         let px_at = |mon: &[u8], x: u32, y: u32| -> [u8; 4] {
-            let off = ((y * 320 + x) * 4) as usize;
+            let off = ((y * 160 + x) * 4) as usize;
             [mon[off], mon[off + 1], mon[off + 2], mon[off + 3]]
         };
         assert_eq!(
@@ -1276,7 +1303,7 @@ mod tests {
             )
         );
         assert_eq!(
-            px_at(&bound.transport.host_monitor, 228, 168),
+            px_at(&bound.transport.host_monitor, 118, 88),
             pack_bgrx_pixel(
                 LiberatePalette::ALERT_CRIMSON.r,
                 LiberatePalette::ALERT_CRIMSON.g,
@@ -1295,7 +1322,7 @@ mod tests {
             &mut backing,
             &mut alloc,
         );
-        assert_eq!(alloc.freed, 76); // 1 ctrlq 頁 + 75 backing 頁
+        assert_eq!(alloc.freed, 20); // 1 ctrlq 頁 + 19 backing 頁
         assert!(authorize_virtio_dma_range_in_domain(
             &mut cspace,
             old_dom_id,
