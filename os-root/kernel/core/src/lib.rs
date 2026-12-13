@@ -21,6 +21,7 @@ pub mod iommu;
 pub mod shell_boot;
 pub mod virtio_bus;
 pub mod disk_persist;
+pub mod virtio_gpu;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -410,13 +411,15 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | IommuDmaOk={} | OobBlk={}",
+                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | GpuBound={} ({}) | IommuDmaOk={} | OobBlk={}",
                             vrep.pci_functions_seen,
                             vrep.mmio_magic_slots,
                             vrep.active_virtio_devs,
                             vrep.bound_input_devs,
                             vrep.bound_blk_devs,
                             vrep.blk_capacity_sectors,
+                            vrep.bound_gpu_devs,
+                            vrep.gpu_bind_err,
                             vrep.iommu_dma_authorized,
                             vrep.out_of_bounds_dma_blocked
                         );
@@ -439,6 +442,23 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[DISK-13C2-TEST] FAILED: {}", e);
+                    }
+                }
+
+                match virtio_gpu::run_step14b2_virtio_gpu_boot_test::<H>() {
+                    Ok(grep) => {
+                        let _ = writeln!(
+                            out,
+                            "[GPU-14B2-TEST] PASS | HwGpu={} ({}x{}) | Extents={} | IommuGuard={}",
+                            grep.hw_gpu_active,
+                            grep.width,
+                            grep.height,
+                            grep.backing_extents,
+                            grep.iommu_isolated
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "[GPU-14B2-TEST] FAILED: {}", e);
                     }
                 }
             }
@@ -491,11 +511,9 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     kernel_bootstrap_once::<H>(handoff);
     // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
-    let mut desktop_session = shell_boot::start_live_liberate_desktop::<H>(handoff);
+    let _ = shell_boot::init_live_liberate_desktop_in_bss::<H>(handoff);
     loop {
-        if let Some(ref mut sess) = desktop_session {
-            let _ = sess.tick::<H>();
-        }
+        shell_boot::tick_live_liberate_desktop_in_bss::<H>();
         core::hint::spin_loop();
     }
 }
