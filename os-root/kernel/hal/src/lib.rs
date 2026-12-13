@@ -3540,3 +3540,4 @@ impl ArchHal for MockHal {
     }
 }
 pub mod virtio_mmio_pio;
+pub mod rtc_power;
