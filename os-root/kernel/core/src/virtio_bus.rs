@@ -17,7 +17,7 @@ use services_drv_virtio_blk::{BlkError, VirtioBlkDriver};
 use services_drv_virtio_input::VirtioInputDriver;
 use services_virtio_core::{
     VirtioError, VirtioTransport, AVAIL_OFFSET, DESC_OFFSET, QUEUE_ALIGN_V1, USED_OFFSET,
-    VIRTIO_DEV_BLK, VIRTIO_DEV_INPUT, VIRTIO_MMIO_MAGIC,
+    VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_MMIO_MAGIC,
 };
 
 pub const MAX_DISCOVERED_VIRTIO: usize = 8;
@@ -877,6 +877,34 @@ pub fn authorize_virtio_dma_page<H: ArchHal, A: FrameAllocator>(
     Ok((dom_id, dom_cap, dma_phys))
 }
 
+/// 在既有 VirtIO IOMMU Domain 內追加授權一段連續實體頁區間（供 VirtIO-GPU Backing Framebuffer 使用）
+pub(crate) fn authorize_virtio_dma_range_in_domain(
+    cspace: &mut CSpace,
+    _dom_id: u16,
+    dom_cap: CapHandle,
+    phys_base: PhysAddr,
+    byte_len: u64,
+) -> Result<(), &'static str> {
+    if byte_len == 0 {
+        return Err("empty DMA range");
+    }
+    IOMMU_GATE
+        .lock()
+        .grant_dma_mapping(
+        cspace,
+        dom_cap,
+        phys_base,
+        phys_base,
+        byte_len,
+        DmaPerms::READ_WRITE,
+    )
+        .map_err(|_| "IOMMU_GATE range authorization failed")?;
+    Ok(())
+}
+
+
+
+
 /// 已通過 IOMMU DMA 白名單授權並完成 Virtqueue 握手之實機 VirtIO 輸入裝置實例
 pub struct BoundVirtioInput {
     pub transport: KernelVirtioTransport,
@@ -1121,6 +1149,8 @@ pub struct Step13b2VirtioBusReport {
     pub bound_input_devs: usize,
     pub bound_blk_devs: usize,
     pub blk_capacity_sectors: u64,
+    pub bound_gpu_devs: usize,
+    pub gpu_dimensions: (u32, u32),
     pub pci_functions_seen: usize,
     pub mmio_magic_slots: usize,
     pub active_virtio_devs: usize,
@@ -1174,6 +1204,40 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
     let mut bound_input_devs = 0usize;
     let mut bound_blk_devs = 0usize;
     let mut blk_capacity_sectors = 0u64;
+    let mut bound_gpu_devs = 0usize;
+    let mut gpu_dimensions = (0u32, 0u32);
+    let mut eff_scr_w = scr_w;
+    let mut eff_scr_h = scr_h;
+    crate::virtio_gpu::reset_live_virtio_gpu();
+
+    // 先探測並綁定 VIRTIO_DEV_GPU，讓無 UEFI GOP 平台亦能取得真實顯示解析度供滑鼠座標對齊
+    for slot in &mut disc.transports[..disc.active_count] {
+        if bound_gpu_devs == 0 {
+            let is_gpu = slot
+                .as_ref()
+                .map(|t| t.device_id() == VIRTIO_DEV_GPU)
+                .unwrap_or(false);
+            if is_gpu {
+                if let Some(tr) = slot.take() {
+                    if let Ok((gw, gh)) = crate::virtio_gpu::bind_live_virtio_gpu::<H, A>(
+                        &mut rt.cspaces[0],
+                        tr,
+                        eff_scr_w,
+                        eff_scr_h,
+                        alloc,
+                    ) {
+                        bound_gpu_devs = 1;
+                        gpu_dimensions = (gw, gh);
+                        if eff_scr_w < 64 || eff_scr_h < 64 {
+                            eff_scr_w = gw;
+                            eff_scr_h = gh;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     {
         let mut pool = LIVE_VIRTIO_INPUTS.lock();
         let mut blk_slot = LIVE_VIRTIO_BLK.lock();
@@ -1187,8 +1251,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                     if let Ok(b) = bind_virtio_input_device::<H, A>(
                         &mut rt.cspaces[0],
                         tr,
-                        scr_w,
-                        scr_h,
+                        eff_scr_w,
+                        eff_scr_h,
                         alloc,
                     ) {
                         let idx = pool.count;
@@ -1211,6 +1275,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
         bound_input_devs,
         bound_blk_devs,
         blk_capacity_sectors,
+        bound_gpu_devs,
+        gpu_dimensions,
         pci_functions_seen: disc.pci_functions_seen,
         mmio_magic_slots: disc.mmio_magic_slots,
         active_virtio_devs: disc.active_count,
