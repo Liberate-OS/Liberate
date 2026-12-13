@@ -9,6 +9,12 @@ use crate::disk_persist::{
     DEFAULT_DISK_VOLUME_KEY, MIN_PERSIST_DISK_SECTORS,
 };
 use crate::virtio_bus::{live_blk_capacity_sectors, poll_all_live_virtio_inputs};
+use crate::virtio_gpu::{
+    live_gpu_backing_extents, live_gpu_dimensions, live_gpu_flushed_rects,
+    live_gpu_is_active, present_scene_to_bound_gpu, present_scene_to_live_virtio_gpu,
+    BoundVirtioGpu, GpuBackingStore,
+};
+use services_virtio_core::VirtioTransport;
 use kernel_hal::virtio_mmio_pio::monotonic_micros;
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::{
@@ -245,7 +251,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
 
     let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
     let mut wp_cache = WALLPAPER_CACHE.lock();
-    scene.present_dirty_with_cache(&dirty, &mut sink, &mut wp_cache).unwrap_or(0)
+    if live_gpu_is_active() { present_scene_to_live_virtio_gpu::<H>(&scene, &dirty, &mut wp_cache).map(|n| n as usize) } else { scene.present_dirty_with_cache(&dirty, &mut sink, &mut wp_cache) }.unwrap_or(0)
 }
 
 
@@ -267,6 +273,7 @@ pub struct LiveDesktopSession {
     disk_generation: u64,
     disk_sync_count: u32,
     terminal_sync_feedback: bool,
+    use_virtio_gpu: bool,
 }
 
 impl LiveDesktopSession {
@@ -284,6 +291,57 @@ impl LiveDesktopSession {
 
     pub const fn persisted_record(&self) -> PersistedSystemRecord {
         self.persisted
+    }
+
+    pub const fn is_using_virtio_gpu(&self) -> bool {
+        self.use_virtio_gpu
+    }
+
+    fn sync_shell_gpu_telemetry(&mut self) {
+        if self.use_virtio_gpu {
+            if let Some((gw, gh)) = live_gpu_dimensions() {
+                self.shell.set_gpu_telemetry(
+                    true,
+                    gw,
+                    gh,
+                    live_gpu_backing_extents() as u16,
+                    live_gpu_flushed_rects(),
+                );
+            }
+        }
+    }
+
+    /// 將當前桌面髒矩形渲染並局部刷新至指定 `BoundVirtioGpu`（供無 GOP 單測與自訂管線驗證）
+    pub fn present_dirty_to_bound_gpu<H: ArchHal, T: VirtioTransport>(
+        &mut self,
+        gpu: &mut BoundVirtioGpu<T>,
+        backing: &mut GpuBackingStore,
+    ) -> Result<u32, &'static str> {
+        if self.dirty.is_empty() {
+            return Ok(0);
+        }
+        self.shell.set_gpu_telemetry(
+            true,
+            gpu.width,
+            gpu.height,
+            gpu.backing_extents as u16,
+            gpu.driver.flushed_rects(),
+        );
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        self.shell.build_scene(&mut scene);
+        let flushed = {
+            let mut cache = WALLPAPER_CACHE.lock();
+            present_scene_to_bound_gpu::<H, T>(gpu, backing, &scene, &self.dirty, &mut cache)?
+        };
+        self.shell.set_gpu_telemetry(
+            true,
+            gpu.width,
+            gpu.height,
+            gpu.backing_extents as u16,
+            gpu.driver.flushed_rects(),
+        );
+        self.dirty.clear();
+        Ok(flushed)
     }
 
     fn sync_shell_storage_telemetry(&mut self) {
@@ -507,7 +565,8 @@ impl LiveDesktopSession {
             return 0;
         }
         let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
-        self.shell.build_scene(&mut scene);
+        self.sync_shell_gpu_telemetry();
+            self.shell.build_scene(&mut scene);
         let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
         let mut wp_cache = WALLPAPER_CACHE.lock();
         let strips = scene
@@ -590,9 +649,7 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
 ) -> Option<LiveDesktopSession> {
     let (w, h, bpp, fw_label) = {
         let fbm = FRAMEBUFFER_MGR.lock();
-        if !fbm.is_mapped() {
-            return None;
-        }
+        if !live_gpu_is_active() && !fbm.is_mapped() { return None; }
         let info = fbm.info();
         (info.width, info.height, info.bpp, info.source.label())
     };
@@ -637,6 +694,12 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
     let modalities = InputModalityMask::POINTER
         .union(InputModalityMask::HW_KEYBOARD)
         .union(InputModalityMask::TOUCH);
+    let has_hw_gpu = live_gpu_is_active();
+    let mut telemetry = telemetry;
+    if has_hw_gpu {
+        telemetry.firmware_name = "VIRTIO-GPU-2D";
+        telemetry.backend_tier = RenderBackendTier::virtio_gpu_2d();
+    }
     let mut shell = LiberateDesktopShell::new_with_profile(
         surface,
         modalities,
@@ -651,7 +714,7 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
     };
     let bench_us = measure_1024px_scanline_micros();
     let (assessed_tier, recommended_vfx) =
-        assess_hardware_visual_tier(usable_ram_mib, bench_us, false);
+        assess_hardware_visual_tier(usable_ram_mib, bench_us, has_hw_gpu);
 
     let mut dirty = DirtyRegionSet::new(w, h);
     dirty.mark_full();
@@ -675,6 +738,7 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
         disk_generation: 0,
         disk_sync_count: 0,
         terminal_sync_feedback: false,
+        use_virtio_gpu: has_hw_gpu,
     };
 
     if let Ok(loaded) = live_load_persisted_state::<H>(None) {
@@ -683,10 +747,62 @@ pub fn start_live_liberate_desktop<H: ArchHal>(
     }
 
     session.sync_shell_storage_telemetry();
+    session.sync_shell_gpu_telemetry();
     let _ = session.tick::<H>();
     Some(session)
 }
 
+
+
+/// 建立直接綁定 VirtIO-GPU 2D 硬體加速規格之 `LiveDesktopSession`（無須 UEFI GOP `FRAMEBUFFER_MGR`）
+pub fn start_custom_virtio_gpu_desktop(
+    width: u32,
+    height: u32,
+    usable_ram_mib: u32,
+    scanline_1024_us: u32,
+    backing_extents: u16,
+) -> LiveDesktopSession {
+    let surface = DisplaySurfaceInfo::desktop_default(width, height, 32);
+    let modalities = InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD);
+    let mut telemetry = ShellSystemTelemetry::default();
+    telemetry.usable_ram_mib = usable_ram_mib;
+    telemetry.firmware_name = "VIRTIO-GPU-2D";
+    telemetry.backend_tier = RenderBackendTier::virtio_gpu_2d();
+
+    let mut shell = LiberateDesktopShell::new_with_profile(
+        surface,
+        modalities,
+        services_i18n::LanguageProfile::default(),
+        telemetry,
+    );
+    let (assessed_tier, recommended_vfx) =
+        assess_hardware_visual_tier(usable_ram_mib, scanline_1024_us, true);
+    let mut dirty = DirtyRegionSet::new(width, height);
+    dirty.mark_full();
+    shell.apply_hardware_assessment(assessed_tier, recommended_vfx, &mut dirty);
+    shell.set_gpu_telemetry(true, width, height, backing_extents, 0);
+
+    let mut default_rec = PersistedSystemRecord::new_defaults();
+    default_rec.lang_profile = shell.language_profile();
+    default_rec.input_method = shell.input_method();
+    default_rec.visual_effects = shell.visual_effects();
+
+    LiveDesktopSession {
+        shell,
+        dirty,
+        animating: false,
+        anim_elapsed_ms: 0,
+        last_frame_us: monotonic_micros(),
+        mdm_demo_locked: false,
+        persisted: default_rec,
+        persist_dirty: false,
+        disk_sectors: 0,
+        disk_generation: 0,
+        disk_sync_count: 0,
+        terminal_sync_feedback: false,
+        use_virtio_gpu: true,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,7 +1167,7 @@ mod tests {
         let _b = BOOT_TEST_MUTEX.lock();
         KERNEL_RUNTIME.lock().reset();
         let mut alloc = BumpAlloc(0x01CC_0000);
-        let vram_base: PhysAddr = 0xFD50_0000;
+        let vram_base: PhysAddr = 0xFD40_0000;
         for p in 0..8 {
             MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
         }
@@ -1115,6 +1231,118 @@ mod tests {
         assert!(last_line.as_str().contains("gen=1"));
 
         FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>().unwrap();
+    }
+
+
+    #[test]
+    fn verify_step14b3_live_desktop_virtio_gpu_2d_without_gop_dirty_flush_and_terminal_gpu() {
+        use crate::cspace::CSpace;
+        use crate::virtio_gpu::tests::MockHalGpuTransport;
+        use crate::virtio_gpu::{
+            bind_virtio_gpu_with_tag_and_store, release_bound_virtio_gpu_with_store,
+        };
+        use abi::ipc_proto::HardwarePerfTier;
+        use services_desktop_shell::terminal::{evdev_to_ascii, KEY_ENTER};
+
+        static E2E_GPU_BACKING: kernel_hal::sync::SpinLock<GpuBackingStore> =
+            kernel_hal::sync::SpinLock::new(GpuBackingStore::new());
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        // 刻意解除任何 UEFI GOP 映射，驗證純 VirtIO-GPU 2D 在零 GOP 環境下獨立運作
+        let _ = FRAMEBUFFER_MGR.lock().unmap_kernel_wc::<MockHal>();
+
+        // 使用 0x01D0_0000 區間 (512x384x4 = 192 頁 < 32MiB MockHal 安全上限)
+        let mut alloc = BumpAlloc(0x01D0_0000);
+        for p in 0..156u64 {
+            MockHal::with_phys_frame_mut(0x01D0_0000 + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+
+        let mut cspace = CSpace::new(1);
+        let mut backing = E2E_GPU_BACKING.lock();
+        let tr = MockHalGpuTransport::new(480, 320);
+        let mut bound_gpu = bind_virtio_gpu_with_tag_and_store::<MockHal, _, _>(
+            &mut cspace,
+            tr,
+            0x14B3,
+            480,
+            320,
+            &mut backing,
+            &mut alloc,
+        )
+        .expect("IOMMU-guarded 480x320 VirtIO-GPU must bind cleanly");
+
+        // 1. 即使傳入較慢之 CPU 掃描線耗時 (82us)，因 has_hw_gpu=true 仍自動評為 CoreSoloOrAbove 全特效
+        let mut sess = start_custom_virtio_gpu_desktop(
+            480,
+            320,
+            256,
+            82,
+            bound_gpu.backing_extents as u16,
+        );
+        assert!(sess.is_using_virtio_gpu());
+        assert_eq!(sess.shell().hardware_perf_tier(), HardwarePerfTier::CoreSoloOrAbove);
+        assert!(sess.shell().visual_effects().ambient_shadows);
+
+        // 2. 首幀全桌面輸出：驗證宿主顯存收到真實 Aurora 背景與 Taskbar 像素
+        let f1 = sess
+            .present_dirty_to_bound_gpu::<MockHal, _>(&mut bound_gpu, &mut backing)
+            .unwrap();
+        assert_eq!(f1, 1);
+        assert!(bound_gpu.transport.host_monitor.iter().any(|&b| b != 0));
+
+        // 3. 移動滑鼠游標 (+18, +14)：驗證僅針對游標新舊局部小髒矩形發送 TRANSFER_TO_HOST_2D + FLUSH
+        bound_gpu.transport.flushed_rects.clear();
+        sess.apply_input_batch(&[InputEventMsg::PointerMove { x: 274, y: 206 }]);
+        let f2 = sess
+            .present_dirty_to_bound_gpu::<MockHal, _>(&mut bound_gpu, &mut backing)
+            .unwrap();
+        assert!(f2 >= 1);
+        for r in &bound_gpu.transport.flushed_rects {
+            assert!(
+                r.width < 120 && r.height < 120,
+                "cursor move must only flush localized dirty rects, got {:?}",
+                r
+            );
+        }
+
+        // 4. 開啟終端機並輸入 `gpu` + Enter，驗證即時回報 `VirtIO-GPU 2D: active (480x320 BGRX)`
+        let term_ic = sess.shell().desktop_icon_rect(1);
+        sess.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (term_ic.x + 18) as i32,
+            y: (term_ic.y + 18) as i32,
+        }]);
+        for b in b"gpu" {
+            let kc = (2u16..=57).find(|&k| evdev_to_ascii(k, false) == Some(*b)).unwrap();
+            sess.apply_input_batch(&[InputEventMsg::KeyInput {
+                keycode: kc,
+                modifiers: 0,
+                pressed: true,
+            }]);
+        }
+        sess.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: KEY_ENTER,
+            modifiers: 0,
+            pressed: true,
+        }]);
+        let _ = sess
+            .present_dirty_to_bound_gpu::<MockHal, _>(&mut bound_gpu, &mut backing)
+            .unwrap();
+
+        let n_lines = sess.shell().terminal().line_count();
+        let line_accent = sess.shell().terminal().line(n_lines - 2).unwrap().as_str();
+        let line_flushes = sess.shell().terminal().line(n_lines - 1).unwrap().as_str();
+        assert!(line_accent.contains("VirtIO-GPU 2D: active (480x320 BGRX)"));
+        assert!(line_flushes.contains("Flushes:"));
+
+        release_bound_virtio_gpu_with_store::<MockHal, _, _>(
+            &mut cspace,
+            bound_gpu,
+            &mut backing,
+            &mut alloc,
+        );
     }
 
 }
