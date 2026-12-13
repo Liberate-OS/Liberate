@@ -254,6 +254,10 @@ impl VirtioGpuDriver {
         self.pending_ctrl
     }
 
+    pub fn cancel_pending(&mut self) {
+        self.pending_ctrl = false;
+    }
+
     pub const fn is_scanout_ready(&self) -> bool {
         self.scanout_ready
     }
