@@ -1230,7 +1230,7 @@ mod tests {
 
         let sg_entries = [
             GpuMemEntry::new(FB_IOVA, 32 * 1024),
-            GpuMemEntry::new(FB_IOVA + 32 * 1024, ((W * H * 4) - 32 * 1024)),
+            GpuMemEntry::new(FB_IOVA + 32 * 1024, (W * H * 4) - 32 * 1024),
         ];
         let mut tbl_page = [0u8; 4096];
         let tbl_bytes = encode_mem_entries_page(&sg_entries, &mut tbl_page) as u32;
