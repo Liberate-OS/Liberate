@@ -740,6 +740,7 @@ impl<'a, H: ArchHal, T: VirtioTransport> ScanlineSink for VirtioGpuScanlineSink<
     }
 
     fn flush(&mut self) {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.last_flushed_rects = 0;
 
         if self.has_explicit_dirty_queue {
@@ -830,7 +831,15 @@ pub fn bind_live_virtio_gpu<H: ArchHal, A: FrameAllocator>(
         &mut backing,
         alloc,
     )?;
+    let mut bound = bound;
     let dims = (bound.width, bound.height);
+    let _ = gpu_present_dirty_rect_nonreentrant::<H, KernelVirtioTransport>(
+        &mut bound.driver,
+        &mut bound.transport,
+        bound.ctrl_dma_phys,
+        GpuRect::new(0, 0, dims.0, dims.1),
+        GPU_SYNC_POLL_LIMIT,
+    );
     *gpu_slot = Some(bound);
     Ok(dims)
 }
