@@ -713,6 +713,155 @@ pub trait ScanlineSink {
     fn flush(&mut self);
 }
 
+/// 純整數定點判定像素 `(px, py)` 是否位於 `rect` 內之 Liberate 雙向左鏢形（<<）幾何範圍
+#[inline]
+pub fn liberate_logo_contains(rect: Rect, px: u32, py: u32) -> bool {
+    if rect.w < 4 || rect.h < 4 || px < rect.x || py < rect.y {
+        return false;
+    }
+    let lx = (px - rect.x) as i64;
+    let ly = (py - rect.y) as i64;
+    let w = rect.w as i64;
+    let h = rect.h as i64;
+    if lx >= w || ly >= h {
+        return false;
+    }
+    let dy2 = ((2 * ly + 1) - h).abs();
+    let t = (dy2 * 1000) / h;
+    let u = ((2 * lx + 1) * 1000) / (2 * w);
+
+    // 左鏢形：左尖 0 -> 右尖 570，中線內凹點 270
+    let l1 = (t * 570) / 1000;
+    let r1 = 285 + (t * 285) / 1000;
+    if u >= l1 && u <= r1 {
+        return true;
+    }
+    // 右鏢形：左尖 430 -> 右尖 1000，中線內凹點 700
+    let l2 = 430 + (t * 570) / 1000;
+    let r2 = 715 + (t * 285) / 1000;
+    u >= l2 && u <= r2
+}
+
+/// 純整數定點判定像素 `(px, py)` 是否落於 `rect` 內之完整 `<< Liberate` 橫排幾何標誌（建議寬高比 3.65 : 1）
+#[inline]
+pub fn liberate_lockup_contains(rect: Rect, px: u32, py: u32) -> bool {
+    if rect.w < 36 || rect.h < 12 || px < rect.x || py < rect.y {
+        return false;
+    }
+    let lx = (px - rect.x) as i64;
+    let ly = (py - rect.y) as i64;
+    let w = rect.w as i64;
+    let h = rect.h as i64;
+    if lx >= w || ly >= h {
+        return false;
+    }
+    // 歸一化至 3650 x 1000 設計畫布（中心取樣減少鋸齒偏移）
+    let gx = ((2 * lx + 1) * 3650) / (2 * w);
+    let gy = ((2 * ly + 1) * 1000) / (2 * h);
+
+    // 1) 左側雙鏢形 `<<`：X ∈ [0, 880], Y ∈ [0, 1000]
+    if gx < 880 {
+        let t = (gy - 500).abs() * 2; // 0..1000
+        let u = (gx * 1000) / 880;
+        let l1 = (t * 570) / 1000;
+        let r1 = 285 + (t * 285) / 1000;
+        if u >= l1 && u <= r1 {
+            return true;
+        }
+        let l2 = 430 + (t * 570) / 1000;
+        let r2 = 715 + (t * 285) / 1000;
+        return u >= l2 && u <= r2;
+    }
+
+    // 2) 右側現代幾何無襯線字標 `Liberate`：X ∈ [1040, 3650], Y ∈ [235, 765]
+    if gx < 1040 || gy < 235 || gy > 765 {
+        return false;
+    }
+    let wx = gx - 1040;
+    const R_OUT2: i64 = 180 * 180; // 外徑 360 (Y = 400..760, cy = 580)
+    const R_IN2: i64 = 130 * 130;  // 統一筆劃寬度 50
+
+    // 'L' : wx ∈ [0, 270]
+    if wx <= 270 {
+        return (wx <= 50 && gy >= 265 && gy <= 760) || (gy >= 710 && gy <= 760);
+    }
+    // 'i' : wx ∈ [330, 380]
+    if (330..=380).contains(&wx) {
+        return (240..=295).contains(&gy) || (385..=760).contains(&gy);
+    }
+    // 'b' : wx ∈ [460, 820]
+    if (460..=820).contains(&wx) {
+        if wx <= 510 && (240..=760).contains(&gy) {
+            return true;
+        }
+        let dx = wx - 640;
+        let dy = gy - 580;
+        let d2 = dx * dx + dy * dy;
+        return (R_IN2..=R_OUT2).contains(&d2);
+    }
+    // 'e' #1 : wx ∈ [890, 1250]
+    if (890..=1250).contains(&wx) {
+        let dx = wx - 1070;
+        let dy = gy - 580;
+        let d2 = dx * dx + dy * dy;
+        if d2 > R_OUT2 {
+            return false;
+        }
+        if (555..=605).contains(&gy) {
+            return true;
+        }
+        if d2 >= R_IN2 {
+            let in_cut = dx > 0 && dy > 25 && (dy * 100) < (dx * 95);
+            return !in_cut;
+        }
+        return false;
+    }
+    // 'r' : wx ∈ [1320, 1510]
+    if (1320..=1510).contains(&wx) {
+        if wx <= 1370 && (400..=760).contains(&gy) {
+            return true;
+        }
+        let dx = wx - 1500;
+        let dy = gy - 580;
+        let d2 = dx * dx + dy * dy;
+        return dx <= 10 && dy <= 0 && (R_IN2..=R_OUT2).contains(&d2);
+    }
+    // 'a' : wx ∈ [1560, 1920]
+    if (1560..=1920).contains(&wx) {
+        if wx >= 1870 && (400..=760).contains(&gy) {
+            return true;
+        }
+        let dx = wx - 1740;
+        let dy = gy - 580;
+        let d2 = dx * dx + dy * dy;
+        return (R_IN2..=R_OUT2).contains(&d2);
+    }
+    // 't' : wx ∈ [1980, 2200]
+    if (1980..=2200).contains(&wx) {
+        return ((2065..=2115).contains(&wx) && (255..=760).contains(&gy))
+            || (400..=450).contains(&gy);
+    }
+    // 'e' #2 : wx ∈ [2250, 2610]
+    if (2250..=2610).contains(&wx) {
+        let dx = wx - 2430;
+        let dy = gy - 580;
+        let d2 = dx * dx + dy * dy;
+        if d2 > R_OUT2 {
+            return false;
+        }
+        if (555..=605).contains(&gy) {
+            return true;
+        }
+        if d2 >= R_IN2 {
+            let in_cut = dx > 0 && dy > 25 && (dy * 100) < (dx * 95);
+            return !in_cut;
+        }
+        return false;
+    }
+    false
+}
+
+
 #[derive(Copy, Clone, Debug)]
 pub enum DrawCmd<'a> {
     AuroraBackdrop {
@@ -797,6 +946,15 @@ pub enum DrawCmd<'a> {
         text: &'a str,
         fg: RgbaColor,
     },
+
+    LiberateLogo {
+        rect: Rect,
+        color: RgbaColor,
+    },
+    LiberateLockup {
+        rect: Rect,
+        color: RgbaColor,
+    },
 }
 
 impl<'a> DrawCmd<'a> {
@@ -806,6 +964,8 @@ impl<'a> DrawCmd<'a> {
             Self::AuroraBackdrop { rect, .. }
             | Self::SolidRect { rect, .. }
             | Self::AlphaRect { rect, .. }
+            | Self::LiberateLogo { rect, .. }
+            | Self::LiberateLockup { rect, .. }
             | Self::VerticalGradient { rect, .. }
             | Self::BorderRect { rect, .. }
             | Self::RoundedRect { rect, .. }
@@ -837,7 +997,7 @@ impl<'a> DrawCmd<'a> {
                 };
                 (y, y.saturating_add(lh))
             }
-        }
+}
     }
 }
 
@@ -1144,6 +1304,22 @@ impl<'a> SceneBuilder<'a> {
             sink.flush();
         }
         Ok(strips_written)
+    }
+
+    /// 繪製 Liberate 雙向左鏢形（<<）向量標誌
+    pub fn liberate_logo(&mut self, rect: Rect, color: RgbaColor) {
+        if rect.w < 4 || rect.h < 4 {
+            return;
+        }
+        let _ = self.push(DrawCmd::LiberateLogo { rect, color });
+    }
+
+    /// 繪製完整 `<< Liberate` 橫排幾何向量標誌
+    pub fn liberate_lockup(&mut self, rect: Rect, color: RgbaColor) {
+        if rect.w < 4 || rect.h < 4 {
+            return;
+        }
+        let _ = self.push(DrawCmd::LiberateLockup { rect, color });
     }
 }
 
@@ -1851,6 +2027,28 @@ fn rasterize_cmd_on_strip(
                 }
             }
         }
+            DrawCmd::LiberateLogo { rect, color } => {
+            let ox0 = rect.x.max(sx);
+            let ox1 = rect.right().min(sx_end);
+            if ox1 > ox0 {
+                for (_logo_dx, px) in strip[(ox0 - sx) as usize..(ox1 - sx) as usize].iter_mut().enumerate() {
+                    if liberate_logo_contains(Rect::new(rect.x, rect.y, rect.w, rect.h), ox0 as u32 + _logo_dx as u32, y as u32) {
+                        *px = color.blend_over(*px);
+                    }
+                }
+            }
+        }
+            DrawCmd::LiberateLockup { rect, color } => {
+            let ox0 = rect.x.max(sx);
+            let ox1 = rect.right().min(sx_end);
+            if ox1 > ox0 {
+                for (_logo_dx, px) in strip[(ox0 - sx) as usize..(ox1 - sx) as usize].iter_mut().enumerate() {
+                    if liberate_lockup_contains(Rect::new(rect.x, rect.y, rect.w, rect.h), ox0 as u32 + _logo_dx as u32, y as u32) {
+                        *px = color.blend_over(*px);
+                    }
+                }
+            }
+        }
         DrawCmd::VerticalGradient { rect, top, bottom } => {
             let ox0 = rect.x.max(sx);
             let ox1 = rect.right().min(sx_end);
@@ -2260,6 +2458,29 @@ mod tests {
 
         // 原始右邊界為 x=39；經懸浮放大與右邊緣果凍拉扯後，中線 y=16 於 x=42 處必須已被果凍弧面覆蓋
         assert_eq!(sink.pixels[16 * 64 + 42], LiberatePalette::SECONDARY);
+    }
+
+
+    #[test]
+    fn verify_liberate_dual_chevron_logo_geometry() {
+        let r = Rect::new(100, 50, 70, 70);
+        assert!(liberate_logo_contains(r, 108, 85));
+        assert!(!liberate_logo_contains(r, 124, 85));
+        assert!(liberate_logo_contains(r, 138, 85));
+        assert!(!liberate_logo_contains(r, 162, 85));
+    }
+
+
+    #[test]
+    fn verify_liberate_full_lockup_geometry_and_centering() {
+        let r = Rect::new(330, 240, 365, 100);
+        // 左側 << 雙鏢形命中、與字標間隙透明
+        assert!(liberate_lockup_contains(r, 340, 290));
+        assert!(!liberate_lockup_contains(r, 425, 290));
+        // 'L' 垂直幹、'i' 頂點、't' 橫槓命中
+        assert!(liberate_lockup_contains(r, 436, 290));
+        assert!(liberate_lockup_contains(r, 469, 266));
+        assert!(liberate_lockup_contains(r, 642, 282));
     }
 
 }
