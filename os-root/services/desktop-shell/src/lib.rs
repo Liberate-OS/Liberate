@@ -7,7 +7,7 @@ pub mod terminal;
 
 use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
 use terminal::{
-    TermLine, TermLineTone, TerminalKeyOutcome, TerminalRuntimeView, TerminalState,
+    TermLine, TermLineTone, TerminalKeyOutcome, unix_secs_to_local_parts, TerminalRuntimeView, TerminalState,
     KEY_DOWN, KEY_ESC, KEY_UP,
 };
 
@@ -30,6 +30,15 @@ use services_i18n::{
 pub const MAX_EXTERNAL_APPS: usize = 12;
 pub const MAX_OPEN_WINDOWS: usize = 6;
 pub const MAX_WINDOW_GHOSTS: usize = 4;
+
+/// 系統選單或終端機請求之電源動作（由核心主迴圈先安全落盤後執行）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShellPowerAction {
+    None = 0,
+    Reboot = 1,
+    Shutdown = 2,
+}
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -387,6 +396,16 @@ pub struct LiberateDesktopShell {
     mdm_locked_view: bool,
     mdm_policy_seq_view: u64,
     terminal_sync_requested: bool,
+    system_menu_open: bool,
+    about_dialog_open: bool,
+    lock_screen_requested: bool,
+    pending_power_action: ShellPowerAction,
+    wall_clock_unix_secs: u64,
+    tz_offset_min: i16,
+    clock_use_24h: bool,
+    clock_show_seconds: bool,
+    clock_buf: [u8; 48],
+    clock_len: u8,
     gpu_active: bool,
     gpu_width: u32,
     gpu_height: u32,
@@ -471,6 +490,16 @@ impl LiberateDesktopShell {
             mdm_locked_view: false,
             mdm_policy_seq_view: 0,
             terminal_sync_requested: false,
+            system_menu_open: false,
+            about_dialog_open: false,
+            lock_screen_requested: false,
+            pending_power_action: ShellPowerAction::None,
+            wall_clock_unix_secs: 0,
+            tz_offset_min: 480,
+            clock_use_24h: false,
+            clock_show_seconds: false,
+            clock_buf: [0u8; 48],
+            clock_len: 0,
             gpu_active: false,
             gpu_width: 0,
             gpu_height: 0,
@@ -562,6 +591,8 @@ impl LiberateDesktopShell {
             gpu_height: self.gpu_height,
             gpu_extents: self.gpu_extents,
             gpu_flushed_rects: self.gpu_flushed_rects,
+            wall_clock_unix_secs: self.wall_clock_unix_secs,
+            tz_offset_min: self.tz_offset_min,
         }
     }
 
@@ -575,6 +606,18 @@ impl LiberateDesktopShell {
             TerminalKeyOutcome::Ignored => {}
             TerminalKeyOutcome::Redraw => {
                 dirty.mark_dirty(win_rect);
+            }
+            TerminalKeyOutcome::RedrawAndReboot => {
+
+                self.terminal_sync_requested = true;
+                dirty.mark_dirty(win_rect);
+                            self.pending_power_action = ShellPowerAction::Reboot;
+            }
+            TerminalKeyOutcome::RedrawAndShutdown => {
+
+                self.terminal_sync_requested = true;
+                dirty.mark_dirty(win_rect);
+                            self.pending_power_action = ShellPowerAction::Shutdown;
             }
             TerminalKeyOutcome::RedrawAndSyncDisk => {
                 self.terminal_sync_requested = true;
@@ -787,6 +830,11 @@ impl LiberateDesktopShell {
             self.lang_profile = profile;
             dirty.mark_full();
         }
+    
+        let (clk_chg, _) = self.format_wall_clock_into_buf();
+        if clk_chg && self.is_top_menubar_visible() {
+            dirty.mark_dirty(self.menubar_right_tray_dirty_rect());
+        }
     }
 
     pub fn set_input_method(&mut self, ime: InputMethodId, dirty: &mut DirtyRegionSet) {
@@ -807,6 +855,11 @@ impl LiberateDesktopShell {
         if self.lang_profile.written != locale {
             self.lang_profile.set_written_locale(locale);
             dirty.mark_full();
+        }
+    
+        let (clk_chg, _) = self.format_wall_clock_into_buf();
+        if clk_chg && self.is_top_menubar_visible() {
+            dirty.mark_dirty(self.menubar_right_tray_dirty_rect());
         }
     }
 
@@ -1213,7 +1266,7 @@ impl LiberateDesktopShell {
         if bar.is_empty() {
             return Rect::EMPTY;
         }
-        let clock_w = measure_text_width(tr(self.locale(), TextKey::ClockSample), 1);
+        let clock_w = measure_text_width(self.clock_display_str(), 1);
         let clock_x = bar.right().saturating_sub(clock_w + 16);
         let badge_w = (measure_text_width(self.input_method.menubar_badge(), 1) + 16).max(32);
         Rect::new(
@@ -1396,6 +1449,7 @@ impl LiberateDesktopShell {
     }
 
     pub fn set_all_apps_open(&mut self, open: bool, dirty: &mut DirtyRegionSet) {
+        if open { self.system_menu_open = false; }
         if self.all_apps_open == open {
             return;
         }
@@ -1544,6 +1598,12 @@ impl LiberateDesktopShell {
                 } else {
                     self.sync_jelly_hover(dirty);
                 }
+                if self.system_menu_open {
+                    dirty.mark_dirty(self.system_menu_dropdown_rect());
+                }
+                if self.about_dialog_open {
+                    dirty.mark_dirty(self.about_dialog_close_rect());
+                }
                 true
             }
             InputEventMsg::PointerButton {
@@ -1587,6 +1647,11 @@ impl LiberateDesktopShell {
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
                 dirty.mark_dirty(old_cur);
                 self.dragging_win = None;
+
+                // 0. 關於 Liberate 視窗與左上角 Liberate 系統選單
+                if self.handle_system_menu_click(x, y, dirty) {
+                    return true;
+                }
 
                 // 1. 左下角 Taskbar 啟動按鈕 -> 切換 Start Screen 並自動隱藏／恢復頂部選單列
                 if self.start_button_rect().contains_point(x, y) {
@@ -1729,6 +1794,17 @@ impl LiberateDesktopShell {
                 modifiers,
                 pressed,
             } => {
+                if pressed && keycode == terminal::KEY_ESC {
+                    if self.about_dialog_open {
+                        self.close_about_dialog(dirty);
+                        return true;
+                    }
+                    if self.system_menu_open {
+                        self.close_system_menu(dirty);
+                        return true;
+                    }
+                }
+
                 if !self.all_apps_open {
                     if let Some(fw) = self.focused_window().copied() {
                         if fw.app == SystemAppId::Terminal {
@@ -1919,6 +1995,8 @@ impl LiberateDesktopShell {
         }
 
         self.build_bottom_taskbar(scene, bot_bar);
+        self.build_system_menu_dropdown(scene);
+        self.build_about_dialog(scene);
 
         if self.modalities.contains(InputModalityMask::POINTER) && uw >= 240 && uh >= 160 {
             scene.icon(
@@ -1929,6 +2007,623 @@ impl LiberateDesktopShell {
                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
             );
         }
+    }
+
+
+    // =========================================================================
+    // 階段 15A-2：跨架構即時 RTC 時鐘（UTC+8）、左上角 Liberate 系統選單與關於視窗
+    // =========================================================================
+
+    #[inline]
+    pub fn wall_clock_unix_secs(&self) -> u64 {
+        self.wall_clock_unix_secs
+    }
+
+    #[inline]
+    pub fn tz_offset_minutes(&self) -> i16 {
+        self.tz_offset_min
+    }
+
+    #[inline]
+    pub fn set_tz_offset_minutes(&mut self, tz_offset_min: i16, dirty: &mut DirtyRegionSet) {
+        self.tz_offset_min = tz_offset_min.clamp(-720, 840);
+        if self.wall_clock_unix_secs > 0 {
+            let secs = self.wall_clock_unix_secs;
+            let _ = self.update_wall_clock(secs, dirty);
+        }
+    }
+
+    #[inline]
+    pub fn clock_display_str(&self) -> &str {
+        if self.clock_len > 0 {
+            core::str::from_utf8(&self.clock_buf[..self.clock_len as usize])
+                .unwrap_or(tr(self.locale(), TextKey::ClockSample))
+        } else {
+            tr(self.locale(), TextKey::ClockSample)
+        }
+    }
+
+    #[inline]
+    pub fn clock_use_24h(&self) -> bool {
+        self.clock_use_24h
+    }
+
+    #[inline]
+    pub fn clock_show_seconds(&self) -> bool {
+        self.clock_show_seconds
+    }
+
+    pub fn set_clock_use_24h(&mut self, use_24h: bool, dirty: &mut DirtyRegionSet) {
+        if self.clock_use_24h != use_24h {
+            self.clock_use_24h = use_24h;
+            let secs = self.wall_clock_unix_secs;
+            if secs > 0 {
+                let _ = self.update_wall_clock(secs, dirty);
+            } else if self.is_top_menubar_visible() {
+                dirty.mark_dirty(self.menubar_right_tray_dirty_rect());
+            }
+        }
+    }
+
+    pub fn set_clock_show_seconds(&mut self, show_seconds: bool, dirty: &mut DirtyRegionSet) {
+        if self.clock_show_seconds != show_seconds {
+            self.clock_show_seconds = show_seconds;
+            let secs = self.wall_clock_unix_secs;
+            if secs > 0 {
+                let _ = self.update_wall_clock(secs, dirty);
+            } else if self.is_top_menubar_visible() {
+                dirty.mark_dirty(self.menubar_right_tray_dirty_rect());
+            }
+        }
+    }
+
+    #[inline]
+    pub fn menubar_clock_dirty_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() {
+            return Rect::EMPTY;
+        }
+        let w = 248u32.min(bar.w);
+        Rect::new(bar.right().saturating_sub(w), bar.y, w, bar.h)
+    }
+
+    #[inline]
+    fn menubar_right_tray_dirty_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() {
+            return Rect::EMPTY;
+        }
+        let w = 440u32.min(bar.w);
+        Rect::new(bar.right().saturating_sub(w), bar.y, w, bar.h)
+    }
+
+    /// 依目前顯示語言、12/24 小時制與秒數開關，按 macOS 選單列格式重新編排時鐘字串
+    /// 回傳 `(文字有變, 寬度或長度有變)`
+    fn format_wall_clock_into_buf(&mut self) -> (bool, bool) {
+        if self.wall_clock_unix_secs == 0 {
+            return (false, false);
+        }
+        let (_yr, mo, dy, hr24, mn, sc, wd) =
+            unix_secs_to_local_parts(self.wall_clock_unix_secs, self.tz_offset_min);
+
+        #[inline]
+        fn push_s(buf: &mut [u8; 48], idx: &mut usize, s: &str) {
+            let b = s.as_bytes();
+            let n = b.len().min(buf.len().saturating_sub(*idx));
+            buf[*idx..*idx + n].copy_from_slice(&b[..n]);
+            *idx += n;
+        }
+        #[inline]
+        fn push_num(buf: &mut [u8; 48], idx: &mut usize, val: u8, pad2: bool) {
+            if val >= 10 || pad2 {
+                let d = [b'0' + (val / 10), b'0' + (val % 10)];
+                let n = d.len().min(buf.len().saturating_sub(*idx));
+                buf[*idx..*idx + n].copy_from_slice(&d[..n]);
+                *idx += n;
+            } else if *idx < buf.len() {
+                buf[*idx] = b'0' + val;
+                *idx += 1;
+            }
+        }
+        #[inline]
+        fn push_time_hms(
+            buf: &mut [u8; 48],
+            idx: &mut usize,
+            hr24: u8,
+            mn: u8,
+            sc: u8,
+            use_24h: bool,
+            show_sec: bool,
+        ) {
+            if use_24h {
+                push_num(buf, idx, hr24, true);
+            } else {
+                let hr12 = match hr24 % 12 {
+                    0 => 12u8,
+                    v => v,
+                };
+                push_num(buf, idx, hr12, false);
+            }
+            push_s(buf, idx, ":");
+            push_num(buf, idx, mn, true);
+            if show_sec {
+                push_s(buf, idx, ":");
+                push_num(buf, idx, sc, true);
+            }
+        }
+
+        let mut buf = [0u8; 48];
+        let mut idx = 0usize;
+        let is_pm = hr24 >= 12;
+        let wd_i = (wd % 7) as usize;
+
+        match self.locale() {
+            LocaleId::ZhHk => {
+                // macOS 繁體中文：12月13日 週日 下午 3:42
+                const WDAYS: [&str; 7] = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
+                push_num(&mut buf, &mut idx, mo, false);
+                push_s(&mut buf, &mut idx, "月");
+                push_num(&mut buf, &mut idx, dy, false);
+                push_s(&mut buf, &mut idx, "日 ");
+                push_s(&mut buf, &mut idx, WDAYS[wd_i]);
+                push_s(&mut buf, &mut idx, " ");
+                if !self.clock_use_24h {
+                    push_s(&mut buf, &mut idx, if is_pm { "下午 " } else { "上午 " });
+                }
+                push_time_hms(&mut buf, &mut idx, hr24, mn, sc, self.clock_use_24h, self.clock_show_seconds);
+            }
+            LocaleId::ZhCn => {
+                // macOS 简体中文：12月13日 周日 下午 3:42
+                const WDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+                push_num(&mut buf, &mut idx, mo, false);
+                push_s(&mut buf, &mut idx, "月");
+                push_num(&mut buf, &mut idx, dy, false);
+                push_s(&mut buf, &mut idx, "日 ");
+                push_s(&mut buf, &mut idx, WDAYS[wd_i]);
+                push_s(&mut buf, &mut idx, " ");
+                if !self.clock_use_24h {
+                    push_s(&mut buf, &mut idx, if is_pm { "下午 " } else { "上午 " });
+                }
+                push_time_hms(&mut buf, &mut idx, hr24, mn, sc, self.clock_use_24h, self.clock_show_seconds);
+            }
+            LocaleId::JaJp => {
+                // macOS 日本語：12月13日(日) 午後3:42
+                const WDAYS: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+                push_num(&mut buf, &mut idx, mo, false);
+                push_s(&mut buf, &mut idx, "月");
+                push_num(&mut buf, &mut idx, dy, false);
+                push_s(&mut buf, &mut idx, "日(");
+                push_s(&mut buf, &mut idx, WDAYS[wd_i]);
+                push_s(&mut buf, &mut idx, ") ");
+                if !self.clock_use_24h {
+                    push_s(&mut buf, &mut idx, if is_pm { "午後" } else { "午前" });
+                }
+                push_time_hms(&mut buf, &mut idx, hr24, mn, sc, self.clock_use_24h, self.clock_show_seconds);
+            }
+            LocaleId::KoKr => {
+                // macOS 한국어：12월 13일 (일) 오후 3:42
+                const WDAYS: [&str; 7] = ["일", "월", "화", "수", "목", "금", "토"];
+                push_num(&mut buf, &mut idx, mo, false);
+                push_s(&mut buf, &mut idx, "월 ");
+                push_num(&mut buf, &mut idx, dy, false);
+                push_s(&mut buf, &mut idx, "일 (");
+                push_s(&mut buf, &mut idx, WDAYS[wd_i]);
+                push_s(&mut buf, &mut idx, ") ");
+                if !self.clock_use_24h {
+                    push_s(&mut buf, &mut idx, if is_pm { "오후 " } else { "오전 " });
+                }
+                push_time_hms(&mut buf, &mut idx, hr24, mn, sc, self.clock_use_24h, self.clock_show_seconds);
+            }
+            LocaleId::EnUs => {
+                // macOS English：Sun Dec 13 3:42 PM
+                const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                const MONTHS: [&str; 12] = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+                ];
+                let mo_i = (mo.saturating_sub(1) as usize).min(11);
+                push_s(&mut buf, &mut idx, WDAYS[wd_i]);
+                push_s(&mut buf, &mut idx, " ");
+                push_s(&mut buf, &mut idx, MONTHS[mo_i]);
+                push_s(&mut buf, &mut idx, " ");
+                push_num(&mut buf, &mut idx, dy, false);
+                push_s(&mut buf, &mut idx, " ");
+                push_time_hms(&mut buf, &mut idx, hr24, mn, sc, self.clock_use_24h, self.clock_show_seconds);
+                if !self.clock_use_24h {
+                    push_s(&mut buf, &mut idx, if is_pm { " PM" } else { " AM" });
+                }
+            }
+        }
+
+        let old_w = if self.clock_len > 0 {
+            measure_text_width(
+                core::str::from_utf8(&self.clock_buf[..self.clock_len as usize]).unwrap_or(""),
+                1,
+            )
+        } else {
+            0
+        };
+        let new_w = measure_text_width(
+            core::str::from_utf8(&buf[..idx]).unwrap_or(""),
+            1,
+        );
+        let new_len = idx as u8;
+        let len_or_w_changed = self.clock_len != new_len || old_w != new_w;
+        let changed = len_or_w_changed || self.clock_buf[..idx] != buf[..idx];
+        self.clock_buf = buf;
+        self.clock_len = new_len;
+        (changed, len_or_w_changed)
+    }
+
+    /// 由核心主迴圈每秒同步真實硬體時間；支援五語 macOS 顯示格式、12/24 小時制與可選秒數
+    pub fn update_wall_clock(&mut self, unix_secs: u64, dirty: &mut DirtyRegionSet) -> bool {
+        self.wall_clock_unix_secs = unix_secs;
+        let (changed, width_changed) = self.format_wall_clock_into_buf();
+        if changed && self.is_top_menubar_visible() {
+            if width_changed {
+                dirty.mark_dirty(self.menubar_right_tray_dirty_rect());
+            } else {
+                dirty.mark_dirty(self.menubar_clock_dirty_rect());
+            }
+        }
+        changed
+    }
+
+    #[inline]
+    pub fn is_system_menu_open(&self) -> bool {
+        self.system_menu_open
+    }
+
+    #[inline]
+    pub fn is_about_dialog_open(&self) -> bool {
+        self.about_dialog_open
+    }
+
+    #[inline]
+    pub fn take_power_action(&mut self) -> ShellPowerAction {
+        let act = self.pending_power_action;
+        self.pending_power_action = ShellPowerAction::None;
+        act
+    }
+
+    #[inline]
+    pub fn take_lock_screen_request(&mut self) -> bool {
+        let req = self.lock_screen_requested;
+        self.lock_screen_requested = false;
+        req
+    }
+
+    #[inline]
+    pub fn menubar_liberate_logo_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(bar.x + 6, bar.y + 3, 30, bar.h.saturating_sub(6))
+    }
+
+    #[inline]
+    pub fn system_menu_dropdown_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(bar.x + 6, bar.bottom() + 4, 214, 206)
+    }
+
+    #[inline]
+    fn system_menu_item_rect(&self, idx: usize) -> Rect {
+        let m = self.system_menu_dropdown_rect();
+        // 6 個 macOS 風格系統選單項（含 3 條分隔線間距，不含磁碟同步）
+        let y_off: u32 = match idx {
+            0 => 8,   // 關於 Liberate
+            1 => 44,  // 系統設定...
+            2 => 72,  // 安全與認證中心...
+            3 => 108, // 鎖定畫面
+            4 => 144, // 重新啟動
+            _ => 172, // 關機
+        };
+        Rect::new(m.x + 6, m.y + y_off, m.w.saturating_sub(12), 26)
+    }
+
+    #[inline]
+    pub fn about_dialog_rect(&self) -> Rect {
+        let uw = self.surface.width;
+        let uh = self.surface.height;
+        let dw = 376u32.min(uw.saturating_sub(24));
+        let dh = 248u32.min(uh.saturating_sub(48));
+        Rect::new(
+            uw.saturating_sub(dw) / 2,
+            uh.saturating_sub(dh) / 2,
+            dw,
+            dh,
+        )
+    }
+
+    #[inline]
+    fn about_dialog_close_rect(&self) -> Rect {
+        let d = self.about_dialog_rect();
+        Rect::new(d.x + d.w.saturating_sub(96) / 2, d.bottom().saturating_sub(42), 96, 28)
+    }
+
+    #[inline]
+    fn system_menu_labels(&self) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+        match self.locale() {
+            LocaleId::ZhHk => (
+                "關於 Liberate",
+                "系統設定...",
+                "安全與認證中心...",
+                "鎖定畫面",
+                "重新啟動",
+                "關機",
+                "關閉",
+            ),
+            LocaleId::ZhCn => (
+                "关于 Liberate",
+                "系统设置...",
+                "安全与认证中心...",
+                "锁定屏幕",
+                "重新启动",
+                "关机",
+                "关闭",
+            ),
+            LocaleId::JaJp => (
+                "Liberate について",
+                "システム設定...",
+                "セキュリティセンター...",
+                "画面をロック",
+                "再起動",
+                "システム終了",
+                "閉じる",
+            ),
+            LocaleId::KoKr => (
+                "Liberate에 관하여",
+                "시스템 설정...",
+                "보안 센터...",
+                "화면 잠금",
+                "재시동",
+                "시스템 종료",
+                "닫기",
+            ),
+            _ => (
+                "About Liberate",
+                "System Settings...",
+                "Security Center...",
+                "Lock Screen",
+                "Restart",
+                "Shut Down",
+                "Close",
+            ),
+        }
+    }
+
+    fn close_system_menu(&mut self, dirty: &mut DirtyRegionSet) {
+        if self.system_menu_open {
+            let r = self.system_menu_dropdown_rect();
+            self.system_menu_open = false;
+            dirty.mark_dirty(self.menubar_liberate_logo_rect());
+            dirty.mark_dirty(Rect::new(r.x.saturating_sub(4), r.y.saturating_sub(4), r.w + 8, r.h + 8));
+        }
+    }
+
+    fn close_about_dialog(&mut self, dirty: &mut DirtyRegionSet) {
+        if self.about_dialog_open {
+            let r = self.about_dialog_rect();
+            self.about_dialog_open = false;
+            dirty.mark_dirty(Rect::new(r.x.saturating_sub(6), r.y.saturating_sub(6), r.w + 12, r.h + 12));
+        }
+    }
+
+    fn handle_system_menu_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
+        if self.about_dialog_open {
+            let dlg = self.about_dialog_rect();
+            if self.about_dialog_close_rect().contains_point(x, y) || !dlg.contains_point(x, y) {
+                self.close_about_dialog(dirty);
+            }
+            return true;
+        }
+
+        if self.is_top_menubar_visible() && self.menubar_liberate_logo_rect().contains_point(x, y) {
+            if self.system_menu_open {
+                self.close_system_menu(dirty);
+            } else {
+                self.system_menu_open = true;
+                dirty.mark_dirty(self.menubar_liberate_logo_rect());
+                let r = self.system_menu_dropdown_rect();
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(4), r.y.saturating_sub(4), r.w + 8, r.h + 8));
+            }
+            return true;
+        }
+
+        if !self.system_menu_open {
+            return false;
+        }
+
+        let m = self.system_menu_dropdown_rect();
+        if m.contains_point(x, y) {
+            for idx in 0..6usize {
+                if self.system_menu_item_rect(idx).contains_point(x, y) {
+                    self.close_system_menu(dirty);
+                    match idx {
+                        0 => {
+                            self.about_dialog_open = true;
+                            let d = self.about_dialog_rect();
+                            dirty.mark_dirty(Rect::new(d.x.saturating_sub(6), d.y.saturating_sub(6), d.w + 12, d.h + 12));
+                        }
+                        1 => {
+                            let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                        }
+                        2 => {
+                            let _ = self.launch_or_focus_app(SystemAppId::Security, dirty);
+                        }
+                        3 => {
+                            self.lock_screen_requested = true;
+                        }
+                        4 => {
+                            self.terminal_sync_requested = true;
+                            self.pending_power_action = ShellPowerAction::Reboot;
+                        }
+                        _ => {
+                            self.terminal_sync_requested = true;
+                            self.pending_power_action = ShellPowerAction::Shutdown;
+                        }
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        self.close_system_menu(dirty);
+        true
+    }
+
+    fn build_system_menu_dropdown<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.system_menu_open || !self.is_top_menubar_visible() {
+            return;
+        }
+        let m = self.system_menu_dropdown_rect();
+        if m.is_empty() {
+            return;
+        }
+        let (l0, l1, l2, l3, l4, l5, _) = self.system_menu_labels();
+        let items = [l0, l1, l2, l3, l4, l5];
+
+        scene.rounded_rect(
+            m,
+            10,
+            RgbaColor::rgba(0x1C, 0x1B, 0x33, self.surface_alpha(236, 255)),
+        );
+        scene.rounded_border(
+            m,
+            10,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 165),
+        );
+
+        for sep_y in [38u32, 102u32, 138u32] {
+            scene.alpha_rect(
+                Rect::new(m.x + 12, m.y + sep_y, m.w.saturating_sub(24), 1),
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 42),
+            );
+        }
+
+        let lh = line_height_for_scale(1);
+        for (idx, &label) in items.iter().enumerate() {
+            let ir = self.system_menu_item_rect(idx);
+            let hovered = ir.contains_point(self.cursor_x, self.cursor_y);
+            if hovered {
+                scene.rounded_rect(
+                    ir,
+                    6,
+                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 215),
+                );
+            }
+            let fg = if idx == 5 && !hovered {
+                LiberatePalette::SOFT_CREAM
+            } else {
+                LiberatePalette::PURE_WHITE
+            };
+            let ty = ir.y + ir.h.saturating_sub(lh) / 2;
+            scene.text_rgba(ir.x + 12, ty, 1, label, RgbaColor::from_rgb(fg, 255));
+        }
+    }
+
+    fn build_about_dialog<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.about_dialog_open {
+            return;
+        }
+        let d = self.about_dialog_rect();
+        if d.w < 200 || d.h < 140 {
+            return;
+        }
+        let (title, _, _, _, _, _, close_lbl) = self.system_menu_labels();
+
+        scene.rounded_rect(
+            d,
+            14,
+            RgbaColor::rgba(0x18, 0x17, 0x2D, self.surface_alpha(244, 255)),
+        );
+        scene.rounded_border(
+            d,
+            14,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 195),
+        );
+
+        let lh = line_height_for_scale(1);
+        let tw = measure_text_width(title, 1);
+        scene.text_rgba(
+            d.x + d.w.saturating_sub(tw) / 2,
+            d.y + 14,
+            1,
+            title,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
+        scene.alpha_rect(
+            Rect::new(d.x + 16, d.y + 38, d.w.saturating_sub(32), 1),
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 40),
+        );
+
+        let lock_h = 46u32;
+        let lock_w = (lock_h * 365) / 100;
+        scene.liberate_lockup(
+            Rect::new(d.x + d.w.saturating_sub(lock_w) / 2, d.y + 54, lock_w, lock_h),
+            RgbaColor::rgba(0xFF, 0xFF, 0xFF, 255),
+        );
+
+        let sub1 = "LB Kernel  |  Hybrid Microkernel";
+        let sub1_w = measure_text_width(sub1, 1);
+        scene.text_rgba(
+            d.x + d.w.saturating_sub(sub1_w) / 2,
+            d.y + 116,
+            1,
+            sub1,
+            RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+        );
+
+        let gpu_line = if self.gpu_active {
+            "Graphics: VirtIO-GPU 2D Accelerated"
+        } else {
+            "Graphics: Linear Framebuffer (WC)"
+        };
+        let gw = measure_text_width(gpu_line, 1);
+        scene.text_rgba(
+            d.x + d.w.saturating_sub(gw) / 2,
+            d.y + 140,
+            1,
+            gpu_line,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
+        );
+
+        let copy = "Copyright (C) HKERX";
+        let cw = measure_text_width(copy, 1);
+        scene.text_rgba(
+            d.x + d.w.saturating_sub(cw) / 2,
+            d.y + 166,
+            1,
+            copy,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 175),
+        );
+
+        let cr = self.about_dialog_close_rect();
+        let chov = cr.contains_point(self.cursor_x, self.cursor_y);
+        scene.rounded_rect(
+            cr,
+            7,
+            RgbaColor::from_rgb(
+                if chov { LiberatePalette::SECONDARY } else { LiberatePalette::ACCENT_VIOLET },
+                235,
+            ),
+        );
+        let clw = measure_text_width(close_lbl, 1);
+        scene.text_rgba(
+            cr.x + cr.w.saturating_sub(clw) / 2,
+            cr.y + cr.h.saturating_sub(lh) / 2,
+            1,
+            close_lbl,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
     }
 
     fn build_top_menubar<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
@@ -1952,18 +2647,26 @@ impl LiberateDesktopShell {
         let lh = line_height_for_scale(1);
         let ty = bar.y + (bar.h.saturating_sub(lh)) / 2;
 
-        let clock_str = tr(loc, TextKey::ClockSample);
+        let clock_str = self.clock_display_str();
         let clock_w = measure_text_width(clock_str, 1);
         let clock_x = bar.right().saturating_sub(clock_w + 16);
         let ime_r = self.menubar_input_method_pill_rect();
         let right_tray_left = ime_r.x.saturating_sub(106);
 
-        scene.icon(
-            bar.x + 12,
-            bar.y + (bar.h - 16) / 2,
-            16,
-            UiIconKind::LiberateTiles,
-            RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+        let logo_btn = self.menubar_liberate_logo_rect();
+        if self.system_menu_open || logo_btn.contains_point(self.cursor_x, self.cursor_y) {
+            scene.rounded_rect(
+                logo_btn,
+                6,
+                RgbaColor::from_rgb(
+                    LiberatePalette::ACCENT_VIOLET,
+                    if self.system_menu_open { 210 } else { 115 },
+                ),
+            );
+        }
+        scene.liberate_logo(
+            Rect::new(bar.x + 12, bar.y + bar.h.saturating_sub(15) / 2, 17, 15),
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
         );
 
         let mut mx = bar.x + 38;
@@ -2783,23 +3486,13 @@ impl LiberateDesktopShell {
 
                             let lh = line_height_for_scale(1);
                             let row_step = (lh + 3).max(17);
-                            let prompt_h = row_step + 8;
-                            let prompt_y = term_box.bottom().saturating_sub(prompt_h);
-
-                            scene.alpha_rect(
-                                Rect::new(
-                                    term_box.x + 6,
-                                    prompt_y.saturating_sub(2),
-                                    term_box.w.saturating_sub(12),
-                                    1,
-                                ),
-                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(44)),
-                            );
-
-                            let avail_h = prompt_y.saturating_sub(term_box.y + 10);
-                            let max_vis_rows = (avail_h / row_step) as usize;
+                            let inner_h = term_box.h.saturating_sub(14);
+                            let max_total_rows = (inner_h / row_step).max(1) as usize;
+                            // 主流無框流式終端機：保留最末 1 行作即時輸入提示，緊貼歷史輸出正下方
+                            let max_hist_rows = max_total_rows.saturating_sub(1);
                             let total = self.terminal.line_count();
-                            let start_idx = total.saturating_sub(max_vis_rows);
+                            let start_idx = total.saturating_sub(max_hist_rows);
+                            let vis_hist = total.saturating_sub(start_idx);
                             for (row_i, line_idx) in (start_idx..total).enumerate() {
                                 if let Some(line) = self.terminal.line(line_idx) {
                                     let fg = match line.tone {
@@ -2809,7 +3502,7 @@ impl LiberateDesktopShell {
                                         TermLineTone::Muted => LiberatePalette::SURFACE_MIST,
                                         TermLineTone::Error => LiberatePalette::ALERT_CRIMSON,
                                     };
-                                    let ly = term_box.y + 6 + (row_i as u32) * row_step;
+                                    let ly = term_box.y + 8 + (row_i as u32) * row_step;
                                     scene.text_rgba(
                                         term_box.x + 10,
                                         ly,
@@ -2823,7 +3516,7 @@ impl LiberateDesktopShell {
                             let prompt_prefix = "lb@liberate:~$ ";
                             let prefix_w = measure_text_width(prompt_prefix, 1);
                             let px = term_box.x + 10;
-                            let py = prompt_y + 3;
+                            let py = term_box.y + 8 + (vis_hist as u32) * row_step;
                             scene.text_rgba(
                                 px,
                                 py,
@@ -4210,6 +4903,130 @@ mod tests {
         let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
         shell.build_scene(&mut scene);
         assert!(scene.command_count() > 10);
+    }
+
+
+    #[test]
+    fn verify_step15a2_system_menu_live_rtc_clock_and_streaming_terminal() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(surf.width, surf.height);
+
+        // 1. 驗證五語 macOS 風格日期時間（預設 12 小時制且不顯示秒數）及 4 種組合切換
+        let ts = 1_797_145_985u64; // 2026-12-13 (週日) 07:13:05 UTC = 15:13:05 UTC+8
+        assert!(!sh.clock_use_24h());
+        assert!(!sh.clock_show_seconds());
+        assert!(sh.update_wall_clock(ts, &mut dirty));
+        assert_eq!(sh.clock_display_str(), "12月13日 週日 下午 3:13");
+        assert!(!dirty.is_empty());
+        dirty.clear();
+        // 隱藏秒數時，同分鐘內換秒不應觸發重繪
+        assert!(!sh.update_wall_clock(ts + 12, &mut dirty));
+        assert!(dirty.is_empty());
+        // 開啟顯示秒數 -> 12月13日 週日 下午 3:13:17
+        sh.set_clock_show_seconds(true, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日 週日 下午 3:13:17");
+        // 切換 24 小時制 -> 12月13日 週日 15:13:17，再關秒數 -> 12月13日 週日 15:13
+        sh.set_clock_use_24h(true, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日 週日 15:13:17");
+        sh.set_clock_show_seconds(false, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日 週日 15:13");
+        // 切回預設 12 小時制，驗證五種語言即時跟隨 macOS 格式切換
+        sh.set_clock_use_24h(false, &mut dirty);
+        sh.set_locale(LocaleId::ZhCn, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日 周日 下午 3:13");
+        sh.set_locale(LocaleId::EnUs, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "Sun Dec 13 3:13 PM");
+        sh.set_locale(LocaleId::JaJp, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日(日) 午後3:13");
+        sh.set_locale(LocaleId::KoKr, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12월 13일 (일) 오후 3:13");
+        sh.set_locale(LocaleId::ZhHk, &mut dirty);
+        assert_eq!(sh.clock_display_str(), "12月13日 週日 下午 3:13");
+
+        // 2. 點擊左上角 Liberate 標誌開啟系統選單 -> 打開並關閉「關於 Liberate」
+        let logo = sh.menubar_liberate_logo_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (logo.x + 10) as i32,
+                y: (logo.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_system_menu_open());
+
+        let item0 = sh.system_menu_item_rect(0);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (item0.x + 12) as i32,
+                y: (item0.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_system_menu_open());
+        assert!(sh.is_about_dialog_open());
+
+        let close_r = sh.about_dialog_close_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (close_r.x + 10) as i32,
+                y: (close_r.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_about_dialog_open());
+
+        // 3. 系統選單觸發「鎖定畫面」與「關機」
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (logo.x + 10) as i32,
+                y: (logo.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        let lock_item = sh.system_menu_item_rect(3);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (lock_item.x + 12) as i32,
+                y: (lock_item.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.take_lock_screen_request());
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (logo.x + 10) as i32,
+                y: (logo.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        let shut_item = sh.system_menu_item_rect(5);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (shut_item.x + 12) as i32,
+                y: (shut_item.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.take_power_action(), ShellPowerAction::Shutdown);
     }
 
 }
