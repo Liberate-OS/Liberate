@@ -464,6 +464,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         let _ = writeln!(out, "[DISPLAY-GPU2D] FAILED: {}", e);
                     }
                 }
+                let _ = kernel_hal::rtc_power::init_hardware_rtc_mmio::<H, _>(|| crate::vmm::FrameAllocator::alloc_frame_4k(&mut pmm_alloc));
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
@@ -508,6 +509,20 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
         }
     }
 
+    if let Some(utc_secs) = kernel_hal::rtc_power::read_hardware_rtc_unix_secs() {
+        let dt = kernel_hal::rtc_power::unix_secs_to_datetime(
+            utc_secs,
+            kernel_hal::rtc_power::DEFAULT_TZ_OFFSET_MINUTES,
+        );
+        let mut out = CoreConsole::<H>::new();
+        let _ = writeln!(
+            out,
+            "[RTC-CLOCK] PASS | UTC={} | Local(UTC+8)={:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            utc_secs, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+        );
+    } else {
+        H::debug_write_str("[RTC-CLOCK] INFO | No hardware RTC detected, using monotonic clock\n");
+    }
     H::debug_write_str("[READY] Trap vectors, 17 syscalls & PMM initialized.\n");
 }
 
