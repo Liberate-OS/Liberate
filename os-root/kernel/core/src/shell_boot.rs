@@ -26,13 +26,13 @@ use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, Scanl
 use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
-struct KernelWcFramebufferSink<'a, H: ArchHal> {
+pub(crate) struct KernelWcFramebufferSink<'a, H: ArchHal> {
     fbm: &'a FramebufferManager,
     _marker: core::marker::PhantomData<H>,
 }
 
 impl<'a, H: ArchHal> KernelWcFramebufferSink<'a, H> {
-    const fn new(fbm: &'a FramebufferManager) -> Self {
+    pub(crate) const fn new(fbm: &'a FramebufferManager) -> Self {
         Self {
             fbm,
             _marker: core::marker::PhantomData,
@@ -256,7 +256,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
 }
 
 
-static WALLPAPER_CACHE: SpinLock<WallpaperCache> = SpinLock::new(WallpaperCache::new());
+pub(crate) static WALLPAPER_CACHE: SpinLock<WallpaperCache> = SpinLock::new(WallpaperCache::new());
 
 const KEY_F12_MDM_TOGGLE: u16 = 88;
 
@@ -604,7 +604,7 @@ fn measure_1024px_scanline_micros() -> u32 {
         12,
         RgbaColor::rgba(0x1D, 0x1C, 0x32, 225),
     );
-    scene.text(140, 160, 1, "Liberate OS · 系統效能基準", LiberatePalette::PURE_WHITE);
+    scene.text(140, 160, 1, "Liberate · 系統效能基準", LiberatePalette::PURE_WHITE);
 
     struct BenchSink;
     impl ScanlineSink for BenchSink {
