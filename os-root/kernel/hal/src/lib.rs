@@ -517,6 +517,9 @@ mod x86_64_traps {
 
     // 0:Null, 1:KCode64, 2:KData64, 3:UData32/64, 4:UCode32, 5:UCode64, 6..7:TSS(16B), 8..9:LDT(16B預留)
     const GDT_ENTRIES: usize = 10;
+    #[cfg(not(target_os = "none"))]
+    const IDT_ENTRIES: usize = 8192;
+    #[cfg(target_os = "none")]
     const IDT_ENTRIES: usize = 256;
     const IST1_STACK_SIZE: usize = 16 * 1024;
 
@@ -3255,7 +3258,7 @@ mod mock_ram {
 
     #[cfg(not(target_os = "none"))]
 
-    const MOCK_SLOTS: usize = 2048;
+    const MOCK_SLOTS: usize = 8192;
 
     #[cfg(target_os = "none")]
 
