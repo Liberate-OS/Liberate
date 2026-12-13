@@ -20,6 +20,11 @@ pub enum RenderBackendTier {
 }
 
 impl RenderBackendTier {
+    #[inline]
+    pub const fn virtio_gpu_2d() -> Self {
+        Self::VirtioGpu2d
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::SoftwareVbeGop => "VBE/GOP Software",
