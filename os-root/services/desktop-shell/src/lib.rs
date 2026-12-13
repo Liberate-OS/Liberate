@@ -387,6 +387,11 @@ pub struct LiberateDesktopShell {
     mdm_locked_view: bool,
     mdm_policy_seq_view: u64,
     terminal_sync_requested: bool,
+    gpu_active: bool,
+    gpu_width: u32,
+    gpu_height: u32,
+    gpu_extents: u16,
+    gpu_flushed_rects: u64,
     custom_hoisted_menu: Option<GlobalMenuBarExport>,
     trusted_overlay: TrustedOverlayMsg,
     start_screen_elapsed_ms: u32,
@@ -466,6 +471,11 @@ impl LiberateDesktopShell {
             mdm_locked_view: false,
             mdm_policy_seq_view: 0,
             terminal_sync_requested: false,
+            gpu_active: false,
+            gpu_width: 0,
+            gpu_height: 0,
+            gpu_extents: 0,
+            gpu_flushed_rects: 0,
             custom_hoisted_menu: None,
             trusted_overlay: TrustedOverlayMsg::none(),
             start_screen_elapsed_ms: 0,
@@ -476,6 +486,21 @@ impl LiberateDesktopShell {
             card_gap_spring: Spring1D::new_custom(init_gap, 460, 43),
             jelly: JellyBank::new(),
         }
+    }
+
+    pub fn set_gpu_telemetry(
+        &mut self,
+        active: bool,
+        width: u32,
+        height: u32,
+        extents: u16,
+        flushed_rects: u64,
+    ) {
+        self.gpu_active = active;
+        self.gpu_width = width;
+        self.gpu_height = height;
+        self.gpu_extents = extents;
+        self.gpu_flushed_rects = flushed_rects;
     }
 
     pub fn set_storage_telemetry(
@@ -532,6 +557,11 @@ impl LiberateDesktopShell {
             cow_vfs_epoch: self.cow_vfs_epoch,
             mdm_locked: self.mdm_locked_view,
             mdm_policy_seq: self.mdm_policy_seq_view,
+            gpu_active: self.gpu_active,
+            gpu_width: self.gpu_width,
+            gpu_height: self.gpu_height,
+            gpu_extents: self.gpu_extents,
+            gpu_flushed_rects: self.gpu_flushed_rects,
         }
     }
 
