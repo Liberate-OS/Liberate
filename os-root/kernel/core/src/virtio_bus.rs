@@ -1151,6 +1151,7 @@ pub struct Step13b2VirtioBusReport {
     pub blk_capacity_sectors: u64,
     pub bound_gpu_devs: usize,
     pub gpu_dimensions: (u32, u32),
+    pub gpu_bind_err: &'static str,
     pub pci_functions_seen: usize,
     pub mmio_magic_slots: usize,
     pub active_virtio_devs: usize,
@@ -1206,6 +1207,7 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
     let mut blk_capacity_sectors = 0u64;
     let mut bound_gpu_devs = 0usize;
     let mut gpu_dimensions = (0u32, 0u32);
+    let mut gpu_bind_err: &'static str = "none";
     let mut eff_scr_w = scr_w;
     let mut eff_scr_h = scr_h;
     crate::virtio_gpu::reset_live_virtio_gpu();
@@ -1219,18 +1221,24 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                 .unwrap_or(false);
             if is_gpu {
                 if let Some(tr) = slot.take() {
-                    if let Ok((gw, gh)) = crate::virtio_gpu::bind_live_virtio_gpu::<H, A>(
+                    match crate::virtio_gpu::bind_live_virtio_gpu::<H, A>(
                         &mut rt.cspaces[0],
                         tr,
                         eff_scr_w,
                         eff_scr_h,
                         alloc,
                     ) {
-                        bound_gpu_devs = 1;
-                        gpu_dimensions = (gw, gh);
-                        if eff_scr_w < 64 || eff_scr_h < 64 {
-                            eff_scr_w = gw;
-                            eff_scr_h = gh;
+                        Ok((gw, gh)) => {
+                            bound_gpu_devs = 1;
+                            gpu_dimensions = (gw, gh);
+                            gpu_bind_err = "ok";
+                            if eff_scr_w < 64 || eff_scr_h < 64 {
+                                eff_scr_w = gw;
+                                eff_scr_h = gh;
+                            }
+                        }
+                        Err(e) => {
+                            gpu_bind_err = e;
                         }
                     }
                 }
@@ -1277,6 +1285,7 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
         blk_capacity_sectors,
         bound_gpu_devs,
         gpu_dimensions,
+        gpu_bind_err,
         pci_functions_seen: disc.pci_functions_seen,
         mmio_magic_slots: disc.mmio_magic_slots,
         active_virtio_devs: disc.active_count,
