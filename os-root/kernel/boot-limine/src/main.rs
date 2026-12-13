@@ -9,12 +9,17 @@ use kernel_hal::{
     ArchHal, BootHandOff, FramebufferInfo, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
 };
 use limine::memmap;
-use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest};
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest};
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
 static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+#[allow(dead_code)]
+static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new(0x80000);
 
 #[used]
 #[unsafe(link_section = ".requests")]
