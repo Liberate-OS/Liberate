@@ -17,10 +17,11 @@ use kernel_hal::{ArchHal, PhysAddr};
 const PAGE_4K: u64 = 4096;
 use services_compositor::{DirtyRegionSet, Rect, ScanlineSink, SceneBuilder, WallpaperCache};
 use services_drv_virtio_gpu::{
-    coalesce_page_iovas_to_extents, pack_bgrx_pixel, GpuMemEntry, GpuRect, VirtioGpuDriver,
-    PRIMARY_RESOURCE_ID,
+    coalesce_page_iovas_to_extents, pack_bgrx_pixel, GpuError, GpuMemEntry, GpuRect,
+    GpuScanoutInfo, PollStatus, VirtioGpuDriver, PRIMARY_RESOURCE_ID,
+    VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
 };
-use services_virtio_core::{VirtioTransport, VIRTIO_DEV_GPU};
+use services_virtio_core::{VirtioError, VirtioTransport, VIRTIO_DEV_GPU};
 
 pub const GPU_SYNC_POLL_LIMIT: u32 = 2_000_000;
 pub const DEFAULT_VIRTIO_GPU_WIDTH: u32 = 1024;
@@ -156,6 +157,243 @@ pub struct BoundVirtioGpu<T: VirtioTransport = KernelVirtioTransport> {
     pub backing_extents: usize,
 }
 
+
+/// 擷取 `submit_*` / `poll_*` 之門鈴與中斷確認動作，確保絕不在 `H::with_phys_frame_mut` 鎖內觸發裝置 I/O
+struct DoorbellCapture {
+    notified_queue: Option<u16>,
+    acked: bool,
+}
+
+impl DoorbellCapture {
+    const fn new() -> Self {
+        Self {
+            notified_queue: None,
+            acked: false,
+        }
+    }
+}
+
+impl VirtioTransport for DoorbellCapture {
+    fn device_id(&self) -> u32 {
+        VIRTIO_DEV_GPU
+    }
+    fn version(&self) -> u8 {
+        2
+    }
+    fn read_status(&self) -> u8 {
+        0
+    }
+    fn write_status(&mut self, _s: u8) {}
+    fn read_device_features(&mut self) -> u64 {
+        0
+    }
+    fn write_driver_features(&mut self, _f: u64) {}
+    fn queue_max_size(&mut self, _q: u16) -> u16 {
+        0
+    }
+    fn setup_queue(&mut self, _q: u16, _sz: u16, _iova: u64) -> Result<(), VirtioError> {
+        Ok(())
+    }
+    fn notify_queue(&mut self, q: u16) {
+        self.notified_queue = Some(q);
+    }
+    fn ack_interrupt(&mut self) -> u32 {
+        self.acked = true;
+        1
+    }
+    fn read_config_u8(&self, _offset: usize) -> u8 {
+        0
+    }
+    fn write_config_u8(&mut self, _offset: usize, _val: u8) {}
+}
+
+fn gpu_wait_ctrl_nonreentrant<H: ArchHal, T: VirtioTransport>(
+    driver: &mut VirtioGpuDriver,
+    transport: &mut T,
+    ctrl_dma_phys: PhysAddr,
+    notified_queue: Option<u16>,
+    max_polls: u32,
+) -> Result<u32, GpuError> {
+    if let Some(q) = notified_queue {
+        transport.notify_queue(q);
+    }
+    for _ in 0..max_polls {
+        let mut cap = DoorbellCapture::new();
+        let poll_res = H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
+            let Ok(ctrl_page) = <&[u8; 4096]>::try_from(&*slice) else {
+                return Err(GpuError::InvalidDimensions);
+            };
+            driver.poll_ctrl_response(&mut cap, ctrl_page)
+        })
+        .map_err(|_| GpuError::InvalidDimensions)?;
+
+        if cap.acked {
+            let _ = transport.ack_interrupt();
+        }
+        match poll_res {
+            Ok(PollStatus::Ready(code)) => return Ok(code),
+            Ok(PollStatus::Pending) => core::hint::spin_loop(),
+            Err(e) => return Err(e),
+        }
+    }
+    driver.cancel_pending();
+    Err(GpuError::Timeout)
+}
+
+fn gpu_exec_nodata_nonreentrant<H, T, F>(
+    driver: &mut VirtioGpuDriver,
+    transport: &mut T,
+    ctrl_dma_phys: PhysAddr,
+    max_polls: u32,
+    submit_fn: F,
+) -> Result<(), GpuError>
+where
+    H: ArchHal,
+    T: VirtioTransport,
+    F: FnOnce(&mut VirtioGpuDriver, &mut DoorbellCapture, &mut [u8; 4096]) -> Result<(), GpuError>,
+{
+    let mut cap = DoorbellCapture::new();
+    H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
+        let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(GpuError::InvalidDimensions);
+        };
+        submit_fn(driver, &mut cap, ctrl_page)
+    })
+    .map_err(|_| GpuError::InvalidDimensions)??;
+
+    let code = gpu_wait_ctrl_nonreentrant::<H, T>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        cap.notified_queue,
+        max_polls,
+    )?;
+    if code == VIRTIO_GPU_RESP_OK_NODATA {
+        Ok(())
+    } else {
+        Err(GpuError::UnexpectedResponse(code))
+    }
+}
+
+fn gpu_query_primary_display_nonreentrant<H: ArchHal, T: VirtioTransport>(
+    driver: &mut VirtioGpuDriver,
+    transport: &mut T,
+    ctrl_dma_phys: PhysAddr,
+    max_polls: u32,
+) -> Result<GpuScanoutInfo, GpuError> {
+    let mut cap = DoorbellCapture::new();
+    H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
+        let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(GpuError::InvalidDimensions);
+        };
+        driver.submit_get_display_info(&mut cap, ctrl_page)
+    })
+    .map_err(|_| GpuError::InvalidDimensions)??;
+
+    let code = gpu_wait_ctrl_nonreentrant::<H, T>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        cap.notified_queue,
+        max_polls,
+    )?;
+    if code != VIRTIO_GPU_RESP_OK_DISPLAY_INFO {
+        return Err(GpuError::UnexpectedResponse(code));
+    }
+
+    H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
+        let Ok(ctrl_page) = <&[u8; 4096]>::try_from(&*slice) else {
+            return Err(GpuError::InvalidDimensions);
+        };
+        driver.parse_primary_display_info(ctrl_page)
+    })
+    .map_err(|_| GpuError::InvalidDimensions)?
+}
+
+fn gpu_setup_2d_scanout_nonreentrant<H: ArchHal, T: VirtioTransport>(
+    driver: &mut VirtioGpuDriver,
+    transport: &mut T,
+    ctrl_dma_phys: PhysAddr,
+    scanout_id: u32,
+    resource_id: u32,
+    width: u32,
+    height: u32,
+    extents: &[GpuMemEntry],
+    max_polls: u32,
+) -> Result<(), GpuError> {
+    gpu_exec_nodata_nonreentrant::<H, T, _>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        max_polls,
+        |drv, cap, page| {
+            drv.submit_resource_create_2d(
+                cap,
+                page,
+                resource_id,
+                VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
+                width,
+                height,
+            )
+        },
+    )?;
+    gpu_exec_nodata_nonreentrant::<H, T, _>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        max_polls,
+        |drv, cap, page| drv.submit_attach_backing_inline(cap, page, resource_id, extents),
+    )?;
+    gpu_exec_nodata_nonreentrant::<H, T, _>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        max_polls,
+        |drv, cap, page| {
+            drv.submit_set_scanout(
+                cap,
+                page,
+                scanout_id,
+                resource_id,
+                GpuRect::new(0, 0, width, height),
+            )
+        },
+    )
+}
+
+fn gpu_present_dirty_rect_nonreentrant<H: ArchHal, T: VirtioTransport>(
+    driver: &mut VirtioGpuDriver,
+    transport: &mut T,
+    ctrl_dma_phys: PhysAddr,
+    dirty_rect: GpuRect,
+    max_polls: u32,
+) -> Result<bool, GpuError> {
+    if !driver.is_scanout_ready() || driver.active_resource_id() == 0 {
+        return Err(GpuError::ScanoutNotConfigured);
+    }
+    let (aw, ah) = driver.active_dimensions();
+    let clipped = dirty_rect.clamp_to(aw, ah);
+    if clipped.is_empty() {
+        return Ok(false);
+    }
+    let res_id = driver.active_resource_id();
+    gpu_exec_nodata_nonreentrant::<H, T, _>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        max_polls,
+        |drv, cap, page| drv.submit_transfer_to_host_2d(cap, page, res_id, aw, clipped),
+    )?;
+    gpu_exec_nodata_nonreentrant::<H, T, _>(
+        driver,
+        transport,
+        ctrl_dma_phys,
+        max_polls,
+        |drv, cap, page| drv.submit_resource_flush(cap, page, res_id, clipped),
+    )?;
+    Ok(true)
+}
+
 fn free_allocated_pages<A: FrameAllocator>(pages: &[PhysAddr], alloc: &mut A) {
     for &pa in pages {
         if pa != 0 {
@@ -190,27 +428,26 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
 
     let mut driver = VirtioGpuDriver::new();
 
-    // 1. 初始化 VirtIO-GPU 並查詢宿主 Scanout 偏好解析度
-    let probe_res = H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
+    // 1. 初始化 VirtIO-GPU（僅寫入佇列結構），隨後於鎖外敲門鈴查詢宿主 Scanout 解析度
+    let init_res = H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
         let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) else {
             return Err("invalid 4K controlq slice");
         };
         driver
             .init_device(&mut transport, ctrl_page, ctrl_dma_phys)
-            .map_err(|_| "VirtioGpuDriver::init_device failed")?;
-        let scanout = match driver.query_primary_display_info(
+            .map_err(|_| "VirtioGpuDriver::init_device failed")
+    });
+
+    let (scanout_id, native_w, native_h) = match init_res {
+        Ok(Ok(_)) => match gpu_query_primary_display_nonreentrant::<H, T>(
+            &mut driver,
             &mut transport,
-            ctrl_page,
+            ctrl_dma_phys,
             GPU_SYNC_POLL_LIMIT,
         ) {
             Ok(info) => (info.scanout_id, info.rect.width, info.rect.height),
             Err(_) => (0, DEFAULT_VIRTIO_GPU_WIDTH, DEFAULT_VIRTIO_GPU_HEIGHT),
-        };
-        Ok(scanout)
-    });
-
-    let (scanout_id, native_w, native_h) = match probe_res {
-        Ok(Ok(v)) => v,
+        },
         _ => {
             transport.write_status(0);
             let _ = IOMMU_GATE.lock().revoke_domain(cspace, dom_cap, dom_id);
@@ -308,26 +545,20 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
         }
     }
 
-    // 4. 建立 B8G8R8X8_UNORM 2D 資源、掛載 IOMMU 授權之 Backing 區段並點亮 Scanout
-    let setup_res = H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
-        let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) else {
-            return Err("invalid 4K controlq slice");
-        };
-        driver
-            .setup_2d_scanout_inline(
-                &mut transport,
-                ctrl_page,
-                scanout_id,
-                PRIMARY_RESOURCE_ID,
-                target_w,
-                target_h,
-                &backing.extents[..ext_count],
-                GPU_SYNC_POLL_LIMIT,
-            )
-            .map_err(|_| "setup_2d_scanout_inline failed")
-    });
+    // 4. 建立 B8G8R8X8_UNORM 2D 資源、掛載 IOMMU 授權之 Backing 區段並點亮 Scanout（非重入鎖外通知）
+    let setup_res = gpu_setup_2d_scanout_nonreentrant::<H, T>(
+        &mut driver,
+        &mut transport,
+        ctrl_dma_phys,
+        scanout_id,
+        PRIMARY_RESOURCE_ID,
+        target_w,
+        target_h,
+        &backing.extents[..ext_count],
+        GPU_SYNC_POLL_LIMIT,
+    );
 
-    if !matches!(setup_res, Ok(Ok(()))) {
+    if setup_res.is_err() {
         free_allocated_pages(&backing.pages[..needed_pages], alloc);
         backing.clear();
         transport.write_status(0);
@@ -387,13 +618,13 @@ pub fn release_bound_virtio_gpu_with_store<
     if bound.resource_id != 0 {
         let ctrl_pa = bound.ctrl_dma_phys;
         let res_id = bound.resource_id;
-        let driver = &mut bound.driver;
-        let transport = &mut bound.transport;
-        let _ = H::with_phys_frame_mut(ctrl_pa, 12, |slice| {
-            if let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) {
-                let _ = driver.resource_unref_sync(transport, ctrl_page, res_id, 16_384);
-            }
-        });
+        let _ = gpu_exec_nodata_nonreentrant::<H, T, _>(
+            &mut bound.driver,
+            &mut bound.transport,
+            ctrl_pa,
+            16_384,
+            |drv, cap, page| drv.submit_resource_unref(cap, page, res_id),
+        );
     }
     bound.transport.write_status(0);
     let _ = IOMMU_GATE
@@ -519,24 +750,18 @@ impl<'a, H: ArchHal, T: VirtioTransport> ScanlineSink for VirtioGpuScanlineSink<
             let count = self.queued_count;
             let rects_copy = self.queued_rects;
             let ctrl_pa = self.gpu.ctrl_dma_phys;
-            let driver = &mut self.gpu.driver;
-            let transport = &mut self.gpu.transport;
             let mut flushed = 0u32;
-
-            let _ = H::with_phys_frame_mut(ctrl_pa, 12, |slice| {
-                if let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) {
-                    for r in &rects_copy[..count] {
-                        if let Ok(true) = driver.present_dirty_rect_sync(
-                            transport,
-                            ctrl_page,
-                            *r,
-                            GPU_SYNC_POLL_LIMIT,
-                        ) {
-                            flushed += 1;
-                        }
-                    }
+            for r in &rects_copy[..count] {
+                if let Ok(true) = gpu_present_dirty_rect_nonreentrant::<H, T>(
+                    &mut self.gpu.driver,
+                    &mut self.gpu.transport,
+                    ctrl_pa,
+                    *r,
+                    GPU_SYNC_POLL_LIMIT,
+                ) {
+                    flushed += 1;
                 }
-            });
+            }
 
             self.last_flushed_rects = flushed;
             self.reset_frame_tracking();
@@ -558,18 +783,17 @@ impl<'a, H: ArchHal, T: VirtioTransport> ScanlineSink for VirtioGpuScanlineSink<
             self.auto_max_y - self.auto_min_y,
         );
         let ctrl_pa = self.gpu.ctrl_dma_phys;
-        let driver = &mut self.gpu.driver;
-        let transport = &mut self.gpu.transport;
-        let mut flushed = 0u32;
-        let _ = H::with_phys_frame_mut(ctrl_pa, 12, |slice| {
-            if let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) {
-                if let Ok(true) =
-                    driver.present_dirty_rect_sync(transport, ctrl_page, bbox, GPU_SYNC_POLL_LIMIT)
-                {
-                    flushed = 1;
-                }
-            }
-        });
+        let flushed = if let Ok(true) = gpu_present_dirty_rect_nonreentrant::<H, T>(
+            &mut self.gpu.driver,
+            &mut self.gpu.transport,
+            ctrl_pa,
+            bbox,
+            GPU_SYNC_POLL_LIMIT,
+        ) {
+            1
+        } else {
+            0
+        };
         self.last_flushed_rects = flushed;
         self.reset_frame_tracking();
     }
@@ -703,12 +927,11 @@ mod tests {
         VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
         VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
         VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT,
-        VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM,
-        VIRTIO_GPU_F_EDID, VIRTIO_GPU_MAX_SCANOUTS, VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
-        VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
+        VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_F_EDID, VIRTIO_GPU_MAX_SCANOUTS,
+        VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
     };
     use services_virtio_core::{
-        VirtioError, AVAIL_OFFSET, DESC_OFFSET, QUEUE_SIZE_16, USED_OFFSET, VIRTIO_F_VERSION_1,
+        AVAIL_OFFSET, DESC_OFFSET, QUEUE_SIZE_16, USED_OFFSET, VIRTIO_F_VERSION_1,
         VRING_DESC_F_NEXT, VRING_DESC_F_WRITE,
     };
 
