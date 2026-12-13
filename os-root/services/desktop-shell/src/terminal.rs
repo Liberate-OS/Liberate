@@ -41,10 +41,42 @@ pub enum TerminalKeyOutcome {
     Ignored,
     Redraw,
     RedrawAndSyncDisk,
+    RedrawAndReboot,
+    RedrawAndShutdown,
 }
 
 /// 終端機執行系統與 VFS 查詢指令時所讀取之即時核心狀態快照
+/// 純整數 Hinnant 曆法：將 UNIX 秒數加上時區偏移（分鐘）轉為 `(年, 月, 日, 時, 分, 秒, 星期0=日)`
+#[inline]
+pub const fn unix_secs_to_local_parts(unix_secs: u64, tz_offset_min: i16) -> (u16, u8, u8, u8, u8, u8, u8) {
+    let shifted = (unix_secs as i64) + (tz_offset_min as i64) * 60;
+    let clamped = if shifted < 0 { 0u64 } else { shifted as u64 };
+    let sod = clamped % 86_400;
+    let days_since_epoch = clamped / 86_400;
+    let z = (days_since_epoch as i64) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u16;
+    let weekday = ((days_since_epoch + 4) % 7) as u8;
+    (
+        year,
+        m as u8,
+        d as u8,
+        (sod / 3_600) as u8,
+        ((sod % 3_600) / 60) as u8,
+        (sod % 60) as u8,
+        weekday,
+    )
+}
+
 #[derive(Copy, Clone, Debug)]
+
 pub struct TerminalRuntimeView {
     pub telemetry: ShellSystemTelemetry,
     pub lang_profile: LanguageProfile,
@@ -62,6 +94,8 @@ pub struct TerminalRuntimeView {
     pub gpu_height: u32,
     pub gpu_extents: u16,
     pub gpu_flushed_rects: u64,
+    pub wall_clock_unix_secs: u64,
+    pub tz_offset_min: i16,
 }
 
 impl Default for TerminalRuntimeView {
@@ -83,6 +117,8 @@ impl Default for TerminalRuntimeView {
             gpu_height: 0,
             gpu_extents: 0,
             gpu_flushed_rects: 0,
+            wall_clock_unix_secs: 0,
+            tz_offset_min: 480,
         }
     }
 }
@@ -202,9 +238,10 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 14] = [
+const BUILTIN_CMDS: [&str; 17] = [
     "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "ls", "cat", "write", "rm", "sync",
     "echo", "clear",
+    "date", "reboot", "poweroff",
 ];
 
 impl TerminalState {
@@ -221,7 +258,7 @@ impl TerminalState {
             history_cursor: None,
             tmp_files: [TmpVfsFile::empty(); MAX_TMP_FILES],
         };
-        st.push_text(TermLineTone::Accent, "Liberate OS Interactive Shell (LB Microkernel)");
+        st.push_text(TermLineTone::Accent, "Liberate Interactive Shell (LB Kernel)");
         st.push_text(
             TermLineTone::Muted,
             "Type 'help' for commands, Tab to autocomplete, Up/Down for history.",
@@ -449,7 +486,7 @@ impl TerminalState {
             "help" | "?" => {
                 self.push_text(
                     TermLineTone::Accent,
-                    "System: uname | sysinfo | gpu | locale | security | disk | sync",
+                    "System: uname | sysinfo | gpu | date | disk | sync | reboot | poweroff",
                 );
                 self.push_text(
                     TermLineTone::Normal,
@@ -465,7 +502,7 @@ impl TerminalState {
             "ver" => {
                 self.push_text(
                     TermLineTone::Accent,
-                    "Liberate OS v0.14 (LB Microkernel) | (C) HKERX",
+                    "Liberate v0.14 (LB Kernel) | (C) HKERX",
                 );
                 TerminalKeyOutcome::Redraw
             }
@@ -576,6 +613,39 @@ impl TerminalState {
                     );
                 }
                 TerminalKeyOutcome::Redraw
+            }
+            "date" => {
+                let mut l = TermLine::with_tone(TermLineTone::Accent);
+                if ctx.wall_clock_unix_secs > 0 {
+                    let (yr, mo, dy, hr, mn, sc, _) =
+                        unix_secs_to_local_parts(ctx.wall_clock_unix_secs, ctx.tz_offset_min);
+                    let tz_h = ctx.tz_offset_min / 60;
+                    let sign = if tz_h >= 0 { '+' } else { '-' };
+                    let _ = write!(
+                        l,
+                        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (UTC{}{})",
+                        yr,
+                        mo,
+                        dy,
+                        hr,
+                        mn,
+                        sc,
+                        sign,
+                        tz_h.abs()
+                    );
+                } else {
+                    let _ = write!(l, "RTC unavailable (monotonic uptime mode)");
+                }
+                self.push_line(l);
+                TerminalKeyOutcome::Redraw
+            }
+            "reboot" => {
+                self.push_text(TermLineTone::Accent, "Restarting Liberate (flushing disk)...");
+                TerminalKeyOutcome::RedrawAndReboot
+            }
+            "poweroff" | "shutdown" => {
+                self.push_text(TermLineTone::Accent, "Shutting down Liberate (flushing disk)...");
+                TerminalKeyOutcome::RedrawAndShutdown
             }
             "disk" => {
                 let mut l1 = TermLine::with_tone(TermLineTone::Normal);
