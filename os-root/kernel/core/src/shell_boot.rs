@@ -23,7 +23,8 @@ use abi::ipc_proto::{
 use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
 use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink, WallpaperCache, Rect};
-use services_desktop_shell::{LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
+use kernel_hal::rtc_power::{read_hardware_rtc_unix_secs, system_power_action, SystemPowerAction};
+use services_desktop_shell::{ShellPowerAction, LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
 pub(crate) struct KernelWcFramebufferSink<'a, H: ArchHal> {
@@ -267,6 +268,9 @@ pub struct LiveDesktopSession {
     animating: bool,
     anim_elapsed_ms: u32,
     last_frame_us: u64,
+    rtc_boot_unix_secs: Option<u64>,
+    rtc_boot_mono_us: u64,
+    last_rtc_sec: u64,
     mdm_demo_locked: bool,
     persisted: PersistedSystemRecord,
     persist_dirty: bool,
@@ -544,7 +548,30 @@ impl LiveDesktopSession {
             self.flush_persisted_if_dirty::<H>();
         }
 
+        if self.shell.take_lock_screen_request() {
+            self.apply_input_batch(&[InputEventMsg::KeyInput { keycode: 88, modifiers: 0, pressed: true }]);
+        }
+
+        let pwr = self.shell.take_power_action();
+        if pwr != ShellPowerAction::None {
+            self.persist_dirty = true;
+            self.flush_persisted_if_dirty::<H>();
+            let hal_act = match pwr {
+                ShellPowerAction::Reboot => SystemPowerAction::Reboot,
+                ShellPowerAction::Shutdown => SystemPowerAction::Shutdown,
+                ShellPowerAction::None => SystemPowerAction::None,
+            };
+            system_power_action(hal_act);
+        }
+
         let now_us = monotonic_micros();
+        if let Some(base_secs) = self.rtc_boot_unix_secs {
+            let cur_secs = base_secs.saturating_add(now_us.saturating_sub(self.rtc_boot_mono_us) / 1_000_000);
+            if cur_secs != self.last_rtc_sec {
+                self.last_rtc_sec = cur_secs;
+                let _ = self.shell.update_wall_clock(cur_secs, &mut self.dirty);
+            }
+        }
         if self.animating && now_us.saturating_sub(self.last_frame_us) >= 8_000 {
             // 使用真實牆上流逝毫秒推進時間軸（自動跳幀，杜絕軟體模擬下慢動作拖泥帶水）
             let dt_ms = ((now_us.saturating_sub(self.last_frame_us)) / 1_000)
@@ -747,6 +774,9 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         animating: false,
         anim_elapsed_ms: 0,
         last_frame_us: monotonic_micros(),
+        rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
+        rtc_boot_mono_us: monotonic_micros(),
+        last_rtc_sec: 0,
         mdm_demo_locked: false,
         persisted: default_rec,
         persist_dirty: false,
@@ -764,6 +794,10 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
 
     session.sync_shell_storage_telemetry();
     session.sync_shell_gpu_telemetry();
+    if let Some(base_secs) = session.rtc_boot_unix_secs {
+        session.last_rtc_sec = base_secs;
+        let _ = session.shell.update_wall_clock(base_secs, &mut session.dirty);
+    }
     Some(session)
 }
 
@@ -826,6 +860,9 @@ pub fn start_custom_virtio_gpu_desktop(
         disk_sync_count: 0,
         terminal_sync_feedback: false,
         use_virtio_gpu: true,
+        rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
+        rtc_boot_mono_us: monotonic_micros(),
+        last_rtc_sec: 0,
     }
 }
 
