@@ -10,7 +10,7 @@ use kernel_hal::{ArchHal, BootHandOff, HalError, PhysAddr, PhysRegionKind};
 pub const MAX_IOMMU_UNITS: usize = 8;
 pub const MAX_PROTECTED_DMA_REGIONS: usize = 16;
 pub const MAX_DMA_DOMAINS: usize = 8;
-pub const MAX_DMA_MAPPINGS: usize = 32;
+pub const MAX_DMA_MAPPINGS: usize = 64;
 
 const MAX_ACPI_TABLE_LEN: usize = 65_536;
 const MAX_ACPI_SDT_ENTRIES: usize = 64;
