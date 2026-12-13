@@ -22,6 +22,7 @@ pub mod shell_boot;
 pub mod virtio_bus;
 pub mod disk_persist;
 pub mod virtio_gpu;
+pub mod boot_splash;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -124,12 +125,12 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(rep) => {
                         let _ = writeln!(
                             out,
-                            "[PMM-TEST] PASS | 4K=0x{:x} | 16K(Apple)=0x{:x} | 64K(DMA)=0x{:x} | SecretZeroize=OK",
+                            "[PMM-INIT] PASS | 4K=0x{:x} | 16K(Apple)=0x{:x} | 64K(DMA)=0x{:x} | SecretZeroize=OK",
                             rep.frame_4k, rep.frame_16k, rep.dma_64k
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[PMM-TEST] FAILED: {:?}", e);
+                        let _ = writeln!(out, "[PMM-INIT] FAILED: {:?}", e);
                     }
                 }
 
@@ -146,7 +147,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         };
                         let _ = writeln!(
                             out,
-                            "[VMM-TEST] PASS | ZeroPage(Blk={},Allow={}) | 16K={} | LiveAlias={} | FaultByte=0x{:x} | PL011={}",
+                            "[VMM-INIT] PASS | ZeroPage(Blk={},Allow={}) | 16K={} | LiveAlias={} | FaultByte=0x{:x} | PL011={}",
                             vrep.zero_page_blocked_default,
                             vrep.zero_page_allowed_verified,
                             vrep.hybrid_16k_verified,
@@ -156,7 +157,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[VMM-TEST] FAILED: {:?}", e);
+                        let _ = writeln!(out, "[VMM-INIT] FAILED: {:?}", e);
                     }
                 }
 
@@ -164,7 +165,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(srep) => {
                         let _ = writeln!(
                             out,
-                            "[STEP4-TEST] PASS | CapEscBlk={} | Revoke={} | DualTLS={} | IpcCapXfer={} | Switches={} | Rt={}B",
+                            "[SYSCALL-IPC] PASS | CapEscBlk={} | Revoke={} | DualTLS={} | IpcCapXfer={} | Switches={} | Rt={}B",
                             srep.escalation_blocked,
                             srep.cascade_revoked_count,
                             srep.dual_tls_verified,
@@ -174,7 +175,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[STEP4-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[SYSCALL-IPC] FAILED: {}", e);
                     }
                 }
 
@@ -182,7 +183,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(trep) if trep.passed => {
                         let _ = writeln!(
                             out,
-                            "[TIMER-TEST] PASS | Backend={} | Ticks={} | Preempts={} | Switches={} | T0={} T1={} T2={} -> TID={} ({}ms, {} wfi)",
+                            "[TIMER-INIT] PASS | Backend={} | Ticks={} | Preempts={} | Switches={} | T0={} T1={} T2={} -> TID={} ({}ms, {} wfi)",
                             trep.backend,
                             trep.ticks,
                             trep.preempts,
@@ -198,7 +199,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(trep) => {
                         let _ = writeln!(
                             out,
-                            "[TIMER-TEST] FAILED | Backend={} | Ticks={} | Wfi={} | {}ms | LastIrq={} | CntvCtl=0x{:x} Daif=0x{:x} PfrPidr=0x{:x} En0=0x{:x} Pend0=0x{:x} Hppir=0x{:x}",
+                            "[TIMER-INIT] FAILED | Backend={} | Ticks={} | Wfi={} | {}ms | LastIrq={} | CntvCtl=0x{:x} Daif=0x{:x} PfrPidr=0x{:x} En0=0x{:x} Pend0=0x{:x} Hppir=0x{:x}",
                             trep.backend,
                             trep.ticks,
                             trep.wfi_loops,
@@ -213,7 +214,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[TIMER-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[TIMER-INIT] FAILED: {}", e);
                     }
                 }
 
@@ -221,7 +222,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(urep) => {
                         let _ = writeln!(
                             out,
-                            "[USER-TEST] PASS | UserPT=0x{:x} | Exit=0x{:x} | DualTLS=(0x{:x},0x{:x}) | IsolationFault=0x{:x}",
+                            "[USER-MODE] PASS | UserPT=0x{:x} | Exit=0x{:x} | DualTLS=(0x{:x},0x{:x}) | IsolationFault=0x{:x}",
                             urep.user_pt_root,
                             urep.exit_code,
                             urep.host_tls,
@@ -230,7 +231,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[USER-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[USER-MODE] FAILED: {}", e);
                     }
                 }
 
@@ -238,7 +239,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(prep) => {
                         let _ = writeln!(
                             out,
-                            "[PAGER-TEST] PASS | Faults={} | FaultByte=0x{:x} | ZeroFrame=0x{:x} | Exit=0x{:x} | Unmap={} | PagerParked={}",
+                            "[USER-PAGER] PASS | Faults={} | FaultByte=0x{:x} | ZeroFrame=0x{:x} | Exit=0x{:x} | Unmap={} | PagerParked={}",
                             prep.faults_handled,
                             prep.fault_vaddr,
                             prep.zero_page_paddr,
@@ -248,7 +249,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[PAGER-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[USER-PAGER] FAILED: {}", e);
                     }
                 }
 
@@ -256,7 +257,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VFS-COW-TEST] PASS | Forks={}(Data+Rsrc+ADS) | SnapZeroCopy={} | CoWSplit={}->{} | KekEpoch={} | TamperBlk={} | Reclaimed={}",
+                            "[VFS-COW] PASS | Forks={}(Data+Rsrc+ADS) | SnapZeroCopy={} | CoWSplit={}->{} | KekEpoch={} | TamperBlk={} | Reclaimed={}",
                             vrep.unified_forks,
                             vrep.snap_zero_copy,
                             vrep.frames_before_split,
@@ -267,7 +268,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[VFS-COW-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[VFS-COW] FAILED: {}", e);
                     }
                 }
 
@@ -275,7 +276,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(jrep) => {
                         let _ = writeln!(
                             out,
-                            "[JIT-SMC-TEST] PASS | Arch={} | Out=0x{:x}->0x{:x}(Epoch={}) | X86Tso=0x{:x}(Fences={}) | SmcByte=0x{:x}(Inv={},Kept={}) | Spared={}",
+                            "[JIT-ENGINE] PASS | Arch={} | Out=0x{:x}->0x{:x}(Epoch={}) | X86Tso=0x{:x}(Fences={}) | SmcByte=0x{:x}(Inv={},Kept={}) | Spared={}",
                             jrep.backend_arch,
                             jrep.pre_smc_val,
                             jrep.post_smc_val,
@@ -289,7 +290,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[JIT-SMC-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[JIT-ENGINE] FAILED: {}", e);
                     }
                 }
 
@@ -297,7 +298,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(lrep) => {
                         let _ = writeln!(
                             out,
-                            "[LOADER-TEST] PASS | ZoneAdsBlk={} | ELF64=0x{:x} | PE32+=0x{:x} | Mac68k=(D0=0x{:x},JT=0x{:x},Fences={}) | Reclaimed={}",
+                            "[BIN-LOADER] PASS | ZoneAdsBlk={} | ELF64=0x{:x} | PE32+=0x{:x} | Mac68k=(D0=0x{:x},JT=0x{:x},Fences={}) | Reclaimed={}",
                             lrep.zone_quarantine_blocked,
                             lrep.elf_exit_code,
                             lrep.pe_exit_code,
@@ -308,7 +309,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[LOADER-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[BIN-LOADER] FAILED: {}", e);
                     }
                 }
 
@@ -323,7 +324,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                             ]);
                             let _ = writeln!(
                                 out,
-                                "[FB-WC-TEST] PASS | Mode={}x{}x{} | Source={} | WcPages={} | Virt=0x{:x} | CapMinted={} | B3Sig=0x{:08x}",
+                                "[DISPLAY-FB] PASS | Mode={}x{}x{} | Source={} | WcPages={} | Virt=0x{:x} | CapMinted={} | B3Sig=0x{:08x}",
                                 fbrep.width,
                                 fbrep.height,
                                 fbrep.bpp,
@@ -333,20 +334,21 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                                 cap_ok,
                                 sig
                             );
+                        let _ = boot_splash::render_xp_boot_splash_frame::<H>(0, true);
                         }
                         Err(e) => {
-                            let _ = writeln!(out, "[FB-WC-TEST] FAILED: {}", e);
+                            let _ = writeln!(out, "[DISPLAY-FB] FAILED: {}", e);
                         }
                     }
                 } else {
-                    let _ = writeln!(out, "[FB-WC-TEST] SKIPPED: No linear framebuffer handed off");
+                    let _ = writeln!(out, "[DISPLAY-FB] SKIPPED: No linear framebuffer handed off");
                 }
 
                 match mdm_backup::run_step11b_mdm_backup_boot_test::<H, _>(&mut pmm_alloc) {
                     Ok(mrep) => {
                         let _ = writeln!(
                             out,
-                            "[MDM-BKUP-TEST] PASS | LockPersist={} | ReplayBlk={} | FbRevoked={} | LockCapOk={} | RestoreClamp={}x{} | TamperBlk={} | Reclaimed={}",
+                            "[MDM-BACKUP] PASS | LockPersist={} | ReplayBlk={} | FbRevoked={} | LockCapOk={} | RestoreClamp={}x{} | TamperBlk={} | Reclaimed={}",
                             mrep.lock_persisted_across_reload,
                             mrep.replay_blocked_after_reload,
                             mrep.revoked_display_caps,
@@ -358,7 +360,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[MDM-BKUP-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[MDM-BACKUP] FAILED: {}", e);
                     }
                 }
 
@@ -370,7 +372,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         };
                         let _ = writeln!(
                             out,
-                            "[IOMMU-TEST] PASS | Acpi={} | Fdt={} | Units={} | Primary={}@0x{:x} | Mode={} | Prot={} | DenyBlk={} | SecretBlk={} | Revoked={} | Lockdown={}",
+                            "[IOMMU-GATE] PASS | Acpi={} | Fdt={} | Units={} | Primary={}@0x{:x} | Mode={} | Prot={} | DenyBlk={} | SecretBlk={} | Revoked={} | Lockdown={}",
                             irep.acpi_rsdp_valid,
                             irep.fdt_valid,
                             irep.units_found,
@@ -385,7 +387,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[IOMMU-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[IOMMU-GATE] FAILED: {}", e);
                     }
                 }
 
@@ -393,7 +395,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(srep) => {
                         let _ = writeln!(
                             out,
-                            "[SHELL-13A-TEST] PASS | OS=Liberate | Kernel=LB Kernel | Owner=HKERX | Mode={}x{} | CleanZeroFake={} | I18nSwitch={} | Gap2in1={}px | LockBlk={}",
+                            "[SHELL-INIT] PASS | OS=Liberate | Kernel=LB Kernel | Owner=HKERX | Mode={}x{} | CleanZeroFake={} | I18nSwitch={} | Gap2in1={}px | LockBlk={}",
                             srep.width,
                             srep.height,
                             srep.clean_desktop_zero_fake_apps,
@@ -401,9 +403,10 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                             srep.two_in_one_gap_px,
                             srep.overlay_lock_blocked_input
                         );
+                        let _ = boot_splash::render_xp_boot_splash_frame::<H>(2, true);
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[SHELL-13A-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[SHELL-INIT] FAILED: {}", e);
                     }
                 }
 
@@ -411,7 +414,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VIRTIO-BUS-TEST] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | GpuBound={} ({}) | IommuDmaOk={} | OobBlk={}",
+                            "[VIRTIO-BUS] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | GpuBound={} ({}) | IommuDmaOk={} | OobBlk={}",
                             vrep.pci_functions_seen,
                             vrep.mmio_magic_slots,
                             vrep.active_virtio_devs,
@@ -425,7 +428,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[VIRTIO-BUS-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[VIRTIO-BUS] FAILED: {}", e);
                     }
                 }
 
@@ -433,7 +436,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(drep) => {
                         let _ = writeln!(
                             out,
-                            "[DISK-13C2-TEST] PASS | HwBlk={} ({}sec) | ActiveGen={} | AbCryptoOk={}",
+                            "[STORAGE-CRYPT] PASS | HwBlk={} ({}sec) | ActiveGen={} | AbCryptoOk={}",
                             drep.hw_blk_present,
                             drep.hw_blk_sectors,
                             drep.hw_active_gen,
@@ -441,7 +444,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[DISK-13C2-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[STORAGE-CRYPT] FAILED: {}", e);
                     }
                 }
 
@@ -449,7 +452,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(grep) => {
                         let _ = writeln!(
                             out,
-                            "[GPU-14B2-TEST] PASS | HwGpu={} ({}x{}) | Extents={} | IommuGuard={}",
+                            "[DISPLAY-GPU2D] PASS | HwGpu={} ({}x{}) | Extents={} | IommuGuard={}",
                             grep.hw_gpu_active,
                             grep.width,
                             grep.height,
@@ -458,7 +461,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(out, "[GPU-14B2-TEST] FAILED: {}", e);
+                        let _ = writeln!(out, "[DISPLAY-GPU2D] FAILED: {}", e);
                     }
                 }
             }
@@ -511,6 +514,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     kernel_bootstrap_once::<H>(handoff);
     // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
+    boot_splash::play_xp_boot_splash_transition::<H>();
     let _ = shell_boot::init_live_liberate_desktop_in_bss::<H>(handoff);
     loop {
         shell_boot::tick_live_liberate_desktop_in_bss::<H>();
