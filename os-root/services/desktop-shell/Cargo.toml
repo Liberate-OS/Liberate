@@ -7,3 +7,5 @@ edition = "2021"
 abi = { path = "../../abi" }
 services-compositor = { path = "../compositor" }
 services-i18n = { path = "../i18n" }
+services-vfs-server = { path = "../../services/vfs-server" }
+services-ui-kit = { path = "../ui-kit" }
