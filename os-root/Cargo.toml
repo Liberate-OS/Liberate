@@ -8,6 +8,8 @@ members = [
     "services/compositor",
     "services/desktop-shell",
     "services/i18n",
+    "services/ui-kit",
+    "services/vfs-server",
     "services/virtio-core",
     "services/drv-virtio-input",
     "services/drv-virtio-blk",
