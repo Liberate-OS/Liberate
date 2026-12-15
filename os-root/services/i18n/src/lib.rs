@@ -185,6 +185,16 @@ pub const ALL_DIALECTS: [DialectId; 18] = [
 ];
 
 impl DialectId {
+    pub const fn for_locale(locale: LocaleId) -> &'static [DialectId] {
+        match locale {
+            LocaleId::ZhHk => &ZH_DIALECTS,
+            LocaleId::ZhCn => &ZH_CN_DIALECTS,
+            LocaleId::EnUs => &EN_DIALECTS,
+            LocaleId::KoKr => &KO_DIALECTS,
+            LocaleId::JaJp => &JA_DIALECTS,
+        }
+    }
+
     pub const fn parent_locale(self) -> LocaleId {
         match self {
             Self::YueHk | Self::YueGz | Self::NanTw | Self::Hak | Self::CmnTw => LocaleId::ZhHk,
@@ -412,6 +422,32 @@ pub const ALL_INPUT_METHODS: [InputMethodId; 6] = [
 ];
 
 impl InputMethodId {
+    pub const fn bit_mask(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
+    pub const fn all_valid_mask() -> u16 {
+        (1u16 << ALL_INPUT_METHODS.len()) - 1
+    }
+
+    /// 預設啟用清爽組合（速成、倉頡、ABC English），其餘語言輸入法由使用者按需於系統設定勾選啟用
+    pub const fn default_enabled_mask_for_locale(locale: LocaleId) -> u16 {
+        let base = Self::Quick.bit_mask() | Self::Cangjie.bit_mask() | Self::Abc.bit_mask();
+        base | Self::default_for_locale(locale).bit_mask()
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        if idx < ALL_INPUT_METHODS.len() {
+            Some(ALL_INPUT_METHODS[idx])
+        } else {
+            None
+        }
+    }
+
     pub const fn default_for_locale(locale: LocaleId) -> Self {
         match locale {
             LocaleId::ZhHk => Self::Quick,
@@ -622,9 +658,9 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsFormFactorLabel => "形态与输入策略",
             TextKey::SettingsBackendLabel => "图形合成后端",
             TextKey::SettingsVisualSection => "视觉效果与硬件性能评级",
-            TextKey::PerfTierCoreSolo => "Core Solo+ 全特效",
-            TextKey::PerfTierPentium3 => "Pentium III 流畅加速",
-            TextKey::PerfTierMinimal => "精简极速",
+            TextKey::PerfTierCoreSolo => "极致设备画面特效",
+            TextKey::PerfTierPentium3 => "入门设备画面特效",
+            TextKey::PerfTierMinimal => "经典设备画面特效",
             TextKey::VfxAnimations => "窗口与分页动画",
             TextKey::VfxTranslucency => "毛玻璃半透明",
             TextKey::VfxHoverJelly => "悬停放大与果冻",
@@ -681,9 +717,9 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsFormFactorLabel => "組態與輸入策略",
             TextKey::SettingsBackendLabel => "圖形合成後端",
             TextKey::SettingsVisualSection => "視覺效果與硬件性能評級",
-            TextKey::PerfTierCoreSolo => "Core Solo+ 全特效",
-            TextKey::PerfTierPentium3 => "Pentium III 流暢加速",
-            TextKey::PerfTierMinimal => "精簡極速",
+            TextKey::PerfTierCoreSolo => "極致裝置畫面特效",
+            TextKey::PerfTierPentium3 => "入門裝置畫面特效",
+            TextKey::PerfTierMinimal => "經典裝置畫面特效",
             TextKey::VfxAnimations => "視窗與分頁動畫",
             TextKey::VfxTranslucency => "毛玻璃半透明",
             TextKey::VfxHoverJelly => "懸浮放大與果凍",
@@ -740,9 +776,9 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsFormFactorLabel => "Form-Factor & Input Policy",
             TextKey::SettingsBackendLabel => "Graphics Compositor Tier",
             TextKey::SettingsVisualSection => "Visual Effects & Hardware Tier",
-            TextKey::PerfTierCoreSolo => "Core Solo+ Full VFX",
-            TextKey::PerfTierPentium3 => "Pentium III Smooth",
-            TextKey::PerfTierMinimal => "Minimal Fast",
+            TextKey::PerfTierCoreSolo => "Ultra Device Visual Effects",
+            TextKey::PerfTierPentium3 => "Entry Device Visual Effects",
+            TextKey::PerfTierMinimal => "Classic Device Visual Effects",
             TextKey::VfxAnimations => "UI Animations",
             TextKey::VfxTranslucency => "Translucency",
             TextKey::VfxHoverJelly => "Hover & Jelly",
@@ -799,9 +835,9 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsFormFactorLabel => "폼팩터 및 입력 정책",
             TextKey::SettingsBackendLabel => "그래픽 컴포지터 백엔드",
             TextKey::SettingsVisualSection => "시각 효과 및 하드웨어 등급",
-            TextKey::PerfTierCoreSolo => "Core Solo+ 전체 효과",
-            TextKey::PerfTierPentium3 => "Pentium III 가속",
-            TextKey::PerfTierMinimal => "최소 고속",
+            TextKey::PerfTierCoreSolo => "울트라 기기 시각 효과",
+            TextKey::PerfTierPentium3 => "입문 기기 시각 효과",
+            TextKey::PerfTierMinimal => "클래식 기기 시각 효과",
             TextKey::VfxAnimations => "UI 애니메이션",
             TextKey::VfxTranslucency => "반투명 유리",
             TextKey::VfxHoverJelly => "호버 및 젤리",
@@ -858,9 +894,9 @@ pub const fn tr(locale: LocaleId, key: TextKey) -> &'static str {
             TextKey::SettingsFormFactorLabel => "フォームファクタと入力方式",
             TextKey::SettingsBackendLabel => "グラフィックス合成バックエンド",
             TextKey::SettingsVisualSection => "視覚効果とハードウェア評価",
-            TextKey::PerfTierCoreSolo => "Core Solo+ フル効果",
-            TextKey::PerfTierPentium3 => "Pentium III 高速",
-            TextKey::PerfTierMinimal => "ミニマル高速",
+            TextKey::PerfTierCoreSolo => "アルティメット端末エフェクト",
+            TextKey::PerfTierPentium3 => "エントリー端末エフェクト",
+            TextKey::PerfTierMinimal => "クラシック端末エフェクト",
             TextKey::VfxAnimations => "アニメーション",
             TextKey::VfxTranslucency => "半透明ガラス",
             TextKey::VfxHoverJelly => "ホバー・ゼリー",
