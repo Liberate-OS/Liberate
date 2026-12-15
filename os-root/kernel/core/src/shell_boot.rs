@@ -1,6 +1,7 @@
 // kernel/core/src/shell_boot.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+use crate::disk_persist::LiveVirtioBlkIo;
 use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
 use crate::iommu::IOMMU_GATE;
 use crate::disk_persist::{
@@ -24,6 +25,11 @@ use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, BootHandOff, PhysRegionKind};
 use services_compositor::{DirtyRegionSet, RenderBackendTier, SceneBuilder, ScanlineSink, WallpaperCache, Rect};
 use kernel_hal::rtc_power::{read_hardware_rtc_unix_secs, system_power_action, SystemPowerAction};
+use services_desktop_shell::terminal::{
+    VfsEntryKind, VfsEntrySnapshot, VfsShellOp, MAX_TERM_PREVIEW_BYTES,
+    MAX_TERM_VFS_ENTRIES, MAX_TERM_VFS_PATH,
+};
+use services_vfs_server::{LbfsBlockDevice, LbfsError, LbfsVolume, NodeKind};
 use services_desktop_shell::{ShellPowerAction, LiberateDesktopShell, ShellSystemTelemetry, SystemAppId};
 use services_i18n::{DialectId, LanguageProfile, LocaleId};
 
@@ -262,6 +268,23 @@ pub(crate) static WALLPAPER_CACHE: SpinLock<WallpaperCache> = SpinLock::new(Wall
 const KEY_F12_MDM_TOGGLE: u16 = 88;
 
 /// 實機互動桌面會話：負責合併高頻游標封包、推進 60 FPS 非線性動畫並僅將髒矩形刷入 Write-Combining 顯存
+
+struct LbfsBlkAdapter<'a, D: BlockDeviceIo>(&'a mut D);
+
+impl<'a, D: BlockDeviceIo> LbfsBlockDevice for LbfsBlkAdapter<'a, D> {
+    fn capacity_sectors(&self) -> u64 {
+        self.0.capacity_sectors()
+    }
+
+    fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), LbfsError> {
+        self.0.read_sectors(start_lba, dst).map_err(|_| LbfsError::IoError)
+    }
+
+    fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), LbfsError> {
+        self.0.write_sectors_and_flush(start_lba, src).map_err(|_| LbfsError::IoError)
+    }
+}
+
 pub struct LiveDesktopSession {
     shell: LiberateDesktopShell,
     dirty: DirtyRegionSet,
@@ -273,6 +296,8 @@ pub struct LiveDesktopSession {
     last_rtc_sec: u64,
     mdm_demo_locked: bool,
     persisted: PersistedSystemRecord,
+    lbfs: LbfsVolume,
+    lbfs_mounted: bool,
     persist_dirty: bool,
     disk_sectors: u64,
     disk_generation: u64,
@@ -363,10 +388,15 @@ impl LiveDesktopSession {
     /// 將硬碟載入之 `PersistedSystemRecord` 套用至當前桌面（語言、方言、輸入法、視覺特效與 MDM 鎖屏）
     pub fn apply_persisted_record(&mut self, rec: PersistedSystemRecord) {
         self.shell.set_language_profile(rec.lang_profile, &mut self.dirty);
+        self.shell.set_enabled_ime_mask(rec.enabled_ime_mask, &mut self.dirty);
         self.shell.set_input_method(rec.input_method, &mut self.dirty);
         if rec.vfx_user_overridden {
             self.shell.set_visual_effects(rec.visual_effects, &mut self.dirty);
         }
+        self.shell.set_desktop_icon_grid_layout(rec.desktop_icon_grid, &mut self.dirty);
+        self.shell.set_clock_use_24h(rec.clock_use_24h, &mut self.dirty);
+        self.shell.set_clock_show_seconds(rec.clock_show_seconds, &mut self.dirty);
+        self.shell.set_tz_offset_minutes(rec.tz_offset_min, &mut self.dirty);
         self.mdm_demo_locked = rec.mdm_locked;
         if rec.mdm_locked {
             let msg = if rec.mdm_lock_msg_str().is_empty() {
@@ -401,6 +431,16 @@ impl LiveDesktopSession {
         let loaded = load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, None)?;
         self.disk_generation = loaded.generation;
         self.apply_persisted_record(loaded.record);
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mount_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.lbfs.mount_or_format(&mut adapter, now_s)
+        };
+        if let Ok(st) = mount_res {
+            self.lbfs_mounted = true;
+            self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+            self.refresh_shell_dir(dev, "/");
+        }
         Ok(loaded.generation)
     }
 
@@ -424,7 +464,204 @@ impl LiveDesktopSession {
             self.terminal_sync_feedback = false;
             self.shell.notify_terminal_sync_done(new_gen, &mut self.dirty);
         }
+        if self.lbfs_mounted && self.shell.take_vfs_disk_dirty() {
+            let _ = self.lbfs.stat("/");
+            self.refresh_current_shell_dir(dev);
+        }
         Ok(new_gen)
+    }
+
+
+    fn refresh_shell_dir<D: BlockDeviceIo>(&mut self, dev: &mut D, path: &str) {
+        let _ = dev;
+        if !self.lbfs_mounted {
+            return;
+        }
+        let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
+        if let Ok(n) = self.lbfs.list_dir(path, &mut raw_entries) {
+            let mut snaps = [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES];
+            for i in 0..n {
+                let e = &raw_entries[i];
+                let kind = if e.kind == NodeKind::Dir {
+                    VfsEntryKind::Dir
+                } else {
+                    VfsEntryKind::File
+                };
+                snaps[i] = VfsEntrySnapshot::from_name(kind, e.flags, e.size_bytes, e.name_str());
+            }
+            let gen_now = self.lbfs.stats().generation;
+            self.shell.apply_vfs_dir_result(path, &snaps[..n], gen_now, &mut self.dirty);
+        }
+    }
+
+    fn refresh_current_shell_dir<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        let mut cwd_buf = [0u8; MAX_TERM_VFS_PATH];
+        let b = self.shell.vfs_cwd_str().as_bytes();
+        let n = b.len().min(MAX_TERM_VFS_PATH);
+        cwd_buf[..n].copy_from_slice(&b[..n]);
+        let cwd_s = core::str::from_utf8(&cwd_buf[..n]).unwrap_or("/");
+        self.refresh_shell_dir(dev, cwd_s);
+    }
+
+    pub fn process_vfs_requests_with_dev<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        if !self.lbfs_mounted {
+            let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+            let mount_res = {
+                let mut adapter = LbfsBlkAdapter(dev);
+                self.lbfs.mount_or_format(&mut adapter, now_s)
+            };
+            if let Ok(st) = mount_res {
+                self.lbfs_mounted = true;
+                self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+                self.refresh_shell_dir(dev, "/");
+            }
+        }
+        while let Some(req) = self.shell.take_pending_vfs_request() {
+            let p = req.path_str();
+            let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+            match req.op {
+                VfsShellOp::ListDir => {
+                    self.refresh_shell_dir(dev, p);
+                }
+                VfsShellOp::ChangeDirTerm => {
+                    let mut probe = [services_vfs_server::DirEntry::empty(); 1];
+                    if self.lbfs.list_dir(p, &mut probe).is_ok() {
+                        self.refresh_shell_dir(dev, p);
+                        let mut line = services_desktop_shell::terminal::TermLine::with_tone(
+                            services_desktop_shell::terminal::TermLineTone::Muted,
+                        );
+                        let _ = core::fmt::Write::write_fmt(&mut line, format_args!("cwd -> {}", p));
+                        self.shell.terminal_mut_push_line(line);
+                    } else {
+                        let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                            services_desktop_shell::terminal::TermLineTone::Error,
+                        );
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut err,
+                            format_args!("cd: no such directory '{}'", p),
+                        );
+                        self.shell.terminal_mut_push_line(err);
+                    }
+                }
+                VfsShellOp::ListDirTerm => {
+                    let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
+                    match self.lbfs.list_dir(p, &mut raw_entries) {
+                        Ok(0) => {
+                            let mut line = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Muted,
+                            );
+                            let _ = core::fmt::Write::write_fmt(&mut line, format_args!("(empty)"));
+                            self.shell.terminal_mut_push_line(line);
+                        }
+                        Ok(n) => {
+                            let mut line = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Accent,
+                            );
+                            for i in 0..n {
+                                if i > 0 {
+                                    let _ = core::fmt::Write::write_str(&mut line, "   ");
+                                }
+                                let e = &raw_entries[i];
+                                if e.kind == NodeKind::Dir {
+                                    let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{}/", e.name_str()));
+                                } else {
+                                    let _ = core::fmt::Write::write_str(&mut line, e.name_str());
+                                }
+                            }
+                            self.shell.terminal_mut_push_line(line);
+                        }
+                        Err(_) => {
+                            let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Error,
+                            );
+                            let _ = core::fmt::Write::write_fmt(
+                                &mut err,
+                                format_args!("ls: cannot access '{}'", p),
+                            );
+                            self.shell.terminal_mut_push_line(err);
+                        }
+                    }
+                }
+                VfsShellOp::ReadFile => {
+                    let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
+                    let rd = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                    };
+                    match rd {
+                        Ok(n) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_file_result(p, &buf[..n], g, &mut self.dirty);
+                            let txt = core::str::from_utf8(&buf[..n]).unwrap_or("<binary>");
+                            for tline in txt.lines() {
+                                let mut line = services_desktop_shell::terminal::TermLine::with_tone(
+                                    services_desktop_shell::terminal::TermLineTone::Normal,
+                                );
+                                let _ = core::fmt::Write::write_str(&mut line, tline);
+                                self.shell.terminal_mut_push_line(line);
+                            }
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("read error", g, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::MakeDir => {
+                    let r = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.mkdir(&mut adapter, p, now_s)
+                    };
+                    match r {
+                        Ok(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("mkdir ok", g, true, &mut self.dirty);
+                            self.refresh_current_shell_dir(dev);
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("mkdir failed", g, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::WriteFile => {
+                    let r = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.write_file(&mut adapter, p, req.data_bytes(), now_s)
+                    };
+                    match r {
+                        Ok(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_file_result(p, req.data_bytes(), g, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback("write committed", g, true, &mut self.dirty);
+                            self.refresh_current_shell_dir(dev);
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("write failed", g, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::Remove => {
+                    let r = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.remove(&mut adapter, p)
+                    };
+                    match r {
+                        Ok(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("removed", g, true, &mut self.dirty);
+                            self.refresh_current_shell_dir(dev);
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback("remove failed", g, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::None => {}
+            }
+        }
     }
 
     fn flush_persisted_if_dirty<H: ArchHal>(&mut self) {
@@ -436,6 +673,8 @@ impl LiveDesktopSession {
             return;
         }
         self.disk_sectors = live_blk_capacity_sectors();
+        let mut live_dev = LiveVirtioBlkIo::<H>::new();
+        self.process_vfs_requests_with_dev(&mut live_dev);
         if let Ok((_slot, new_gen)) =
             live_commit_persisted_state::<H>(&self.persisted, b"/sys/cloud.bak:live-cow-sync")
         {
@@ -453,7 +692,12 @@ impl LiveDesktopSession {
     pub fn apply_input_batch(&mut self, msgs: &[InputEventMsg]) {
         let prev_profile = self.shell.language_profile();
         let prev_ime = self.shell.input_method();
+        let prev_ime_mask = self.shell.enabled_ime_mask();
         let prev_vfx = self.shell.visual_effects();
+        let prev_icons = self.shell.desktop_icon_grid_layout();
+        let prev_24h = self.shell.clock_use_24h();
+        let prev_sec = self.shell.clock_show_seconds();
+        let prev_tz = self.shell.tz_offset_minutes();
         let prev_mdm = self.mdm_demo_locked;
         let mut i = 0usize;
         while i < msgs.len() {
@@ -501,16 +745,31 @@ impl LiveDesktopSession {
 
         let cur_profile = self.shell.language_profile();
         let cur_ime = self.shell.input_method();
+        let cur_ime_mask = self.shell.enabled_ime_mask();
         let cur_vfx = self.shell.visual_effects();
+        let cur_icons = self.shell.desktop_icon_grid_layout();
+        let cur_24h = self.shell.clock_use_24h();
+        let cur_sec = self.shell.clock_show_seconds();
+        let cur_tz = self.shell.tz_offset_minutes();
         let cur_mdm = self.mdm_demo_locked;
 
         if cur_profile != prev_profile
             || cur_ime != prev_ime
+            || cur_ime_mask != prev_ime_mask
             || cur_vfx != prev_vfx
+            || cur_icons != prev_icons
+            || cur_24h != prev_24h
+            || cur_sec != prev_sec
+            || cur_tz != prev_tz
             || cur_mdm != prev_mdm
         {
+            self.persisted.desktop_icon_grid = cur_icons;
+            self.persisted.clock_use_24h = cur_24h;
+            self.persisted.clock_show_seconds = cur_sec;
+            self.persisted.tz_offset_min = cur_tz;
             self.persisted.lang_profile = cur_profile;
             self.persisted.input_method = cur_ime;
+            self.persisted.enabled_ime_mask = cur_ime_mask;
             if cur_vfx != prev_vfx {
                 self.persisted.visual_effects = cur_vfx;
                 self.persisted.vfx_user_overridden = true;
@@ -543,6 +802,23 @@ impl LiveDesktopSession {
         let n = poll_all_live_virtio_inputs::<H>(self.shell.cursor_pos(), &mut msgs);
         if n > 0 {
             self.apply_input_batch(&msgs[..n]);
+        }
+        if !self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
+            let mut live_dev = LiveVirtioBlkIo::<H>::new();
+            let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+            let mount_res = {
+                let mut adapter = LbfsBlkAdapter(&mut live_dev);
+                self.lbfs.mount_or_format(&mut adapter, now_s)
+            };
+            if let Ok(st) = mount_res {
+                self.lbfs_mounted = true;
+                self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+                self.refresh_shell_dir(&mut live_dev, "/");
+            }
+        }
+        if self.lbfs_mounted {
+            let mut live_dev = LiveVirtioBlkIo::<H>::new();
+            self.process_vfs_requests_with_dev(&mut live_dev);
         }
         if self.persist_dirty {
             self.flush_persisted_if_dirty::<H>();
@@ -779,6 +1055,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         last_rtc_sec: 0,
         mdm_demo_locked: false,
         persisted: default_rec,
+        lbfs: LbfsVolume::new_unmounted(),
+        lbfs_mounted: false,
         persist_dirty: false,
         disk_sectors: live_blk_capacity_sectors(),
         disk_generation: 0,
@@ -854,6 +1132,8 @@ pub fn start_custom_virtio_gpu_desktop(
         last_frame_us: monotonic_micros(),
         mdm_demo_locked: false,
         persisted: default_rec,
+        lbfs: LbfsVolume::new_unmounted(),
+        lbfs_mounted: false,
         persist_dirty: false,
         disk_sectors: 0,
         disk_generation: 0,
@@ -888,6 +1168,7 @@ pub fn tick_live_liberate_desktop_in_bss<H: ArchHal>() {
 
 #[cfg(test)]
 mod tests {
+    use services_i18n::InputMethodId;
     use super::*;
     use crate::fb::{FramebufferBootInfo, FramebufferFirmwareSource, KERNEL_FB_WC_VADDR};
     use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
@@ -1014,6 +1295,8 @@ mod tests {
             InputEventMsg::PointerMove { x: ic_x, y: ic_y },
             InputEventMsg::PointerButton { button: 0, pressed: true, x: ic_x, y: ic_y },
             InputEventMsg::PointerButton { button: 0, pressed: false, x: ic_x, y: ic_y },
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: ic_x, y: ic_y },
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: ic_x, y: ic_y },
         ]);
         assert!(sess.tick::<MockHal>() > 0);
         assert_eq!(sess.shell().open_window_count(), 1);
@@ -1095,7 +1378,6 @@ mod tests {
     #[test]
     fn verify_step13c3_desktop_cold_reboot_persistence_roundtrip() {
         use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
-        use services_i18n::InputMethodId;
 
         struct ColdDisk([[u8; SECTOR_SIZE]; 64]);
         impl BlockDeviceIo for ColdDisk {
@@ -1162,27 +1444,69 @@ mod tests {
             let mut s1 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
             expected_shadows = !s1.shell().visual_effects().ambient_shadows;
             let set_ic = s1.shell().desktop_icon_rect(2);
-            s1.apply_input_batch(&[InputEventMsg::PointerButton {
-                button: 0,
-                pressed: true,
-                x: (set_ic.x + 20) as i32,
-                y: (set_ic.y + 20) as i32,
-            }]);
+            s1.apply_input_batch(&[
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x: (set_ic.x + 20) as i32,
+                    y: (set_ic.y + 20) as i32,
+                },
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x: (set_ic.x + 20) as i32,
+                    y: (set_ic.y + 20) as i32,
+                },
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x: (set_ic.x + 20) as i32,
+                    y: (set_ic.y + 20) as i32,
+                },
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x: (set_ic.x + 20) as i32,
+                    y: (set_ic.y + 20) as i32,
+                },
+            ]);
             let win = *s1.shell().focused_window().unwrap();
             let lbtn = LiberateDesktopShell::settings_language_button_rect(&win);
+            let ko_item = LiberateDesktopShell::settings_language_dropdown_item_rect(&win, 3);
             let dbtn = LiberateDesktopShell::settings_dialect_button_rect(&win);
             let ibtn = LiberateDesktopShell::settings_ime_button_rect(&win);
+            let dt_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 1);
+            let b24 = LiberateDesktopShell::settings_clock_24h_toggle_rect(&win);
+            let bsec = LiberateDesktopShell::settings_clock_sec_toggle_rect(&win);
+            let tz_jp = LiberateDesktopShell::settings_tz_item_rect(&win, 1);
+            let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 2);
             let sh_btn = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 3);
 
+            let _ = ibtn;
+            // 先切語言至韓文並從方言選單直接點選濟州語 (index 1)
             s1.apply_input_batch(&[
-                // 繁中 -> 英文 -> 韓文
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 10) as i32 },
-                InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 10) as i32 },
-                // 首爾標準語 -> 濟州語
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (ko_item.x + 20) as i32, y: (ko_item.y + 10) as i32 },
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (dbtn.x + 20) as i32, y: (dbtn.y + 10) as i32 },
-                // 速成 -> 倉頡
-                InputEventMsg::PointerButton { button: 0, pressed: true, x: (ibtn.x + 20) as i32, y: (ibtn.y + 10) as i32 },
-                // 切換柔和環境陰影開關
+            ]);
+            let jje_item = s1.shell().settings_dialect_dropdown_item_rect(&win, 1);
+            let ime_pill = s1.shell().menubar_input_method_pill_rect();
+            s1.apply_input_batch(&[
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (jje_item.x + 20) as i32, y: (jje_item.y + 10) as i32 },
+                // 點擊頂部選單列輸入法膠囊展開 macOS 風格下拉選單
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (ime_pill.x + ime_pill.w / 2) as i32, y: (ime_pill.y + ime_pill.h / 2) as i32 },
+            ]);
+            let cangjie_item = s1.shell().ime_menu_item_rect(1);
+            s1.apply_input_batch(&[
+                // 由頂部輸入法下拉選單切換至倉頡
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (cangjie_item.x + 20) as i32, y: (cangjie_item.y + 10) as i32 },
+                // 切至日期與時間 -> 開啟 24 小時制 + 顯示秒數 + 切換 UTC+9
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (dt_nav.x + 20) as i32, y: (dt_nav.y + 10) as i32 },
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (b24.x + 16) as i32, y: (b24.y + 12) as i32 },
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (bsec.x + 16) as i32, y: (bsec.y + 12) as i32 },
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (tz_jp.x + 20) as i32, y: (tz_jp.y + 10) as i32 },
+                // 切至外觀與特效 -> 切換環境陰影
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (vfx_nav.x + 20) as i32, y: (vfx_nav.y + 10) as i32 },
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (sh_btn.x + 20) as i32, y: (sh_btn.y + 10) as i32 },
                 // 按 F12 啟用 MDM 鎖屏
                 InputEventMsg::KeyInput { keycode: KEY_F12_MDM_TOGGLE, modifiers: 0, pressed: true },
@@ -1289,12 +1613,32 @@ mod tests {
 
         // 點擊桌面第 2 個圖示 (idx=1: Terminal) 開啟終端機視窗
         let term_ic = sess.shell().desktop_icon_rect(1);
-        sess.apply_input_batch(&[InputEventMsg::PointerButton {
-            button: 0,
-            pressed: true,
-            x: (term_ic.x + 20) as i32,
-            y: (term_ic.y + 20) as i32,
-        }]);
+        sess.apply_input_batch(&[
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (term_ic.x + 20) as i32,
+                y: (term_ic.y + 20) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (term_ic.x + 20) as i32,
+                y: (term_ic.y + 20) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (term_ic.x + 20) as i32,
+                y: (term_ic.y + 20) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (term_ic.x + 20) as i32,
+                y: (term_ic.y + 20) as i32,
+            },
+        ]);
 
         // 輸入 "sync" + Enter 並透過模擬磁碟落盤，確認終端機收到 gen=1 確認訊息
         for b in b"sync" {
@@ -1391,12 +1735,32 @@ mod tests {
 
         // 4. 開啟終端機並輸入 `gpu` + Enter，驗證即時回報 `VirtIO-GPU 2D: active (480x320 BGRX)`
         let term_ic = sess.shell().desktop_icon_rect(1);
-        sess.apply_input_batch(&[InputEventMsg::PointerButton {
-            button: 0,
-            pressed: true,
-            x: (term_ic.x + 18) as i32,
-            y: (term_ic.y + 18) as i32,
-        }]);
+        sess.apply_input_batch(&[
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (term_ic.x + 18) as i32,
+                y: (term_ic.y + 18) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (term_ic.x + 18) as i32,
+                y: (term_ic.y + 18) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (term_ic.x + 18) as i32,
+                y: (term_ic.y + 18) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (term_ic.x + 18) as i32,
+                y: (term_ic.y + 18) as i32,
+            },
+        ]);
         for b in b"gpu" {
             let kc = (2u16..=57).find(|&k| evdev_to_ascii(k, false) == Some(*b)).unwrap();
             sess.apply_input_batch(&[InputEventMsg::KeyInput {
@@ -1426,6 +1790,111 @@ mod tests {
             &mut backing,
             &mut alloc,
         );
+    }
+
+
+    #[test]
+    fn verify_step15a3_desktop_icon_grid_cold_reboot_persistence() {
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct IconPersistDisk([[u8; SECTOR_SIZE]; 64]);
+        impl BlockDeviceIo for IconPersistDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                for (i, ch) in dst.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+                    ch.copy_from_slice(&self.0[(start_lba as usize) + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                start_lba: u64,
+                src: &[u8],
+            ) -> Result<(), BlkError> {
+                for (i, ch) in src.chunks_exact(SECTOR_SIZE).enumerate() {
+                    self.0[(start_lba as usize) + i].copy_from_slice(ch);
+                }
+                Ok(())
+            }
+        }
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        KERNEL_RUNTIME.lock().reset();
+        let mut alloc = BumpAlloc(0x01C8_0000);
+        let vram_base: PhysAddr = 0xFD40_0000;
+        for p in 0..8 {
+            MockHal::with_phys_frame_mut(vram_base + p * PAGE_4K, 12, |b| b.fill(0)).unwrap();
+        }
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        {
+            let mut fbm = FRAMEBUFFER_MGR.lock();
+            let info = FramebufferBootInfo {
+                phys_base: vram_base,
+                width: 1024,
+                height: 768,
+                pitch: 4096,
+                bpp: 32,
+                red_mask_size: 8,
+                red_mask_shift: 16,
+                green_mask_size: 8,
+                green_mask_shift: 8,
+                blue_mask_size: 8,
+                blue_mask_shift: 0,
+                source: FramebufferFirmwareSource::UefiGop,
+            };
+            fbm.init_and_map_wc::<MockHal, _>(info, Some(pt_root), KERNEL_FB_WC_VADDR, &mut alloc)
+                .unwrap();
+        }
+        let handoff = BootHandOff {
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+        };
+        let mut disk = IconPersistDisk([[0u8; SECTOR_SIZE]; 64]);
+
+        // 第 1 次開機：將桌面圖示 0（檔案管理）由 (0,0) 拖曳到 (3,2)，放開左鍵後自動標記髒盤並原子加密落盤
+        {
+            let mut s1 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            assert_eq!(s1.shell().desktop_icon_grid_pos(0), (0, 0));
+            let ic0 = s1.shell().desktop_icon_rect(0);
+            let dst = s1.shell().desktop_slot_rect(3, 2);
+            s1.apply_input_batch(&[
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x: (ic0.x + 20) as i32,
+                    y: (ic0.y + 20) as i32,
+                },
+                InputEventMsg::PointerMove {
+                    x: (dst.x + 20) as i32,
+                    y: (dst.y + 20) as i32,
+                },
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x: (dst.x + 20) as i32,
+                    y: (dst.y + 20) as i32,
+                },
+            ]);
+            assert_eq!(s1.shell().desktop_icon_grid_pos(0), (3, 2));
+            assert!(s1.persist_dirty);
+            let gen1 = s1.sync_to_block_device(&mut disk).unwrap();
+            assert_eq!(gen1, 1);
+        }
+
+        // 第 2 次冷開機：從加密磁碟讀取並還原桌面，驗證圖示 0 依然停在 (3, 2)
+        {
+            let mut s2 = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
+            assert!(s2.restore_from_block_device(&mut disk).is_ok());
+            assert_eq!(s2.shell().desktop_icon_grid_pos(0), (3, 2));
+            assert_eq!(s2.shell().desktop_icon_grid_pos(1), (0, 1));
+            assert_eq!(s2.shell().desktop_icon_grid_pos(2), (0, 2));
+            assert_eq!(s2.shell().desktop_icon_grid_pos(3), (0, 3));
+        }
     }
 
 }
