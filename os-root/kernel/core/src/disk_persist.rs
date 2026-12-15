@@ -90,6 +90,11 @@ pub struct PersistedSystemRecord {
     pub mdm_lock_msg: [u8; 64],
     pub cow_vfs_epoch: u64,
     pub cloud_backup_digest: [u8; 32],
+    pub desktop_icon_grid: [(u16, u16); 4],
+    pub clock_use_24h: bool,
+    pub clock_show_seconds: bool,
+    pub tz_offset_min: i16,
+    pub enabled_ime_mask: u16,
 }
 
 impl Default for PersistedSystemRecord {
@@ -115,6 +120,11 @@ impl PersistedSystemRecord {
             mdm_lock_msg: [0u8; 64],
             cow_vfs_epoch: 1,
             cloud_backup_digest: [0u8; 32],
+            desktop_icon_grid: [(0, 0), (0, 1), (0, 2), (0, 3)],
+            clock_use_24h: false,
+            clock_show_seconds: false,
+            tz_offset_min: 480,
+            enabled_ime_mask: InputMethodId::default_enabled_mask_for_locale(LocaleId::ZhHk),
         }
     }
 
@@ -139,6 +149,7 @@ impl PersistedSystemRecord {
     ) {
         settings.set_language_profile(self.lang_profile);
         personalization.visual_effects = self.visual_effects;
+        personalization.show_seconds_on_clock = self.clock_show_seconds;
     }
 
     pub fn update_from_cloud_states(
@@ -148,6 +159,7 @@ impl PersistedSystemRecord {
     ) {
         self.lang_profile = settings.language_profile();
         self.visual_effects = personalization.visual_effects;
+        self.clock_show_seconds = personalization.show_seconds_on_clock;
     }
 
     fn encode_fixed(&self, out: &mut [u8; RECORD_WIRE_LEN]) {
@@ -157,13 +169,26 @@ impl PersistedSystemRecord {
         out[20] = self.lang_profile.dictate_to_standard_written as u8;
         out[21] = self.input_method as u8;
         out[22] = self.visual_effects.to_bits();
-        out[23] = (self.vfx_user_overridden as u8) | ((self.mdm_locked as u8) << 1);
+        out[23] = (self.vfx_user_overridden as u8)
+            | ((self.mdm_locked as u8) << 1)
+            | (1u8 << 2) // bit 2: desktop_icon_grid valid
+            | ((self.clock_use_24h as u8) << 3)
+            | ((self.clock_show_seconds as u8) << 4)
+            | (1u8 << 5) // bit 5: tz_offset_min valid
+            | (1u8 << 6); // bit 6: enabled_ime_mask valid
         out[24..32].copy_from_slice(&self.mdm_policy_seq.to_le_bytes());
         out[32..40].copy_from_slice(&self.cow_vfs_epoch.to_le_bytes());
         out[40..72].copy_from_slice(&self.cloud_backup_digest);
         let mlen = self.mdm_lock_msg_len.min(64);
         out[72] = mlen;
         out[73..73 + 64].copy_from_slice(&self.mdm_lock_msg);
+        for i in 0..4 {
+            let base = 137 + i * 4;
+            out[base..base + 2].copy_from_slice(&self.desktop_icon_grid[i].0.to_le_bytes());
+            out[base + 2..base + 4].copy_from_slice(&self.desktop_icon_grid[i].1.to_le_bytes());
+        }
+        out[153..155].copy_from_slice(&self.tz_offset_min.to_le_bytes());
+        out[155..157].copy_from_slice(&self.enabled_ime_mask.to_le_bytes());
     }
 
     fn decode_fixed(raw: &[u8; RECORD_WIRE_LEN]) -> Self {
@@ -194,6 +219,33 @@ impl PersistedSystemRecord {
         let mut msg = [0u8; 64];
         msg.copy_from_slice(&raw[73..73 + 64]);
 
+        let flags = raw[23];
+        let desktop_icon_grid = if (flags & (1u8 << 2)) != 0 {
+            let mut grid = [(0u16, 0u16); 4];
+            for i in 0..4 {
+                let base = 137 + i * 4;
+                let col = u16::from_le_bytes([raw[base], raw[base + 1]]);
+                let row = u16::from_le_bytes([raw[base + 2], raw[base + 3]]);
+                grid[i] = (col, row);
+            }
+            grid
+        } else {
+            [(0, 0), (0, 1), (0, 2), (0, 3)]
+        };
+        let clock_use_24h = (flags & (1u8 << 3)) != 0;
+        let clock_show_seconds = (flags & (1u8 << 4)) != 0;
+        let tz_offset_min = if (flags & (1u8 << 5)) != 0 {
+            i16::from_le_bytes([raw[153], raw[154]]).clamp(-720, 840)
+        } else {
+            480
+        };
+        let enabled_ime_mask = if (flags & (1u8 << 6)) != 0 {
+            let m = u16::from_le_bytes([raw[155], raw[156]]) & InputMethodId::all_valid_mask();
+            if m != 0 { m } else { input_method.bit_mask() }
+        } else {
+            InputMethodId::default_enabled_mask_for_locale(lang_profile.written) | input_method.bit_mask()
+        };
+
         Self {
             lang_profile,
             input_method,
@@ -205,6 +257,11 @@ impl PersistedSystemRecord {
             mdm_lock_msg: msg,
             cow_vfs_epoch,
             cloud_backup_digest: digest,
+            desktop_icon_grid,
+            clock_use_24h,
+            clock_show_seconds,
+            tz_offset_min,
+            enabled_ime_mask,
         }
     }
 }
