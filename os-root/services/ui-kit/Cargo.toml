@@ -1,0 +1,10 @@
+[package]
+name = "services-ui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+services-compositor = { path = "../compositor" }
+services-i18n = { path = "../i18n" }
