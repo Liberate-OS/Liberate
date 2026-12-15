@@ -36,6 +36,110 @@ pub enum TermLineTone {
     Error = 4,
 }
 
+pub const MAX_TERM_VFS_ENTRIES: usize = 24;
+pub const MAX_TERM_VFS_PATH: usize = 96;
+pub const MAX_TERM_PREVIEW_BYTES: usize = 512;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfsEntryKind {
+    Dir,
+    File,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsEntrySnapshot {
+    pub kind: VfsEntryKind,
+    pub flags: u8,
+    pub size_bytes: u32,
+    pub name_len: u8,
+    pub name: [u8; 40],
+}
+
+impl VfsEntrySnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            kind: VfsEntryKind::File,
+            flags: 0,
+            size_bytes: 0,
+            name_len: 0,
+            name: [0u8; 40],
+        }
+    }
+
+    pub fn from_name(kind: VfsEntryKind, flags: u8, size_bytes: u32, s: &str) -> Self {
+        let mut out = Self::empty();
+        out.kind = kind;
+        out.flags = flags;
+        out.size_bytes = size_bytes;
+        let b = s.as_bytes();
+        let n = b.len().min(40);
+        out.name[..n].copy_from_slice(&b[..n]);
+        out.name_len = n as u8;
+        out
+    }
+
+    pub fn name_str(&self) -> &str {
+        let n = (self.name_len as usize).min(40);
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfsShellOp {
+    None,
+    ListDir,
+    ListDirTerm,
+    ChangeDirTerm,
+    ReadFile,
+    MakeDir,
+    WriteFile,
+    Remove,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsShellRequest {
+    pub op: VfsShellOp,
+    pub path_len: u16,
+    pub path: [u8; MAX_TERM_VFS_PATH],
+    pub data_len: u16,
+    pub data: [u8; MAX_TERM_PREVIEW_BYTES],
+}
+
+impl VfsShellRequest {
+    pub const fn empty() -> Self {
+        Self {
+            op: VfsShellOp::None,
+            path_len: 0,
+            path: [0u8; MAX_TERM_VFS_PATH],
+            data_len: 0,
+            data: [0u8; MAX_TERM_PREVIEW_BYTES],
+        }
+    }
+
+    pub fn new(op: VfsShellOp, p: &str, d: &[u8]) -> Self {
+        let mut req = Self::empty();
+        req.op = op;
+        let pb = p.as_bytes();
+        let plen = pb.len().min(MAX_TERM_VFS_PATH);
+        req.path[..plen].copy_from_slice(&pb[..plen]);
+        req.path_len = plen as u16;
+        let dlen = d.len().min(MAX_TERM_PREVIEW_BYTES);
+        req.data[..dlen].copy_from_slice(&d[..dlen]);
+        req.data_len = dlen as u16;
+        req
+    }
+
+    pub fn path_str(&self) -> &str {
+        let n = (self.path_len as usize).min(MAX_TERM_VFS_PATH);
+        core::str::from_utf8(&self.path[..n]).unwrap_or("/")
+    }
+
+    pub fn data_bytes(&self) -> &[u8] {
+        let n = (self.data_len as usize).min(MAX_TERM_PREVIEW_BYTES);
+        &self.data[..n]
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TerminalKeyOutcome {
     Ignored,
@@ -86,6 +190,8 @@ pub struct TerminalRuntimeView {
     pub disk_sectors: u64,
     pub disk_generation: u64,
     pub disk_sync_count: u32,
+    pub live_vfs_active: bool,
+    pub fs_generation: u64,
     pub cow_vfs_epoch: u64,
     pub mdm_locked: bool,
     pub mdm_policy_seq: u64,
@@ -109,6 +215,8 @@ impl Default for TerminalRuntimeView {
             disk_sectors: 0,
             disk_generation: 0,
             disk_sync_count: 0,
+            live_vfs_active: false,
+            fs_generation: 0,
             cow_vfs_epoch: 1,
             mdm_locked: false,
             mdm_policy_seq: 0,
@@ -230,6 +338,9 @@ pub struct TerminalState {
     history_count: usize,
     history_cursor: Option<usize>,
     tmp_files: [TmpVfsFile; MAX_TMP_FILES],
+    cwd: [u8; MAX_TERM_VFS_PATH],
+    cwd_len: usize,
+    pending_vfs_req: Option<VfsShellRequest>,
 }
 
 impl Default for TerminalState {
@@ -238,8 +349,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 17] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "ls", "cat", "write", "rm", "sync",
+const BUILTIN_CMDS: [&str; 21] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -257,6 +368,9 @@ impl TerminalState {
             history_count: 0,
             history_cursor: None,
             tmp_files: [TmpVfsFile::empty(); MAX_TMP_FILES],
+            cwd: { let mut b = [0u8; MAX_TERM_VFS_PATH]; b[0] = b'/'; b },
+            cwd_len: 1,
+            pending_vfs_req: None,
         };
         st.push_text(TermLineTone::Accent, "Liberate Interactive Shell (LB Kernel)");
         st.push_text(
@@ -264,6 +378,33 @@ impl TerminalState {
             "Type 'help' for commands, Tab to autocomplete, Up/Down for history.",
         );
         st
+    }
+
+
+    pub fn cwd_str(&self) -> &str {
+        core::str::from_utf8(&self.cwd[..self.cwd_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("/")
+    }
+
+    pub fn set_cwd(&mut self, p: &str) {
+        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let n = services_vfs_server::normalize_path("/", p, &mut norm).unwrap_or(1);
+        self.cwd.fill(0);
+        let take = n.min(MAX_TERM_VFS_PATH);
+        self.cwd[..take].copy_from_slice(&norm[..take]);
+        self.cwd_len = take;
+    }
+
+    pub fn take_pending_vfs_request(&mut self) -> Option<VfsShellRequest> {
+        self.pending_vfs_req.take()
+    }
+
+    pub fn resolve_cmd_path(&self, raw: &str, out: &mut [u8; MAX_TERM_VFS_PATH]) -> usize {
+        let trimmed = raw.trim();
+        let target = if trimmed.is_empty() { "." } else { trimmed };
+        services_vfs_server::normalize_path(self.cwd_str(), target, out).unwrap_or_else(|_| {
+            out[0] = b'/';
+            1
+        })
     }
 
     pub fn line_count(&self) -> usize {
@@ -490,7 +631,7 @@ impl TerminalState {
                 );
                 self.push_text(
                     TermLineTone::Normal,
-                    "VFS   : ls [dir] | cat <path> | write <name> <text> | rm <name>",
+                    "LBFS  : ls [dir] | cd <dir> | pwd | cat <path> | mkdir <dir> | write <path> <text> | rm <path> | df",
                 );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
@@ -524,9 +665,9 @@ impl TerminalState {
             }
             "sysinfo" | "free" => {
                 let tier_name = match ctx.perf_tier {
-                    HardwarePerfTier::CoreSoloOrAbove => "CoreSolo+",
-                    HardwarePerfTier::Pentium3Class => "PentiumIII",
-                    HardwarePerfTier::EmbeddedMinimal => "Minimal",
+                    HardwarePerfTier::CoreSoloOrAbove => "Ultra",
+                    HardwarePerfTier::Pentium3Class => "Entry",
+                    HardwarePerfTier::EmbeddedMinimal => "Classic",
                 };
                 let mut l1 = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
@@ -685,8 +826,38 @@ impl TerminalState {
                 self.push_text(TermLineTone::Normal, rest);
                 TerminalKeyOutcome::Redraw
             }
+            "pwd" => {
+                let mut buf = [0u8; MAX_TERM_VFS_PATH];
+                let cs = self.cwd_str().as_bytes();
+                let n = cs.len().min(MAX_TERM_VFS_PATH);
+                buf[..n].copy_from_slice(&cs[..n]);
+                self.push_text(TermLineTone::Normal, core::str::from_utf8(&buf[..n]).unwrap_or("/"));
+                TerminalKeyOutcome::Redraw
+            }
+            "cd" => {
+                self.cmd_cd(rest, ctx);
+                TerminalKeyOutcome::Redraw
+            }
+            "mkdir" => {
+                self.cmd_mkdir(rest, ctx);
+                if ctx.live_vfs_active {
+                    TerminalKeyOutcome::RedrawAndSyncDisk
+                } else {
+                    TerminalKeyOutcome::Redraw
+                }
+            }
+            "df" => {
+                let mut l = TermLine::with_tone(TermLineTone::Normal);
+                let _ = write!(
+                    l,
+                    "LBFSv1 sectors={} gen={} syncs={} live_mount={}",
+                    ctx.disk_sectors, ctx.fs_generation, ctx.disk_sync_count, ctx.live_vfs_active
+                );
+                self.push_line(l);
+                TerminalKeyOutcome::Redraw
+            }
             "ls" => {
-                self.cmd_ls(rest);
+                self.cmd_ls(rest, ctx);
                 TerminalKeyOutcome::Redraw
             }
             "cat" => {
@@ -694,12 +865,20 @@ impl TerminalState {
                 TerminalKeyOutcome::Redraw
             }
             "write" => {
-                self.cmd_write(rest);
-                TerminalKeyOutcome::Redraw
+                self.cmd_write(rest, ctx);
+                if ctx.live_vfs_active {
+                    TerminalKeyOutcome::RedrawAndSyncDisk
+                } else {
+                    TerminalKeyOutcome::Redraw
+                }
             }
             "rm" => {
-                self.cmd_rm(rest);
-                TerminalKeyOutcome::Redraw
+                self.cmd_rm(rest, ctx);
+                if ctx.live_vfs_active {
+                    TerminalKeyOutcome::RedrawAndSyncDisk
+                } else {
+                    TerminalKeyOutcome::Redraw
+                }
             }
             _ => {
                 let mut err = TermLine::with_tone(TermLineTone::Error);
@@ -710,22 +889,85 @@ impl TerminalState {
         }
     }
 
-    fn cmd_ls(&mut self, path: &str) {
-        let target = if path.is_empty() { "/" } else { path.trim_end_matches('/') };
+
+    fn cmd_cd(&mut self, args: &str, ctx: &TerminalRuntimeView) {
+        let target = if args.trim().is_empty() { "/home" } else { args.trim() };
+        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let n = self.resolve_cmd_path(target, &mut norm);
+        let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+        if ctx.live_vfs_active {
+            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ChangeDirTerm, pstr, &[]));
+            return;
+        }
+        match pstr {
+            "/" | "/apps" | "/home" | "/sys" | "/tmp" | "/etc" | "/proc" => {
+                self.set_cwd(pstr);
+                let mut l = TermLine::with_tone(TermLineTone::Muted);
+                let _ = write!(l, "cwd -> {}", self.cwd_str());
+                self.push_line(l);
+            }
+            _ => {
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = write!(err, "cd: no such directory '{}'", pstr);
+                self.push_line(err);
+            }
+        }
+    }
+
+    fn cmd_mkdir(&mut self, args: &str, ctx: &TerminalRuntimeView) {
+        let (dir_arg, _) = split_first_word(args);
+        if dir_arg.is_empty() {
+            self.push_text(TermLineTone::Error, "usage: mkdir <dir>");
+            return;
+        }
+        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let n = self.resolve_cmd_path(dir_arg, &mut norm);
+        let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+        if ctx.live_vfs_active {
+            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::MakeDir, pstr, &[]));
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = write!(ok, "mkdir -> {}", pstr);
+            self.push_line(ok);
+        } else {
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = write!(ok, "mkdir (ram) -> {}", pstr);
+            self.push_line(ok);
+        }
+    }
+
+    fn cmd_ls(&mut self, path: &str, ctx: &TerminalRuntimeView) {
+        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let n = self.resolve_cmd_path(path, &mut norm);
+        let target = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+
+        if ctx.live_vfs_active {
+            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ListDirTerm, target, &[]));
+            return;
+        }
+
         match target {
-            "" | "/" => {
-                self.push_text(TermLineTone::Accent, "etc/   proc/   sys/   tmp/");
+            "/" => {
+                self.push_text(TermLineTone::Accent, "apps/   etc/   home/   proc/   sys/   tmp/");
             }
-            "/sys" | "sys" => {
-                self.push_text(TermLineTone::Normal, "mdm.state (:lockmsg)   cloud.bak (:digest)");
+            "/apps" => {
+                self.push_text(
+                    TermLineTone::Accent,
+                    "files.lba   security.lba   settings.lba   terminal.lba",
+                );
             }
-            "/etc" | "etc" => {
+            "/home" => {
+                self.push_text(TermLineTone::Normal, "README.txt   notes.txt");
+            }
+            "/sys" => {
+                self.push_text(TermLineTone::Normal, "os-release   mdm.state (:lockmsg)   cloud.bak (:digest)");
+            }
+            "/etc" => {
                 self.push_text(TermLineTone::Normal, "locale.conf   visual.conf");
             }
-            "/proc" | "proc" => {
+            "/proc" => {
                 self.push_text(TermLineTone::Normal, "cpuinfo   iommu   disk   gpu");
             }
-            "/tmp" | "tmp" => {
+            "/tmp" => {
                 let mut line = TermLine::with_tone(TermLineTone::Normal);
                 let mut count = 0usize;
                 for f in &self.tmp_files {
@@ -752,11 +994,49 @@ impl TerminalState {
     }
 
     fn cmd_cat(&mut self, path: &str, ctx: &TerminalRuntimeView) {
-        if path.is_empty() {
-            self.push_text(TermLineTone::Error, "usage: cat <path> (e.g. cat /sys/mdm.state)");
+        if path.trim().is_empty() {
+            self.push_text(TermLineTone::Error, "usage: cat <path> (e.g. cat /home/README.txt)");
             return;
         }
-        match path {
+        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let n = self.resolve_cmd_path(path, &mut norm);
+        let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+
+        if ctx.live_vfs_active {
+            match pstr {
+                "/sys/mdm.state" => {
+                    let mut l = TermLine::with_tone(TermLineTone::Normal);
+                    let _ = write!(
+                        l,
+                        "locked={} seq={} enforce=HW_VRAM_EPOCH",
+                        ctx.mdm_locked, ctx.mdm_policy_seq
+                    );
+                    self.push_line(l);
+                    return;
+                }
+                "/sys/cloud.bak" => {
+                    let loc_b = ctx.lang_profile.written.to_locale_bytes();
+                    let dia_b = ctx.lang_profile.dialect.to_dialect_bytes();
+                    let mut l = TermLine::with_tone(TermLineTone::Normal);
+                    let _ = write!(
+                        l,
+                        "cow_epoch={} disk_gen={} locale={} dialect={}",
+                        ctx.cow_vfs_epoch,
+                        ctx.disk_generation,
+                        wire_tag_str(&loc_b),
+                        wire_tag_str(&dia_b)
+                    );
+                    self.push_line(l);
+                    return;
+                }
+                _ => {
+                    self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ReadFile, pstr, &[]));
+                    return;
+                }
+            }
+        }
+
+        match path.trim() {
             "/sys/mdm.state" | "sys/mdm.state" => {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
@@ -786,7 +1066,7 @@ impl TerminalState {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
-                    "LANG={} VOICE_DIALECT={} IME={}",
+                    "locale={} dialect={} ime={}",
                     wire_tag_str(&loc_b),
                     wire_tag_str(&dia_b),
                     ctx.input_method.menubar_badge()
@@ -797,11 +1077,11 @@ impl TerminalState {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
-                    "anim={} glass={} jelly={} shadow={}",
-                    ctx.vfx.animations,
-                    ctx.vfx.translucency,
-                    ctx.vfx.hover_jelly,
-                    ctx.vfx.ambient_shadows
+                    "animations={} translucency={} jelly={} shadows={}",
+                    on_off(ctx.vfx.animations),
+                    on_off(ctx.vfx.translucency),
+                    on_off(ctx.vfx.hover_jelly),
+                    on_off(ctx.vfx.ambient_shadows)
                 );
                 self.push_line(l);
             }
@@ -809,10 +1089,8 @@ impl TerminalState {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
-                    "arch={} fw={} ram_mib={}",
-                    ctx.telemetry.arch_name,
-                    ctx.telemetry.firmware_name,
-                    ctx.telemetry.usable_ram_mib
+                    "arch={} ram_mib={} kernel=LB-Kernel-0.1",
+                    ctx.telemetry.arch_name, ctx.telemetry.usable_ram_mib
                 );
                 self.push_line(l);
             }
@@ -820,23 +1098,10 @@ impl TerminalState {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
-                    "mode={} units={} protected_regions={}",
+                    "mode={} units={} dma_regions={}",
                     ctx.telemetry.iommu_mode_name,
                     ctx.telemetry.iommu_units,
                     ctx.telemetry.protected_dma_regions
-                );
-                self.push_line(l);
-            }
-            "/proc/gpu" | "proc/gpu" => {
-                let mut l = TermLine::with_tone(TermLineTone::Normal);
-                let _ = write!(
-                    l,
-                    "virtio_gpu_2d={} res={}x{} sg_extents={} flushed_rects={}",
-                    ctx.gpu_active,
-                    ctx.gpu_width,
-                    ctx.gpu_height,
-                    ctx.gpu_extents,
-                    ctx.gpu_flushed_rects
                 );
                 self.push_line(l);
             }
@@ -844,28 +1109,69 @@ impl TerminalState {
                 let mut l = TermLine::with_tone(TermLineTone::Normal);
                 let _ = write!(
                     l,
-                    "virtio_blk_sectors={} ab_gen={} flushes={}",
+                    "virtio_blk_sectors={} ab_gen={} syncs={}",
                     ctx.disk_sectors, ctx.disk_generation, ctx.disk_sync_count
                 );
                 self.push_line(l);
             }
+            "/proc/gpu" | "proc/gpu" => {
+                let mut l = TermLine::with_tone(TermLineTone::Normal);
+                let _ = write!(
+                    l,
+                    "active={} mode={} {}x{} extents={} rects={}",
+                    ctx.gpu_active,
+                    ctx.telemetry.backend_tier.label(),
+                    ctx.gpu_width,
+                    ctx.gpu_height,
+                    ctx.gpu_extents,
+                    ctx.gpu_flushed_rects
+                );
+                self.push_line(l);
+            }
             _ => {
-                let name = strip_tmp_prefix(path);
+                let name = strip_tmp_prefix(path.trim());
+                let mut found_tmp = [0u8; MAX_TMP_DATA];
+                let mut found_len = 0usize;
                 if let Some(f) = self.tmp_files.iter().find(|f| f.active && f.name_str() == name) {
-                    let mut l = TermLine::with_tone(TermLineTone::Normal);
-                    l.push_str_trunc(f.data_str());
-                    self.push_line(l);
+                    let db = f.data_str().as_bytes();
+                    found_len = db.len().min(MAX_TMP_DATA);
+                    found_tmp[..found_len].copy_from_slice(&db[..found_len]);
+                }
+                if found_len > 0 {
+                    self.push_text(
+                        TermLineTone::Normal,
+                        core::str::from_utf8(&found_tmp[..found_len]).unwrap_or(""),
+                    );
                 } else {
                     let mut err = TermLine::with_tone(TermLineTone::Error);
-                    let _ = write!(err, "cat: '{}' not found", path);
+                    let _ = write!(err, "cat: '{}' not found", path.trim());
                     self.push_line(err);
                 }
             }
         }
     }
 
-    fn cmd_write(&mut self, args: &str) {
+    fn cmd_write(&mut self, args: &str, ctx: &TerminalRuntimeView) {
         let (raw_name, content) = split_first_word(args);
+        if raw_name.is_empty() {
+            self.push_text(TermLineTone::Error, "usage: write <path> <text>");
+            return;
+        }
+        if ctx.live_vfs_active {
+            let mut norm = [0u8; MAX_TERM_VFS_PATH];
+            let n = self.resolve_cmd_path(raw_name, &mut norm);
+            let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/home/note.txt");
+            self.pending_vfs_req = Some(VfsShellRequest::new(
+                VfsShellOp::WriteFile,
+                pstr,
+                content.as_bytes(),
+            ));
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = write!(ok, "lbfs write {} ({} bytes)", pstr, content.len());
+            self.push_line(ok);
+            return;
+        }
+
         let name = strip_tmp_prefix(raw_name);
         if name.is_empty() || name.contains('/') || name.contains("..") {
             self.push_text(TermLineTone::Error, "usage: write <filename> <text>");
@@ -900,12 +1206,24 @@ impl TerminalState {
         self.push_line(ok);
     }
 
-    fn cmd_rm(&mut self, args: &str) {
-        let name = strip_tmp_prefix(args.trim());
-        if name.is_empty() {
-            self.push_text(TermLineTone::Error, "usage: rm <filename>");
+    fn cmd_rm(&mut self, args: &str, ctx: &TerminalRuntimeView) {
+        let raw = args.trim();
+        if raw.is_empty() {
+            self.push_text(TermLineTone::Error, "usage: rm <path>");
             return;
         }
+        if ctx.live_vfs_active {
+            let mut norm = [0u8; MAX_TERM_VFS_PATH];
+            let n = self.resolve_cmd_path(raw, &mut norm);
+            let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::Remove, pstr, &[]));
+            let mut ok = TermLine::with_tone(TermLineTone::Muted);
+            let _ = write!(ok, "lbfs rm {}", pstr);
+            self.push_line(ok);
+            return;
+        }
+
+        let name = strip_tmp_prefix(raw);
         if let Some(slot) = self
             .tmp_files
             .iter()
@@ -920,8 +1238,7 @@ impl TerminalState {
             let _ = write!(err, "rm: '/tmp/{}' not found", name);
             self.push_line(err);
         }
-    }
-}
+    }}
 
 fn wire_tag_str(raw: &[u8]) -> &str {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
