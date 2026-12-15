@@ -641,6 +641,16 @@ pub enum UiIconKind {
     WinMaximize = 16,  // 視窗放大方框圖示
     WinRestore = 17,   // 視窗還原雙疊框圖示
     WinClose = 18,     // 視窗關閉叉號圖示
+    DocumentText = 19, // 文件／筆記頁面圖示
+    AppPackage = 20,   // .lba 原生應用封裝圖示
+    NewFolderPlus = 21,// 新增資料夾圖示
+    NewDocPlus = 22,   // 新增文件圖示
+    TrashBin = 23,     // 移至垃圾桶／刪除圖示
+    GridView = 24,     // 2x2 網格檢視切換圖示
+    ListView = 25,     // 清單檢視切換圖示
+    ChevronRight = 26, // 麵包屑導覽分隔箭咀
+    UpLevelArrow = 27, // 返回上一層目錄箭咀
+    HardDrive = 28,    // 本機磁碟圖示
 }
 
 pub const AURORA_LUT_SIZE: usize = 256;
@@ -1848,6 +1858,93 @@ fn rasterize_icon_on_strip(
                 } else {
                     0
                 }
+            }
+            UiIconKind::DocumentText => {
+                let page = (3..=12).contains(&nx)
+                    && (2..=13).contains(&ny)
+                    && !(nx >= 10 && ny <= 4 && (nx - 9) > (ny - 1));
+                let lines_cut = (5..=10).contains(&nx)
+                    && (ny == 7 || ny == 9 || (ny == 11 && nx <= 8));
+                if page && !lines_cut { 240 } else { 0 }
+            }
+            UiIconKind::AppPackage => {
+                let box_hit = (3..=12).contains(&nx)
+                    && (3..=12).contains(&ny)
+                    && !((nx == 3 || nx == 12) && (ny == 3 || ny == 12));
+                let core_cut = (nx - 7).abs() + (ny - 7).abs() <= 2;
+                if box_hit && !core_cut { 245 } else { 0 }
+            }
+            UiIconKind::NewFolderPlus => {
+                let plus = ((11..=12).contains(&nx) && (8..=13).contains(&ny))
+                    || ((9..=14).contains(&nx) && (10..=11).contains(&ny));
+                let guard = (8..=14).contains(&nx) && (7..=13).contains(&ny);
+                let tab = (2..=6).contains(&nx) && (3..=4).contains(&ny);
+                let body = (2..=12).contains(&nx) && (5..=11).contains(&ny);
+                if plus {
+                    255
+                } else if guard {
+                    0
+                } else if tab || body {
+                    235
+                } else {
+                    0
+                }
+            }
+            UiIconKind::NewDocPlus => {
+                let plus = ((11..=12).contains(&nx) && (8..=13).contains(&ny))
+                    || ((9..=14).contains(&nx) && (10..=11).contains(&ny));
+                let guard = (8..=14).contains(&nx) && (7..=13).contains(&ny);
+                let page = (3..=11).contains(&nx)
+                    && (2..=12).contains(&ny)
+                    && !(nx >= 9 && ny <= 4);
+                if plus {
+                    255
+                } else if guard {
+                    0
+                } else if page {
+                    235
+                } else {
+                    0
+                }
+            }
+            UiIconKind::TrashBin => {
+                let lid = (3..=12).contains(&nx) && ny == 4;
+                let handle = (6..=9).contains(&nx) && ny == 3;
+                let can = (4..=11).contains(&nx)
+                    && (6..=13).contains(&ny)
+                    && !((nx == 4 || nx == 11) && ny == 13);
+                let slits = (8..=11).contains(&ny) && (nx == 6 || nx == 9);
+                if lid || handle || (can && !slits) { 245 } else { 0 }
+            }
+            UiIconKind::GridView => {
+                let in_x = (3..=6).contains(&nx) || (9..=12).contains(&nx);
+                let in_y = (3..=6).contains(&ny) || (9..=12).contains(&ny);
+                if in_x && in_y { 245 } else { 0 }
+            }
+            UiIconKind::ListView => {
+                let row_y = (4..=5).contains(&ny)
+                    || (7..=8).contains(&ny)
+                    || (10..=11).contains(&ny);
+                let bar_x = (3..=4).contains(&nx) || (6..=13).contains(&nx);
+                if row_y && bar_x { 245 } else { 0 }
+            }
+            UiIconKind::ChevronRight => {
+                let hit = (4..=12).contains(&ny) && ((11 - nx) - (ny - 8).abs()).abs() <= 1;
+                if hit { 255 } else { 0 }
+            }
+            UiIconKind::UpLevelArrow => {
+                let stem = (7..=8).contains(&nx) && (5..=13).contains(&ny);
+                let dx = if nx <= 7 { 7 - nx } else { nx - 8 };
+                let head = (3..=7).contains(&ny) && (dx - (ny - 3)).abs() <= 1;
+                if stem || head { 255 } else { 0 }
+            }
+            UiIconKind::HardDrive => {
+                let hull = (2..=13).contains(&nx)
+                    && (4..=12).contains(&ny)
+                    && !((nx == 2 || nx == 13) && (ny == 4 || ny == 12));
+                let slot_cut = (4..=9).contains(&nx) && ny == 10;
+                let led_cut = nx == 11 && ny == 10;
+                if hull && !slot_cut && !led_cut { 245 } else { 0 }
             }
         };
 
