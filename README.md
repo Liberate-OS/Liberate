@@ -16,14 +16,14 @@ All users should be familiar with:
 * Code of Conduct: NOT AVALIBLE YET
 
 Documentation can be built with make htmldocs or viewed online at:
-NOT AVALIBLE YET
+* NOT AVALIBLE YET
 
 ## License
-GNU General Public License v3.0 or later.
+* Except specified parts, GNU General Public License v3.0 or later is applied.
 
 ## Project status
-Developing the initial build.
-Kernel: Ready
-File system: Initial version is completed. Developing the final version.
-UI: Initial state for the shell. GUI is working but still have works to do.
-Internet: Not started yet.
+* Developing the initial build.
+* Kernel: Ready
+* File system: Initial version is completed. Developing the final version.
+* UI: Initial state for the shell. GUI is working but still have works to do.
+* Internet: Not started yet.
