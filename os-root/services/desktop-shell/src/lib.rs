@@ -88,12 +88,56 @@ pub struct AppRegistryEntry {
     pub name_en_len: u8,
     pub name_zh_hk: [u8; 32],
     pub name_zh_hk_len: u8,
+    pub exec_path: [u8; 64],
+    pub exec_path_len: u8,
+    pub format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+    pub distro: abi::ipc_proto::LinuxDistroFlavor,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SandboxSpawnRequest {
+    pub window_id: u32,
+    pub origin: AppPersonalityOrigin,
+    pub exec_path: [u8; 64],
+    pub exec_path_len: u8,
+    pub format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+    pub distro: abi::ipc_proto::LinuxDistroFlavor,
+}
+
+impl SandboxSpawnRequest {
+    pub fn new(
+        window_id: u32,
+        origin: AppPersonalityOrigin,
+        exec_path: &str,
+        format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+    ) -> Self {
+        let (buf, len) = AppRegistryEntry::copy_str_buf::<64>(exec_path);
+        Self {
+            window_id,
+            origin,
+            exec_path: buf,
+            exec_path_len: len,
+            format_hint,
+            distro,
+        }
+    }
+
+    pub fn exec_path_str(&self) -> &str {
+        let n = (self.exec_path_len as usize).min(self.exec_path.len());
+        core::str::from_utf8(&self.exec_path[..n]).unwrap_or("")
+    }
 }
 
 impl AppRegistryEntry {
     pub fn id_str(&self) -> &str {
         let n = (self.id_len as usize).min(self.id.len());
         core::str::from_utf8(&self.id[..n]).unwrap_or("")
+    }
+
+    pub fn exec_path_str(&self) -> &str {
+        let n = (self.exec_path_len as usize).min(self.exec_path.len());
+        core::str::from_utf8(&self.exec_path[..n]).unwrap_or("")
     }
 
     pub fn display_name(&self, loc: LocaleId) -> &str {
@@ -134,6 +178,9 @@ impl AppRegistryEntry {
         let mut multi_val: Option<bool> = None;
         let mut name_en_val: Option<&str> = None;
         let mut name_zh_val: Option<&str> = None;
+        let mut exec_val: Option<&str> = None;
+        let mut format_val: Option<&str> = None;
+        let mut distro_val: Option<&str> = None;
 
         for raw_line in raw.lines() {
             let line = raw_line.trim();
@@ -155,6 +202,9 @@ impl AppRegistryEntry {
                 "multi_instance" => multi_val = Some(v.eq_ignore_ascii_case("true") || v == "1"),
                 "name.en-US" | "name" => name_en_val = Some(v),
                 "name.zh-HK" | "name.zh-CN" => name_zh_val = Some(v),
+                "exec" | "binary" => exec_val = Some(v),
+                "format" | "binfmt" => format_val = Some(v),
+                "distro" | "linux_distro" => distro_val = Some(v),
                 _ => {}
             }
         }
@@ -223,6 +273,16 @@ impl AppRegistryEntry {
         let (id, id_len) = Self::copy_str_buf::<32>(id_s);
         let (name_en, name_en_len) = Self::copy_str_buf::<32>(name_en_val.unwrap_or(id_s));
         let (name_zh_hk, name_zh_hk_len) = Self::copy_str_buf::<32>(name_zh_val.unwrap_or(""));
+        let default_exec = if system_app == Some(SystemAppId::Sandbox) {
+            "/apps/bin/sandbox-canvas.elf"
+        } else {
+            ""
+        };
+        let (exec_path, exec_path_len) = Self::copy_str_buf::<64>(exec_val.unwrap_or(default_exec));
+        let format_hint = format_val.and_then(abi::ipc_proto::BinaryFormatKind::from_manifest_tag);
+        let distro = distro_val
+            .map(abi::ipc_proto::LinuxDistroFlavor::from_manifest_tag)
+            .unwrap_or(abi::ipc_proto::LinuxDistroFlavor::Generic);
 
         Some(Self {
             id,
@@ -238,6 +298,10 @@ impl AppRegistryEntry {
             name_en_len,
             name_zh_hk,
             name_zh_hk_len,
+            exec_path,
+            exec_path_len,
+            format_hint,
+            distro,
         })
     }
 }
@@ -586,6 +650,9 @@ struct SandboxSurfaceSlot {
     frame_seq: u32,
     theme_cycle: u8,
     origin: AppPersonalityOrigin,
+    exec_format: abi::ipc_proto::BinaryFormatKind,
+    distro: abi::ipc_proto::LinuxDistroFlavor,
+    loaded_from_disk: bool,
     preempt_streak: u32,
     unresponsive: bool,
     pixels: alloc::boxed::Box<[u32; SANDBOX_CANVAS_PIXELS]>,
@@ -608,6 +675,9 @@ impl SandboxSurfaceSlot {
             frame_seq: 0,
             theme_cycle: 0,
             origin,
+            exec_format: abi::ipc_proto::BinaryFormatKind::Elf64,
+            distro: abi::ipc_proto::LinuxDistroFlavor::Generic,
+            loaded_from_disk: false,
             preempt_streak: 0,
             unresponsive: false,
             pixels,
@@ -629,10 +699,28 @@ impl SandboxSurfaceSlot {
                 format_args!("PID #{} · 無回應 (Preempt x{})", self.pid, self.preempt_streak),
             );
         } else {
-            let _ = core::fmt::Write::write_fmt(
-                &mut s,
-                format_args!("PID #{} · User · F{}", self.pid, self.frame_seq),
-            );
+            let fmt_badge = self.exec_format.badge_str();
+            let src_tag = if self.loaded_from_disk { "Disk" } else { "Mem" };
+            if self.exec_format == abi::ipc_proto::BinaryFormatKind::Elf64
+                && self.distro != abi::ipc_proto::LinuxDistroFlavor::Generic
+            {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut s,
+                    format_args!(
+                        "PID #{} · {}·{} · {} · F{}",
+                        self.pid,
+                        fmt_badge,
+                        self.distro.label(),
+                        src_tag,
+                        self.frame_seq
+                    ),
+                );
+            } else {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut s,
+                    format_args!("PID #{} · {} · {} · F{}", self.pid, fmt_badge, src_tag, self.frame_seq),
+                );
+            }
         }
         let b = s.as_bytes();
         let n = b.len().min(self.status_buf.len());
@@ -1068,11 +1156,13 @@ pub struct LiberateDesktopShell {
     top_menu_spring: Spring1D,
     clipboard_buf: [u8; 512],
     clipboard_len: usize,
+    clipboard_seq: u32,
     pending_menu_commands: Vec<GlobalMenuCommandInvoke>,
     sandbox_slots: Vec<SandboxSurfaceSlot>,
-    pending_sandbox_spawns: Vec<(u32, AppPersonalityOrigin)>,
+    pending_sandbox_spawns: Vec<SandboxSpawnRequest>,
     pending_sandbox_kills: Vec<u32>,
     pending_sandbox_pointers: Vec<(u32, i32, i32, u32)>,
+    pending_sandbox_keys: Vec<(u32, u16, u8, bool)>,
     sandbox_painting_wid: Option<u32>,
     sandbox_toast_buf: [u8; 96],
     sandbox_toast_len: usize,
@@ -1213,11 +1303,13 @@ impl LiberateDesktopShell {
             top_menu_spring: Spring1D::new_custom(0, 800, 53),
             clipboard_buf: [0u8; 512],
             clipboard_len: 0,
+            clipboard_seq: 0,
             pending_menu_commands: Vec::new(),
             sandbox_slots: Vec::new(),
             pending_sandbox_spawns: Vec::new(),
             pending_sandbox_kills: Vec::new(),
             pending_sandbox_pointers: Vec::new(),
+            pending_sandbox_keys: Vec::new(),
             sandbox_painting_wid: None,
             sandbox_toast_buf: [0u8; 96],
             sandbox_toast_len: 0,
@@ -3152,8 +3244,13 @@ impl LiberateDesktopShell {
         } else if app == SystemAppId::Sandbox {
             self.sandbox_slots[inst_slot] =
                 SandboxSurfaceSlot::new(wid, AppPersonalityOrigin::NativeLiberate);
-            self.pending_sandbox_spawns
-                .push((wid, AppPersonalityOrigin::NativeLiberate));
+            self.pending_sandbox_spawns.push(SandboxSpawnRequest::new(
+                wid,
+                AppPersonalityOrigin::NativeLiberate,
+                "/apps/bin/sandbox-canvas.elf",
+                Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+                abi::ipc_proto::LinuxDistroFlavor::Debian,
+            ));
         }
         dirty.mark_full();
         wid
@@ -5037,6 +5134,11 @@ impl LiberateDesktopShell {
         self.clipboard_buf.fill(0);
         self.clipboard_buf[..take].copy_from_slice(&b[..take]);
         self.clipboard_len = take;
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1).max(1);
+    }
+
+    pub const fn clipboard_seq(&self) -> u32 {
+        self.clipboard_seq
     }
 
     #[inline]
@@ -5879,21 +5981,43 @@ impl LiberateDesktopShell {
         origin: AppPersonalityOrigin,
         dirty: &mut DirtyRegionSet,
     ) -> u32 {
+        self.launch_external_sandbox_with_manifest(
+            origin,
+            "/apps/bin/sandbox-canvas.elf",
+            None,
+            abi::ipc_proto::LinuxDistroFlavor::Generic,
+            dirty,
+        )
+    }
+
+    pub fn launch_external_sandbox_with_manifest(
+        &mut self,
+        origin: AppPersonalityOrigin,
+        exec_path: &str,
+        format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+        dirty: &mut DirtyRegionSet,
+    ) -> u32 {
         let wid = self.launch_new_window(SystemAppId::Sandbox, dirty);
         if let Some(w) = self.windows.iter().find(|w| w.open && w.window_id == wid) {
             if let Some(s) = self.sandbox_slots.get_mut(w.instance_slot) {
                 s.origin = origin;
+                if let Some(fmt) = format_hint {
+                    s.exec_format = fmt;
+                }
+                s.distro = distro;
+                s.refresh_status_label();
             }
         }
         if let Some(last) = self.pending_sandbox_spawns.last_mut() {
-            if last.0 == wid {
-                last.1 = origin;
+            if last.window_id == wid {
+                *last = SandboxSpawnRequest::new(wid, origin, exec_path, format_hint, distro);
             }
         }
         wid
     }
 
-    pub fn take_pending_sandbox_spawns(&mut self) -> Vec<(u32, AppPersonalityOrigin)> {
+    pub fn take_pending_sandbox_spawns(&mut self) -> Vec<SandboxSpawnRequest> {
         core::mem::take(&mut self.pending_sandbox_spawns)
     }
 
@@ -5903,6 +6027,10 @@ impl LiberateDesktopShell {
 
     pub fn take_pending_sandbox_pointers(&mut self) -> Vec<(u32, i32, i32, u32)> {
         core::mem::take(&mut self.pending_sandbox_pointers)
+    }
+
+    pub fn take_pending_sandbox_keys(&mut self) -> Vec<(u32, u16, u8, bool)> {
+        core::mem::take(&mut self.pending_sandbox_keys)
     }
 
     pub fn drain_pending_menu_commands(&mut self) -> Vec<GlobalMenuCommandInvoke> {
@@ -6019,6 +6147,39 @@ impl LiberateDesktopShell {
             self.hoist_window_menu(menu, dirty);
         }
         dirty.mark_dirty(w.current_display_rect());
+    }
+
+    pub fn attach_sandbox_exec_meta(
+        &mut self,
+        window_id: u32,
+        exec_format: abi::ipc_proto::BinaryFormatKind,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+        loaded_from_disk: bool,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        let Some(w) = self
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Sandbox && w.window_id == window_id)
+            .copied()
+        else {
+            return;
+        };
+        if let Some(s) = self.sandbox_slots.get_mut(w.instance_slot) {
+            s.exec_format = exec_format;
+            s.distro = distro;
+            s.loaded_from_disk = loaded_from_disk;
+            s.refresh_status_label();
+        }
+        dirty.mark_dirty(w.current_display_rect());
+    }
+
+    pub fn sandbox_window_status_text(&self, window_id: u32) -> Option<&str> {
+        let w = self
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Sandbox && w.window_id == window_id)?;
+        self.sandbox_slots.get(w.instance_slot).map(|s| s.status_str())
     }
 
     pub fn update_sandbox_surface(
@@ -6549,19 +6710,40 @@ impl LiberateDesktopShell {
                                 return true;
                             }
                         }
-                        let mut hit_ext_origin: Option<AppPersonalityOrigin> = None;
+                        let mut hit_ext_req: Option<(
+                            AppPersonalityOrigin,
+                            [u8; 64],
+                            u8,
+                            Option<abi::ipc_proto::BinaryFormatKind>,
+                            abi::ipc_proto::LinuxDistroFlavor,
+                        )> = None;
                         for card in self.compute_start_menu_cards_default() {
                             for (kind, r) in card.items {
                                 if r.contains_point(x, y) {
                                     match kind {
                                         StartMenuItemKind::RegistryExternal(ridx) => {
                                             if let Some(ent) = self.app_registry.entries().get(ridx) {
-                                                hit_ext_origin = Some(ent.origin);
+                                                hit_ext_req = Some((
+                                                    ent.origin,
+                                                    ent.exec_path,
+                                                    ent.exec_path_len,
+                                                    ent.format_hint,
+                                                    ent.distro,
+                                                ));
                                             }
                                         }
                                         StartMenuItemKind::ManualExternal(eslot) => {
                                             if eslot < MAX_EXTERNAL_APPS && self.external_apps[eslot].active {
-                                                hit_ext_origin = Some(self.external_apps[eslot].origin);
+                                                let (eb, el) = AppRegistryEntry::copy_str_buf::<64>(
+                                                    "/apps/bin/sandbox-canvas.elf",
+                                                );
+                                                hit_ext_req = Some((
+                                                    self.external_apps[eslot].origin,
+                                                    eb,
+                                                    el,
+                                                    None,
+                                                    abi::ipc_proto::LinuxDistroFlavor::Generic,
+                                                ));
                                             }
                                         }
                                         StartMenuItemKind::System(_) => {}
@@ -6569,8 +6751,12 @@ impl LiberateDesktopShell {
                                 }
                             }
                         }
-                        if let Some(orig) = hit_ext_origin {
-                            let _ = self.launch_external_sandbox_window(orig, dirty);
+                        if let Some((orig, eb, el, fmt, distro)) = hit_ext_req {
+                            let path_s = core::str::from_utf8(&eb[..(el as usize).min(eb.len())])
+                                .unwrap_or("");
+                            let _ = self.launch_external_sandbox_with_manifest(
+                                orig, path_s, fmt, distro, dirty,
+                            );
                             return true;
                         }
                     }
@@ -6877,6 +7063,31 @@ impl LiberateDesktopShell {
                                 .terminals[self.active_term_slot]
                                 .handle_key_input(keycode, modifiers, pressed, &ctx);
                             self.apply_terminal_outcome(fw.current_display_rect(), out, dirty);
+                        } else if fw.app == SystemAppId::Sandbox {
+                            self.pending_sandbox_keys
+                                .push((fw.window_id, keycode, modifiers, pressed));
+                            if pressed && (modifiers & 0x02) == 0 {
+                                match keycode {
+                                    2 => self.enqueue_menu_command(
+                                        fw.window_id,
+                                        SANDBOX_CMD_THEME_VIOLET,
+                                    ),
+                                    3 => self.enqueue_menu_command(
+                                        fw.window_id,
+                                        SANDBOX_CMD_THEME_EMERALD,
+                                    ),
+                                    4 => self.enqueue_menu_command(
+                                        fw.window_id,
+                                        SANDBOX_CMD_THEME_AMBER,
+                                    ),
+                                    46 => self.enqueue_menu_command(
+                                        fw.window_id,
+                                        SANDBOX_CMD_CLEAR_CANVAS,
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                            dirty.mark_dirty(fw.current_display_rect());
                         }
                     }
                 }
@@ -12699,5 +12910,58 @@ mod tests {
         assert!(c.right() < h.x);
         assert!(h.right() < f.x);
         assert!(f.right() <= win.right());
+    }
+
+    #[test]
+    fn verify_step15c3_lba_exec_format_distro_and_sandbox_key_routing() {
+        let raw = "id=ext.arch-paint
+personality=linux
+exec=/apps/bin/sandbox-canvas.elf
+format=elf64
+distro=arch
+icon=sandbox
+group=standalone
+desktop=false
+pinned=false
+multi_instance=true
+name.en-US=Arch Paint
+";
+        let ent = AppRegistryEntry::parse_lba_manifest(raw).expect("parse extended .lba");
+        assert_eq!(ent.exec_path_str(), "/apps/bin/sandbox-canvas.elf");
+        assert_eq!(ent.format_hint, Some(abi::ipc_proto::BinaryFormatKind::Elf64));
+        assert_eq!(ent.distro, abi::ipc_proto::LinuxDistroFlavor::Arch);
+
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let wid = shell.launch_external_sandbox_with_manifest(
+            ent.origin,
+            ent.exec_path_str(),
+            ent.format_hint,
+            ent.distro,
+            &mut dirty,
+        );
+        let spawns = shell.take_pending_sandbox_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].window_id, wid);
+        assert_eq!(spawns[0].exec_path_str(), "/apps/bin/sandbox-canvas.elf");
+        assert_eq!(spawns[0].distro, abi::ipc_proto::LinuxDistroFlavor::Arch);
+
+        shell.handle_input(
+            InputEventMsg::KeyInput {
+                keycode: 46,
+                modifiers: 0x02,
+                pressed: true,
+            },
+            &mut dirty,
+        );
+        let keys = shell.take_pending_sandbox_keys();
+        assert_eq!(keys, alloc::vec![(wid, 46, 0x02, true)]);
+        let seq_before = shell.clipboard_seq();
+        shell.set_clipboard("Hello Sandbox");
+        assert!(shell.clipboard_seq() > seq_before);
     }
 }
