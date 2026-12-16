@@ -890,7 +890,7 @@ pub fn run_step6c_pager_self_test<H: ArchHal, A: FrameAllocator>(
         }
 
         match outcome {
-            UserRunOutcome::Yielded => {}
+            UserRunOutcome::Yielded | UserRunOutcome::Preempted => {}
             UserRunOutcome::Exited(code) => {
                 if cur_tid == client_tid {
                     client_exit = Some(code);
