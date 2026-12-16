@@ -91,6 +91,8 @@ pub enum VfsShellOp {
     ListDirTerm,
     ChangeDirTerm,
     ReadFile,
+    ReadFileTerm,
+    OpenFileViewer,
     MakeDir,
     WriteFile,
     Remove,
@@ -99,6 +101,7 @@ pub enum VfsShellOp {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VfsShellRequest {
     pub op: VfsShellOp,
+    pub from_terminal: bool,
     pub path_len: u16,
     pub path: [u8; MAX_TERM_VFS_PATH],
     pub data_len: u16,
@@ -109,6 +112,7 @@ impl VfsShellRequest {
     pub const fn empty() -> Self {
         Self {
             op: VfsShellOp::None,
+            from_terminal: false,
             path_len: 0,
             path: [0u8; MAX_TERM_VFS_PATH],
             data_len: 0,
@@ -126,6 +130,12 @@ impl VfsShellRequest {
         let dlen = d.len().min(MAX_TERM_PREVIEW_BYTES);
         req.data[..dlen].copy_from_slice(&d[..dlen]);
         req.data_len = dlen as u16;
+        req
+    }
+
+    pub fn from_terminal(op: VfsShellOp, p: &str, d: &[u8]) -> Self {
+        let mut req = Self::new(op, p, d);
+        req.from_terminal = true;
         req
     }
 
@@ -381,6 +391,11 @@ impl TerminalState {
     }
 
 
+    /// 關閉終端機視窗後徹底重設本次工作階段（清空歷史輸出、輸入列與工作目錄）
+    pub fn reset_session(&mut self) {
+        *self = Self::new();
+    }
+
     pub fn cwd_str(&self) -> &str {
         core::str::from_utf8(&self.cwd[..self.cwd_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("/")
     }
@@ -425,6 +440,50 @@ impl TerminalState {
 
     pub fn clear_output(&mut self) {
         self.line_count = 0;
+    }
+
+    pub fn clear_input(&mut self) -> bool {
+        if self.input_len == 0 {
+            return false;
+        }
+        self.input_len = 0;
+        self.history_cursor = None;
+        true
+    }
+
+    /// 將系統剪貼簿純文字貼入終端機當前輸入列（過濾換行與非可列印控制字元）
+    pub fn paste_str(&mut self, text: &str) -> usize {
+        let mut added = 0usize;
+        for b in text.bytes() {
+            if self.input_len >= MAX_INPUT_BYTES {
+                break;
+            }
+            if b == b'\r' || b == b'\n' {
+                if added > 0 && self.input[self.input_len - 1] != b' ' {
+                    self.input[self.input_len] = b' ';
+                    self.input_len += 1;
+                    added += 1;
+                }
+                continue;
+            }
+            if (0x20..=0x7E).contains(&b) {
+                self.input[self.input_len] = b;
+                self.input_len += 1;
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.history_cursor = None;
+        }
+        added
+    }
+
+    pub fn last_line_str(&self) -> &str {
+        if self.line_count == 0 {
+            ""
+        } else {
+            self.lines[self.line_count - 1].as_str()
+        }
     }
 
     pub fn push_line(&mut self, line: TermLine) {
@@ -896,7 +955,7 @@ impl TerminalState {
         let n = self.resolve_cmd_path(target, &mut norm);
         let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
         if ctx.live_vfs_active {
-            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ChangeDirTerm, pstr, &[]));
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(VfsShellOp::ChangeDirTerm, pstr, &[]));
             return;
         }
         match pstr {
@@ -924,7 +983,7 @@ impl TerminalState {
         let n = self.resolve_cmd_path(dir_arg, &mut norm);
         let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
         if ctx.live_vfs_active {
-            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::MakeDir, pstr, &[]));
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(VfsShellOp::MakeDir, pstr, &[]));
             let mut ok = TermLine::with_tone(TermLineTone::Accent);
             let _ = write!(ok, "mkdir -> {}", pstr);
             self.push_line(ok);
@@ -941,7 +1000,7 @@ impl TerminalState {
         let target = core::str::from_utf8(&norm[..n]).unwrap_or("/");
 
         if ctx.live_vfs_active {
-            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ListDirTerm, target, &[]));
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(VfsShellOp::ListDirTerm, target, &[]));
             return;
         }
 
@@ -1030,7 +1089,7 @@ impl TerminalState {
                     return;
                 }
                 _ => {
-                    self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ReadFile, pstr, &[]));
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(VfsShellOp::ReadFileTerm, pstr, &[]));
                     return;
                 }
             }
@@ -1161,7 +1220,7 @@ impl TerminalState {
             let mut norm = [0u8; MAX_TERM_VFS_PATH];
             let n = self.resolve_cmd_path(raw_name, &mut norm);
             let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/home/note.txt");
-            self.pending_vfs_req = Some(VfsShellRequest::new(
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
                 VfsShellOp::WriteFile,
                 pstr,
                 content.as_bytes(),
@@ -1216,7 +1275,7 @@ impl TerminalState {
             let mut norm = [0u8; MAX_TERM_VFS_PATH];
             let n = self.resolve_cmd_path(raw, &mut norm);
             let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
-            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::Remove, pstr, &[]));
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(VfsShellOp::Remove, pstr, &[]));
             let mut ok = TermLine::with_tone(TermLineTone::Muted);
             let _ = write!(ok, "lbfs rm {}", pstr);
             self.push_line(ok);
