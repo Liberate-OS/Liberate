@@ -444,35 +444,8 @@ impl LbfsVolume {
             now_secs,
         )?;
 
-        // 預置統一 App Manifest（供下一階段動態 Start Menu 與多 OS Personality 啟動器讀取）
-        self.write_file_with_flags(
-            dev,
-            "/apps/files.lba",
-            b"id=liberate.files\npersonality=lb-native\nicon=folder\nname.zh-HK=\xe6\xaa\x94\xe6\xa1\x88\xe7\xae\xa1\xe7\x90\x86\nname.en-US=Files\n",
-            INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
-            now_secs,
-        )?;
-        self.write_file_with_flags(
-            dev,
-            "/apps/terminal.lba",
-            b"id=liberate.terminal\npersonality=lb-native\nicon=terminal\nname.zh-HK=\xe7\xb5\x82\xe7\xab\xaf\xe6\xa9\x9f\nname.en-US=Terminal\n",
-            INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
-            now_secs,
-        )?;
-        self.write_file_with_flags(
-            dev,
-            "/apps/settings.lba",
-            b"id=liberate.settings\npersonality=lb-native\nicon=settings\nname.zh-HK=\xe7\xb3\xbb\xe7\xb5\xb1\xe8\xa8\xad\xe5\xae\x9a\nname.en-US=Settings\n",
-            INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
-            now_secs,
-        )?;
-        self.write_file_with_flags(
-            dev,
-            "/apps/security.lba",
-            b"id=liberate.security\npersonality=lb-native\nicon=shield\nname.zh-HK=\xe5\xae\x89\xe5\x85\xa8\xe4\xb8\xad\xe5\xbf\x83\nname.en-US=Security\n",
-            INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
-            now_secs,
-        )?;
+        // 預置統一 App Manifest（由 Desktop Shell 動態掃描 /apps/*.lba 建立桌面圖示、Start Menu 與工作列）
+        self.seed_default_app_manifests(dev, now_secs)?;
 
         // 使用者目錄初始歡迎檔案
         self.write_file(
@@ -489,6 +462,77 @@ impl LbfsVolume {
         )?;
 
         Ok(())
+    }
+
+    fn seed_default_app_manifests<D: LbfsBlockDevice>(
+        &mut self,
+        dev: &mut D,
+        now_secs: u64,
+    ) -> Result<(), LbfsError> {
+        let manifests: [(&str, &[u8]); 5] = [
+            (
+                "/apps/files.lba",
+                b"id=liberate.files\npersonality=lb-native\nicon=folder\ngroup=system-tools\ndesktop=true\npinned=true\nmulti_instance=true\nname.zh-HK=\xe6\xaa\x94\xe6\xa1\x88\xe7\xae\xa1\xe7\x90\x86\nname.en-US=Files\n",
+            ),
+            (
+                "/apps/terminal.lba",
+                b"id=liberate.terminal\npersonality=lb-native\nicon=terminal\ngroup=system-tools\ndesktop=true\npinned=true\nmulti_instance=true\nname.zh-HK=\xe7\xb5\x82\xe7\xab\xaf\xe6\xa9\x9f\nname.en-US=Terminal\n",
+            ),
+            (
+                "/apps/settings.lba",
+                b"id=liberate.settings\npersonality=lb-native\nicon=settings\ngroup=system-tools\ndesktop=true\npinned=true\nmulti_instance=false\nname.zh-HK=\xe7\xb3\xbb\xe7\xb5\xb1\xe8\xa8\xad\xe5\xae\x9a\nname.en-US=Settings\n",
+            ),
+            (
+                "/apps/security.lba",
+                b"id=liberate.security\npersonality=lb-native\nicon=shield\ngroup=security\ndesktop=true\npinned=true\nmulti_instance=false\nname.zh-HK=\xe5\xae\x89\xe5\x85\xa8\xe4\xb8\xad\xe5\xbf\x83\nname.en-US=Security\n",
+            ),
+            (
+                "/apps/sandbox.lba",
+                b"id=liberate.sandbox\npersonality=lb-native\nicon=sandbox\ngroup=standalone\ndesktop=true\npinned=true\nmulti_instance=true\nname.zh-HK=\xe6\xb2\x99\xe7\x9b\x92\xe7\x95\xab\xe5\xb8\x83\nname.en-US=Sandbox\n",
+            ),
+        ];
+        for (path, body) in manifests {
+            self.write_file_with_flags(
+                dev,
+                path,
+                body,
+                INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
+                now_secs,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 掛載既有磁碟時確保 `/apps` 目錄存在且至少包含基本系統 Manifest（不覆蓋使用者已修改或自訂新增之 `.lba` 檔案）
+    pub fn ensure_default_app_manifests<D: LbfsBlockDevice>(
+        &mut self,
+        dev: &mut D,
+        now_secs: u64,
+    ) -> Result<bool, LbfsError> {
+        self.ensure_mounted()?;
+        if self.stat("/apps").is_err() {
+            self.mkdir(dev, "/apps", now_secs)?;
+        }
+        let mut entries = [DirEntry::empty(); 32];
+        let cnt = self.list_dir("/apps", &mut entries)?;
+        let has_manifest = entries[..cnt]
+            .iter()
+            .any(|e| e.kind == NodeKind::File && e.name_str().ends_with(".lba"));
+        if !has_manifest {
+            self.seed_default_app_manifests(dev, now_secs)?;
+            return Ok(true);
+        }
+        if self.stat("/apps/sandbox.lba").is_err() {
+            self.write_file_with_flags(
+                dev,
+                "/apps/sandbox.lba",
+                b"id=liberate.sandbox\npersonality=lb-native\nicon=sandbox\ngroup=standalone\ndesktop=true\npinned=true\nmulti_instance=true\nname.zh-HK=\xe6\xb2\x99\xe7\x9b\x92\xe7\x95\xab\xe5\xb8\x83\nname.en-US=Sandbox\n",
+                INODE_FLAG_SYSTEM | INODE_FLAG_APP_MANIFEST,
+                now_secs,
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn stat(&self, path: &str) -> Result<DirEntry, LbfsError> {
@@ -1191,11 +1235,12 @@ mod tests {
         assert_eq!(entries[3].name_str(), "tmp");
 
         let n_apps = vol.list_dir("/apps", &mut entries).unwrap();
-        assert_eq!(n_apps, 4);
+        assert_eq!(n_apps, 5);
         assert_eq!(entries[0].name_str(), "files.lba");
-        assert_eq!(entries[1].name_str(), "security.lba");
-        assert_eq!(entries[2].name_str(), "settings.lba");
-        assert_eq!(entries[3].name_str(), "terminal.lba");
+        assert_eq!(entries[1].name_str(), "sandbox.lba");
+        assert_eq!(entries[2].name_str(), "security.lba");
+        assert_eq!(entries[3].name_str(), "settings.lba");
+        assert_eq!(entries[4].name_str(), "terminal.lba");
 
         // 新增目錄與 UTF-8 中文檔名檔案
         vol.mkdir(&mut disk, "/home/專案", 1_797_200_010).unwrap();
