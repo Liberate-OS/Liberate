@@ -597,3 +597,43 @@ impl Pmm {
         })
     }
 }
+
+
+/// 系統開機自檢後常駐之全域實體頁配置器（供桌面執行期動態建立與回收 User-Space 行程頁表與共享 VMO）
+pub static GLOBAL_PMM: kernel_hal::sync::SpinLock<Option<Pmm>> =
+    kernel_hal::sync::SpinLock::new(None);
+
+pub fn install_global_pmm(pmm: Pmm) {
+    *GLOBAL_PMM.lock() = Some(pmm);
+}
+
+pub fn has_global_pmm() -> bool {
+    GLOBAL_PMM.lock().is_some()
+}
+
+pub struct GlobalPmmFrameAlloc<H: ArchHal> {
+    _hal: core::marker::PhantomData<H>,
+}
+
+impl<H: ArchHal> GlobalPmmFrameAlloc<H> {
+    pub const fn new() -> Self {
+        Self {
+            _hal: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<H: ArchHal> crate::vmm::FrameAllocator for GlobalPmmFrameAlloc<H> {
+    fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+        let mut guard = GLOBAL_PMM.lock();
+        let pmm = guard.as_mut()?;
+        pmm.alloc_frames::<H>(AllocRequest::page_4k(VmoFlags::ANONYMOUS))
+            .ok()
+    }
+
+    fn free_frame_4k(&mut self, paddr: PhysAddr) {
+        if let Some(pmm) = GLOBAL_PMM.lock().as_mut() {
+            let _ = pmm.free_frames::<H>(paddr, 1);
+        }
+    }
+}
