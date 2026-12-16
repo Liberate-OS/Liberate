@@ -16,16 +16,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use abi::ipc_proto::{
-    decode_mailbox_menu_export, encode_mailbox_menu_export, mb_read_i32, mb_read_u32,
-    mb_write_i32, mb_write_u32, AppPersonalityOrigin, GlobalMenuBarExport, MenuSubItem,
-    UserWindowMailboxHeader, MAILBOX_OFF_APP_THEME, MAILBOX_OFF_HOST_TICK,
-    MAILBOX_OFF_MENU_CMD_IN, MAILBOX_OFF_MENU_DIRTY, MAILBOX_OFF_POINTER_BTN,
-    MAILBOX_OFF_POINTER_X, MAILBOX_OFF_POINTER_Y, MAILBOX_OFF_USER_FRAME_SEQ,
-    SANDBOX_CMD_CLEAR_CANVAS, SANDBOX_CMD_GRACEFUL_EXIT, SANDBOX_CMD_THEME_AMBER,
-    SANDBOX_CMD_THEME_EMERALD, SANDBOX_CMD_THEME_VIOLET, SANDBOX_CMD_TRIGGER_FAULT,
-    SANDBOX_CMD_TRIGGER_HANG,
-    USER_WIN_CANVAS_HEIGHT, USER_WIN_CANVAS_PAGES, USER_WIN_CANVAS_WIDTH,
+    decode_mailbox_menu_export, encode_mailbox_menu_export, mb_pop_key_event, mb_push_key_event,
+    mb_read_clipboard, mb_read_i32, mb_read_u32, mb_write_clipboard, mb_write_i32, mb_write_u32,
+    AppPersonalityOrigin, BinaryFormatKind, GlobalMenuBarExport, LinuxDistroFlavor, MenuSubItem,
+    UserWindowMailboxHeader, MAILBOX_OFF_APP_THEME, MAILBOX_OFF_DISTRO_ID, MAILBOX_OFF_EXEC_FORMAT,
+    MAILBOX_OFF_HOST_TICK, MAILBOX_OFF_MENU_CMD_IN, MAILBOX_OFF_MENU_DIRTY,
+    MAILBOX_OFF_POINTER_BTN, MAILBOX_OFF_POINTER_X, MAILBOX_OFF_POINTER_Y,
+    MAILBOX_OFF_USER_FRAME_SEQ, SANDBOX_CMD_CLEAR_CANVAS, SANDBOX_CMD_GRACEFUL_EXIT,
+    SANDBOX_CMD_THEME_AMBER, SANDBOX_CMD_THEME_EMERALD, SANDBOX_CMD_THEME_VIOLET,
+    SANDBOX_CMD_TRIGGER_FAULT, SANDBOX_CMD_TRIGGER_HANG, USER_WIN_CANVAS_HEIGHT,
+    USER_WIN_CANVAS_PAGES, USER_WIN_CANVAS_WIDTH,
 };
+use crate::binfmt::BinaryFormatRegistry;
 use abi::{FaultAccessKind, TrapReason};
 use kernel_hal::{ArchHal, PhysAddr, UserContext, UserRunOutcome, UserSyscallAction};
 
@@ -937,6 +939,16 @@ pub fn emit_riscv64_sandbox_app() -> Vec<u8> {
     e.to_bytes()
 }
 
+/// 取得對應目標硬體架構的原生 User-Space 沙盒視窗機器碼（用於打包 LBFS `/apps/bin/sandbox-canvas.elf`）
+pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
+    match arch_id {
+        1 => emit_x86_64_sandbox_app(),
+        2 => emit_aarch64_sandbox_app(),
+        3 => emit_riscv64_sandbox_app(),
+        _ => emit_x86_64_sandbox_app(),
+    }
+}
+
 // =============================================================================
 // 單一隔離 User-Space 視窗行程實體與多行程管理器
 // =============================================================================
@@ -945,6 +957,11 @@ pub struct SandboxWindowProcess {
     pub pid: u32,
     pub window_id: u32,
     pub origin: AppPersonalityOrigin,
+    pub exec_format: BinaryFormatKind,
+    pub distro: LinuxDistroFlavor,
+    pub loaded_from_disk: bool,
+    pub last_clipboard_seq: u32,
+    pub last_key_received: u16,
     pub pt_root: PhysAddr,
     pub vmar: Vmar,
     pub cspace: CSpace,
@@ -1040,6 +1057,45 @@ impl SandboxWindowProcess {
             return Ok(UserRunOutcome::Preempted);
         }
         let mut need_clear = false;
+        while let Some((kc, mods, pressed)) = mb_pop_key_event(&mut page) {
+            if pressed {
+                self.last_key_received = kc;
+                if (mods & 0x02) != 0 && kc == 46 {
+                    let (cur_seq, _) = mb_read_clipboard(&page);
+                    let next_seq = cur_seq.wrapping_add(1).max(1);
+                    let mut reply = alloc::string::String::new();
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut reply,
+                        format_args!(
+                            "SANDBOX-PID#{} [{}·{}]",
+                            self.pid,
+                            self.exec_format.badge_str(),
+                            self.distro.label()
+                        ),
+                    );
+                    mb_write_clipboard(&mut page, next_seq, &reply);
+                } else if (mods & 0x02) == 0 {
+                    match kc {
+                        2 => {
+                            mb_write_u32(&mut page, MAILBOX_OFF_APP_THEME, 0);
+                            need_clear = true;
+                        }
+                        3 => {
+                            mb_write_u32(&mut page, MAILBOX_OFF_APP_THEME, 1);
+                            need_clear = true;
+                        }
+                        4 => {
+                            mb_write_u32(&mut page, MAILBOX_OFF_APP_THEME, 2);
+                            need_clear = true;
+                        }
+                        46 => {
+                            need_clear = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         if cmd != 0 {
             mb_write_u32(&mut page, MAILBOX_OFF_MENU_CMD_IN, 0);
             if cmd == SANDBOX_CMD_TRIGGER_FAULT as u32 {
@@ -1207,11 +1263,31 @@ impl UserWindowProcessManager {
             .find(|p| p.window_id == window_id)
     }
 
-    /// 啟動一個獨立頁表、W^X 程式碼保護與 256KiB 共享 VMO 畫布的 User-Space 視窗行程
+    /// 啟動一個獨立頁表、W^X 程式碼保護與 256KiB 共享 VMO 畫布的 User-Space 視窗行程（內建預設負載）
     pub fn spawn_sandbox_window<H: ArchHal, A: FrameAllocator>(
         &mut self,
         window_id: u32,
         origin: AppPersonalityOrigin,
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
+        self.spawn_sandbox_window_from_image::<H, A>(
+            window_id,
+            origin,
+            None,
+            None,
+            LinuxDistroFlavor::Generic,
+            alloc,
+        )
+    }
+
+    /// 階段 15C-3：由 LBFS 磁碟執行檔位元組（ELF64 / PE32 / Win16 NE / DOS MZ）解析、驗證並載入至獨立 User-Space 頁表
+    pub fn spawn_sandbox_window_from_image<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        window_id: u32,
+        origin: AppPersonalityOrigin,
+        disk_image: Option<&[u8]>,
+        format_hint: Option<BinaryFormatKind>,
+        distro_hint: LinuxDistroFlavor,
         alloc: &mut A,
     ) -> Result<u32, &'static str> {
         let slot_idx = self
@@ -1242,13 +1318,47 @@ impl UserWindowProcessManager {
                 *cf = alloc_zero(alloc)?;
             }
 
-            // 載入對應硬體架構之原生非特權機器碼（x86_64 / AArch64 / RISC-V 64）
-            let code_bytes = match H::user_code_arch_id() {
-                1 => emit_x86_64_sandbox_app(),
-                2 => emit_aarch64_sandbox_app(),
-                3 => emit_riscv64_sandbox_app(),
-                _ => emit_x86_64_sandbox_app(),
-            };
+            let mut resolved_origin = origin;
+            let mut resolved_format = format_hint.unwrap_or(match origin {
+                AppPersonalityOrigin::WindowsPe32Plus => BinaryFormatKind::Pe32Plus,
+                AppPersonalityOrigin::ClassicMac68k => BinaryFormatKind::ClassicMac68k,
+                _ => BinaryFormatKind::Elf64,
+            });
+            let mut resolved_distro = distro_hint;
+            let mut loaded_from_disk = false;
+            let mut disk_native_code: Option<Vec<u8>> = None;
+
+            if let Some(raw_bin) = disk_image {
+                if !raw_bin.is_empty() {
+                    let reg = BinaryFormatRegistry::with_defaults();
+                    let plan = reg
+                        .parse_auto(raw_bin, H::user_code_arch_id(), distro_hint)
+                        .map_err(|_| "binfmt rejected disk executable")?;
+                    resolved_format = plan.format;
+                    resolved_origin = plan.personality;
+                    if let Some(ov) = plan.linux_overlay {
+                        if ov.distro != LinuxDistroFlavor::Generic {
+                            resolved_distro = ov.distro;
+                        }
+                    }
+                    loaded_from_disk = true;
+
+                    if plan.format == BinaryFormatKind::Elf64 && !plan.requires_jit {
+                        for seg in plan.active_segments() {
+                            if seg.active && seg.perms.contains(MapPerms::EXEC) && seg.file_size > 0 && seg.file_size <= PAGE_4K as usize {
+                                let end = seg.file_offset.saturating_add(seg.file_size);
+                                if end <= raw_bin.len() {
+                                    disk_native_code = Some(raw_bin[seg.file_offset..end].to_vec());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let code_bytes = disk_native_code
+                .unwrap_or_else(|| emit_host_sandbox_code_bytes(H::user_code_arch_id()));
             if code_bytes.len() > PAGE_4K as usize {
                 return Err("sandbox payload exceeds 4KB code page");
             }
@@ -1262,9 +1372,10 @@ impl UserWindowProcessManager {
             // 初始化防護哨兵頁內容（僅核心可讀）
             let _ = H::with_phys_frame_mut(guard_frame, 12, |b| b.fill(0xDE));
 
-            // 寫入初始共享信箱頁與上移頂部全域選單
+            // 寫入初始共享信箱頁、執行檔格式／發行版標記與上移頂部全域選單
             let pid = self.next_pid;
-            let default_menu = SandboxWindowProcess::build_default_menu(window_id, pid, origin);
+            let default_menu =
+                SandboxWindowProcess::build_default_menu(window_id, pid, resolved_origin);
             let hdr = UserWindowMailboxHeader::new_for_window(
                 window_id,
                 pid,
@@ -1273,6 +1384,8 @@ impl UserWindowProcessManager {
             );
             let mut mb_page = [0u8; 4096];
             hdr.write_to_page(&mut mb_page);
+            mb_write_u32(&mut mb_page, MAILBOX_OFF_EXEC_FORMAT, resolved_format.wire_code());
+            mb_write_u32(&mut mb_page, MAILBOX_OFF_DISTRO_ID, resolved_distro.wire_code());
             encode_mailbox_menu_export(&mut mb_page, &default_menu);
             H::with_phys_frame_mut(mailbox_frame, 12, |b| b.copy_from_slice(&mb_page))
                 .map_err(|_| "write mailbox_frame")?;
@@ -1320,7 +1433,12 @@ impl UserWindowProcessManager {
             Ok(SandboxWindowProcess {
                 pid,
                 window_id,
-                origin,
+                origin: resolved_origin,
+                exec_format: resolved_format,
+                distro: resolved_distro,
+                loaded_from_disk,
+                last_clipboard_seq: 0,
+                last_key_received: 0,
                 pt_root,
                 vmar,
                 cspace,
@@ -1358,6 +1476,70 @@ impl UserWindowProcessManager {
                 Err(e)
             }
         }
+    }
+
+    /// 推送鍵盤事件至指定沙盒行程的共享信箱 32 格環形緩衝
+    pub fn push_key_event<H: ArchHal>(
+        &mut self,
+        window_id: u32,
+        keycode: u16,
+        modifiers: u8,
+        pressed: bool,
+    ) -> bool {
+        let Some(p) = self
+            .procs
+            .iter_mut()
+            .filter_map(|s| s.as_mut())
+            .find(|p| p.window_id == window_id)
+        else {
+            return false;
+        };
+        let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |buf| {
+            let mut page = [0u8; 4096];
+            page.copy_from_slice(buf);
+            mb_push_key_event(&mut page, keycode, modifiers, pressed);
+            buf.copy_from_slice(&page);
+        });
+        true
+    }
+
+    /// 將宿主全域剪貼簿同步寫入所有活躍沙盒行程之共享信箱（僅當序號新於該行程上次同步值時寫入）
+    pub fn sync_host_clipboard_all<H: ArchHal>(&mut self, host_seq: u32, text: &str) {
+        if host_seq == 0 {
+            return;
+        }
+        for p in self.procs.iter_mut().filter_map(|s| s.as_mut()) {
+            if p.last_clipboard_seq >= host_seq {
+                continue;
+            }
+            let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |buf| {
+                let mut page = [0u8; 4096];
+                page.copy_from_slice(buf);
+                mb_write_clipboard(&mut page, host_seq, text);
+                buf.copy_from_slice(&page);
+            });
+            p.last_clipboard_seq = host_seq;
+        }
+    }
+
+    /// 檢查指定沙盒行程是否於共享信箱寫回較新的剪貼簿文字（雙向 IPC：User-Space -> Desktop Shell）
+    pub fn poll_sandbox_clipboard<H: ArchHal>(
+        &mut self,
+        window_id: u32,
+    ) -> Option<(u32, alloc::string::String)> {
+        let p = self
+            .procs
+            .iter_mut()
+            .filter_map(|s| s.as_mut())
+            .find(|p| p.window_id == window_id)?;
+        let mut page = [0u8; 4096];
+        let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |b| page.copy_from_slice(b));
+        let (seq, txt) = mb_read_clipboard(&page);
+        if seq > p.last_clipboard_seq && !txt.is_empty() {
+            p.last_clipboard_seq = seq;
+            return Some((seq, alloc::string::String::from(txt)));
+        }
+        None
     }
 
     /// 推送滑鼠相對座標與按鈕狀態至外部行程共享信箱頁
