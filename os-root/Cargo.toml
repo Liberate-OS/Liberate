@@ -5,6 +5,7 @@ members = [
     "kernel/hal",
     "kernel/core",
     "kernel/boot-limine",
+    "services/font",
     "services/compositor",
     "services/desktop-shell",
     "services/i18n",
