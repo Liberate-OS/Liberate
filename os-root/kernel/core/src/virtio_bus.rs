@@ -1357,6 +1357,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
 
         let mut disc = discover_virtio_transports::<MockHal, _>(&handoff, &mut alloc);
