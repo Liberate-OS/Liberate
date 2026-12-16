@@ -4,8 +4,15 @@
 use bitflags::bitflags;
 
 pub const MAX_HOISTED_MENU_ITEMS: usize = 6;
-pub const MAX_MENU_ITEM_LABEL: usize = 12;
+pub const MAX_MENU_ITEM_LABEL: usize = 16;
+pub const MAX_MENU_SUBITEMS: usize = 6;
+pub const MAX_MENU_SUBITEM_LABEL: usize = 24;
+pub const MAX_MENU_SHORTCUT_LABEL: usize = 8;
 pub const MAX_APP_TITLE_BYTES: usize = 20;
+
+pub const MENU_SUBITEM_FLAG_ENABLED: u8 = 1 << 0;
+pub const MENU_SUBITEM_FLAG_SEPARATOR: u8 = 1 << 1;
+pub const MENU_SUBITEM_FLAG_CHECKED: u8 = 1 << 2;
 
 /// 能力維度 1A：觀看距離分級（取代寫死 DeviceType，容納未來新型裝置）
 #[repr(u8)]
@@ -283,12 +290,294 @@ impl AppPersonalityOrigin {
     }
 }
 
+
+// =============================================================================
+// 階段 15C：可擴展多格式二進位 / 五大 Linux 發行版 / 16·32·64 位元執行模式 ABI
+// =============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BinaryFormatKind {
+    Elf64,
+    Elf32,
+    Pe32Plus,
+    Pe32,
+    Win16Ne,
+    DosMzCom,
+    ClassicMac68k,
+    MachO64,
+    WebAssembly,
+    /// 開放外掛槽位：供未來新作業系統或容器格式熱插拔擴展，無須改動核心
+    Custom(u16),
+}
+
+impl BinaryFormatKind {
+    pub const fn wire_code(self) -> u32 {
+        match self {
+            Self::Elf64 => 1,
+            Self::Elf32 => 2,
+            Self::Pe32Plus => 3,
+            Self::Pe32 => 4,
+            Self::Win16Ne => 5,
+            Self::DosMzCom => 6,
+            Self::ClassicMac68k => 7,
+            Self::MachO64 => 8,
+            Self::WebAssembly => 9,
+            Self::Custom(id) => 0x0001_0000 | (id as u32),
+        }
+    }
+
+    pub const fn badge_str(self) -> &'static str {
+        match self {
+            Self::Elf64 => "ELF64",
+            Self::Elf32 => "ELF32",
+            Self::Pe32Plus => "WIN64",
+            Self::Pe32 => "WIN32",
+            Self::Win16Ne => "WIN16",
+            Self::DosMzCom => "DOS16",
+            Self::ClassicMac68k => "MAC68K",
+            Self::MachO64 => "MACHO",
+            Self::WebAssembly => "WASM",
+            Self::Custom(_) => "PLUGIN",
+        }
+    }
+
+    pub const fn default_origin(self) -> AppPersonalityOrigin {
+        match self {
+            Self::Elf64 | Self::Elf32 => AppPersonalityOrigin::LinuxElf64,
+            Self::Pe32Plus | Self::Pe32 | Self::Win16Ne | Self::DosMzCom => {
+                AppPersonalityOrigin::WindowsPe32Plus
+            }
+            Self::ClassicMac68k => AppPersonalityOrigin::ClassicMac68k,
+            Self::MachO64 | Self::WebAssembly | Self::Custom(_) => {
+                AppPersonalityOrigin::NativeLiberate
+            }
+        }
+    }
+
+    pub fn from_manifest_str(s: &str) -> Option<Self> {
+        match s {
+            "elf64" | "linux64" | "native" => Some(Self::Elf64),
+            "elf32" | "linux32" => Some(Self::Elf32),
+            "pe32plus" | "pe64" | "win64" => Some(Self::Pe32Plus),
+            "pe32" | "win32" => Some(Self::Pe32),
+            "win16" | "ne" | "win16-ne" => Some(Self::Win16Ne),
+            "dos" | "mz" | "dos16" | "com" => Some(Self::DosMzCom),
+            "mac68k" | "classic-mac" => Some(Self::ClassicMac68k),
+            "macho" | "macho64" => Some(Self::MachO64),
+            "wasm" | "webassembly" => Some(Self::WebAssembly),
+            _ => None,
+        }
+    }
+}
+
+/// 五大主流 GNU/Linux 發行版運行時設定檔（核心共享同一 Linux ABI，依發行版按需掛載唯讀 Sysroot）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinuxDistroFlavor {
+    Generic,
+    Debian,
+    Ubuntu,
+    Fedora,
+    Arch,
+    Gentoo,
+    /// 預留未來新發行版或容器運行時設定檔
+    Custom(u16),
+}
+
+impl LinuxDistroFlavor {
+    pub const fn wire_code(self) -> u32 {
+        match self {
+            Self::Generic => 0,
+            Self::Debian => 1,
+            Self::Ubuntu => 2,
+            Self::Fedora => 3,
+            Self::Arch => 4,
+            Self::Gentoo => 5,
+            Self::Custom(id) => 0x0001_0000 | (id as u32),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Generic => "Linux",
+            Self::Debian => "Debian",
+            Self::Ubuntu => "Ubuntu",
+            Self::Fedora => "Fedora",
+            Self::Arch => "Arch",
+            Self::Gentoo => "Gentoo",
+            Self::Custom(_) => "Linux-Custom",
+        }
+    }
+
+    pub const fn sysroot_mount(self) -> &'static str {
+        match self {
+            Self::Generic => "/sysroots/linux-generic",
+            Self::Debian => "/sysroots/debian",
+            Self::Ubuntu => "/sysroots/ubuntu",
+            Self::Fedora => "/sysroots/fedora",
+            Self::Arch => "/sysroots/arch",
+            Self::Gentoo => "/sysroots/gentoo",
+            Self::Custom(_) => "/sysroots/linux-custom",
+        }
+    }
+
+    pub const fn default_ld_search_paths(self, is_64bit: bool) -> &'static [&'static str] {
+        match (self, is_64bit) {
+            (Self::Debian | Self::Ubuntu, true) => &[
+                "/lib/x86_64-linux-gnu",
+                "/usr/lib/x86_64-linux-gnu",
+                "/lib/aarch64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/lib64",
+                "/usr/lib",
+            ],
+            (Self::Debian | Self::Ubuntu, false) => &[
+                "/lib/i386-linux-gnu",
+                "/usr/lib/i386-linux-gnu",
+                "/lib/arm-linux-gnueabihf",
+                "/lib",
+                "/usr/lib32",
+            ],
+            (Self::Fedora, true) => &["/lib64", "/usr/lib64", "/usr/local/lib64"],
+            (Self::Fedora, false) => &["/lib", "/usr/lib", "/usr/local/lib"],
+            (Self::Arch, true) => &["/usr/lib", "/lib64", "/usr/local/lib"],
+            (Self::Arch, false) => &["/usr/lib32", "/lib"],
+            (Self::Gentoo, true) => &["/lib64", "/usr/lib64", "/usr/local/lib64", "/usr/lib"],
+            (Self::Gentoo, false) => &["/lib32", "/usr/lib32", "/lib"],
+            (Self::Generic | Self::Custom(_), true) => &["/lib64", "/usr/lib64", "/usr/lib"],
+            (Self::Generic | Self::Custom(_), false) => &["/lib", "/usr/lib", "/usr/lib32"],
+        }
+    }
+
+    pub fn from_manifest_str(s: &str) -> Self {
+        match s {
+            "debian" | "deb" => Self::Debian,
+            "ubuntu" | "ubu" => Self::Ubuntu,
+            "fedora" | "rhel" | "rpm" => Self::Fedora,
+            "arch" | "archlinux" => Self::Arch,
+            "gentoo" | "portage" => Self::Gentoo,
+            _ => Self::Generic,
+        }
+    }
+}
+
+/// CPU 執行模式分派（與二進位格式完全解耦）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GuestExecutionMode {
+    Native64 = 0,
+    Compat32 = 1,
+    Segmented16 = 2,
+    RealMode16Jit = 3,
+    TranslatedJit = 4,
+}
+
+#[inline]
+fn copy_utf8_trunc<const N: usize>(text: &str) -> ([u8; N], u8) {
+    let b = text.as_bytes();
+    let mut take = b.len().min(N);
+    while take > 0 && !text.is_char_boundary(take) {
+        take -= 1;
+    }
+    let mut out = [0u8; N];
+    out[..take].copy_from_slice(&b[..take]);
+    (out, take as u8)
+}
+
+/// 頂部全域選單列下拉子項目（支援指令 ID、快捷鍵提示、分隔線與勾選／停用狀態）
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MenuSubItem {
+    pub command_id: u16,
+    pub flags: u8,
+    pub label_len: u8,
+    pub shortcut_len: u8,
+    pub label: [u8; MAX_MENU_SUBITEM_LABEL],
+    pub shortcut: [u8; MAX_MENU_SHORTCUT_LABEL],
+}
+
+impl MenuSubItem {
+    pub const fn empty() -> Self {
+        Self {
+            command_id: 0,
+            flags: 0,
+            label_len: 0,
+            shortcut_len: 0,
+            label: [0u8; MAX_MENU_SUBITEM_LABEL],
+            shortcut: [0u8; MAX_MENU_SHORTCUT_LABEL],
+        }
+    }
+
+    pub fn new(command_id: u16, text: &str, shortcut: &str) -> Self {
+        let (label, label_len) = copy_utf8_trunc::<MAX_MENU_SUBITEM_LABEL>(text);
+        let (sc, shortcut_len) = copy_utf8_trunc::<MAX_MENU_SHORTCUT_LABEL>(shortcut);
+        Self {
+            command_id,
+            flags: MENU_SUBITEM_FLAG_ENABLED,
+            label_len,
+            shortcut_len,
+            label,
+            shortcut: sc,
+        }
+    }
+
+    pub fn with_state(
+        command_id: u16,
+        text: &str,
+        shortcut: &str,
+        enabled: bool,
+        checked: bool,
+    ) -> Self {
+        let mut item = Self::new(command_id, text, shortcut);
+        item.flags = (if enabled { MENU_SUBITEM_FLAG_ENABLED } else { 0 })
+            | (if checked { MENU_SUBITEM_FLAG_CHECKED } else { 0 });
+        item
+    }
+
+    pub const fn separator() -> Self {
+        Self {
+            command_id: 0,
+            flags: MENU_SUBITEM_FLAG_SEPARATOR,
+            label_len: 0,
+            shortcut_len: 0,
+            label: [0u8; MAX_MENU_SUBITEM_LABEL],
+            shortcut: [0u8; MAX_MENU_SHORTCUT_LABEL],
+        }
+    }
+
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        (self.flags & MENU_SUBITEM_FLAG_ENABLED) != 0 && !self.is_separator()
+    }
+
+    #[inline]
+    pub const fn is_separator(&self) -> bool {
+        (self.flags & MENU_SUBITEM_FLAG_SEPARATOR) != 0
+    }
+
+    #[inline]
+    pub const fn is_checked(&self) -> bool {
+        (self.flags & MENU_SUBITEM_FLAG_CHECKED) != 0
+    }
+
+    pub fn label_str(&self) -> &str {
+        let n = (self.label_len as usize).min(MAX_MENU_SUBITEM_LABEL);
+        core::str::from_utf8(&self.label[..n]).unwrap_or("")
+    }
+
+    pub fn shortcut_str(&self) -> &str {
+        let n = (self.shortcut_len as usize).min(MAX_MENU_SHORTCUT_LABEL);
+        core::str::from_utf8(&self.shortcut[..n]).unwrap_or("")
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MenuTopItem {
     pub command_id: u16,
     pub label_len: u8,
+    pub subitem_count: u8,
     pub label: [u8; MAX_MENU_ITEM_LABEL],
+    pub subitems: [MenuSubItem; MAX_MENU_SUBITEMS],
 }
 
 impl MenuTopItem {
@@ -296,24 +585,41 @@ impl MenuTopItem {
         Self {
             command_id: 0,
             label_len: 0,
+            subitem_count: 0,
             label: [0u8; MAX_MENU_ITEM_LABEL],
+            subitems: [MenuSubItem::empty(); MAX_MENU_SUBITEMS],
         }
     }
 
     pub fn new(command_id: u16, text: &str) -> Self {
-        let b = text.as_bytes();
-        let take = b.len().min(MAX_MENU_ITEM_LABEL);
-        let mut label = [0u8; MAX_MENU_ITEM_LABEL];
-        label[..take].copy_from_slice(&b[..take]);
+        let (label, label_len) = copy_utf8_trunc::<MAX_MENU_ITEM_LABEL>(text);
         Self {
             command_id,
-            label_len: take as u8,
+            label_len,
+            subitem_count: 0,
             label,
+            subitems: [MenuSubItem::empty(); MAX_MENU_SUBITEMS],
         }
     }
 
+    pub fn push_subitem(&mut self, item: MenuSubItem) -> bool {
+        let idx = self.subitem_count as usize;
+        if idx >= MAX_MENU_SUBITEMS {
+            return false;
+        }
+        self.subitems[idx] = item;
+        self.subitem_count += 1;
+        true
+    }
+
+    pub fn subitems_slice(&self) -> &[MenuSubItem] {
+        let n = (self.subitem_count as usize).min(MAX_MENU_SUBITEMS);
+        &self.subitems[..n]
+    }
+
     pub fn label_str(&self) -> &str {
-        core::str::from_utf8(&self.label[..self.label_len as usize]).unwrap_or("")
+        let n = (self.label_len as usize).min(MAX_MENU_ITEM_LABEL);
+        core::str::from_utf8(&self.label[..n]).unwrap_or("")
     }
 }
 
@@ -336,10 +642,7 @@ impl GlobalMenuBarExport {
         title: &str,
         menus: &[(&str, u16)],
     ) -> Self {
-        let tb = title.as_bytes();
-        let t_take = tb.len().min(MAX_APP_TITLE_BYTES);
-        let mut app_title = [0u8; MAX_APP_TITLE_BYTES];
-        app_title[..t_take].copy_from_slice(&tb[..t_take]);
+        let (app_title, app_title_len) = copy_utf8_trunc::<MAX_APP_TITLE_BYTES>(title);
 
         let mut items = [MenuTopItem::empty(); MAX_HOISTED_MENU_ITEMS];
         let count = menus.len().min(MAX_HOISTED_MENU_ITEMS);
@@ -351,15 +654,23 @@ impl GlobalMenuBarExport {
         Self {
             window_id,
             origin,
-            app_title_len: t_take as u8,
+            app_title_len,
             app_title,
             item_count: count as u8,
             items,
         }
     }
 
+    pub fn add_subitem(&mut self, top_idx: usize, item: MenuSubItem) -> bool {
+        if top_idx >= (self.item_count as usize).min(MAX_HOISTED_MENU_ITEMS) {
+            return false;
+        }
+        self.items[top_idx].push_subitem(item)
+    }
+
     pub fn app_title_str(&self) -> &str {
-        core::str::from_utf8(&self.app_title[..self.app_title_len as usize]).unwrap_or("")
+        let n = (self.app_title_len as usize).min(MAX_APP_TITLE_BYTES);
+        core::str::from_utf8(&self.app_title[..n]).unwrap_or("")
     }
 }
 
@@ -368,6 +679,289 @@ impl GlobalMenuBarExport {
 pub struct GlobalMenuCommandInvoke {
     pub window_id: u32,
     pub command_id: u16,
+}
+
+// =============================================================================
+// 階段 15B：User-Space 視窗沙盒共享 VMO 畫布與 4KB 雙向控制信箱頁 ABI（零 unsafe）
+// =============================================================================
+
+pub const USER_WIN_CANVAS_WIDTH: u32 = 320;
+pub const USER_WIN_CANVAS_HEIGHT: u32 = 200;
+pub const USER_WIN_CANVAS_PAGES: usize = 64; // 64 * 4096 = 262,144B >= 320*200*4 (256,000B)
+pub const USER_WIN_MAILBOX_MAGIC: u32 = 0x4C42_574D; // "LBWM"
+pub const USER_WIN_MAILBOX_VERSION: u32 = 1;
+
+// 全部欄位嚴格 4-byte 對齊，方便 x86_64 / AArch64 / RISC-V 64 單指令讀寫
+pub const MAILBOX_OFF_MAGIC: usize = 0x00;
+pub const MAILBOX_OFF_VERSION: usize = 0x04;
+pub const MAILBOX_OFF_WINDOW_ID: usize = 0x08;
+pub const MAILBOX_OFF_CANVAS_W: usize = 0x0C;
+pub const MAILBOX_OFF_CANVAS_H: usize = 0x10;
+pub const MAILBOX_OFF_STRIDE_PX: usize = 0x14;
+pub const MAILBOX_OFF_HOST_TICK: usize = 0x18;
+pub const MAILBOX_OFF_USER_FRAME_SEQ: usize = 0x1C;
+pub const MAILBOX_OFF_POINTER_X: usize = 0x20;
+pub const MAILBOX_OFF_POINTER_Y: usize = 0x24;
+pub const MAILBOX_OFF_POINTER_BTN: usize = 0x28;
+pub const MAILBOX_OFF_KEY_EVENT: usize = 0x2C;
+pub const MAILBOX_OFF_MENU_CMD_IN: usize = 0x30;
+pub const MAILBOX_OFF_APP_THEME: usize = 0x34;
+pub const MAILBOX_OFF_USER_PID: usize = 0x38;
+pub const MAILBOX_OFF_MENU_DIRTY: usize = 0x3C;
+pub const MAILBOX_OFF_CLIPBOARD_LEN: usize = 0x40;
+pub const MAILBOX_OFF_CLIPBOARD_SEQ: usize = 0x44;
+pub const MAILBOX_OFF_EXEC_FORMAT: usize = 0x48;
+pub const MAILBOX_OFF_DISTRO_ID: usize = 0x4C;
+pub const MAILBOX_OFF_KEY_RING_HEAD: usize = 0x50;
+pub const MAILBOX_OFF_KEY_RING_TAIL: usize = 0x54;
+pub const MAILBOX_OFF_CLIPBOARD_DATA: usize = 0x480;
+pub const MAILBOX_CLIPBOARD_CAP: usize = 512;
+pub const MAILBOX_OFF_KEY_RING_DATA: usize = 0x680;
+pub const MAILBOX_KEY_RING_CAP: usize = 32;
+pub const MAILBOX_OFF_MENU_WIRE: usize = 0x80;
+pub const MAILBOX_MENU_WIRE_CAP: usize = 1024;
+
+// 標準沙盒選單指令 ID（供 Ring-3 / EL0 / U-Mode 外部程式與頂部全域選單列互動）
+pub const SANDBOX_CMD_THEME_VIOLET: u16 = 101;
+pub const SANDBOX_CMD_THEME_EMERALD: u16 = 102;
+pub const SANDBOX_CMD_THEME_AMBER: u16 = 103;
+pub const SANDBOX_CMD_CLEAR_CANVAS: u16 = 201;
+pub const SANDBOX_CMD_TRIGGER_FAULT: u16 = 901;
+pub const SANDBOX_CMD_GRACEFUL_EXIT: u16 = 902;
+pub const SANDBOX_CMD_TRIGGER_HANG: u16 = 903;
+
+#[inline]
+pub fn mb_read_u32(page: &[u8; 4096], off: usize) -> u32 {
+    if off + 4 > page.len() {
+        return 0;
+    }
+    u32::from_le_bytes([page[off], page[off + 1], page[off + 2], page[off + 3]])
+}
+
+#[inline]
+pub fn mb_write_u32(page: &mut [u8; 4096], off: usize, val: u32) {
+    if off + 4 <= page.len() {
+        page[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[inline]
+pub fn mb_read_i32(page: &[u8; 4096], off: usize) -> i32 {
+    mb_read_u32(page, off) as i32
+}
+
+#[inline]
+pub fn mb_write_i32(page: &mut [u8; 4096], off: usize, val: i32) {
+    mb_write_u32(page, off, val as u32);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UserWindowMailboxHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub window_id: u32,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub stride_px: u32,
+    pub host_tick: u32,
+    pub user_frame_seq: u32,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub pointer_btn: u32,
+    pub key_event: u32,
+    pub menu_cmd_in: u32,
+    pub app_theme: u32,
+    pub user_pid: u32,
+    pub menu_dirty: u32,
+}
+
+impl UserWindowMailboxHeader {
+    pub const fn new_for_window(window_id: u32, user_pid: u32, canvas_w: u32, canvas_h: u32) -> Self {
+        Self {
+            magic: USER_WIN_MAILBOX_MAGIC,
+            version: USER_WIN_MAILBOX_VERSION,
+            window_id,
+            canvas_w,
+            canvas_h,
+            stride_px: canvas_w,
+            host_tick: 0,
+            user_frame_seq: 0,
+            pointer_x: -1,
+            pointer_y: -1,
+            pointer_btn: 0,
+            key_event: 0,
+            menu_cmd_in: 0,
+            app_theme: 0,
+            user_pid,
+            menu_dirty: 0,
+        }
+    }
+
+    pub fn write_to_page(&self, page: &mut [u8; 4096]) {
+        mb_write_u32(page, MAILBOX_OFF_MAGIC, self.magic);
+        mb_write_u32(page, MAILBOX_OFF_VERSION, self.version);
+        mb_write_u32(page, MAILBOX_OFF_WINDOW_ID, self.window_id);
+        mb_write_u32(page, MAILBOX_OFF_CANVAS_W, self.canvas_w);
+        mb_write_u32(page, MAILBOX_OFF_CANVAS_H, self.canvas_h);
+        mb_write_u32(page, MAILBOX_OFF_STRIDE_PX, self.stride_px);
+        mb_write_u32(page, MAILBOX_OFF_HOST_TICK, self.host_tick);
+        mb_write_u32(page, MAILBOX_OFF_USER_FRAME_SEQ, self.user_frame_seq);
+        mb_write_i32(page, MAILBOX_OFF_POINTER_X, self.pointer_x);
+        mb_write_i32(page, MAILBOX_OFF_POINTER_Y, self.pointer_y);
+        mb_write_u32(page, MAILBOX_OFF_POINTER_BTN, self.pointer_btn);
+        mb_write_u32(page, MAILBOX_OFF_KEY_EVENT, self.key_event);
+        mb_write_u32(page, MAILBOX_OFF_MENU_CMD_IN, self.menu_cmd_in);
+        mb_write_u32(page, MAILBOX_OFF_APP_THEME, self.app_theme);
+        mb_write_u32(page, MAILBOX_OFF_USER_PID, self.user_pid);
+        mb_write_u32(page, MAILBOX_OFF_MENU_DIRTY, self.menu_dirty);
+    }
+
+    pub fn read_from_page(page: &[u8; 4096]) -> Option<Self> {
+        let magic = mb_read_u32(page, MAILBOX_OFF_MAGIC);
+        if magic != USER_WIN_MAILBOX_MAGIC {
+            return None;
+        }
+        Some(Self {
+            magic,
+            version: mb_read_u32(page, MAILBOX_OFF_VERSION),
+            window_id: mb_read_u32(page, MAILBOX_OFF_WINDOW_ID),
+            canvas_w: mb_read_u32(page, MAILBOX_OFF_CANVAS_W),
+            canvas_h: mb_read_u32(page, MAILBOX_OFF_CANVAS_H),
+            stride_px: mb_read_u32(page, MAILBOX_OFF_STRIDE_PX),
+            host_tick: mb_read_u32(page, MAILBOX_OFF_HOST_TICK),
+            user_frame_seq: mb_read_u32(page, MAILBOX_OFF_USER_FRAME_SEQ),
+            pointer_x: mb_read_i32(page, MAILBOX_OFF_POINTER_X),
+            pointer_y: mb_read_i32(page, MAILBOX_OFF_POINTER_Y),
+            pointer_btn: mb_read_u32(page, MAILBOX_OFF_POINTER_BTN),
+            key_event: mb_read_u32(page, MAILBOX_OFF_KEY_EVENT),
+            menu_cmd_in: mb_read_u32(page, MAILBOX_OFF_MENU_CMD_IN),
+            app_theme: mb_read_u32(page, MAILBOX_OFF_APP_THEME),
+            user_pid: mb_read_u32(page, MAILBOX_OFF_USER_PID),
+            menu_dirty: mb_read_u32(page, MAILBOX_OFF_MENU_DIRTY),
+        })
+    }
+}
+
+/// 將 `GlobalMenuBarExport` 以零 unsafe 純位元組格式寫入共享信箱頁 `0x80..`
+pub fn encode_mailbox_menu_export(page: &mut [u8; 4096], menu: &GlobalMenuBarExport) {
+    let mut cur = MAILBOX_OFF_MENU_WIRE;
+    page[cur..cur + 4].copy_from_slice(&menu.window_id.to_le_bytes());
+    cur += 4;
+    page[cur] = menu.origin as u8;
+    page[cur + 1] = menu.app_title_len.min(MAX_APP_TITLE_BYTES as u8);
+    page[cur + 2] = menu.item_count.min(MAX_HOISTED_MENU_ITEMS as u8);
+    page[cur + 3] = 0;
+    cur += 4;
+    page[cur..cur + MAX_APP_TITLE_BYTES].copy_from_slice(&menu.app_title);
+    cur += MAX_APP_TITLE_BYTES;
+
+    let top_n = (menu.item_count as usize).min(MAX_HOISTED_MENU_ITEMS);
+    for ti in 0..top_n {
+        let top = &menu.items[ti];
+        page[cur..cur + 2].copy_from_slice(&top.command_id.to_le_bytes());
+        page[cur + 2] = top.label_len.min(MAX_MENU_ITEM_LABEL as u8);
+        page[cur + 3] = top.subitem_count.min(MAX_MENU_SUBITEMS as u8);
+        cur += 4;
+        page[cur..cur + MAX_MENU_ITEM_LABEL].copy_from_slice(&top.label);
+        cur += MAX_MENU_ITEM_LABEL;
+
+        let sub_n = (top.subitem_count as usize).min(MAX_MENU_SUBITEMS);
+        for si in 0..sub_n {
+            let sub = &top.subitems[si];
+            page[cur..cur + 2].copy_from_slice(&sub.command_id.to_le_bytes());
+            page[cur + 2] = sub.flags;
+            page[cur + 3] = sub.label_len.min(MAX_MENU_SUBITEM_LABEL as u8);
+            page[cur + 4] = sub.shortcut_len.min(MAX_MENU_SHORTCUT_LABEL as u8);
+            page[cur + 5] = 0;
+            cur += 6;
+            page[cur..cur + MAX_MENU_SUBITEM_LABEL].copy_from_slice(&sub.label);
+            cur += MAX_MENU_SUBITEM_LABEL;
+            page[cur..cur + MAX_MENU_SHORTCUT_LABEL].copy_from_slice(&sub.shortcut);
+            cur += MAX_MENU_SHORTCUT_LABEL;
+        }
+    }
+    mb_write_u32(page, MAILBOX_OFF_MENU_DIRTY, 1);
+}
+
+/// 從共享信箱頁 `0x80..` 安全解碼外部行程匯出之 `GlobalMenuBarExport`
+pub fn decode_mailbox_menu_export(page: &[u8; 4096]) -> Option<GlobalMenuBarExport> {
+    if mb_read_u32(page, MAILBOX_OFF_MAGIC) != USER_WIN_MAILBOX_MAGIC {
+        return None;
+    }
+    let mut cur = MAILBOX_OFF_MENU_WIRE;
+    let window_id = u32::from_le_bytes([page[cur], page[cur + 1], page[cur + 2], page[cur + 3]]);
+    cur += 4;
+    let origin = match page[cur] {
+        1 => AppPersonalityOrigin::WindowsPe32Plus,
+        2 => AppPersonalityOrigin::LinuxElf64,
+        3 => AppPersonalityOrigin::ClassicMac68k,
+        _ => AppPersonalityOrigin::NativeLiberate,
+    };
+    let app_title_len = page[cur + 1].min(MAX_APP_TITLE_BYTES as u8);
+    let item_count = page[cur + 2].min(MAX_HOISTED_MENU_ITEMS as u8);
+    cur += 4;
+
+    let mut app_title = [0u8; MAX_APP_TITLE_BYTES];
+    app_title.copy_from_slice(&page[cur..cur + MAX_APP_TITLE_BYTES]);
+    cur += MAX_APP_TITLE_BYTES;
+
+    let mut items = [MenuTopItem::empty(); MAX_HOISTED_MENU_ITEMS];
+    for ti in 0..(item_count as usize) {
+        if cur + 4 + MAX_MENU_ITEM_LABEL > MAILBOX_OFF_MENU_WIRE + MAILBOX_MENU_WIRE_CAP {
+            return None;
+        }
+        let command_id = u16::from_le_bytes([page[cur], page[cur + 1]]);
+        let label_len = page[cur + 2].min(MAX_MENU_ITEM_LABEL as u8);
+        let subitem_count = page[cur + 3].min(MAX_MENU_SUBITEMS as u8);
+        cur += 4;
+        let mut label = [0u8; MAX_MENU_ITEM_LABEL];
+        label.copy_from_slice(&page[cur..cur + MAX_MENU_ITEM_LABEL]);
+        cur += MAX_MENU_ITEM_LABEL;
+
+        let mut subitems = [MenuSubItem::empty(); MAX_MENU_SUBITEMS];
+        for si in 0..(subitem_count as usize) {
+            if cur + 6 + MAX_MENU_SUBITEM_LABEL + MAX_MENU_SHORTCUT_LABEL
+                > MAILBOX_OFF_MENU_WIRE + MAILBOX_MENU_WIRE_CAP
+            {
+                return None;
+            }
+            let scmd = u16::from_le_bytes([page[cur], page[cur + 1]]);
+            let flags = page[cur + 2];
+            let slen = page[cur + 3].min(MAX_MENU_SUBITEM_LABEL as u8);
+            let klen = page[cur + 4].min(MAX_MENU_SHORTCUT_LABEL as u8);
+            cur += 6;
+            let mut slabel = [0u8; MAX_MENU_SUBITEM_LABEL];
+            slabel.copy_from_slice(&page[cur..cur + MAX_MENU_SUBITEM_LABEL]);
+            cur += MAX_MENU_SUBITEM_LABEL;
+            let mut shortcut = [0u8; MAX_MENU_SHORTCUT_LABEL];
+            shortcut.copy_from_slice(&page[cur..cur + MAX_MENU_SHORTCUT_LABEL]);
+            cur += MAX_MENU_SHORTCUT_LABEL;
+            subitems[si] = MenuSubItem {
+                command_id: scmd,
+                flags,
+                label_len: slen,
+                shortcut_len: klen,
+                label: slabel,
+                shortcut,
+            };
+        }
+        items[ti] = MenuTopItem {
+            command_id,
+            label_len,
+            subitem_count,
+            label,
+            subitems,
+        };
+    }
+
+    Some(GlobalMenuBarExport {
+        window_id,
+        origin,
+        app_title_len,
+        app_title,
+        item_count,
+        items,
+    })
 }
 
 
@@ -529,5 +1123,61 @@ pub const fn assess_hardware_visual_tier(
             HardwarePerfTier::EmbeddedMinimal,
             VisualEffectsConfig::minimal_fast(),
         )
+    }
+}
+
+#[cfg(test)]
+mod step15b_mailbox_tests {
+    use super::*;
+
+    #[test]
+    fn verify_user_window_mailbox_and_menu_wire_roundtrip() {
+        let mut page = [0u8; 4096];
+        let mut hdr = UserWindowMailboxHeader::new_for_window(42, 3, 320, 200);
+        hdr.pointer_x = 128;
+        hdr.pointer_y = 96;
+        hdr.pointer_btn = 1;
+        hdr.write_to_page(&mut page);
+
+        let mut menu = GlobalMenuBarExport::new(
+            42,
+            AppPersonalityOrigin::NativeLiberate,
+            "Sandbox Studio",
+            &[("Palette", 10), ("Sandbox", 20)],
+        );
+        assert!(menu.add_subitem(0, MenuSubItem::new(SANDBOX_CMD_THEME_VIOLET, "Amethyst", "1")));
+        assert!(menu.add_subitem(1, MenuSubItem::new(SANDBOX_CMD_TRIGGER_FAULT, "Trigger Fault", "")));
+        encode_mailbox_menu_export(&mut page, &menu);
+
+        let decoded_hdr = UserWindowMailboxHeader::read_from_page(&page).unwrap();
+        assert_eq!(decoded_hdr.window_id, 42);
+        assert_eq!(decoded_hdr.user_pid, 3);
+        assert_eq!(decoded_hdr.pointer_x, 128);
+        assert_eq!(decoded_hdr.menu_dirty, 1);
+
+        let decoded_menu = decode_mailbox_menu_export(&page).unwrap();
+        assert_eq!(decoded_menu, menu);
+    }
+
+    #[test]
+    fn verify_step15c_binary_format_and_five_linux_distro_profiles() {
+        assert_eq!(BinaryFormatKind::from_manifest_str("pe32"), Some(BinaryFormatKind::Pe32));
+        assert_eq!(BinaryFormatKind::from_manifest_str("win16"), Some(BinaryFormatKind::Win16Ne));
+        assert_eq!(BinaryFormatKind::from_manifest_str("dos"), Some(BinaryFormatKind::DosMzCom));
+        assert_eq!(BinaryFormatKind::Custom(7).badge_str(), "PLUGIN");
+        assert_eq!(BinaryFormatKind::Custom(7).wire_code(), 0x0001_0007);
+
+        let distros = [
+            ("debian", LinuxDistroFlavor::Debian, "/lib/x86_64-linux-gnu"),
+            ("ubuntu", LinuxDistroFlavor::Ubuntu, "/usr/lib/x86_64-linux-gnu"),
+            ("fedora", LinuxDistroFlavor::Fedora, "/usr/lib64"),
+            ("arch", LinuxDistroFlavor::Arch, "/usr/lib"),
+            ("gentoo", LinuxDistroFlavor::Gentoo, "/lib64"),
+        ];
+        for (name, expected, must_path) in distros {
+            let parsed = LinuxDistroFlavor::from_manifest_str(name);
+            assert_eq!(parsed, expected);
+            assert!(parsed.default_ld_search_paths(true).contains(&must_path));
+        }
     }
 }
