@@ -341,6 +341,31 @@ impl BinaryFormatKind {
         }
     }
 
+    pub fn from_manifest_tag(tag: &str) -> Option<Self> {
+        let t = tag.trim();
+        if t.eq_ignore_ascii_case("elf64") || t.eq_ignore_ascii_case("linux64") {
+            Some(Self::Elf64)
+        } else if t.eq_ignore_ascii_case("elf32") || t.eq_ignore_ascii_case("linux32") {
+            Some(Self::Elf32)
+        } else if t.eq_ignore_ascii_case("pe32plus") || t.eq_ignore_ascii_case("win64") || t.eq_ignore_ascii_case("pe64") {
+            Some(Self::Pe32Plus)
+        } else if t.eq_ignore_ascii_case("pe32") || t.eq_ignore_ascii_case("win32") {
+            Some(Self::Pe32)
+        } else if t.eq_ignore_ascii_case("win16") || t.eq_ignore_ascii_case("ne") {
+            Some(Self::Win16Ne)
+        } else if t.eq_ignore_ascii_case("dos") || t.eq_ignore_ascii_case("mz") || t.eq_ignore_ascii_case("dos16") {
+            Some(Self::DosMzCom)
+        } else if t.eq_ignore_ascii_case("mac68k") {
+            Some(Self::ClassicMac68k)
+        } else if t.eq_ignore_ascii_case("macho") || t.eq_ignore_ascii_case("macho64") {
+            Some(Self::MachO64)
+        } else if t.eq_ignore_ascii_case("wasm") {
+            Some(Self::WebAssembly)
+        } else {
+            None
+        }
+    }
+
     pub const fn default_origin(self) -> AppPersonalityOrigin {
         match self {
             Self::Elf64 | Self::Elf32 => AppPersonalityOrigin::LinuxElf64,
@@ -405,6 +430,23 @@ impl LinuxDistroFlavor {
             Self::Arch => "Arch",
             Self::Gentoo => "Gentoo",
             Self::Custom(_) => "Linux-Custom",
+        }
+    }
+
+    pub fn from_manifest_tag(tag: &str) -> Self {
+        let t = tag.trim();
+        if t.eq_ignore_ascii_case("debian") {
+            Self::Debian
+        } else if t.eq_ignore_ascii_case("ubuntu") {
+            Self::Ubuntu
+        } else if t.eq_ignore_ascii_case("fedora") || t.eq_ignore_ascii_case("rhel") {
+            Self::Fedora
+        } else if t.eq_ignore_ascii_case("arch") || t.eq_ignore_ascii_case("archlinux") {
+            Self::Arch
+        } else if t.eq_ignore_ascii_case("gentoo") {
+            Self::Gentoo
+        } else {
+            Self::Generic
         }
     }
 
@@ -753,6 +795,73 @@ pub fn mb_read_i32(page: &[u8; 4096], off: usize) -> i32 {
 #[inline]
 pub fn mb_write_i32(page: &mut [u8; 4096], off: usize, val: i32) {
     mb_write_u32(page, off, val as u32);
+}
+
+
+/// 打包鍵盤事件至 32-bit 共享信箱字組：bit[0..16]=evdev keycode, bit[16..24]=modifiers, bit[24]=pressed
+#[inline]
+pub const fn pack_mailbox_key_event(keycode: u16, modifiers: u8, pressed: bool) -> u32 {
+    (keycode as u32) | ((modifiers as u32) << 16) | (if pressed { 1u32 << 24 } else { 0 })
+}
+
+#[inline]
+pub const fn unpack_mailbox_key_event(word: u32) -> (u16, u8, bool) {
+    (
+        (word & 0xFFFF) as u16,
+        ((word >> 16) & 0xFF) as u8,
+        ((word >> 24) & 1) != 0,
+    )
+}
+
+/// 推入鍵盤事件至共享信箱 32 格環形緩衝（若佇列滿則覆蓋最舊一筆，永不阻塞宿主合成器）
+pub fn mb_push_key_event(page: &mut [u8; 4096], keycode: u16, modifiers: u8, pressed: bool) {
+    let head = mb_read_u32(page, MAILBOX_OFF_KEY_RING_HEAD) as usize % MAILBOX_KEY_RING_CAP;
+    let tail = mb_read_u32(page, MAILBOX_OFF_KEY_RING_TAIL) as usize % MAILBOX_KEY_RING_CAP;
+    let next_head = (head + 1) % MAILBOX_KEY_RING_CAP;
+    let word = pack_mailbox_key_event(keycode, modifiers, pressed);
+    mb_write_u32(page, MAILBOX_OFF_KEY_RING_DATA + head * 4, word);
+    mb_write_u32(page, MAILBOX_OFF_KEY_EVENT, word);
+    if next_head == tail {
+        let adv_tail = (tail + 1) % MAILBOX_KEY_RING_CAP;
+        mb_write_u32(page, MAILBOX_OFF_KEY_RING_TAIL, adv_tail as u32);
+    }
+    mb_write_u32(page, MAILBOX_OFF_KEY_RING_HEAD, next_head as u32);
+}
+
+/// 從共享信箱環形緩衝彈出一筆鍵盤事件
+pub fn mb_pop_key_event(page: &mut [u8; 4096]) -> Option<(u16, u8, bool)> {
+    let head = mb_read_u32(page, MAILBOX_OFF_KEY_RING_HEAD) as usize % MAILBOX_KEY_RING_CAP;
+    let tail = mb_read_u32(page, MAILBOX_OFF_KEY_RING_TAIL) as usize % MAILBOX_KEY_RING_CAP;
+    if head == tail {
+        return None;
+    }
+    let word = mb_read_u32(page, MAILBOX_OFF_KEY_RING_DATA + tail * 4);
+    let next_tail = (tail + 1) % MAILBOX_KEY_RING_CAP;
+    mb_write_u32(page, MAILBOX_OFF_KEY_RING_TAIL, next_tail as u32);
+    Some(unpack_mailbox_key_event(word))
+}
+
+/// 寫入 UTF-8 剪貼簿文字至共享信箱 512B 緩衝區並更新序號
+pub fn mb_write_clipboard(page: &mut [u8; 4096], seq: u32, text: &str) -> usize {
+    let b = text.as_bytes();
+    let mut take = b.len().min(MAILBOX_CLIPBOARD_CAP);
+    while take > 0 && !text.is_char_boundary(take) {
+        take -= 1;
+    }
+    let dst = &mut page[MAILBOX_OFF_CLIPBOARD_DATA..MAILBOX_OFF_CLIPBOARD_DATA + MAILBOX_CLIPBOARD_CAP];
+    dst.fill(0);
+    dst[..take].copy_from_slice(&b[..take]);
+    mb_write_u32(page, MAILBOX_OFF_CLIPBOARD_LEN, take as u32);
+    mb_write_u32(page, MAILBOX_OFF_CLIPBOARD_SEQ, seq);
+    take
+}
+
+/// 讀取共享信箱剪貼簿序號與 UTF-8 內容
+pub fn mb_read_clipboard<'a>(page: &'a [u8; 4096]) -> (u32, &'a str) {
+    let seq = mb_read_u32(page, MAILBOX_OFF_CLIPBOARD_SEQ);
+    let len = (mb_read_u32(page, MAILBOX_OFF_CLIPBOARD_LEN) as usize).min(MAILBOX_CLIPBOARD_CAP);
+    let slice = &page[MAILBOX_OFF_CLIPBOARD_DATA..MAILBOX_OFF_CLIPBOARD_DATA + len];
+    (seq, core::str::from_utf8(slice).unwrap_or(""))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1179,5 +1288,25 @@ mod step15b_mailbox_tests {
             assert_eq!(parsed, expected);
             assert!(parsed.default_ld_search_paths(true).contains(&must_path));
         }
+    }
+
+    #[test]
+    fn verify_step15c3_mailbox_key_ring_and_clipboard_ipc() {
+        let mut page = [0u8; 4096];
+        mb_push_key_event(&mut page, 2, 0, true);
+        mb_push_key_event(&mut page, 46, 0x02, true);
+        assert_eq!(mb_pop_key_event(&mut page), Some((2, 0, true)));
+        assert_eq!(mb_pop_key_event(&mut page), Some((46, 0x02, true)));
+        assert_eq!(mb_pop_key_event(&mut page), None);
+
+        let n = mb_write_clipboard(&mut page, 7, "Liberate IPC Clipboard 你好");
+        assert!(n > 0);
+        let (seq, txt) = mb_read_clipboard(&page);
+        assert_eq!(seq, 7);
+        assert_eq!(txt, "Liberate IPC Clipboard 你好");
+
+        assert_eq!(BinaryFormatKind::from_manifest_tag("pe32"), Some(BinaryFormatKind::Pe32));
+        assert_eq!(BinaryFormatKind::from_manifest_tag("win16"), Some(BinaryFormatKind::Win16Ne));
+        assert_eq!(LinuxDistroFlavor::from_manifest_tag("gentoo"), LinuxDistroFlavor::Gentoo);
     }
 }
