@@ -2,13 +2,18 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+use alloc::vec::Vec;
+
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 
-pub mod font_atlas;
-
-use font_atlas::{
-    lookup_baked_glyph, BakedGlyph, FontRole, BODY_LINE_HEIGHT, FONT_PIXELS, HEADING_LINE_HEIGHT,
+pub use services_font::{
+    global_registered_face_count, register_global_font_bytes, register_global_noto_cjk_ttc,
+    set_global_cjk_region, CjkRegion, FontFamily, FontWeight, RasterizedGlyph, TextStyle,
 };
+
+pub const BODY_LINE_HEIGHT: u32 = 18;
+pub const HEADING_LINE_HEIGHT: u32 = 28;
 
 /// 分層圖形合成後端等級：向下相容 Pentium III VBE / GOP 線性顯存，向上原生對接 VirtIO-GPU 與現代 3D GPU
 #[repr(u8)]
@@ -34,27 +39,33 @@ impl RenderBackendTier {
     }
 }
 
-/// 動態萬國碼字型供應介面（支援日後自 VFS 直接掛載完整 .ttf / .otf / .bdf 字型快取）
-pub trait GlyphProvider {
-    fn resolve_glyph(&self, role: FontRole, ch: char) -> Option<(BakedGlyph, &[u8])>;
+#[inline]
+pub const fn style_for_scale(scale: u8) -> TextStyle {
+    if scale <= 1 {
+        TextStyle::UI_BODY
+    } else {
+        TextStyle::UI_HEADING
+    }
 }
 
-pub struct BuiltinFontAtlasProvider;
-
-impl GlyphProvider for BuiltinFontAtlasProvider {
-    #[inline]
-    fn resolve_glyph(&self, role: FontRole, ch: char) -> Option<(BakedGlyph, &[u8])> {
-        let g = lookup_baked_glyph(role, ch)?;
-        let len = (g.width as usize) * (g.height as usize);
-        let start = g.offset as usize;
-        Some((g, &FONT_PIXELS[start..start + len]))
+#[inline]
+pub const fn mono_style_for_scale(scale: u8) -> TextStyle {
+    if scale <= 1 {
+        TextStyle::MONO_BODY
+    } else {
+        TextStyle {
+            family: FontFamily::Mono,
+            weight: FontWeight::Bold,
+            size_px: 19,
+            line_height: 28,
+        }
     }
 }
 
 
 pub const Q16_ONE: i32 = 65_536;
 pub const MAX_DIRTY_RECTS: usize = 8;
-pub const MAX_SCENE_CMDS: usize = 320;
+pub const MAX_SCENE_CMDS: usize = usize::MAX;
 const L1_STRIP_WIDTH: usize = 1024;
 
 // ============================================================================
@@ -588,6 +599,15 @@ impl DirtyRegionSet {
         &self.rects[..self.count]
     }
 
+    /// 取得當前幀所有髒矩形之總包圍盒，供視錐剔除（Dirty-Frustum Culling）快速跳過無交集視窗
+    pub fn bounding_box(&self) -> Rect {
+        let mut acc = Rect::EMPTY;
+        for r in &self.rects[..self.count] {
+            acc = acc.union(*r);
+        }
+        acc
+    }
+
     pub fn mark_full(&mut self) {
         if !self.bounds.is_empty() {
             self.rects[0] = self.bounds;
@@ -612,6 +632,79 @@ impl DirtyRegionSet {
         } else {
             self.rects[MAX_DIRTY_RECTS - 1] = self.rects[MAX_DIRTY_RECTS - 1].union(clipped);
         }
+    }
+}
+
+/// 視窗遮擋剔除（Occlusion Culling）幾何分割器：
+/// 以無重疊子矩形集合精確追蹤視窗扣除所有上層不透明遮擋面後剩餘之可見範圍
+#[derive(Clone, Debug)]
+pub struct VisibleRegion {
+    rects: Vec<Rect>,
+}
+
+impl VisibleRegion {
+    pub fn from_rect(initial: Rect) -> Self {
+        let mut rects = Vec::new();
+        if !initial.is_empty() {
+            rects.push(initial);
+        }
+        Self { rects }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    #[inline]
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects
+    }
+
+    pub fn bounding_box(&self) -> Rect {
+        let mut acc = Rect::EMPTY;
+        for r in &self.rects {
+            acc = acc.union(*r);
+        }
+        acc
+    }
+
+    /// 從可見區域中精確扣除上層不透明遮擋矩形 `occluder`（保持子矩形互不重疊）
+    pub fn subtract(&mut self, occluder: Rect) {
+        if occluder.is_empty() || self.rects.is_empty() {
+            return;
+        }
+        let mut next = Vec::with_capacity(self.rects.len() + 3);
+        for &r in &self.rects {
+            let inter = r.intersect(occluder);
+            if inter.is_empty() {
+                next.push(r);
+                continue;
+            }
+            if inter.y > r.y {
+                next.push(Rect::new(r.x, r.y, r.w, inter.y - r.y));
+            }
+            if inter.bottom() < r.bottom() {
+                next.push(Rect::new(
+                    r.x,
+                    inter.bottom(),
+                    r.w,
+                    r.bottom() - inter.bottom(),
+                ));
+            }
+            if inter.x > r.x {
+                next.push(Rect::new(r.x, inter.y, inter.x - r.x, inter.h));
+            }
+            if inter.right() < r.right() {
+                next.push(Rect::new(
+                    inter.right(),
+                    inter.y,
+                    r.right() - inter.right(),
+                    inter.h,
+                ));
+            }
+        }
+        self.rects = next;
     }
 }
 
@@ -952,7 +1045,7 @@ pub enum DrawCmd<'a> {
     Text {
         x: u32,
         y: u32,
-        scale: u8,
+        style: TextStyle,
         text: &'a str,
         fg: RgbaColor,
     },
@@ -964,6 +1057,14 @@ pub enum DrawCmd<'a> {
     LiberateLockup {
         rect: Rect,
         color: RgbaColor,
+    },
+    RgbaSurface {
+        rect: Rect,
+        src_w: u16,
+        src_h: u16,
+        pixels: &'a [u32],
+        radius: u16,
+        opacity: u8,
     },
 }
 
@@ -980,7 +1081,8 @@ impl<'a> DrawCmd<'a> {
             | Self::BorderRect { rect, .. }
             | Self::RoundedRect { rect, .. }
             | Self::RoundedGradient { rect, .. }
-            | Self::RoundedBorder { rect, .. } => (rect.y, rect.bottom()),
+            | Self::RoundedBorder { rect, .. }
+            | Self::RgbaSurface { rect, .. } => (rect.y, rect.bottom()),
             Self::JellyRoundedRect { rect, jelly, .. }
             | Self::JellyRoundedBorder { rect, jelly, .. }
             | Self::JellyRoundedGradient { rect, jelly, .. } => {
@@ -999,51 +1101,207 @@ impl<'a> DrawCmd<'a> {
                 (y0, y1)
             }
             Self::Icon { y, size, .. } => (y, y.saturating_add(size as u32)),
-            Self::Text { y, scale, .. } => {
-                let lh = if scale <= 1 {
-                    BODY_LINE_HEIGHT
-                } else {
-                    HEADING_LINE_HEIGHT
-                };
-                (y, y.saturating_add(lh))
-            }
-}
+            Self::Text { y, style, .. } => (y, y.saturating_add(style.line_height as u32)),
+        }
     }
+
+    #[inline]
+    pub fn bounds(&self) -> Rect {
+        match *self {
+            Self::AuroraBackdrop { rect, .. }
+            | Self::SolidRect { rect, .. }
+            | Self::AlphaRect { rect, .. }
+            | Self::LiberateLogo { rect, .. }
+            | Self::LiberateLockup { rect, .. }
+            | Self::VerticalGradient { rect, .. }
+            | Self::BorderRect { rect, .. }
+            | Self::RoundedRect { rect, .. }
+            | Self::RoundedGradient { rect, .. }
+            | Self::RoundedBorder { rect, .. }
+            | Self::RgbaSurface { rect, .. } => rect,
+            Self::JellyRoundedRect { rect, jelly, .. }
+            | Self::JellyRoundedBorder { rect, jelly, .. }
+            | Self::JellyRoundedGradient { rect, jelly, .. } => jelly_outer_bounds(rect, jelly),
+            Self::DropShadow {
+                caster,
+                blur,
+                offset_y,
+                ..
+            } => {
+                let b = blur as i32;
+                let x0 = (caster.x as i32 - b).max(0) as u32;
+                let y0 = (caster.y as i32 + offset_y as i32 - b).max(0) as u32;
+                let x1 = (caster.right() as i32 + b).max(0) as u32;
+                let y1 = (caster.bottom() as i32 + offset_y as i32 + b).max(0) as u32;
+                Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+            }
+            Self::Icon { x, y, size, .. } => Rect::new(x, y, size as u32, size as u32),
+            Self::Text {
+                x,
+                y,
+                style,
+                text,
+                ..
+            } => {
+                let lh = style.line_height as u32;
+                let est_w = (text.len() as u32).saturating_mul(lh).saturating_add(16);
+                Rect::new(x.saturating_sub(4), y, est_w, lh)
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ClipSpan {
+    start: u32,
+    len: u16,
+    bounds: Rect,
+}
+
+impl ClipSpan {
+    const UNCLIPPED: Self = Self {
+        start: 0,
+        len: 0,
+        bounds: Rect::EMPTY,
+    };
+
+    const CULLED_ALL: Self = Self {
+        start: 0,
+        len: u16::MAX,
+        bounds: Rect::EMPTY,
+    };
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SceneCmdEntry<'a> {
+    cmd: DrawCmd<'a>,
+    cmd_bounds: Rect,
+    clip: ClipSpan,
 }
 
 pub struct SceneBuilder<'a> {
     bg_color: RgbColor,
-    count: usize,
-    cmds: [DrawCmd<'a>; MAX_SCENE_CMDS],
+    viewport_cull: Option<Rect>,
+    active_clip: ClipSpan,
+    cmds: Vec<SceneCmdEntry<'a>>,
+    clip_pool: Vec<Rect>,
 }
 
 impl<'a> SceneBuilder<'a> {
     pub const fn new(bg_color: RgbColor) -> Self {
         Self {
             bg_color,
-            count: 0,
-            cmds: [DrawCmd::SolidRect {
-                rect: Rect::EMPTY,
-                color: bg_color,
-            }; MAX_SCENE_CMDS],
+            viewport_cull: None,
+            active_clip: ClipSpan::UNCLIPPED,
+            cmds: Vec::new(),
+            clip_pool: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(bg_color: RgbColor, cmd_capacity: usize) -> Self {
+        Self {
+            bg_color,
+            viewport_cull: None,
+            active_clip: ClipSpan::UNCLIPPED,
+            cmds: Vec::with_capacity(cmd_capacity),
+            clip_pool: Vec::new(),
         }
     }
 
     pub fn clear(&mut self, bg_color: RgbColor) {
         self.bg_color = bg_color;
-        self.count = 0;
+        self.active_clip = ClipSpan::UNCLIPPED;
+        self.cmds.clear();
+        self.clip_pool.clear();
     }
 
-    pub const fn command_count(&self) -> usize {
-        self.count
+    /// 設定當前幀髒矩形視錐包圍盒：所有與該視錐無交集之繪圖指令將於提交階段直接 O(1) 剔除
+    pub fn set_viewport_cull(&mut self, viewport: Option<Rect>) {
+        self.viewport_cull = viewport;
+    }
+
+    pub const fn viewport_cull(&self) -> Option<Rect> {
+        self.viewport_cull
+    }
+
+    /// 設定後續繪圖指令之可見子矩形裁剪集合（由 `VisibleRegion` 計算得出，自動跳過被遮掩區域）
+    pub fn set_clip_rects(&mut self, rects: &[Rect]) {
+        if rects.is_empty() {
+            self.active_clip = ClipSpan::CULLED_ALL;
+            return;
+        }
+        let start = self.clip_pool.len() as u32;
+        let mut union_b = Rect::EMPTY;
+        let mut added = 0u16;
+        for &r in rects {
+            let clipped = if let Some(vp) = self.viewport_cull {
+                r.intersect(vp)
+            } else {
+                r
+            };
+            if !clipped.is_empty() && added < u16::MAX - 1 {
+                self.clip_pool.push(clipped);
+                union_b = union_b.union(clipped);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.active_clip = ClipSpan::CULLED_ALL;
+        } else {
+            self.active_clip = ClipSpan {
+                start,
+                len: added,
+                bounds: union_b,
+            };
+        }
+    }
+
+    #[inline]
+    pub fn clear_clip(&mut self) {
+        self.active_clip = ClipSpan::UNCLIPPED;
+    }
+
+    #[inline]
+    pub fn command_count(&self) -> usize {
+        self.cmds.len()
     }
 
     #[inline]
     pub fn push(&mut self, cmd: DrawCmd<'a>) {
-        if self.count < MAX_SCENE_CMDS {
-            self.cmds[self.count] = cmd;
-            self.count += 1;
+        if self.active_clip.len == ClipSpan::CULLED_ALL.len {
+            return;
         }
+        let cb = cmd.bounds();
+        if cb.is_empty() {
+            return;
+        }
+        if let Some(vp) = self.viewport_cull {
+            if cb.intersect(vp).is_empty() {
+                return;
+            }
+        }
+        if self.active_clip.len > 0 {
+            if cb.intersect(self.active_clip.bounds).is_empty() {
+                return;
+            }
+            let s = self.active_clip.start as usize;
+            let e = s + (self.active_clip.len as usize);
+            let mut hits_any = false;
+            for cr in &self.clip_pool[s..e] {
+                if !cb.intersect(*cr).is_empty() {
+                    hits_any = true;
+                    break;
+                }
+            }
+            if !hits_any {
+                return;
+            }
+        }
+        self.cmds.push(SceneCmdEntry {
+            cmd,
+            cmd_bounds: cb,
+            clip: self.active_clip,
+        });
     }
 
     pub fn aurora_backdrop(&mut self, rect: Rect, dim_alpha: u8) {
@@ -1228,11 +1486,19 @@ impl<'a> SceneBuilder<'a> {
     }
 
     pub fn text_rgba(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbaColor) {
+        self.text_styled(x, y, style_for_scale(scale.clamp(1, 3)), text, fg);
+    }
+
+    pub fn text_mono_rgba(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbaColor) {
+        self.text_styled(x, y, mono_style_for_scale(scale.clamp(1, 3)), text, fg);
+    }
+
+    pub fn text_styled(&mut self, x: u32, y: u32, style: TextStyle, text: &'a str, fg: RgbaColor) {
         if !text.is_empty() && fg.a > 0 {
             self.push(DrawCmd::Text {
                 x,
                 y,
-                scale: scale.clamp(1, 3),
+                style,
                 text,
                 fg,
             });
@@ -1253,8 +1519,8 @@ impl<'a> SceneBuilder<'a> {
         sink: &mut S,
         cache: &mut WallpaperCache,
     ) -> Result<usize, &'static str> {
-        for cmd in &self.cmds[..self.count] {
-            if let DrawCmd::AuroraBackdrop { dim_alpha, .. } = *cmd {
+        for entry in &self.cmds {
+            if let DrawCmd::AuroraBackdrop { dim_alpha, .. } = entry.cmd {
                 cache.ensure_baked(dim_alpha);
                 break;
             }
@@ -1270,19 +1536,35 @@ impl<'a> SceneBuilder<'a> {
     ) -> Result<usize, &'static str> {
         let mut strips_written = 0usize;
         let mut strip = [self.bg_color; L1_STRIP_WIDTH];
-        let mut active_indices = [0u16; MAX_SCENE_CMDS];
+        let mut drect_candidates: Vec<u32> = Vec::with_capacity(self.cmds.len().min(256));
+        let mut active_indices: Vec<u32> = Vec::with_capacity(self.cmds.len().min(256));
 
         for drect in dirty.rects() {
             if drect.is_empty() {
                 continue;
             }
+            drect_candidates.clear();
+            for (idx, entry) in self.cmds.iter().enumerate() {
+                if entry.cmd_bounds.intersect(*drect).is_empty() {
+                    continue;
+                }
+                if entry.clip.len > 0 && entry.clip.bounds.intersect(*drect).is_empty() {
+                    continue;
+                }
+                drect_candidates.push(idx as u32);
+            }
+
             for y in drect.y..drect.bottom() {
-                let mut act_len = 0usize;
-                for (idx, cmd) in self.cmds[..self.count].iter().enumerate() {
-                    let (y0, y1) = cmd.y_span();
+                active_indices.clear();
+                for &cidx in &drect_candidates {
+                    let entry = &self.cmds[cidx as usize];
+                    let (y0, y1) = entry.cmd.y_span();
                     if y >= y0 && y < y1 {
-                        active_indices[act_len] = idx as u16;
-                        act_len += 1;
+                        if entry.clip.len == 0
+                            || (y >= entry.clip.bounds.y && y < entry.clip.bounds.bottom())
+                        {
+                            active_indices.push(cidx);
+                        }
                     }
                 }
 
@@ -1293,15 +1575,43 @@ impl<'a> SceneBuilder<'a> {
                     let sx_end = sx + (sw as u32);
                     strip[..sw].fill(self.bg_color);
 
-                    for &cidx in &active_indices[..act_len] {
-                        rasterize_cmd_on_strip(
-                            &self.cmds[cidx as usize],
-                            sx,
-                            sx_end,
-                            y,
-                            &mut strip[..sw],
-                            cache,
-                        );
+                    for &cidx in &active_indices {
+                        let entry = &self.cmds[cidx as usize];
+                        if entry.cmd_bounds.right() <= sx || entry.cmd_bounds.x >= sx_end {
+                            continue;
+                        }
+                        if entry.clip.len == 0 {
+                            rasterize_cmd_on_strip(
+                                &entry.cmd,
+                                sx,
+                                sx_end,
+                                y,
+                                &mut strip[..sw],
+                                cache,
+                            );
+                        } else {
+                            let cs = entry.clip.start as usize;
+                            let ce = cs + (entry.clip.len as usize);
+                            for crect in &self.clip_pool[cs..ce] {
+                                if y < crect.y || y >= crect.bottom() {
+                                    continue;
+                                }
+                                let cx0 = sx.max(crect.x);
+                                let cx1 = sx_end.min(crect.right());
+                                if cx0 < cx1 {
+                                    let off0 = (cx0 - sx) as usize;
+                                    let off1 = (cx1 - sx) as usize;
+                                    rasterize_cmd_on_strip(
+                                        &entry.cmd,
+                                        cx0,
+                                        cx1,
+                                        y,
+                                        &mut strip[off0..off1],
+                                        cache,
+                                    );
+                                }
+                            }
+                        }
                     }
 
                     sink.write_rgb_strip(sx, y, &strip[..sw])?;
@@ -1330,6 +1640,30 @@ impl<'a> SceneBuilder<'a> {
             return;
         }
         let _ = self.push(DrawCmd::LiberateLockup { rect, color });
+    }
+
+    /// 貼上外部 User-Space 視窗共享 VMO ARGB8888 (`0xAARRGGBB`) 畫布（支援視窗動畫縮放、圓角裁切與透明度）
+    pub fn rgba_surface(
+        &mut self,
+        rect: Rect,
+        src_w: u16,
+        src_h: u16,
+        pixels: &'a [u32],
+        radius: u16,
+        opacity: u8,
+    ) {
+        let needed = (src_w as usize).saturating_mul(src_h as usize);
+        if rect.is_empty() || src_w == 0 || src_h == 0 || opacity == 0 || pixels.len() < needed {
+            return;
+        }
+        let _ = self.push(DrawCmd::RgbaSurface {
+            rect,
+            src_w,
+            src_h,
+            pixels,
+            radius,
+            opacity,
+        });
     }
 }
 
@@ -2124,6 +2458,90 @@ fn rasterize_cmd_on_strip(
                 }
             }
         }
+        DrawCmd::RgbaSurface {
+            rect,
+            src_w,
+            src_h,
+            pixels,
+            radius,
+            opacity,
+        } => {
+            let ox0 = rect.x.max(sx);
+            let ox1 = rect.right().min(sx_end);
+            let needed = (src_w as usize).saturating_mul(src_h as usize);
+            if ox1 <= ox0 || rect.w == 0 || rect.h == 0 || needed == 0 || pixels.len() < needed {
+                return;
+            }
+            let dy = y.saturating_sub(rect.y);
+            let sy = (((dy as u64) * (src_h as u64)) / (rect.h as u64))
+                .min((src_h as u64).saturating_sub(1)) as usize;
+            let row_base = sy * (src_w as usize);
+            let rad = (radius as u32).min(rect.w / 2).min(rect.h / 2);
+
+            // 1:1 無縮放無圓角快速掃描線路徑（常態桌面外部視窗渲染零除法）
+            if rad == 0 && rect.w == (src_w as u32) && opacity == 255 {
+                let start_dx = (ox0 - rect.x) as usize;
+                let count = (ox1 - ox0) as usize;
+                let src_slice = &pixels[row_base + start_dx..row_base + start_dx + count];
+                let dst_slice = &mut strip[(ox0 - sx) as usize..(ox1 - sx) as usize];
+                for (dst_px, &argb) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                    let a = ((argb >> 24) & 0xFF) as u8;
+                    let r = ((argb >> 16) & 0xFF) as u8;
+                    let g = ((argb >> 8) & 0xFF) as u8;
+                    let b = (argb & 0xFF) as u8;
+                    if a == 255 {
+                        *dst_px = RgbColor::rgb(r, g, b);
+                    } else if a > 0 {
+                        *dst_px = RgbaColor::rgba(r, g, b, a).blend_over(*dst_px);
+                    }
+                }
+                return;
+            }
+
+            let corner_dy = if rad > 0 && dy < rad {
+                Some(rad - 1 - dy)
+            } else if rad > 0 && dy >= rect.h - rad {
+                Some(dy - (rect.h - rad))
+            } else {
+                None
+            };
+            let r_sq = rad * rad;
+
+            for x in ox0..ox1 {
+                let dx = x - rect.x;
+                if let Some(cdy) = corner_dy {
+                    let cdx = if dx < rad {
+                        Some(rad - 1 - dx)
+                    } else if dx >= rect.w - rad {
+                        Some(dx - (rect.w - rad))
+                    } else {
+                        None
+                    };
+                    if let Some(cx_dist) = cdx {
+                        if cx_dist * cx_dist + cdy * cdy > r_sq {
+                            continue;
+                        }
+                    }
+                }
+                let src_x = (((dx as u64) * (src_w as u64)) / (rect.w as u64))
+                    .min((src_w as u64).saturating_sub(1)) as usize;
+                let argb = pixels[row_base + src_x];
+                let a = ((argb >> 24) & 0xFF) as u32;
+                let eff_a = ((a * (opacity as u32) + 127) / 255) as u8;
+                if eff_a == 0 {
+                    continue;
+                }
+                let r = ((argb >> 16) & 0xFF) as u8;
+                let g = ((argb >> 8) & 0xFF) as u8;
+                let b = (argb & 0xFF) as u8;
+                let slot = &mut strip[(x - sx) as usize];
+                if eff_a == 255 {
+                    *slot = RgbColor::rgb(r, g, b);
+                } else {
+                    *slot = RgbaColor::rgba(r, g, b, eff_a).blend_over(*slot);
+                }
+            }
+        }
             DrawCmd::LiberateLogo { rect, color } => {
             let ox0 = rect.x.max(sx);
             let ox1 = rect.right().min(sx_end);
@@ -2265,27 +2683,18 @@ fn rasterize_cmd_on_strip(
         DrawCmd::Text {
             x,
             y: ty,
-            scale,
+            style,
             text,
             fg,
         } => {
-            rasterize_smooth_text_on_strip(x, ty, scale, text, fg, sx, sx_end, y, strip);
+            rasterize_smooth_text_on_strip(x, ty, style, text, fg, sx, sx_end, y, strip);
         }
     }
 }
 
 // ============================================================================
-// 4. UTF-8 Unicode (PingFang HK + Sans-Serif) 256 階灰階抗鋸齒文字光柵引擎
+// 4. UTF-8 OpenType/TrueType (Inter + JetBrains Mono + Noto Sans CJK) 256 階抗鋸齒管線
 // ============================================================================
-
-#[inline]
-pub const fn role_for_scale(scale: u8) -> FontRole {
-    if scale <= 1 {
-        FontRole::Body
-    } else {
-        FontRole::Heading
-    }
-}
 
 #[inline]
 pub const fn line_height_for_scale(scale: u8) -> u32 {
@@ -2296,26 +2705,25 @@ pub const fn line_height_for_scale(scale: u8) -> u32 {
     }
 }
 
-/// 以 UTF-8 Unicode `char` 逐字量度真實排版像素寬度（支援中英數混排）
+/// 以當前系統 UI 字族（Inter + 思源黑體）逐字量度真實像素寬度
 pub fn measure_text_width(text: &str, scale: u8) -> u32 {
-    let role = role_for_scale(scale);
-    let fallback_adv = if matches!(role, FontRole::Body) { 8u32 } else { 13u32 };
-    let mut w = 0u32;
-    for ch in text.chars() {
-        if let Some(g) = lookup_baked_glyph(role, ch) {
-            w = w.saturating_add(g.advance as u32);
-        } else {
-            w = w.saturating_add(fallback_adv);
-        }
-    }
-    w
+    services_font::measure_global_text(style_for_scale(scale), text)
+}
+
+/// 以當前系統等寬字族（JetBrains Mono + 等寬思源黑體）量度終端機與程式碼寬度
+pub fn measure_mono_text_width(text: &str, scale: u8) -> u32 {
+    services_font::measure_global_text(mono_style_for_scale(scale), text)
+}
+
+pub fn measure_styled_text_width(text: &str, style: TextStyle) -> u32 {
+    services_font::measure_global_text(style, text)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rasterize_smooth_text_on_strip(
     tx: u32,
     ty: u32,
-    scale: u8,
+    style: TextStyle,
     text: &str,
     fg: RgbaColor,
     sx: u32,
@@ -2326,49 +2734,37 @@ fn rasterize_smooth_text_on_strip(
     if tx >= sx_end || y < ty {
         return;
     }
-    let role = role_for_scale(scale);
-    let lh = line_height_for_scale(scale);
     let rel_y = y - ty;
-    if rel_y >= lh {
+    if rel_y >= (style.line_height as u32) {
         return;
     }
-
-    let fallback_adv = if matches!(role, FontRole::Body) { 8u32 } else { 13u32 };
-    let mut pen_x = tx as i32;
-
-    for ch in text.chars() {
-        if pen_x >= sx_end as i32 {
-            break;
-        }
-        let Some(g) = lookup_baked_glyph(role, ch) else {
-            pen_x += fallback_adv as i32;
-            continue;
-        };
-
-        if g.width > 0 && (rel_y as u8) < g.height {
-            let draw_x0 = (pen_x + (g.x_offset as i32)).max(0) as u32;
-            let draw_x1 = draw_x0 + (g.width as u32);
-            if draw_x1 > sx && draw_x0 < sx_end {
-                let ox0 = draw_x0.max(sx);
-                let ox1 = draw_x1.min(sx_end);
-                let row_base = (g.offset as usize) + (rel_y as usize) * (g.width as usize);
-                for px in ox0..ox1 {
-                    let col = (px - draw_x0) as usize;
-                    let cov = FONT_PIXELS[row_base + col];
-                    if cov > 0 {
-                        let idx = (px - sx) as usize;
-                        strip[idx] = scale_rgba(fg, cov).blend_over(strip[idx]);
-                    }
-                }
-            }
-        }
-        pen_x += g.advance as i32;
-    }
+    services_font::rasterize_global_text_scanline(style, text, tx, rel_y, sx, sx_end, |px, cov| {
+        let idx = (px - sx) as usize;
+        strip[idx] = scale_rgba(fg, cov).blend_over(strip[idx]);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ensure_open_source_fonts_loaded_for_test() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let inter_r: &'static [u8] =
+                Box::leak(std::fs::read("../../build/fonts/Inter-Regular.ttf").unwrap().into_boxed_slice());
+            let inter_b: &'static [u8] =
+                Box::leak(std::fs::read("../../build/fonts/Inter-Bold.ttf").unwrap().into_boxed_slice());
+            let jb_m: &'static [u8] =
+                Box::leak(std::fs::read("../../build/fonts/JetBrainsMono-Regular.ttf").unwrap().into_boxed_slice());
+            let noto: &'static [u8] =
+                Box::leak(std::fs::read("../../build/fonts/NotoSansCJK-Regular.ttc").unwrap().into_boxed_slice());
+            register_global_font_bytes(inter_r, 0, FontFamily::UiSans, FontWeight::Regular, false);
+            register_global_font_bytes(inter_b, 0, FontFamily::UiSans, FontWeight::Bold, false);
+            register_global_font_bytes(jb_m, 0, FontFamily::Mono, FontWeight::Regular, false);
+            register_global_noto_cjk_ttc(noto);
+        });
+    }
 
     struct MemorySurfaceSink {
         width: u32,
@@ -2463,6 +2859,7 @@ mod tests {
     #[test]
     fn verify_step13a_sdf_rounded_rect_antialiasing_and_proportional_font() {
         // 1. 驗證比例字距：窄字元 "iii" 明顯窄於寬字元 "MMM"
+        ensure_open_source_fonts_loaded_for_test();
         assert!(measure_text_width("iii", 1) < measure_text_width("MMM", 1));
 
         // 2. 驗證 SDF 圓角矩形：最外頂角像素完全透明、圓弧過渡像素具抗鋸齒半透明混色、中心完全覆蓋
@@ -2491,6 +2888,7 @@ mod tests {
         assert_eq!(RenderBackendTier::VirtioGpu2d.label(), "VirtIO-GPU 2D DMA");
 
         // 驗證 UTF-8 繁體中文字串真實寬度量度與 256 階抗鋸齒渲染（絕不退化成亂碼或全空）
+        ensure_open_source_fonts_loaded_for_test();
         let w_zh = measure_text_width("所有應用程式", 1);
         let w_ko = measure_text_width("제주어", 1);
         let w_ja = measure_text_width("関西弁", 1);
@@ -2578,6 +2976,41 @@ mod tests {
         assert!(liberate_lockup_contains(r, 436, 290));
         assert!(liberate_lockup_contains(r, 469, 266));
         assert!(liberate_lockup_contains(r, 642, 282));
+    }
+
+
+    #[test]
+    fn verify_unbounded_scene_builder_and_occlusion_clip_culling() {
+        let mut scene = SceneBuilder::new(RgbColor::rgb(0x10, 0x10, 0x20));
+        // 1. 驗證動態無上限指令緩衝區（連續推入 4000 條指令不截斷）
+        for i in 0..4000u32 {
+            scene.solid_rect(Rect::new(i % 400, (i / 400) * 4, 3, 3), RgbColor::rgb(0xAA, 0xBB, 0xCC));
+        }
+        assert_eq!(scene.command_count(), 4000);
+
+        // 2. 驗證 VisibleRegion L 形層疊遮擋與多視窗聯合完全遮擋
+        let mut vis = VisibleRegion::from_rect(Rect::new(100, 100, 500, 400));
+        vis.subtract(Rect::new(126, 113, 500, 400));
+        assert!(!vis.is_empty());
+        let exposed_area: u64 = vis.rects().iter().map(|r| (r.w as u64) * (r.h as u64)).sum();
+        let expected_area: u64 = (500 * 400) - (474 * 387);
+        assert_eq!(exposed_area, expected_area);
+
+        // 兩個並排視窗共同完全覆蓋底層視窗 -> 剩餘可見區域應為空
+        let mut full_cov = VisibleRegion::from_rect(Rect::new(100, 100, 400, 300));
+        full_cov.subtract(Rect::new(80, 80, 230, 340));
+        full_cov.subtract(Rect::new(310, 80, 230, 340));
+        assert!(full_cov.is_empty());
+
+        // 3. 驗證 ClipSpan 提交期剔除：落於被遮掩腹地內之元件在 push() 時直接被丟棄
+        scene.clear(RgbColor::rgb(0x10, 0x10, 0x20));
+        scene.set_clip_rects(vis.rects());
+        // 完全位於 (126..600, 113..500) 被遮擋區內的圖元與文字 -> 應被直接剔除
+        scene.solid_rect(Rect::new(200, 200, 120, 80), RgbColor::rgb(0xFF, 0x00, 0x00));
+        assert_eq!(scene.command_count(), 0);
+        // 位於左上角露出邊緣 (104, 102) 的標題元素 -> 應被保留
+        scene.solid_rect(Rect::new(104, 102, 40, 10), RgbColor::rgb(0x00, 0xFF, 0x00));
+        assert_eq!(scene.command_count(), 1);
     }
 
 }
