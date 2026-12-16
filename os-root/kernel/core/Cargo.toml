@@ -15,3 +15,4 @@ services-drv-virtio-gpu = { path = "../../services/drv-virtio-gpu" }
 abi = { workspace = true }
 kernel-hal = { workspace = true }
 services-vfs-server = { path = "../../services/vfs-server" }
+services-font = { path = "../../services/font" }
