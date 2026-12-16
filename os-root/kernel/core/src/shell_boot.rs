@@ -9,6 +9,9 @@ use crate::disk_persist::{
     load_latest_record_from_disk, BlockDeviceIo, DiskPersistError, PersistedSystemRecord,
     DEFAULT_DISK_VOLUME_KEY, MIN_PERSIST_DISK_SECTORS,
 };
+use crate::pmm::{has_global_pmm, GlobalPmmFrameAlloc};
+use crate::sandbox_win::{SandboxStepEvent, UserWindowProcessManager};
+use crate::vmm::FrameAllocator;
 use crate::virtio_bus::{live_blk_capacity_sectors, poll_all_live_virtio_inputs};
 use crate::virtio_gpu::{
     live_gpu_backing_extents, live_gpu_dimensions, live_gpu_flushed_rects,
@@ -304,6 +307,9 @@ pub struct LiveDesktopSession {
     disk_sync_count: u32,
     terminal_sync_feedback: bool,
     use_virtio_gpu: bool,
+    sandbox_mgr: UserWindowProcessManager,
+    sandbox_host_tick: u32,
+    last_sandbox_step_us: u64,
 }
 
 impl LiveDesktopSession {
@@ -357,8 +363,9 @@ impl LiveDesktopSession {
             gpu.backing_extents as u16,
             gpu.driver.flushed_rects(),
         );
-        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
-        self.shell.build_scene(&mut scene);
+        let est_cap = 96 + self.shell.visible_window_count() * 64;
+        let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, est_cap);
+        self.shell.build_scene_dirty(&mut scene, &self.dirty);
         let flushed = {
             let mut cache = WALLPAPER_CACHE.lock();
             present_scene_to_bound_gpu::<H, T>(gpu, backing, &scene, &self.dirty, &mut cache)?
@@ -394,6 +401,12 @@ impl LiveDesktopSession {
             self.shell.set_visual_effects(rec.visual_effects, &mut self.dirty);
         }
         self.shell.set_desktop_icon_grid_layout(rec.desktop_icon_grid, &mut self.dirty);
+        self.shell.apply_taskbar_persistence_state(
+            rec.taskbar_pinned_mask,
+            rec.taskbar_order,
+            rec.taskbar_order_len,
+            &mut self.dirty,
+        );
         self.shell.set_clock_use_24h(rec.clock_use_24h, &mut self.dirty);
         self.shell.set_clock_show_seconds(rec.clock_show_seconds, &mut self.dirty);
         self.shell.set_tz_offset_minutes(rec.tz_offset_min, &mut self.dirty);
@@ -439,6 +452,7 @@ impl LiveDesktopSession {
         if let Ok(st) = mount_res {
             self.lbfs_mounted = true;
             self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+            self.sync_app_registry_from_lbfs(dev);
             self.refresh_shell_dir(dev, "/");
         }
         Ok(loaded.generation)
@@ -503,6 +517,55 @@ impl LiveDesktopSession {
         self.refresh_shell_dir(dev, cwd_s);
     }
 
+    /// 掃描真實 LBFS `/apps/*.lba` 描述檔並動態更新桌面與 Start Menu 應用程式註冊表
+    pub fn sync_app_registry_from_lbfs<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        if !self.lbfs_mounted {
+            return;
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        {
+            let mut adapter = LbfsBlkAdapter(dev);
+            let _ = self.lbfs.ensure_default_app_manifests(&mut adapter, now_s);
+        }
+        let mut raw_entries = [services_vfs_server::DirEntry::empty(); 32];
+        let Ok(cnt) = self.lbfs.list_dir("/apps", &mut raw_entries) else {
+            return;
+        };
+        self.shell.begin_app_registry_reload();
+        let mut path_buf = [0u8; 64];
+        let mut content_buf = [0u8; 1024];
+        let prefix = b"/apps/";
+        path_buf[..prefix.len()].copy_from_slice(prefix);
+
+        for entry in &raw_entries[..cnt] {
+            if entry.kind != NodeKind::File {
+                continue;
+            }
+            let name = entry.name_str();
+            if !name.ends_with(".lba") {
+                continue;
+            }
+            let nb = name.as_bytes();
+            if prefix.len() + nb.len() > path_buf.len() {
+                continue;
+            }
+            path_buf[prefix.len()..prefix.len() + nb.len()].copy_from_slice(nb);
+            let Ok(full_path) = core::str::from_utf8(&path_buf[..prefix.len() + nb.len()]) else {
+                continue;
+            };
+            let rd = {
+                let mut adapter = LbfsBlkAdapter(dev);
+                self.lbfs.read_file(&mut adapter, full_path, &mut content_buf)
+            };
+            if let Ok(n) = rd {
+                if let Ok(txt) = core::str::from_utf8(&content_buf[..n]) {
+                    let _ = self.shell.ingest_app_manifest_text(txt);
+                }
+            }
+        }
+        self.shell.finish_app_registry_reload(&mut self.dirty);
+    }
+
     pub fn process_vfs_requests_with_dev<D: BlockDeviceIo>(&mut self, dev: &mut D) {
         if !self.lbfs_mounted {
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
@@ -513,6 +576,7 @@ impl LiveDesktopSession {
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
                 self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+                self.sync_app_registry_from_lbfs(dev);
                 self.refresh_shell_dir(dev, "/");
             }
         }
@@ -526,12 +590,13 @@ impl LiveDesktopSession {
                 VfsShellOp::ChangeDirTerm => {
                     let mut probe = [services_vfs_server::DirEntry::empty(); 1];
                     if self.lbfs.list_dir(p, &mut probe).is_ok() {
-                        self.refresh_shell_dir(dev, p);
+                        self.shell.set_terminal_cwd(p);
                         let mut line = services_desktop_shell::terminal::TermLine::with_tone(
                             services_desktop_shell::terminal::TermLineTone::Muted,
                         );
                         let _ = core::fmt::Write::write_fmt(&mut line, format_args!("cwd -> {}", p));
                         self.shell.terminal_mut_push_line(line);
+                        self.dirty.mark_full();
                     } else {
                         let mut err = services_desktop_shell::terminal::TermLine::with_tone(
                             services_desktop_shell::terminal::TermLineTone::Error,
@@ -583,6 +648,7 @@ impl LiveDesktopSession {
                     }
                 }
                 VfsShellOp::ReadFile => {
+                    // 檔案管理員單擊預覽：只更新底部抽屜預覽，絕不污染終端機
                     let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
                     let rd = {
                         let mut adapter = LbfsBlkAdapter(dev);
@@ -592,6 +658,40 @@ impl LiveDesktopSession {
                         Ok(n) => {
                             let g = self.lbfs.stats().generation;
                             self.shell.apply_vfs_file_result(p, &buf[..n], g, &mut self.dirty);
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback_scoped("read error", g, false, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::OpenFileViewer => {
+                    // 檔案管理員雙擊開啟：以獨立「文字檢視器」視窗呈現完整內容，絕不污染終端機
+                    let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
+                    let rd = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                    };
+                    match rd {
+                        Ok(n) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.open_text_viewer_with_content(p, &buf[..n], g, &mut self.dirty);
+                        }
+                        Err(_) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.apply_vfs_op_feedback_scoped("open failed", g, false, false, &mut self.dirty);
+                        }
+                    }
+                }
+                VfsShellOp::ReadFileTerm => {
+                    // 終端機 `cat` 指令：僅輸出至終端機
+                    let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
+                    let rd = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                    };
+                    match rd {
+                        Ok(n) => {
                             let txt = core::str::from_utf8(&buf[..n]).unwrap_or("<binary>");
                             for tline in txt.lines() {
                                 let mut line = services_desktop_shell::terminal::TermLine::with_tone(
@@ -600,10 +700,11 @@ impl LiveDesktopSession {
                                 let _ = core::fmt::Write::write_str(&mut line, tline);
                                 self.shell.terminal_mut_push_line(line);
                             }
+                            self.dirty.mark_full();
                         }
                         Err(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("read error", g, false, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("cat: read error", g, false, true, &mut self.dirty);
                         }
                     }
                 }
@@ -615,12 +716,12 @@ impl LiveDesktopSession {
                     match r {
                         Ok(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("mkdir ok", g, true, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("mkdir ok", g, true, req.from_terminal, &mut self.dirty);
                             self.refresh_current_shell_dir(dev);
                         }
                         Err(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("mkdir failed", g, false, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("mkdir failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
                 }
@@ -632,13 +733,18 @@ impl LiveDesktopSession {
                     match r {
                         Ok(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_file_result(p, req.data_bytes(), g, &mut self.dirty);
-                            self.shell.apply_vfs_op_feedback("write committed", g, true, &mut self.dirty);
+                            if !req.from_terminal {
+                                self.shell.apply_vfs_file_result(p, req.data_bytes(), g, &mut self.dirty);
+                            }
+                            self.shell.apply_vfs_op_feedback_scoped("write committed", g, true, req.from_terminal, &mut self.dirty);
+                            if p.starts_with("/apps/") {
+                                self.sync_app_registry_from_lbfs(dev);
+                            }
                             self.refresh_current_shell_dir(dev);
                         }
                         Err(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("write failed", g, false, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("write failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
                 }
@@ -650,12 +756,15 @@ impl LiveDesktopSession {
                     match r {
                         Ok(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("removed", g, true, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("removed", g, true, req.from_terminal, &mut self.dirty);
+                            if p.starts_with("/apps/") {
+                                self.sync_app_registry_from_lbfs(dev);
+                            }
                             self.refresh_current_shell_dir(dev);
                         }
                         Err(_) => {
                             let g = self.lbfs.stats().generation;
-                            self.shell.apply_vfs_op_feedback("remove failed", g, false, &mut self.dirty);
+                            self.shell.apply_vfs_op_feedback_scoped("remove failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
                 }
@@ -695,6 +804,8 @@ impl LiveDesktopSession {
         let prev_ime_mask = self.shell.enabled_ime_mask();
         let prev_vfx = self.shell.visual_effects();
         let prev_icons = self.shell.desktop_icon_grid_layout();
+        let prev_tb_mask = self.shell.taskbar_pinned_mask();
+        let (prev_tb_ord, prev_tb_len) = self.shell.taskbar_pinned_order_wire();
         let prev_24h = self.shell.clock_use_24h();
         let prev_sec = self.shell.clock_show_seconds();
         let prev_tz = self.shell.tz_offset_minutes();
@@ -748,6 +859,8 @@ impl LiveDesktopSession {
         let cur_ime_mask = self.shell.enabled_ime_mask();
         let cur_vfx = self.shell.visual_effects();
         let cur_icons = self.shell.desktop_icon_grid_layout();
+        let cur_tb_mask = self.shell.taskbar_pinned_mask();
+        let (cur_tb_ord, cur_tb_len) = self.shell.taskbar_pinned_order_wire();
         let cur_24h = self.shell.clock_use_24h();
         let cur_sec = self.shell.clock_show_seconds();
         let cur_tz = self.shell.tz_offset_minutes();
@@ -758,12 +871,18 @@ impl LiveDesktopSession {
             || cur_ime_mask != prev_ime_mask
             || cur_vfx != prev_vfx
             || cur_icons != prev_icons
+            || cur_tb_mask != prev_tb_mask
+            || cur_tb_ord != prev_tb_ord
+            || cur_tb_len != prev_tb_len
             || cur_24h != prev_24h
             || cur_sec != prev_sec
             || cur_tz != prev_tz
             || cur_mdm != prev_mdm
         {
             self.persisted.desktop_icon_grid = cur_icons;
+            self.persisted.taskbar_pinned_mask = cur_tb_mask;
+            self.persisted.taskbar_order = cur_tb_ord;
+            self.persisted.taskbar_order_len = cur_tb_len;
             self.persisted.clock_use_24h = cur_24h;
             self.persisted.clock_show_seconds = cur_sec;
             self.persisted.tz_offset_min = cur_tz;
@@ -795,6 +914,174 @@ impl LiveDesktopSession {
         self.sync_shell_storage_telemetry();
     }
 
+    pub const fn sandbox_manager(&self) -> &UserWindowProcessManager {
+        &self.sandbox_mgr
+    }
+
+    /// 處理 Desktop Shell 產生的外部視窗建立／關閉／滑鼠塗鴉／選單指令，並以指定配置器步進所有真實 User-Space 行程
+    pub fn step_sandbox_processes_with_alloc<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        alloc: &mut A,
+        force_step: bool,
+    ) -> usize {
+        struct StackFmt<'a> {
+            buf: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for StackFmt<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let b = s.as_bytes();
+                let take = b.len().min(self.buf.len().saturating_sub(self.len));
+                self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+                self.len += take;
+                Ok(())
+            }
+        }
+
+        let mut had_activity = false;
+
+        for wid in self.shell.take_pending_sandbox_kills() {
+            if let Some((pid, streak, true, reclaimed)) =
+                self.sandbox_mgr.force_kill_with_report::<H, A>(wid, alloc)
+            {
+                if reclaimed > 0 {
+                    let mut raw = [0u8; 96];
+                    let msg_len = {
+                        let mut f = StackFmt { buf: &mut raw, len: 0 };
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut f,
+                            format_args!(
+                                "Sandbox PID #{} hang preempted x{} — killed ({} pages freed)",
+                                pid, streak, reclaimed
+                            ),
+                        );
+                        f.len
+                    };
+                    let note = core::str::from_utf8(&raw[..msg_len])
+                        .unwrap_or("Sandbox hung process force-killed");
+                    self.shell.notify_sandbox_toast(note, &mut self.dirty);
+                    self.animating = true;
+                }
+            }
+            had_activity = true;
+        }
+
+        for (wid, origin) in self.shell.take_pending_sandbox_spawns() {
+            match self
+                .sandbox_mgr
+                .spawn_sandbox_window::<H, A>(wid, origin, alloc)
+            {
+                Ok(pid) => {
+                    if let Some(p) = self.sandbox_mgr.find_by_window(wid) {
+                        let menu = p.cached_menu;
+                        self.shell.attach_sandbox_pid(wid, pid, menu, &mut self.dirty);
+                    }
+                    had_activity = true;
+                }
+                Err(_) => {
+                    self.shell.handle_sandbox_terminated(
+                        wid,
+                        Some("Sandbox alloc failed (PMM full)"),
+                        &mut self.dirty,
+                    );
+                }
+            }
+        }
+
+        for (wid, rx, ry, btn) in self.shell.take_pending_sandbox_pointers() {
+            self.sandbox_mgr.set_pointer_state::<H>(wid, rx, ry, btn);
+            had_activity = true;
+        }
+
+        for cmd in self.shell.drain_pending_menu_commands() {
+            if self
+                .sandbox_mgr
+                .send_menu_command::<H>(cmd.window_id, cmd.command_id)
+            {
+                had_activity = true;
+            }
+        }
+
+        if self.sandbox_mgr.active_count() == 0 {
+            return 0;
+        }
+
+        let now_us = monotonic_micros();
+        if !force_step && !had_activity && now_us.saturating_sub(self.last_sandbox_step_us) < 33_000 {
+            return 0;
+        }
+        self.last_sandbox_step_us = now_us;
+        self.sandbox_host_tick = self.sandbox_host_tick.wrapping_add(1);
+
+        let events = self
+            .sandbox_mgr
+            .step_all_processes::<H, A>(self.sandbox_host_tick, alloc);
+        let ev_count = events.len();
+        for ev in events {
+            match ev {
+                SandboxStepEvent::FrameYielded {
+                    window_id,
+                    frame_seq,
+                    menu_updated,
+                    ..
+                } => {
+                    if let Some(p) = self.sandbox_mgr.find_by_window(window_id) {
+                        let maybe_menu = if menu_updated { Some(p.cached_menu) } else { None };
+                        self.shell.update_sandbox_surface(
+                            window_id,
+                            frame_seq,
+                            &p.host_canvas_cache,
+                            maybe_menu,
+                            &mut self.dirty,
+                        );
+                    }
+                }
+                SandboxStepEvent::ProcessPreempted {
+                    window_id,
+                    consecutive_preempts,
+                    unresponsive,
+                    ..
+                } => {
+                    self.shell.mark_sandbox_preempted(
+                        window_id,
+                        consecutive_preempts,
+                        unresponsive,
+                        &mut self.dirty,
+                    );
+                }
+                SandboxStepEvent::GracefulExit { window_id, .. } => {
+                    self.shell
+                        .handle_sandbox_terminated(window_id, None, &mut self.dirty);
+                }
+                SandboxStepEvent::FaultIsolated {
+                    window_id,
+                    pid,
+                    fault_vaddr,
+                    reclaimed_frames,
+                    ..
+                } => {
+                    let mut raw = [0u8; 96];
+                    let msg_len = {
+                        let mut f = StackFmt { buf: &mut raw, len: 0 };
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut f,
+                            format_args!(
+                                "Sandbox PID #{} #PF@0x{:x} isolated ({} pages freed)",
+                                pid, fault_vaddr, reclaimed_frames
+                            ),
+                        );
+                        f.len
+                    };
+                    let note = core::str::from_utf8(&raw[..msg_len]).unwrap_or("Sandbox #PF isolated");
+                    self.shell
+                        .handle_sandbox_terminated(window_id, Some(note), &mut self.dirty);
+                    self.animating = true;
+                }
+            }
+        }
+        ev_count
+    }
+
     /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
     #[inline(never)]
     pub fn tick<H: ArchHal>(&mut self) -> usize {
@@ -813,6 +1100,7 @@ impl LiveDesktopSession {
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
                 self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
+                self.sync_app_registry_from_lbfs(&mut live_dev);
                 self.refresh_shell_dir(&mut live_dev, "/");
             }
         }
@@ -822,6 +1110,10 @@ impl LiveDesktopSession {
         }
         if self.persist_dirty {
             self.flush_persisted_if_dirty::<H>();
+        }
+        if has_global_pmm() {
+            let mut pmm_alloc = GlobalPmmFrameAlloc::<H>::new();
+            let _ = self.step_sandbox_processes_with_alloc::<H, _>(&mut pmm_alloc, false);
         }
 
         if self.shell.take_lock_screen_request() {
@@ -864,9 +1156,10 @@ impl LiveDesktopSession {
         }
 
         if self.use_virtio_gpu && live_gpu_is_active() {
-            let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            let est_cap = 96 + self.shell.visible_window_count() * 64;
+            let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, est_cap);
             self.sync_shell_gpu_telemetry();
-            self.shell.build_scene(&mut scene);
+            self.shell.build_scene_dirty(&mut scene, &self.dirty);
             let res = {
                 let mut cache = WALLPAPER_CACHE.lock();
                 present_scene_to_live_virtio_gpu::<H>(&scene, &self.dirty, &mut cache)
@@ -880,8 +1173,9 @@ impl LiveDesktopSession {
             self.dirty.clear();
             return 0;
         }
-        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
-        self.shell.build_scene(&mut scene);
+        let est_cap = 96 + self.shell.visible_window_count() * 64;
+        let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, est_cap);
+        self.shell.build_scene_dirty(&mut scene, &self.dirty);
         let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
         let mut wp_cache = WALLPAPER_CACHE.lock();
         let strips = scene
@@ -1043,6 +1337,14 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
     default_rec.lang_profile = shell.language_profile();
     default_rec.input_method = shell.input_method();
     default_rec.visual_effects = shell.visual_effects();
+    default_rec.taskbar_pinned_mask = shell.taskbar_pinned_mask();
+    let (tb_ord, tb_len) = shell.taskbar_pinned_order_wire();
+    default_rec.taskbar_order = tb_ord;
+    default_rec.taskbar_order_len = tb_len;
+    default_rec.taskbar_pinned_mask = shell.taskbar_pinned_mask();
+    let (tb_ord, tb_len) = shell.taskbar_pinned_order_wire();
+    default_rec.taskbar_order = tb_ord;
+    default_rec.taskbar_order_len = tb_len;
 
     let mut session = LiveDesktopSession {
         shell,
@@ -1062,6 +1364,9 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         disk_generation: 0,
         disk_sync_count: 0,
         terminal_sync_feedback: false,
+        sandbox_mgr: UserWindowProcessManager::new(),
+        sandbox_host_tick: 0,
+        last_sandbox_step_us: 0,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -1139,6 +1444,9 @@ pub fn start_custom_virtio_gpu_desktop(
         disk_generation: 0,
         disk_sync_count: 0,
         terminal_sync_feedback: false,
+        sandbox_mgr: UserWindowProcessManager::new(),
+        sandbox_host_tick: 0,
+        last_sandbox_step_us: 0,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -1231,6 +1539,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         let strips = present_live_liberate_desktop::<MockHal>(&handoff);
         assert!(strips >= 64);
@@ -1280,6 +1589,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         let mut sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
         assert_eq!(sess.shell().locale(), LocaleId::ZhHk);
@@ -1366,6 +1676,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         let sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
         let vfx = sess.shell().visual_effects();
@@ -1435,6 +1746,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         let mut disk = ColdDisk([[0u8; SECTOR_SIZE]; 64]);
         let expected_shadows;
@@ -1604,6 +1916,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
 
         let mut disk = TermDisk([[0u8; SECTOR_SIZE]; 64]);
@@ -1853,6 +2166,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         let mut disk = IconPersistDisk([[0u8; SECTOR_SIZE]; 64]);
 
@@ -1895,6 +2209,193 @@ mod tests {
             assert_eq!(s2.shell().desktop_icon_grid_pos(2), (0, 2));
             assert_eq!(s2.shell().desktop_icon_grid_pos(3), (0, 3));
         }
+    }
+
+
+    #[test]
+    fn verify_slice2_lbfs_app_registry_hot_reload_and_taskbar_cold_reboot_persistence() {
+        struct Slice2RamDisk {
+            sectors: ::std::vec::Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Slice2RamDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    chunk.copy_from_slice(&self.sectors[lba]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks_exact(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    self.sectors[lba].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+
+        let mut disk = Slice2RamDisk {
+            sectors: ::std::vec![[0u8; 512]; 512],
+        };
+
+        // 1. 首次開機格式化 LBFS 並從 /apps/*.lba 動態載入 5 個系統程式（含 /apps/sandbox.lba）
+        let mut s1 = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+        s1.process_vfs_requests_with_dev(&mut disk);
+        assert_eq!(s1.shell().registered_app_count(), 5);
+        assert_eq!(s1.shell().desktop_app_count(), 5);
+        assert_eq!(s1.shell().external_app_count(), 0);
+
+        // 2. 寫入新外部程式 Manifest `/apps/calc.lba` 並驗證熱掃描即時納入註冊表
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            s1.lbfs
+                .write_file(
+                    &mut adapter,
+                    "/apps/calc.lba",
+                    b"id=ext.calc\npersonality=linux\nicon=document\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Calculator\n",
+                    1_797_200_010,
+                )
+                .expect("write /apps/calc.lba");
+        }
+        s1.sync_app_registry_from_lbfs(&mut disk);
+        assert_eq!(s1.shell().registered_app_count(), 6);
+        assert_eq!(s1.shell().external_app_count(), 1);
+
+        // 3. 右鍵取消釘選 Security，並將 Settings 拖曳至工作列最左側（Files 之前）
+        let sec_pill = s1.shell().taskbar_pill_rect_for_app(SystemAppId::Security);
+        s1.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 1,
+            pressed: true,
+            x: (sec_pill.x + 12) as i32,
+            y: (sec_pill.y + 10) as i32,
+        }]);
+        let unpin_r = s1.shell().taskbar_ctx_menu_item_rect(0);
+        assert!(!unpin_r.is_empty());
+        s1.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (unpin_r.x + 16) as i32,
+            y: (unpin_r.y + 10) as i32,
+        }]);
+        assert!(!s1.shell().is_app_pinned(SystemAppId::Security));
+        assert!(s1.persist_dirty);
+
+        let set_pill = s1.shell().taskbar_pill_rect_for_app(SystemAppId::Settings);
+        let files_pill = s1.shell().taskbar_pill_rect_for_app(SystemAppId::Files);
+        s1.apply_input_batch(&[
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (set_pill.x + set_pill.w / 2) as i32,
+                y: (set_pill.y + set_pill.h / 2) as i32,
+            },
+            InputEventMsg::PointerMove {
+                x: (files_pill.x + 4) as i32,
+                y: (files_pill.y + files_pill.h / 2) as i32,
+            },
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (files_pill.x + 4) as i32,
+                y: (files_pill.y + files_pill.h / 2) as i32,
+            },
+        ]);
+        let (items1, len1) = s1.shell().taskbar_items();
+        assert_eq!(len1, 4);
+        assert_eq!(items1[0], SystemAppId::Settings);
+
+        s1.sync_to_block_device(&mut disk)
+            .expect("atomic V2 taskbar persistence commit");
+
+        // 4. 模擬完全斷電冷重開機：建立全新 Session 並從磁碟還原
+        let mut s2 = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+        s2.restore_from_block_device(&mut disk)
+            .expect("cold reboot restore");
+        assert_eq!(s2.shell().registered_app_count(), 6);
+        assert_eq!(s2.shell().external_app_count(), 1);
+        assert!(!s2.shell().is_app_pinned(SystemAppId::Security));
+        let (items2, len2) = s2.shell().taskbar_items();
+        assert_eq!(len2, 4);
+        assert_eq!(items2[0], SystemAppId::Settings);
+        assert_eq!(items2[1], SystemAppId::Files);
+        assert_eq!(items2[2], SystemAppId::Terminal);
+    }
+
+
+    #[test]
+    fn verify_step15b_desktop_sandbox_launch_paint_menu_and_fault_isolation() {
+        struct CountingAlloc {
+            next: PhysAddr,
+            allocs: usize,
+            frees: usize,
+        }
+        impl FrameAllocator for CountingAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.next;
+                self.next += PAGE_4K;
+                self.allocs += 1;
+                let _ = MockHal::with_phys_frame_mut(p, 12, |b| b.fill(0));
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.frees += 1;
+            }
+        }
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let mut alloc = CountingAlloc {
+            next: 0x0400_0000,
+            allocs: 0,
+            frees: 0,
+        };
+        let mut sess = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+
+        // 1. 從桌面 Shell 連續啟動 2 個獨立 User-Space 沙盒視窗
+        let w1 = sess.shell.launch_new_window(SystemAppId::Sandbox, &mut sess.dirty);
+        let w2 = sess.shell.launch_new_window(SystemAppId::Sandbox, &mut sess.dirty);
+        assert_eq!(sess.shell.open_sandbox_window_count(), 2);
+
+        let stepped = sess.step_sandbox_processes_with_alloc::<MockHal, _>(&mut alloc, true);
+        assert_eq!(stepped, 2);
+        assert_eq!(sess.sandbox_manager().active_count(), 2);
+        assert_eq!(sess.shell.active_menubar_title(), "Sandbox #2");
+
+        // 2. 等待 OpeningPop 動畫完成至 1:1 尺寸後，在 w2 畫布上按滑鼠塗鴉並推進一幀
+        let _ = sess.shell.step_animations(200, 150, 200, &mut sess.dirty);
+        let w2_rect = sess.shell.focused_window().unwrap().rect;
+        let c2 = LiberateDesktopShell::sandbox_canvas_rect_for(w2_rect);
+        sess.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (c2.x + 80) as i32,
+            y: (c2.y + 60) as i32,
+        }]);
+        let _ = sess.step_sandbox_processes_with_alloc::<MockHal, _>(&mut alloc, true);
+        assert_eq!(
+            sess.sandbox_manager().find_by_window(w2).unwrap().host_canvas_cache[60 * 320 + 80],
+            0xFFF2_C94C
+        );
+
+        // 3. 對 w1 下達故意觸發硬體 #PF 崩潰指令（901）
+        sess.shell
+            .enqueue_menu_command(w1, abi::ipc_proto::SANDBOX_CMD_TRIGGER_FAULT);
+        let _ = sess.step_sandbox_processes_with_alloc::<MockHal, _>(&mut alloc, true);
+
+        // 驗證 w1 已被核心硬體隔離、頁表與實體頁已回收、視窗已關閉並彈出 Toast，而 w2 完全無損！
+        assert_eq!(sess.sandbox_manager().active_count(), 1);
+        assert_eq!(sess.sandbox_manager().total_faults_isolated(), 1);
+        assert_eq!(sess.shell.open_sandbox_window_count(), 1);
+        assert!(sess.shell.sandbox_toast_str().contains("#PF@0x"));
+        assert!(sess.sandbox_manager().find_by_window(w2).is_some());
+
+        // 4. 透過 Shell 關閉 w2，驗證 0 實體頁洩漏！
+        assert!(sess.shell.close_window(w2, &mut sess.dirty));
+        let _ = sess.step_sandbox_processes_with_alloc::<MockHal, _>(&mut alloc, true);
+        assert_eq!(sess.sandbox_manager().active_count(), 0);
+        assert_eq!(alloc.allocs, alloc.frees, "zero physical frame leak across full desktop lifecycle");
     }
 
 }
