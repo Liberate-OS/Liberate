@@ -5,8 +5,7 @@ Liberate is a operating system. It manages hardware, system resources, and provi
 ## Getting started
 
 * Report a bug: NOT AVALIBLE YET
-* Get the latest kernel: NOT AVALIBLE YET
-* Build the kernel: NOT AVALIBLE YET
+* Get the latest release: NOT AVALIBLE YET
 * Join the community: NOT AVALIBLE YET
 
 ## Essential Documentation
@@ -24,3 +23,7 @@ GNU General Public License v3.0 or later.
 
 ## Project status
 Developing the initial build.
+Kernel: Ready
+File system: Initial version is completed. Developing the final version.
+UI: Initial state for the shell. GUI is working but still have works to do.
+Internet: Not started yet.
