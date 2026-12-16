@@ -1908,6 +1908,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: Some(rsdp_pa),
             dtb_phys: None,
+            font_modules: &[],
         };
 
         let rep = run_step12b_iommu_boot_test::<MockHal>(&handoff)
