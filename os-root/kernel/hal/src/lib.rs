@@ -4,7 +4,7 @@
 
 pub mod traits;
 pub use traits::{
-    ArchHal, ArchMmuMode, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
+    ArchHal, ArchMmuMode, BootFontModule, BootFontRoleHint, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
     PhysMemRegion, PhysRegionKind, TimerMmioSpec, UserContext, UserRunOutcome, UserSyscallAction,
 };
 
@@ -296,6 +296,63 @@ fn dispatch_user_syscall(nr: u64, args: [u64; 6]) -> UserSyscallAction {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+static X86_TIMER_INIT_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(250_000);
+
+#[allow(unused_macros)]
+macro_rules! static_x86_timer_quantum_helpers {
+    () => {
+        #[inline]
+        #[allow(dead_code)]
+        pub(crate) fn arm_user_quantum() {
+            #[cfg(target_os = "none")]
+            unsafe {
+                let cnt = X86_TIMER_INIT_COUNT
+                    .load(core::sync::atomic::Ordering::Acquire)
+                    .max(10_000);
+                let lvt_oneshot: u32 = 32;
+                if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
+                    Self::wrmsr(0x832, lvt_oneshot as u64);
+                    Self::wrmsr(0x838, cnt as u64);
+                } else {
+                    let base = X86_LAPIC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+                    if base != 0 {
+                        core::ptr::with_exposed_provenance_mut::<u32>(base + 0x320)
+                            .write_volatile(lvt_oneshot);
+                        core::ptr::with_exposed_provenance_mut::<u32>(base + 0x380)
+                            .write_volatile(cnt);
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        #[allow(dead_code)]
+        pub(crate) fn disarm_user_quantum() {
+            #[cfg(target_os = "none")]
+            unsafe {
+                let masked: u32 = (1 << 16) | 32;
+                if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
+                    Self::wrmsr(0x832, masked as u64);
+                    Self::wrmsr(0x838, 0);
+                } else {
+                    let base = X86_LAPIC_VADDR.load(core::sync::atomic::Ordering::Acquire);
+                    if base != 0 {
+                        core::ptr::with_exposed_provenance_mut::<u32>(base + 0x320)
+                            .write_volatile(masked);
+                        core::ptr::with_exposed_provenance_mut::<u32>(base + 0x380)
+                            .write_volatile(0);
+                    }
+                }
+            }
+        }
+    };
+}
+
+pub(crate) static USER_PREEMPT_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 static GLOBAL_TIMER_HOOK: core::sync::atomic::AtomicPtr<()> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
@@ -494,6 +551,8 @@ impl X86_64Hal {
         }
     }
 
+    static_x86_timer_quantum_helpers!();
+
     #[inline]
     fn lapic_eoi() {
         if X86_USE_X2APIC.load(core::sync::atomic::Ordering::Acquire) {
@@ -676,9 +735,17 @@ mod x86_64_traps {
         let vec = frame.vector;
         let err = frame.error_code;
 
+        let from_user_irq = (frame.cs & 3) == 3;
         if vec == 32 {
             super::dispatch_timer_irq();
             super::X86_64Hal::lapic_eoi();
+            if from_user_irq
+                && super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+            {
+                super::X86_64Hal::disarm_user_quantum();
+                save_x86_user_ctx(frame);
+                user_abort_or_exit(super::UserRunOutcome::Preempted);
+            }
             return;
         }
         if vec >= 33 && vec != 0x80 {
@@ -995,6 +1062,7 @@ mod x86_64_traps {
         "    mov rax, qword ptr [rdi + 16]",
         "    and rax, 0xcd5",
         "    or rax, 0x002",
+        "    or rax, r8",
         "    push rax",
         "    push 0x2b",
         "    push qword ptr [rdi]",
@@ -1017,6 +1085,7 @@ mod x86_64_traps {
         ".balign 16",
         ".global x86_exit_user",
         "x86_exit_user:",
+        "    cli",
         "    mov cr3, rsi",
         "    mov ax, 0x10",
         "    mov ds, ax",
@@ -1038,6 +1107,7 @@ mod x86_64_traps {
             saved_rsp_slot: *mut u64,
             trap_stack_top: u64,
             user_cr3: u64,
+            extra_rflags: u64,
         );
         fn x86_exit_user(saved_rsp: u64, kernel_cr3: u64) -> !;
     }
@@ -1060,16 +1130,26 @@ mod x86_64_traps {
         X86_SAVED_KERNEL_CR3.store(k_cr3, core::sync::atomic::Ordering::Release);
         let entry_snapshot = *ctx;
         *X86_ACTIVE_USER_CTX.lock() = entry_snapshot;
+        let preempt_on =
+            super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+        let extra_rflags: u64 = if preempt_on { 0x200 } else { 0 };
         unsafe {
             let trap_top =
                 core::ptr::addr_of!(X86_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
             (*TABLES.0.get()).tss.set_rsp0(trap_top);
+            if preempt_on {
+                super::X86_64Hal::arm_user_quantum();
+            }
             x86_enter_user_ctx(
                 &raw const entry_snapshot,
                 X86_SAVED_KERNEL_RSP.as_ptr(),
                 trap_top,
                 user_pt_root,
+                extra_rflags,
             );
+            if preempt_on {
+                super::X86_64Hal::disarm_user_quantum();
+            }
         }
         *ctx = *X86_ACTIVE_USER_CTX.lock();
         let res = *X86_USER_OUTCOME.lock();
@@ -1288,6 +1368,7 @@ impl ArchHal for X86_64Hal {
 
             // QEMU LAPIC 基準時脈約 1GHz，除頻 16 => 62.5MHz
             let initial_count = (62_500_000u32 / hz.max(1)).max(10_000);
+            X86_TIMER_INIT_COUNT.store(initial_count, core::sync::atomic::Ordering::Release);
             let lvt_periodic: u32 = (1 << 17) | 32;
 
             if (msr & (1 << 10)) != 0 {
@@ -1349,6 +1430,12 @@ impl ArchHal for X86_64Hal {
     fn disable_irq() {
         #[cfg(target_os = "none")]
         unsafe { core::arch::asm!("cli", options(nomem, nostack)); }
+    }
+
+    fn set_user_preempt_enabled(enabled: bool) {
+        USER_PREEMPT_ACTIVE.store(enabled, core::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "none")]
+        Self::disarm_user_quantum();
     }
 
     fn user_code_arch_id() -> u8 { 1 }
@@ -1457,12 +1544,48 @@ impl Aarch64Hal {
         }
     }
 
-    pub(crate) fn handle_gic_irq() {
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn arm_user_quantum() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            let interval = AARCH64_TIMER_INTERVAL
+                .load(core::sync::atomic::Ordering::Acquire)
+                .max(50_000);
+            let now: u64;
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack));
+            let next = now.wrapping_add(interval);
+            core::arch::asm!(
+                "msr cntv_cval_el0, {next}",
+                "msr cntv_ctl_el0, {ctl}",
+                "isb",
+                next = in(reg) next,
+                ctl = in(reg) 1u64,
+                options(nostack)
+            );
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn disarm_user_quantum() {
+        #[cfg(target_os = "none")]
+        unsafe {
+            core::arch::asm!(
+                "msr cntv_ctl_el0, {ctl}",
+                "isb",
+                ctl = in(reg) 2u64,
+                options(nostack)
+            );
+        }
+    }
+
+    pub(crate) fn handle_gic_irq() -> u32 {
         let ver = AARCH64_GIC_VERSION.load(core::sync::atomic::Ordering::Acquire);
         if ver == 2 {
             let gicc = AARCH64_GICC_VADDR.load(core::sync::atomic::Ordering::Acquire);
             if gicc == 0 {
-                return;
+                return 0xFFFF;
             }
             let iar = unsafe {
                 core::ptr::with_exposed_provenance::<u32>(gicc + 0x00C).read_volatile()
@@ -1501,6 +1624,7 @@ impl Aarch64Hal {
                     core::arch::asm!("dsb sy", options(nostack));
                 }
             }
+            intid
         } else if ver == 3 {
             let iar: u64;
             unsafe {
@@ -1549,6 +1673,9 @@ impl Aarch64Hal {
                     );
                 }
             }
+            intid
+        } else {
+            0xFFFF
         }
     }
 }
@@ -1768,7 +1895,10 @@ mod aarch64_traps {
         "    mrs x10, spsr_el1",
         "    stp x30, x9,  [sp, #-16]!",
         "    stp x10, xzr, [sp, #-16]!",
+        "    sub sp, sp, #16",
+        "    mov x0, sp",
         "    bl rust_aarch64_irq_dispatch",
+        "    add sp, sp, #16",
         "    ldp x10, x11, [sp], #16",
         "    ldp x30, x9,  [sp], #16",
         "    msr elr_el1, x9",
@@ -1792,8 +1922,17 @@ mod aarch64_traps {
     );
 
     #[unsafe(no_mangle)]
-    extern "C" fn rust_aarch64_irq_dispatch() {
-        super::Aarch64Hal::handle_gic_irq();
+    extern "C" fn rust_aarch64_irq_dispatch(frame: &mut Aarch64TrapFrame) {
+        let intid = super::Aarch64Hal::handle_gic_irq();
+        let from_user = (frame.spsr_el1 & 0xF) == 0;
+        if from_user
+            && intid == 27
+            && super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+        {
+            super::Aarch64Hal::disarm_user_quantum();
+            save_arm64_user_ctx(frame);
+            user_abort_or_exit(super::UserRunOutcome::Preempted);
+        }
     }
 
     unsafe extern "C" {
@@ -1865,8 +2004,7 @@ mod aarch64_traps {
         "    msr sp_el0, x9",
         "    ldr x9, [x0, #16]",
         "    and x9, x9, #0xf0000000",
-        "    mov x10, #0x3c0",
-        "    orr x9, x9, x10",
+        "    orr x9, x9, x2",
         "    msr spsr_el1, x9",
         "    ldp x2,  x3,  [x0, #40]",
         "    ldp x4,  x5,  [x0, #56]",
@@ -1901,7 +2039,7 @@ mod aarch64_traps {
     );
 
     unsafe extern "C" {
-        fn aarch64_enter_user_ctx(ctx_ptr: *const super::UserContext, saved_sp_slot: *mut u64);
+        fn aarch64_enter_user_ctx(ctx_ptr: *const super::UserContext, saved_sp_slot: *mut u64, spsr_daif_mask: u64);
         fn aarch64_exit_user(saved_sp: u64) -> !;
     }
 
@@ -1964,7 +2102,20 @@ mod aarch64_traps {
                 options(nostack)
             );
 
-            aarch64_enter_user_ctx(&raw const entry_snapshot, ARM64_SAVED_KERNEL_SP.as_ptr());
+            let preempt_on =
+                super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+            let spsr_daif_mask: u64 = if preempt_on { 0x340 } else { 0x3c0 };
+            if preempt_on {
+                super::Aarch64Hal::arm_user_quantum();
+            }
+            aarch64_enter_user_ctx(
+                &raw const entry_snapshot,
+                ARM64_SAVED_KERNEL_SP.as_ptr(),
+                spsr_daif_mask,
+            );
+            if preempt_on {
+                super::Aarch64Hal::disarm_user_quantum();
+            }
         }
         *ctx = *ARM64_ACTIVE_USER_CTX.lock();
         let res = *ARM64_USER_OUTCOME.lock();
@@ -2419,6 +2570,13 @@ impl ArchHal for Aarch64Hal {
         }
     }
 
+    fn set_user_preempt_enabled(enabled: bool) {
+        AARCH64_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        USER_PREEMPT_ACTIVE.store(enabled, core::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "none")]
+        Self::disarm_user_quantum();
+    }
+
     fn monotonic_ticks() -> u64 {
         #[cfg(target_os = "none")]
         {
@@ -2598,6 +2756,30 @@ impl Riscv64Hal {
         }
     }
 
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn arm_user_quantum() {
+        #[cfg(target_os = "none")]
+        {
+            let interval = RISCV_TIMER_INTERVAL
+                .load(core::sync::atomic::Ordering::Acquire)
+                .max(10_000);
+            Self::sbi_set_timer(Self::rdtime().wrapping_add(interval));
+            unsafe {
+                core::arch::asm!("csrs sie, {}", in(reg) (1usize << 5), options(nomem, nostack));
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn disarm_user_quantum() {
+        #[cfg(target_os = "none")]
+        {
+            Self::sbi_set_timer(u64::MAX);
+        }
+    }
+
     pub(crate) fn handle_timer_irq() {
         if RISCV_TIMER_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
             let interval = RISCV_TIMER_INTERVAL.load(core::sync::atomic::Ordering::Acquire);
@@ -2645,9 +2827,17 @@ mod riscv64_traps {
         let is_interrupt = (scause >> 63) != 0;
         let code = scause & !(1u64 << 63);
 
+        let from_user_irq = (frame.sstatus & (1 << 8)) == 0;
         if is_interrupt {
             if code == 5 {
                 super::Riscv64Hal::handle_timer_irq();
+                if from_user_irq
+                    && super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+                {
+                    super::Riscv64Hal::disarm_user_quantum();
+                    save_rv64_user_ctx(frame);
+                    user_abort_or_exit(super::UserRunOutcome::Preempted);
+                }
             }
             return;
         }
@@ -2879,6 +3069,7 @@ mod riscv64_traps {
         "    csrw sepc, t0",
         "    li t0, 0x40122",
         "    csrc sstatus, t0",
+        "    csrs sstatus, a4",
         "    ld x1,  32(a0)",
         "    ld x2,  8(a0)",
         "    ld x3,  48(a0)",
@@ -2944,6 +3135,7 @@ mod riscv64_traps {
             saved_sp_slot: *mut u64,
             trap_stack_top: u64,
             user_satp: u64,
+            extra_sstatus: u64,
         );
         fn riscv64_exit_user(saved_sp: u64, kernel_satp: u64) -> !;
     }
@@ -2970,12 +3162,22 @@ mod riscv64_traps {
             let user_satp = mode_asid | ((user_pt_root >> 12) & 0x0000_0FFF_FFFF_FFFF);
             let trap_top =
                 core::ptr::addr_of!(RV64_USER_TRAP_STACK.0) as u64 + USER_TRAP_STACK_SIZE as u64;
+            let preempt_on =
+                super::USER_PREEMPT_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+            let extra_sstatus: u64 = if preempt_on { 0x20 } else { 0 };
+            if preempt_on {
+                super::Riscv64Hal::arm_user_quantum();
+            }
             riscv64_enter_user_ctx(
                 &raw const entry_snapshot,
                 RV64_SAVED_KERNEL_SP.as_ptr(),
                 trap_top,
                 user_satp,
+                extra_sstatus,
             );
+            if preempt_on {
+                super::Riscv64Hal::disarm_user_quantum();
+            }
         }
         *ctx = *RV64_ACTIVE_USER_CTX.lock();
         let res = *RV64_USER_OUTCOME.lock();
@@ -3174,6 +3376,13 @@ impl ArchHal for Riscv64Hal {
         }
         let _ = hz;
         Ok(())
+    }
+
+    fn set_user_preempt_enabled(enabled: bool) {
+        RISCV_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+        USER_PREEMPT_ACTIVE.store(enabled, core::sync::atomic::Ordering::Release);
+        #[cfg(target_os = "none")]
+        Self::disarm_user_quantum();
     }
 
     fn timer_stop() {
@@ -3418,6 +3627,9 @@ impl ArchHal for MockHal {
     }
     fn timer_stop() {
         MOCK_TIMER_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
+    }
+    fn set_user_preempt_enabled(enabled: bool) {
+        USER_PREEMPT_ACTIVE.store(enabled, core::sync::atomic::Ordering::Release);
     }
     fn register_syscall_hook(hook: fn(u64, [u64; 6]) -> UserSyscallAction) {
         register_global_syscall_hook(hook);
