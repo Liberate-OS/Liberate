@@ -17,15 +17,22 @@ use services_i18n::{
 };
 
 pub const DISK_SLOT_MAGIC: [u8; 8] = *b"LBCOWD01";
-pub const DISK_SLOT_VERSION: u32 = 1;
+pub const DISK_SLOT_VERSION_V1: u32 = 1;
+pub const DISK_SLOT_VERSION: u32 = 2;
 pub const DISK_SLOT_BYTES: usize = 4096;
 pub const DISK_SLOT_SECTORS: u64 = (DISK_SLOT_BYTES / SECTOR_SIZE) as u64; // 8 sectors = 4KB
 pub const SLOT_A_START_LBA: u64 = 16; // LBA 16..24（保留 LBA 0..15 予分區表）
 pub const SLOT_B_START_LBA: u64 = 24; // LBA 24..32
 pub const MIN_PERSIST_DISK_SECTORS: u64 = SLOT_B_START_LBA + DISK_SLOT_SECTORS;
 
+pub const MAX_PERSIST_TASKBAR_ORDER: usize = 8;
+pub const DEFAULT_TASKBAR_PINNED_MASK: u8 = 0x0F; // Files, Terminal, Settings, Security
+pub const DEFAULT_TASKBAR_ORDER: [u8; MAX_PERSIST_TASKBAR_ORDER] = [0, 1, 2, 3, 0xFF, 0xFF, 0xFF, 0xFF];
+pub const DEFAULT_TASKBAR_ORDER_LEN: u8 = 4;
+
 const SLOT_HDR_LEN: usize = 80;
-const RECORD_WIRE_LEN: usize = 160;
+const RECORD_WIRE_LEN_V1: usize = 160;
+const RECORD_WIRE_LEN: usize = 192;
 pub const MAX_VFS_BLOB_LEN: usize = 1024;
 const MAX_PLAINTEXT_LEN: usize = RECORD_WIRE_LEN + 2 + MAX_VFS_BLOB_LEN;
 
@@ -95,6 +102,9 @@ pub struct PersistedSystemRecord {
     pub clock_show_seconds: bool,
     pub tz_offset_min: i16,
     pub enabled_ime_mask: u16,
+    pub taskbar_pinned_mask: u8,
+    pub taskbar_order: [u8; MAX_PERSIST_TASKBAR_ORDER],
+    pub taskbar_order_len: u8,
 }
 
 impl Default for PersistedSystemRecord {
@@ -125,6 +135,9 @@ impl PersistedSystemRecord {
             clock_show_seconds: false,
             tz_offset_min: 480,
             enabled_ime_mask: InputMethodId::default_enabled_mask_for_locale(LocaleId::ZhHk),
+            taskbar_pinned_mask: DEFAULT_TASKBAR_PINNED_MASK,
+            taskbar_order: DEFAULT_TASKBAR_ORDER,
+            taskbar_order_len: DEFAULT_TASKBAR_ORDER_LEN,
         }
     }
 
@@ -175,7 +188,8 @@ impl PersistedSystemRecord {
             | ((self.clock_use_24h as u8) << 3)
             | ((self.clock_show_seconds as u8) << 4)
             | (1u8 << 5) // bit 5: tz_offset_min valid
-            | (1u8 << 6); // bit 6: enabled_ime_mask valid
+            | (1u8 << 6) // bit 6: enabled_ime_mask valid
+            | (1u8 << 7); // bit 7: taskbar_pinned_mask + taskbar_order valid
         out[24..32].copy_from_slice(&self.mdm_policy_seq.to_le_bytes());
         out[32..40].copy_from_slice(&self.cow_vfs_epoch.to_le_bytes());
         out[40..72].copy_from_slice(&self.cloud_backup_digest);
@@ -189,9 +203,12 @@ impl PersistedSystemRecord {
         }
         out[153..155].copy_from_slice(&self.tz_offset_min.to_le_bytes());
         out[155..157].copy_from_slice(&self.enabled_ime_mask.to_le_bytes());
+        out[157] = self.taskbar_pinned_mask;
+        out[158] = self.taskbar_order_len.min(MAX_PERSIST_TASKBAR_ORDER as u8);
+        out[159..159 + MAX_PERSIST_TASKBAR_ORDER].copy_from_slice(&self.taskbar_order);
     }
 
-    fn decode_fixed(raw: &[u8; RECORD_WIRE_LEN]) -> Self {
+    fn decode_wire(raw: &[u8]) -> Self {
         let mut loc_b = [0u8; 8];
         loc_b.copy_from_slice(&raw[0..8]);
         let mut dia_b = [0u8; 12];
@@ -262,6 +279,23 @@ impl PersistedSystemRecord {
             clock_show_seconds,
             tz_offset_min,
             enabled_ime_mask,
+            taskbar_pinned_mask: if raw.len() >= 159 + MAX_PERSIST_TASKBAR_ORDER && (flags & (1u8 << 7)) != 0 {
+                raw[157]
+            } else {
+                DEFAULT_TASKBAR_PINNED_MASK
+            },
+            taskbar_order: if raw.len() >= 159 + MAX_PERSIST_TASKBAR_ORDER && (flags & (1u8 << 7)) != 0 {
+                let mut ord = [0xFFu8; MAX_PERSIST_TASKBAR_ORDER];
+                ord.copy_from_slice(&raw[159..159 + MAX_PERSIST_TASKBAR_ORDER]);
+                ord
+            } else {
+                DEFAULT_TASKBAR_ORDER
+            },
+            taskbar_order_len: if raw.len() >= 159 + MAX_PERSIST_TASKBAR_ORDER && (flags & (1u8 << 7)) != 0 {
+                raw[158].min(MAX_PERSIST_TASKBAR_ORDER as u8)
+            } else {
+                DEFAULT_TASKBAR_ORDER_LEN
+            },
         }
     }
 }
@@ -559,10 +593,15 @@ fn verify_and_open_slot(
     let payload_len =
         u32::from_le_bytes([raw_slot[40], raw_slot[41], raw_slot[42], raw_slot[43]]) as usize;
 
-    if ver != DISK_SLOT_VERSION
-        || slot_idx != expected_slot_index
+    let rec_wire_len = match ver {
+        DISK_SLOT_VERSION_V1 => RECORD_WIRE_LEN_V1,
+        DISK_SLOT_VERSION => RECORD_WIRE_LEN,
+        _ => return None,
+    };
+
+    if slot_idx != expected_slot_index
         || generation == 0
-        || payload_len < RECORD_WIRE_LEN + 2
+        || payload_len < rec_wire_len + 2
         || payload_len > MAX_PLAINTEXT_LEN
     {
         return None;
@@ -588,19 +627,17 @@ fn verify_and_open_slot(
         .copy_from_slice(&raw_slot[SLOT_HDR_LEN..SLOT_HDR_LEN + payload_len]);
     chacha20_xor_in_place(&enc_key, &nonce12, 1, &mut work_buf[..payload_len]);
 
-    let mut rec_raw = [0u8; RECORD_WIRE_LEN];
-    rec_raw.copy_from_slice(&work_buf[..RECORD_WIRE_LEN]);
-    let record = PersistedSystemRecord::decode_fixed(&rec_raw);
+    let record = PersistedSystemRecord::decode_wire(&work_buf[..rec_wire_len]);
 
     let blob_len =
-        u16::from_le_bytes([work_buf[RECORD_WIRE_LEN], work_buf[RECORD_WIRE_LEN + 1]]) as usize;
-    if RECORD_WIRE_LEN + 2 + blob_len != payload_len {
+        u16::from_le_bytes([work_buf[rec_wire_len], work_buf[rec_wire_len + 1]]) as usize;
+    if rec_wire_len + 2 + blob_len != payload_len {
         return None;
     }
 
     if let Some(dst) = vfs_blob_out {
         let take = blob_len.min(dst.len());
-        let start = RECORD_WIRE_LEN + 2;
+        let start = rec_wire_len + 2;
         dst[..take].copy_from_slice(&work_buf[start..start + take]);
     }
 
@@ -951,4 +988,39 @@ mod tests {
             Err(DiskPersistError::NoValidSlotFound)
         );
     }
+
+    #[test]
+    fn verify_slice2_taskbar_pin_order_persistence_and_v1_compat() {
+        let mut disk = MemBlockDisk::new();
+        let mut rec = PersistedSystemRecord::new_defaults();
+        rec.taskbar_pinned_mask = 0b0000_0110; // Terminal + Settings only
+        rec.taskbar_order = [2, 1, 0, 3, 0xFF, 0xFF, 0xFF, 0xFF];
+        rec.taskbar_order_len = 2;
+
+        let (_, gen1) = commit_record_atomic_to_disk(
+            &mut disk,
+            &DEFAULT_DISK_VOLUME_KEY,
+            &rec,
+            b"taskbar-v2-check",
+        )
+        .expect("commit V2 record");
+        assert_eq!(gen1, 1);
+
+        let loaded = load_latest_record_from_disk(&mut disk, &DEFAULT_DISK_VOLUME_KEY, None)
+            .expect("load V2 record");
+        assert_eq!(loaded.record.taskbar_pinned_mask, 0b0000_0110);
+        assert_eq!(loaded.record.taskbar_order_len, 2);
+        assert_eq!(loaded.record.taskbar_order[0], 2);
+        assert_eq!(loaded.record.taskbar_order[1], 1);
+
+        // 驗證 160-byte V1 明文解碼時自動補回預設 Taskbar 釘選與順序
+        let mut v1_buf = [0u8; RECORD_WIRE_LEN_V1];
+        v1_buf[0..8].copy_from_slice(&LocaleId::ZhHk.to_locale_bytes());
+        v1_buf[8..20].copy_from_slice(&DialectId::YueHk.to_dialect_bytes());
+        let dec_v1 = PersistedSystemRecord::decode_wire(&v1_buf);
+        assert_eq!(dec_v1.taskbar_pinned_mask, DEFAULT_TASKBAR_PINNED_MASK);
+        assert_eq!(dec_v1.taskbar_order_len, DEFAULT_TASKBAR_ORDER_LEN);
+        assert_eq!(dec_v1.taskbar_order, DEFAULT_TASKBAR_ORDER);
+    }
+
 }
