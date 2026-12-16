@@ -1,3 +1,4 @@
+extern crate alloc;
 // kernel/core/src/shell_boot.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
@@ -310,6 +311,8 @@ pub struct LiveDesktopSession {
     sandbox_mgr: UserWindowProcessManager,
     sandbox_host_tick: u32,
     last_sandbox_step_us: u64,
+    lbfs_bins_seeded: bool,
+    last_synced_clipboard_seq: u32,
 }
 
 impl LiveDesktopSession {
@@ -918,12 +921,122 @@ impl LiveDesktopSession {
         &self.sandbox_mgr
     }
 
-    /// 處理 Desktop Shell 產生的外部視窗建立／關閉／滑鼠塗鴉／選單指令，並以指定配置器步進所有真實 User-Space 行程
+
+    /// 階段 15C-3：確保 LBFS `/apps/bin/` 目錄內已寫入宿主原生 ELF64 沙盒執行檔與多格式示範二進位檔
+    pub fn seed_lbfs_executable_bins<H: ArchHal, D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        if !self.lbfs_mounted || self.lbfs_bins_seeded {
+            return;
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        if self.lbfs.stat("/apps").is_err() {
+            let _ = self.lbfs.mkdir(&mut adapter, "/apps", now_s);
+        }
+        if self.lbfs.stat("/apps/bin").is_err() {
+            let _ = self.lbfs.mkdir(&mut adapter, "/apps/bin", now_s);
+        }
+
+        let arch_id = H::user_code_arch_id();
+        let (e_machine, interp) = match arch_id {
+            2 => (183u16, "/lib/ld-linux-aarch64.so.1"),
+            3 => (243u16, "/lib/ld-linux-riscv64-lp64d.so.1"),
+            _ => (62u16, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+        };
+
+        let mut bin_buf = alloc::vec![0u8; 8192];
+        if self.lbfs.stat("/apps/bin/sandbox-canvas.elf").is_err() {
+            let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
+            if let Some(len) = crate::binfmt::write_minimal_elf64_image(
+                &mut bin_buf,
+                e_machine,
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+                &code,
+                Some(interp),
+            ) {
+                let _ = self.lbfs.write_file(
+                    &mut adapter,
+                    "/apps/bin/sandbox-canvas.elf",
+                    &bin_buf[..len],
+                    now_s,
+                );
+            }
+        }
+        if self.lbfs.stat("/apps/bin/win32-demo.exe").is_err() {
+            bin_buf.fill(0);
+            if let Some(len) = crate::binfmt::write_minimal_pe32_image(
+                &mut bin_buf,
+                0x0040_0000,
+                0x1000,
+                &[0x90, 0xC3],
+            ) {
+                let _ = self.lbfs.write_file(
+                    &mut adapter,
+                    "/apps/bin/win32-demo.exe",
+                    &bin_buf[..len],
+                    now_s,
+                );
+            }
+        }
+        if self.lbfs.stat("/apps/bin/win16-demo.exe").is_err() {
+            bin_buf.fill(0);
+            if let Some(len) = crate::binfmt::write_minimal_win16_ne_image(
+                &mut bin_buf,
+                &[0x90, 0xCB],
+                &[0x42, 0x00],
+            ) {
+                let _ = self.lbfs.write_file(
+                    &mut adapter,
+                    "/apps/bin/win16-demo.exe",
+                    &bin_buf[..len],
+                    now_s,
+                );
+            }
+        }
+        if self.lbfs.stat("/apps/bin/dos-demo.exe").is_err() {
+            bin_buf.fill(0);
+            if let Some(len) = crate::binfmt::write_minimal_dos_mz_image(
+                &mut bin_buf,
+                &[0xB8, 0x00, 0x4C, 0xCD, 0x21],
+            ) {
+                let _ = self.lbfs.write_file(
+                    &mut adapter,
+                    "/apps/bin/dos-demo.exe",
+                    &bin_buf[..len],
+                    now_s,
+                );
+            }
+        }
+        self.lbfs_bins_seeded = true;
+    }
+
+    /// 處理 Desktop Shell 產生的外部視窗建立／關閉／滑鼠塗鴉／鍵盤與剪貼簿 IPC，並可選擇由真實 LBFS 磁碟載入執行檔
     pub fn step_sandbox_processes_with_alloc<H: ArchHal, A: FrameAllocator>(
         &mut self,
         alloc: &mut A,
         force_step: bool,
     ) -> usize {
+        self.step_sandbox_processes_with_alloc_and_dev::<H, A, LiveVirtioBlkIo<H>>(
+            alloc,
+            None,
+            force_step,
+        )
+    }
+
+    pub fn step_sandbox_processes_with_alloc_and_dev<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+    >(
+        &mut self,
+        alloc: &mut A,
+        mut disk_dev: Option<&mut D>,
+        force_step: bool,
+    ) -> usize {
+        if let Some(dev) = disk_dev.as_deref_mut() {
+            if self.lbfs_mounted && !self.lbfs_bins_seeded {
+                self.seed_lbfs_executable_bins::<H, D>(dev);
+            }
+        }
         struct StackFmt<'a> {
             buf: &'a mut [u8],
             len: usize,
@@ -966,22 +1079,54 @@ impl LiveDesktopSession {
             had_activity = true;
         }
 
-        for (wid, origin) in self.shell.take_pending_sandbox_spawns() {
-            match self
-                .sandbox_mgr
-                .spawn_sandbox_window::<H, A>(wid, origin, alloc)
-            {
+        for req in self.shell.take_pending_sandbox_spawns() {
+            let wid = req.window_id;
+            let exec_path = req.exec_path_str();
+            let mut disk_bytes: Option<alloc::vec::Vec<u8>> = None;
+            if !exec_path.is_empty() && self.lbfs_mounted {
+                if let Some(dev) = disk_dev.as_deref_mut() {
+                    let mut tmp = alloc::vec![0u8; services_vfs_server::MAX_FILE_BYTES];
+                    let rd = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.read_file(&mut adapter, exec_path, &mut tmp)
+                    };
+                    if let Ok(n) = rd {
+                        if n > 0 {
+                            tmp.truncate(n);
+                            disk_bytes = Some(tmp);
+                        }
+                    }
+                }
+            }
+            match self.sandbox_mgr.spawn_sandbox_window_from_image::<H, A>(
+                wid,
+                req.origin,
+                disk_bytes.as_deref(),
+                req.format_hint,
+                req.distro,
+                alloc,
+            ) {
                 Ok(pid) => {
                     if let Some(p) = self.sandbox_mgr.find_by_window(wid) {
                         let menu = p.cached_menu;
+                        let fmt = p.exec_format;
+                        let distro = p.distro;
+                        let from_disk = p.loaded_from_disk;
                         self.shell.attach_sandbox_pid(wid, pid, menu, &mut self.dirty);
+                        self.shell.attach_sandbox_exec_meta(
+                            wid,
+                            fmt,
+                            distro,
+                            from_disk,
+                            &mut self.dirty,
+                        );
                     }
                     had_activity = true;
                 }
                 Err(_) => {
                     self.shell.handle_sandbox_terminated(
                         wid,
-                        Some("Sandbox alloc failed (PMM full)"),
+                        Some("Sandbox load/alloc failed"),
                         &mut self.dirty,
                     );
                 }
@@ -991,6 +1136,20 @@ impl LiveDesktopSession {
         for (wid, rx, ry, btn) in self.shell.take_pending_sandbox_pointers() {
             self.sandbox_mgr.set_pointer_state::<H>(wid, rx, ry, btn);
             had_activity = true;
+        }
+
+        for (wid, kc, mods, pressed) in self.shell.take_pending_sandbox_keys() {
+            if self.sandbox_mgr.push_key_event::<H>(wid, kc, mods, pressed) {
+                had_activity = true;
+            }
+        }
+
+        let host_clip_seq = self.shell.clipboard_seq();
+        if host_clip_seq > self.last_synced_clipboard_seq && self.sandbox_mgr.active_count() > 0 {
+            let clip_copy = alloc::string::String::from(self.shell.clipboard_str());
+            self.sandbox_mgr
+                .sync_host_clipboard_all::<H>(host_clip_seq, &clip_copy);
+            self.last_synced_clipboard_seq = host_clip_seq;
         }
 
         for cmd in self.shell.drain_pending_menu_commands() {
@@ -1034,6 +1193,12 @@ impl LiveDesktopSession {
                             maybe_menu,
                             &mut self.dirty,
                         );
+                    }
+                    if let Some((_, sb_clip)) =
+                        self.sandbox_mgr.poll_sandbox_clipboard::<H>(window_id)
+                    {
+                        self.shell.set_clipboard(&sb_clip);
+                        self.last_synced_clipboard_seq = self.shell.clipboard_seq();
                     }
                 }
                 SandboxStepEvent::ProcessPreempted {
@@ -1113,7 +1278,16 @@ impl LiveDesktopSession {
         }
         if has_global_pmm() {
             let mut pmm_alloc = GlobalPmmFrameAlloc::<H>::new();
-            let _ = self.step_sandbox_processes_with_alloc::<H, _>(&mut pmm_alloc, false);
+            if self.lbfs_mounted {
+                let mut live_dev = LiveVirtioBlkIo::<H>::new();
+                let _ = self.step_sandbox_processes_with_alloc_and_dev::<H, _, _>(
+                    &mut pmm_alloc,
+                    Some(&mut live_dev),
+                    false,
+                );
+            } else {
+                let _ = self.step_sandbox_processes_with_alloc::<H, _>(&mut pmm_alloc, false);
+            }
         }
 
         if self.shell.take_lock_screen_request() {
@@ -1367,6 +1541,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         sandbox_mgr: UserWindowProcessManager::new(),
         sandbox_host_tick: 0,
         last_sandbox_step_us: 0,
+        lbfs_bins_seeded: false,
+        last_synced_clipboard_seq: 0,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -1447,6 +1623,8 @@ pub fn start_custom_virtio_gpu_desktop(
         sandbox_mgr: UserWindowProcessManager::new(),
         sandbox_host_tick: 0,
         last_sandbox_step_us: 0,
+        lbfs_bins_seeded: false,
+        last_synced_clipboard_seq: 0,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -2398,4 +2576,165 @@ mod tests {
         assert_eq!(alloc.allocs, alloc.frees, "zero physical frame leak across full desktop lifecycle");
     }
 
+
+    #[test]
+    fn verify_step15c3_lbfs_disk_elf_load_multi_distro_manifest_key_and_clipboard_ipc() {
+        let _guard = crate::syscall::BOOT_TEST_MUTEX.lock();
+        struct Step15c3Disk {
+            sectors: ::std::vec::Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step15c3Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    chunk.copy_from_slice(&self.sectors[lba]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks_exact(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    self.sectors[lba].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+        struct Step15c3Alloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for Step15c3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        let mut disk = Step15c3Disk {
+            sectors: ::std::vec![[0u8; 512]; 1024],
+        };
+        let mut alloc = Step15c3Alloc {
+            next_pa: 0x0380_0000,
+            allocated: 0,
+            freed: 0,
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+
+        // 1. 掛載 LBFS 並打包 /apps/bin/ 真實 ELF64 + Win32 PE32 + Win16 NE + DOS MZ 檔案
+        session.process_vfs_requests_with_dev(&mut disk);
+        session.seed_lbfs_executable_bins::<kernel_hal::MockHal, _>(&mut disk);
+        assert!(session.lbfs.stat("/apps/bin/sandbox-canvas.elf").is_ok());
+        assert!(session.lbfs.stat("/apps/bin/win32-demo.exe").is_ok());
+        assert!(session.lbfs.stat("/apps/bin/win16-demo.exe").is_ok());
+        assert!(session.lbfs.stat("/apps/bin/dos-demo.exe").is_ok());
+
+        // 2. 寫入五大 Linux 發行版與 Win32/Win16 .lba 清單並驗證熱掃描
+        let extra_lbas: [(&str, &[u8]); 7] = [
+            ("/apps/deb.lba", b"id=ext.debian\npersonality=linux\nexec=/apps/bin/sandbox-canvas.elf\nformat=elf64\ndistro=debian\nname.en-US=Debian App\n"),
+            ("/apps/ubu.lba", b"id=ext.ubuntu\npersonality=linux\nexec=/apps/bin/sandbox-canvas.elf\nformat=elf64\ndistro=ubuntu\nname.en-US=Ubuntu App\n"),
+            ("/apps/fed.lba", b"id=ext.fedora\npersonality=linux\nexec=/apps/bin/sandbox-canvas.elf\nformat=elf64\ndistro=fedora\nname.en-US=Fedora App\n"),
+            ("/apps/arch.lba", b"id=ext.arch\npersonality=linux\nexec=/apps/bin/sandbox-canvas.elf\nformat=elf64\ndistro=arch\nname.en-US=Arch App\n"),
+            ("/apps/gen.lba", b"id=ext.gentoo\npersonality=linux\nexec=/apps/bin/sandbox-canvas.elf\nformat=elf64\ndistro=gentoo\nname.en-US=Gentoo App\n"),
+            ("/apps/w32.lba", b"id=ext.win32\npersonality=win32\nexec=/apps/bin/win32-demo.exe\nformat=pe32\nname.en-US=Win32 Demo\n"),
+            ("/apps/w16.lba", b"id=ext.win16\npersonality=win32\nexec=/apps/bin/win16-demo.exe\nformat=win16\nname.en-US=Win16 Demo\n"),
+        ];
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            for (p, body) in extra_lbas {
+                session
+                    .lbfs
+                    .write_file(&mut adapter, p, body, 1_797_200_100)
+                    .expect("write extra .lba");
+            }
+        }
+        session.sync_app_registry_from_lbfs(&mut disk);
+        assert_eq!(session.shell().external_app_count(), 7);
+
+        // 3. 由 LBFS 真實讀取 Win32 PE32 與 ELF64 啟動兩個隔離沙盒視窗（後啟動者 wid_elf 自動獲得焦點）
+        let mut dirty = DirtyRegionSet::new(1280, 800);
+        let wid_w32 = session.shell.launch_external_sandbox_with_manifest(
+            abi::ipc_proto::AppPersonalityOrigin::WindowsPe32Plus,
+            "/apps/bin/win32-demo.exe",
+            Some(abi::ipc_proto::BinaryFormatKind::Pe32),
+            abi::ipc_proto::LinuxDistroFlavor::Generic,
+            &mut dirty,
+        );
+        let wid_elf = session.shell.launch_external_sandbox_with_manifest(
+            abi::ipc_proto::AppPersonalityOrigin::LinuxElf64,
+            "/apps/bin/sandbox-canvas.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Debian,
+            &mut dirty,
+        );
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+
+        let p_elf = session.sandbox_mgr.find_by_window(wid_elf).expect("elf proc");
+        let p_w32 = session.sandbox_mgr.find_by_window(wid_w32).expect("win32 proc");
+        assert!(p_elf.loaded_from_disk);
+        assert_eq!(p_elf.exec_format, abi::ipc_proto::BinaryFormatKind::Elf64);
+        assert_eq!(p_elf.distro, abi::ipc_proto::LinuxDistroFlavor::Debian);
+        assert!(p_w32.loaded_from_disk);
+        assert_eq!(p_w32.exec_format, abi::ipc_proto::BinaryFormatKind::Pe32);
+        assert!(session
+            .shell
+            .sandbox_window_status_text(wid_elf)
+            .unwrap()
+            .contains("ELF64·Debian · Disk"));
+        assert!(session
+            .shell
+            .sandbox_window_status_text(wid_w32)
+            .unwrap()
+            .contains("WIN32 · Disk"));
+
+        // 4. 宿主 -> 沙盒剪貼簿推送 + 鍵盤 Ctrl+C 觸發沙盒 -> 宿主雙向剪貼簿回寫
+        session.shell.set_clipboard("HOST-TO-SANDBOX");
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+        session.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: 46,
+            modifiers: 0x02,
+            pressed: true,
+        }]);
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+        assert!(
+            session.shell.clipboard_str().starts_with("SANDBOX-PID#"),
+            "expected bidirectional clipboard update from sandbox, got: {}",
+            session.shell.clipboard_str()
+        );
+        assert_eq!(
+            session.sandbox_mgr.find_by_window(wid_elf).unwrap().last_key_received,
+            46
+        );
+
+        // 5. 關閉所有沙盒視窗並驗證零實體頁框洩漏
+        let _ = session.shell.close_window(wid_elf, &mut dirty);
+        let _ = session.shell.close_window(wid_w32, &mut dirty);
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+        assert_eq!(session.sandbox_mgr.active_count(), 0);
+        assert_eq!(alloc.allocated, alloc.freed, "zero physical frame leak");
+    }
 }
