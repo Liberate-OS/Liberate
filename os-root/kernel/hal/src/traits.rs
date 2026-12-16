@@ -43,13 +43,27 @@ pub struct FramebufferInfo {
     pub firmware: abi::BootFirmwareKind,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BootFontRoleHint {
+    UiSansRegular,
+    UiSansBold,
+    MonoRegular,
+    CjkSuperOtc,
+}
+
 #[derive(Copy, Clone, Debug)]
+pub struct BootFontModule {
+    pub role: BootFontRoleHint,
+    pub bytes: &'static [u8],
+}
+
 pub struct BootHandOff<'a> {
     pub phys_strategy: PhysAccessStrategy,
     pub memory_map: &'a [PhysMemRegion],
     pub framebuffer: Option<FramebufferInfo>,
     pub acpi_rsdp_phys: Option<PhysAddr>,
     pub dtb_phys: Option<PhysAddr>,
+    pub font_modules: &'a [BootFontModule],
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -139,6 +153,7 @@ pub trait ArchHal {
     fn enable_irq() {}
     /// 關閉當前 CPU 核心外部中斷
     fn disable_irq() {}
+    fn set_user_preempt_enabled(_enabled: bool) {}
     /// 讀取單調遞增硬體計數器（AArch64 CNTVCT_EL0 / RISC-V time）；不支援則回傳 0
     fn monotonic_ticks() -> u64 { 0 }
     /// 回報單調計數器頻率 (Hz)；若回傳 0 則退回迴圈上限計數
@@ -661,6 +676,8 @@ pub enum UserRunOutcome {
     Exited(i64),
     /// 因同步 IPC 阻塞或 Yield 已保存上下文並讓出 CPU
     Yielded,
+    /// 時間片耗盡：由硬體計時器中斷強制搶佔並保存完整 UserContext（防止無窮迴圈鎖死系統）
+    Preempted,
     /// 使用者態觸發斷頁或保護異常（UserContext 已停留在原斷頁指令，可供 Pager 補頁後重入）
     Faulted {
         reason: abi::TrapReason,
