@@ -501,6 +501,53 @@ use kernel_hal::ArchHal;
 
 const TIMER_MMIO_VADDR_BASE: u64 = 0xFFFF_FFFF_C000_2000;
 
+static LIVE_USER_PREEMPT_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 階段 15C-2：確保硬體計時器高半部 MMIO 已映射，並啟用 User-Mode 單次時間片硬體搶佔（Ring-0 維持屏蔽防重入）
+pub fn ensure_live_user_preemption_armed<H: ArchHal, A: FrameAllocator>(
+    alloc: &mut A,
+    hz: u32,
+) {
+    if H::user_code_arch_id() == 0 {
+        H::set_user_preempt_enabled(true);
+        return;
+    }
+    if LIVE_USER_PREEMPT_ARMED.load(Ordering::Acquire) {
+        H::set_user_preempt_enabled(true);
+        return;
+    }
+    let spec = H::timer_mmio_spec();
+    let kernel_root = H::current_kernel_pt_root();
+    let mode = H::mmu_mode();
+    let mut mapped_vaddrs = [0u64; 4];
+
+    if spec.count > 0 && kernel_root != 0 {
+        let mmio_perms = MapPerms::READ
+            .union(MapPerms::WRITE)
+            .union(MapPerms::DEVICE_MMIO);
+        for i in 0..spec.count.min(4) {
+            let va = TIMER_MMIO_VADDR_BASE + (i as u64) * PAGE_4K;
+            if PageTableWalker::translate::<H>(kernel_root, mode, va).is_err() {
+                let _ = PageTableWalker::map_4k::<H, A>(
+                    kernel_root,
+                    mode,
+                    va,
+                    spec.phys_addrs[i],
+                    mmio_perms,
+                    alloc,
+                );
+            }
+            mapped_vaddrs[i] = va;
+        }
+    }
+    let _ = H::timer_init(&mapped_vaddrs[..spec.count.min(4)], hz);
+    H::disable_irq();
+    H::set_user_preempt_enabled(true);
+    LIVE_USER_PREEMPT_ARMED.store(true, Ordering::Release);
+}
+
+
 static PREEMPT_SCHED: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
 static HW_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 static HW_TIMER_PREEMPTS: AtomicU64 = AtomicU64::new(0);
