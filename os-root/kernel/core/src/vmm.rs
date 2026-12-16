@@ -12,8 +12,8 @@ pub const ARM64_PL011_VADDR: u64 = 0xFFFF_FFFF_C000_0000;
 pub const VMM_TEST_ALIAS_A: u64 = 0xFFFF_FFFF_C001_0000;
 pub const VMM_TEST_ALIAS_B: u64 = 0xFFFF_FFFF_C002_0000;
 
-const MAX_VMOS: usize = 16;
-const MAX_FRAMES_PER_VMO: usize = 8;
+pub const MAX_VMOS: usize = 16;
+pub const MAX_FRAMES_PER_VMO: usize = 8;
 const MAX_VMAR_MAPPINGS: usize = 32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -167,6 +167,39 @@ impl VmoTable {
             return Err(VmmError::InvalidVmo);
         }
         Ok(slot.frames[page_index])
+    }
+
+    pub fn frame_count(&self, id: VmoId) -> Result<usize, VmmError> {
+        let slot = self.slots.get(id.0).ok_or(VmmError::InvalidVmo)?;
+        if !slot.in_use {
+            return Err(VmmError::InvalidVmo);
+        }
+        Ok(slot.frame_count)
+    }
+
+    /// 釋放單一 VMO 槽位並選擇性將其底層 4KB 實體頁全數歸還予配置器（用於行程結束或 Crash 隔離回收）
+    pub fn release_vmo<A: FrameAllocator>(
+        &mut self,
+        id: VmoId,
+        alloc: Option<&mut A>,
+    ) -> Result<usize, VmmError> {
+        let slot = self.slots.get_mut(id.0).ok_or(VmmError::InvalidVmo)?;
+        if !slot.in_use {
+            return Err(VmmError::InvalidVmo);
+        }
+        let count = slot.frame_count;
+        if let Some(a) = alloc {
+            for i in 0..count {
+                let pa = slot.frames[i];
+                if pa != 0 {
+                    a.free_frame_4k(pa);
+                }
+            }
+        }
+        slot.in_use = false;
+        slot.frame_count = 0;
+        slot.frames.fill(0);
+        Ok(count)
     }
 }
 
@@ -383,6 +416,76 @@ impl Vmar {
         Ok(())
     }
 
+    /// 將外部持有之多頁 4KB 實體框切片（例如 64 頁視窗共享畫布）原子映射入本 VMAR；失敗自動回滾
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_frame_slice<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        frames: &[PhysAddr],
+        vaddr: u64,
+        perms: MapPerms,
+        pt_root: PhysAddr,
+        mode: ArchMmuMode,
+        alloc: &mut A,
+    ) -> Result<(), VmmError> {
+        if frames.is_empty() || (vaddr & (PAGE_4K - 1)) != 0 {
+            return Err(VmmError::Unaligned);
+        }
+        if vaddr < PAGE_4K && !self.flags.contains(VmarFlags::ALLOW_ZERO_PAGE) {
+            return Err(VmmError::ZeroPageForbidden);
+        }
+        for &p in frames {
+            if p == 0 || (p & (PAGE_4K - 1)) != 0 {
+                return Err(VmmError::Unaligned);
+            }
+        }
+        let len = (frames.len() as u64)
+            .checked_mul(PAGE_4K)
+            .ok_or(VmmError::OutOfBounds)?;
+        let end = vaddr.checked_add(len).ok_or(VmmError::OutOfBounds)?;
+        let region_end = self
+            .base
+            .checked_add(self.size)
+            .ok_or(VmmError::OutOfBounds)?;
+        if vaddr < self.base || end > region_end {
+            return Err(VmmError::OutOfBounds);
+        }
+        if self.overlaps(vaddr, end) {
+            return Err(VmmError::Overlap);
+        }
+        let slot_idx = self
+            .mappings
+            .iter()
+            .position(|m| !m.active)
+            .ok_or(VmmError::TableFull)?;
+
+        for (i, &paddr) in frames.iter().enumerate() {
+            let page_va = vaddr + (i as u64) * PAGE_4K;
+            if let Err(e) =
+                PageTableWalker::map_4k::<H, A>(pt_root, mode, page_va, paddr, perms, alloc)
+            {
+                for rev in 0..i {
+                    let _ = PageTableWalker::unmap_4k::<H>(
+                        pt_root,
+                        mode,
+                        vaddr + (rev as u64) * PAGE_4K,
+                    );
+                }
+                return Err(e);
+            }
+        }
+
+        self.mappings[slot_idx] = VmarMapping {
+            active: true,
+            vaddr,
+            len,
+            vmo_id: VmoId(usize::MAX),
+            vmo_offset: 0,
+            granule: PageGranule::Page4K,
+            perms,
+        };
+        Ok(())
+    }
+
     pub fn unmap<H: ArchHal>(
         &mut self,
         vaddr: u64,
@@ -401,6 +504,21 @@ impl Vmar {
         }
         self.mappings[pos].active = false;
         Ok(())
+    }
+
+    /// 卸載此 VMAR 內所有活躍映射（用於獨立 User-Space 行程終止或崩潰清理）
+    pub fn unmap_all<H: ArchHal>(&mut self, pt_root: PhysAddr, mode: ArchMmuMode) {
+        for pos in 0..self.mappings.len() {
+            if !self.mappings[pos].active {
+                continue;
+            }
+            let m = self.mappings[pos];
+            let pages = (m.len / PAGE_4K) as usize;
+            for i in 0..pages {
+                let _ = PageTableWalker::unmap_4k::<H>(pt_root, mode, m.vaddr + (i as u64) * PAGE_4K);
+            }
+            self.mappings[pos].active = false;
+        }
     }
 
     /// 依精準單 Byte 虛擬位址查詢所屬 VMO 與精確 Byte 偏移
@@ -434,6 +552,51 @@ pub struct TranslatedEntry {
 }
 
 impl PageTableWalker {
+    fn free_branch_subtree<H: ArchHal, A: FrameAllocator>(
+        table_pa: PhysAddr,
+        level: u8,
+        entry_limit: usize,
+        mode: ArchMmuMode,
+        alloc: &mut A,
+    ) -> Result<usize, VmmError> {
+        let mut freed = 0usize;
+        if level >= 1 {
+            for idx in 0..entry_limit {
+                let pte = Self::read_pte::<H>(table_pa, idx)?;
+                if let Some(child_pa) = Self::decode_branch(mode, pte)? {
+                    if level > 1 {
+                        freed += Self::free_branch_subtree::<H, A>(
+                            child_pa,
+                            level - 1,
+                            512,
+                            mode,
+                            alloc,
+                        )?;
+                    } else {
+                        // level == 1 之 child_pa 為 L0/PT 葉頁表本身（其項目指向 VMO 資料頁而非頁表）
+                        alloc.free_frame_4k(child_pa);
+                        freed += 1;
+                    }
+                    Self::write_pte::<H>(table_pa, idx, 0)?;
+                }
+            }
+        }
+        alloc.free_frame_4k(table_pa);
+        Ok(freed + 1)
+    }
+
+    /// 完整回收獨立 User-Space 行程之多級頁表實體框（保留共享高半核心區，絕不誤釋核心頁表）
+    pub fn free_user_page_tables<H: ArchHal, A: FrameAllocator>(
+        user_pt_root: PhysAddr,
+        mode: ArchMmuMode,
+        cloned_upper_half: bool,
+        alloc: &mut A,
+    ) -> Result<usize, VmmError> {
+        let levels = Self::levels_of(mode)?;
+        let root_limit = if cloned_upper_half { 256 } else { 512 };
+        Self::free_branch_subtree::<H, A>(user_pt_root, levels - 1, root_limit, mode, alloc)
+    }
+
     fn levels_of(mode: ArchMmuMode) -> Result<u8, VmmError> {
         match mode {
             ArchMmuMode::X86_64 { levels, .. }
