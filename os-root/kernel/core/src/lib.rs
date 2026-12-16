@@ -23,11 +23,13 @@ pub mod virtio_bus;
 pub mod disk_persist;
 pub mod virtio_gpu;
 pub mod boot_splash;
+pub mod sandbox_win;
+pub mod binfmt;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
 use core::marker::PhantomData;
-use kernel_hal::{ArchHal, BootHandOff, IommuStatus, PhysAccessStrategy};
+use kernel_hal::{ArchHal, BootFontRoleHint, BootHandOff, IommuStatus, PhysAccessStrategy};
 use pmm::{PAGE_SIZE_4K, Pmm};
 
 struct CoreConsole<H: ArchHal>(PhantomData<H>);
@@ -64,6 +66,66 @@ impl<H: ArchHal> vmm::FrameAllocator for PmmFrameAlloc<'_, H> {
     }
 }
 
+fn init_boot_font_modules<H: ArchHal>(handoff: &BootHandOff<'_>) {
+    // SAFETY: Limine boot modules 於開機階段映射並於核心生命週期內唯讀存在；
+    // 若未掛載任何字型模組（例如無模組測試環境），全域字型引擎自動使用幾何兜底而不中斷開機。
+    let mut loaded_faces = 0usize;
+    let mut i = 0usize;
+    while i < handoff.font_modules.len() {
+        let fm = handoff.font_modules[i];
+        if !fm.bytes.is_empty() {
+            let static_bytes: &'static [u8] = fm.bytes;
+            match fm.role {
+                BootFontRoleHint::UiSansRegular => {
+                    if services_font::register_global_font_bytes(
+                        static_bytes,
+                        0,
+                        services_font::FontFamily::UiSans,
+                        services_font::FontWeight::Regular,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        loaded_faces += 1;
+                    }
+                }
+                BootFontRoleHint::UiSansBold => {
+                    if services_font::register_global_font_bytes(
+                        static_bytes,
+                        0,
+                        services_font::FontFamily::UiSans,
+                        services_font::FontWeight::Bold,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        loaded_faces += 1;
+                    }
+                }
+                BootFontRoleHint::MonoRegular => {
+                    if services_font::register_global_font_bytes(
+                        static_bytes,
+                        0,
+                        services_font::FontFamily::Mono,
+                        services_font::FontWeight::Regular,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        loaded_faces += 1;
+                    }
+                }
+                BootFontRoleHint::CjkSuperOtc => {
+                    loaded_faces += services_font::register_global_noto_cjk_ttc(static_bytes);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = CoreConsole::<H>::new();
+    let _ = writeln!(out, "[FONT] Dynamic OpenType/TrueType engine ready ({} faces from {} modules)", loaded_faces, handoff.font_modules.len());
+}
+
 pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     H::early_init();
 
@@ -77,6 +139,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
         return;
     }
     H::init_fb_console(handoff.framebuffer, hhdm_for_fb);
+    init_boot_font_modules::<H>(handoff);
 
     let mut out = CoreConsole::<H>::new();
     let _ = writeln!(
@@ -465,6 +528,8 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     }
                 }
                 let _ = kernel_hal::rtc_power::init_hardware_rtc_mmio::<H, _>(|| crate::vmm::FrameAllocator::alloc_frame_4k(&mut pmm_alloc));
+                drop(pmm_alloc);
+                pmm::install_global_pmm(pmm);
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
@@ -554,6 +619,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         kernel_bootstrap_once::<MockHal>(&hhdm_boot);
 
@@ -563,6 +629,7 @@ mod tests {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
+            font_modules: &[],
         };
         kernel_bootstrap_once::<MockHal>(&fixmap_boot);
 
