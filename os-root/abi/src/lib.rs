@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod branding;
+#[forbid(unsafe_code)]
+pub mod endian;
 pub mod ipc_proto;
 
 use bitflags::bitflags;

@@ -864,6 +864,199 @@ pub fn mb_read_clipboard<'a>(page: &'a [u8; 4096]) -> (u32, &'a str) {
     (seq, core::str::from_utf8(slice).unwrap_or(""))
 }
 
+/// Liberate 原生與跨架構模擬執行支援之處理器架構識別（涵蓋 32/64 位元 x86、ARM、RISC-V 與 MIPS）
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TargetCpuArch {
+    Any = 0,
+    X86_64 = 1,
+    Aarch64 = 2,
+    Riscv64 = 3,
+    X86_32 = 4,
+    Arm32 = 5,
+    Riscv32 = 6,
+    Mips32 = 7,
+    Mips64 = 8,
+    LoongArch64 = 9,
+    S390x = 10,
+    Ppc32 = 11,
+    Ppc64 = 12,
+    Sparc32 = 13,
+    Sparc64 = 14,
+}
+
+impl TargetCpuArch {
+    pub const fn from_id(id: u16) -> Self {
+        match id {
+            1 => Self::X86_64,
+            2 => Self::Aarch64,
+            3 => Self::Riscv64,
+            4 => Self::X86_32,
+            5 => Self::Arm32,
+            6 => Self::Riscv32,
+            7 => Self::Mips32,
+            8 => Self::Mips64,
+            9 => Self::LoongArch64,
+            10 => Self::S390x,
+            11 => Self::Ppc32,
+            12 => Self::Ppc64,
+            13 => Self::Sparc32,
+            14 => Self::Sparc64,
+            _ => Self::Any,
+        }
+    }
+
+    pub const fn wire_code(self) -> u16 {
+        self as u16
+    }
+
+    pub const fn is_32bit(self) -> bool {
+        matches!(
+            self,
+            Self::X86_32
+                | Self::Arm32
+                | Self::Riscv32
+                | Self::Mips32
+                | Self::Ppc32
+                | Self::Sparc32
+        )
+    }
+
+    pub const fn is_big_endian(self) -> bool {
+        matches!(
+            self,
+            Self::S390x | Self::Ppc32 | Self::Ppc64 | Self::Sparc32 | Self::Sparc64
+        )
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Universal",
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "AArch64",
+            Self::Riscv64 => "RISC-V 64",
+            Self::X86_32 => "x86 (32-bit)",
+            Self::Arm32 => "ARM32",
+            Self::Riscv32 => "RISC-V 32",
+            Self::Mips32 => "MIPS32",
+            Self::Mips64 => "MIPS64",
+            Self::LoongArch64 => "LoongArch64",
+            Self::S390x => "IBM Z (s390x)",
+            Self::Ppc32 => "PowerPC 32",
+            Self::Ppc64 => "PowerPC 64",
+            Self::Sparc32 => "SPARC 32",
+            Self::Sparc64 => "SPARC 64",
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Any => "ANY",
+            Self::X86_64 => "x64",
+            Self::Aarch64 => "ARM64",
+            Self::Riscv64 => "RV64",
+            Self::X86_32 => "x86",
+            Self::Arm32 => "ARM32",
+            Self::Riscv32 => "RV32",
+            Self::Mips32 => "MIPS32",
+            Self::Mips64 => "MIPS64",
+            Self::LoongArch64 => "LA64",
+            Self::S390x => "s390x",
+            Self::Ppc32 => "PPC32",
+            Self::Ppc64 => "PPC64",
+            Self::Sparc32 => "SPARC32",
+            Self::Sparc64 => "SPARC64",
+        }
+    }
+
+    pub fn from_manifest_tag(tag: &str) -> Self {
+        let t = tag.trim();
+        if t.eq_ignore_ascii_case("x86_64") || t.eq_ignore_ascii_case("amd64") || t.eq_ignore_ascii_case("x64") {
+            Self::X86_64
+        } else if t.eq_ignore_ascii_case("aarch64") || t.eq_ignore_ascii_case("arm64") {
+            Self::Aarch64
+        } else if t.eq_ignore_ascii_case("riscv64") || t.eq_ignore_ascii_case("rv64") {
+            Self::Riscv64
+        } else if t.eq_ignore_ascii_case("x86_32")
+            || t.eq_ignore_ascii_case("x86")
+            || t.eq_ignore_ascii_case("i386")
+            || t.eq_ignore_ascii_case("i686")
+            || t.eq_ignore_ascii_case("ia32")
+        {
+            Self::X86_32
+        } else if t.eq_ignore_ascii_case("arm32")
+            || t.eq_ignore_ascii_case("arm")
+            || t.eq_ignore_ascii_case("armv7")
+            || t.eq_ignore_ascii_case("armhf")
+        {
+            Self::Arm32
+        } else if t.eq_ignore_ascii_case("riscv32") || t.eq_ignore_ascii_case("rv32") {
+            Self::Riscv32
+        } else if t.eq_ignore_ascii_case("mips32")
+            || t.eq_ignore_ascii_case("mips")
+            || t.eq_ignore_ascii_case("mipsel")
+        {
+            Self::Mips32
+        } else if t.eq_ignore_ascii_case("mips64") || t.eq_ignore_ascii_case("mips64el") {
+            Self::Mips64
+        } else if t.eq_ignore_ascii_case("loongarch64") || t.eq_ignore_ascii_case("la64") {
+            Self::LoongArch64
+        } else if t.eq_ignore_ascii_case("s390x")
+            || t.eq_ignore_ascii_case("ibmz")
+            || t.eq_ignore_ascii_case("zarch")
+        {
+            Self::S390x
+        } else if t.eq_ignore_ascii_case("ppc32")
+            || t.eq_ignore_ascii_case("powerpc")
+            || t.eq_ignore_ascii_case("ppc")
+        {
+            Self::Ppc32
+        } else if t.eq_ignore_ascii_case("ppc64") || t.eq_ignore_ascii_case("powerpc64") {
+            Self::Ppc64
+        } else if t.eq_ignore_ascii_case("sparc32") || t.eq_ignore_ascii_case("sparc") {
+            Self::Sparc32
+        } else if t.eq_ignore_ascii_case("sparc64") || t.eq_ignore_ascii_case("sparcv9") {
+            Self::Sparc64
+        } else {
+            Self::Any
+        }
+    }
+
+    /// 判斷目標架構於當前宿主處理器上是否屬於跨架構模擬執行（永不阻擋，僅供系統彈出效能建議提示）
+    pub const fn requires_emulation_on(self, host_arch_id: u16) -> bool {
+        if matches!(self, Self::Any) || host_arch_id == 0 {
+            return false;
+        }
+        (self as u16) != host_arch_id
+    }
+}
+
+/// Liberate User-Space 原生應用程式與沙盒標準虛擬位址空間佈局（核心與 `liberate-sdk` 共用）
+pub const USER_ABI_PAGE_SIZE: u64 = 4096;
+pub const USER_ABI_ELF_MIN_VADDR: u64 = 0x0000_0000_0001_0000;
+pub const USER_ABI_DEFAULT_IMAGE_BASE: u64 = 0x0000_0000_0040_0000;
+pub const USER_ABI_DEFAULT_CODE_VADDR: u64 = 0x0000_0000_0040_6000;
+pub const USER_ABI_ELF_MAX_VADDR: u64 = 0x0000_0000_007F_0000;
+
+pub const USER_ABI_STACK_VADDR: u64 = 0x0000_0000_0080_0000;
+pub const USER_ABI_STACK_PAGES: usize = 4; // 16 KiB NX User Stack
+pub const USER_ABI_STACK_SIZE: u64 = (USER_ABI_STACK_PAGES as u64) * USER_ABI_PAGE_SIZE;
+
+pub const USER_ABI_MAILBOX_VADDR: u64 = 0x0000_0000_0090_0000;
+pub const USER_ABI_CANVAS_VADDR: u64 = 0x0000_0000_00A0_0000;
+pub const USER_ABI_GUARD_VADDR: u64 = 0x0000_0000_00C0_0000;
+
+pub const USER_ABI_HEAP_VADDR: u64 = 0x0000_0000_00D0_0000;
+pub const USER_ABI_HEAP_PAGES: usize = 8; // 32 KiB 預映射零開銷 NX User Heap
+pub const USER_ABI_HEAP_SIZE: u64 = (USER_ABI_HEAP_PAGES as u64) * USER_ABI_PAGE_SIZE;
+
+/// `SyscallId::CapInspect (6)` 沙盒執行期幾何查詢子功能碼
+pub const USER_ABI_INSPECT_HEAP_BASE: u64 = 0;
+pub const USER_ABI_INSPECT_HEAP_SIZE: u64 = 1;
+pub const USER_ABI_INSPECT_STACK_TOP: u64 = 2;
+pub const USER_ABI_INSPECT_MAILBOX_BASE: u64 = 3;
+pub const USER_ABI_INSPECT_CANVAS_BASE: u64 = 4;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UserWindowMailboxHeader {
     pub magic: u32,
@@ -1308,5 +1501,36 @@ mod step15b_mailbox_tests {
         assert_eq!(BinaryFormatKind::from_manifest_tag("pe32"), Some(BinaryFormatKind::Pe32));
         assert_eq!(BinaryFormatKind::from_manifest_tag("win16"), Some(BinaryFormatKind::Win16Ne));
         assert_eq!(LinuxDistroFlavor::from_manifest_tag("gentoo"), LinuxDistroFlavor::Gentoo);
+    }
+
+    #[test]
+    fn verify_step16a3_all_eight_cpu_architectures_and_emulation_policy() {
+        let tags = [
+            ("x86_64", TargetCpuArch::X86_64, 1u16, false),
+            ("aarch64", TargetCpuArch::Aarch64, 2u16, false),
+            ("riscv64", TargetCpuArch::Riscv64, 3u16, false),
+            ("i686", TargetCpuArch::X86_32, 4u16, true),
+            ("armv7", TargetCpuArch::Arm32, 5u16, true),
+            ("riscv32", TargetCpuArch::Riscv32, 6u16, true),
+            ("mips32", TargetCpuArch::Mips32, 7u16, true),
+            ("mips64", TargetCpuArch::Mips64, 8u16, false),
+            ("loongarch64", TargetCpuArch::LoongArch64, 9u16, false),
+            ("s390x", TargetCpuArch::S390x, 10u16, false),
+            ("ppc32", TargetCpuArch::Ppc32, 11u16, true),
+            ("ppc64", TargetCpuArch::Ppc64, 12u16, false),
+            ("sparc32", TargetCpuArch::Sparc32, 13u16, true),
+            ("sparc64", TargetCpuArch::Sparc64, 14u16, false),
+        ];
+        for (tag, expected, code, is_32) in tags {
+            let parsed = TargetCpuArch::from_manifest_tag(tag);
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.wire_code(), code);
+            assert_eq!(TargetCpuArch::from_id(code), expected);
+            assert_eq!(parsed.is_32bit(), is_32);
+        }
+        assert!(!TargetCpuArch::X86_64.requires_emulation_on(1));
+        assert!(TargetCpuArch::Mips64.requires_emulation_on(1));
+        assert!(TargetCpuArch::Riscv32.requires_emulation_on(3));
+        assert!(!TargetCpuArch::Any.requires_emulation_on(2));
     }
 }
