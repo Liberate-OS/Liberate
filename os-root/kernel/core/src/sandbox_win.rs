@@ -12,19 +12,38 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use crate::rv64_exec::{rv64_adaptive_insn_budget, step_rv64_slice, Rv64AddrSpace, Rv64CpuState};
+use crate::x86_exec::{step_x86_slice, X86CpuState};
+use crate::win32_abi::{
+    dispatch_win32_thunk, parse_pe_image_and_imports, render_win32_console_to_canvas,
+    win32_stdcall_stack_arg_count, PeBitness, Win32ApiKind, Win32PersonalityState,
+    Win32ThunkOutcome, WIN32_THUNK_BASE, WIN32_THUNK_END,
+};
+use crate::linux_abi::{
+    dispatch_linux_syscall, render_linux_console_to_canvas, LinuxPersonalityState,
+    LinuxSyscallOutcome, NoopVfsBackend, SandboxVfsBackend, SyscallAbiMode, UserMemAccess,
+    LINUX_EFAULT,
+};
 
 use abi::ipc_proto::{
     decode_mailbox_menu_export, encode_mailbox_menu_export, mb_pop_key_event, mb_push_key_event,
     mb_read_clipboard, mb_read_i32, mb_read_u32, mb_write_clipboard, mb_write_i32, mb_write_u32,
     AppPersonalityOrigin, BinaryFormatKind, GlobalMenuBarExport, LinuxDistroFlavor, MenuSubItem,
+    TargetCpuArch,
     UserWindowMailboxHeader, MAILBOX_OFF_APP_THEME, MAILBOX_OFF_DISTRO_ID, MAILBOX_OFF_EXEC_FORMAT,
     MAILBOX_OFF_HOST_TICK, MAILBOX_OFF_MENU_CMD_IN, MAILBOX_OFF_MENU_DIRTY,
     MAILBOX_OFF_POINTER_BTN, MAILBOX_OFF_POINTER_X, MAILBOX_OFF_POINTER_Y,
     MAILBOX_OFF_USER_FRAME_SEQ, SANDBOX_CMD_CLEAR_CANVAS, SANDBOX_CMD_GRACEFUL_EXIT,
     SANDBOX_CMD_THEME_AMBER, SANDBOX_CMD_THEME_EMERALD, SANDBOX_CMD_THEME_VIOLET,
-    SANDBOX_CMD_TRIGGER_FAULT, SANDBOX_CMD_TRIGGER_HANG, USER_WIN_CANVAS_HEIGHT,
+    SANDBOX_CMD_TRIGGER_FAULT, SANDBOX_CMD_TRIGGER_HANG, USER_ABI_CANVAS_VADDR,
+    USER_ABI_DEFAULT_CODE_VADDR, USER_ABI_ELF_MAX_VADDR, USER_ABI_ELF_MIN_VADDR,
+    USER_ABI_GUARD_VADDR, USER_ABI_HEAP_PAGES, USER_ABI_HEAP_SIZE, USER_ABI_HEAP_VADDR,
+    USER_ABI_INSPECT_CANVAS_BASE, USER_ABI_INSPECT_HEAP_BASE, USER_ABI_INSPECT_HEAP_SIZE,
+    USER_ABI_INSPECT_MAILBOX_BASE, USER_ABI_INSPECT_STACK_TOP, USER_ABI_MAILBOX_VADDR,
+    USER_ABI_STACK_PAGES, USER_ABI_STACK_SIZE, USER_ABI_STACK_VADDR, USER_WIN_CANVAS_HEIGHT,
     USER_WIN_CANVAS_PAGES, USER_WIN_CANVAS_WIDTH,
 };
 use crate::binfmt::BinaryFormatRegistry;
@@ -40,13 +59,40 @@ pub const MAX_SANDBOX_PROCS: usize = 4;
 /// 連續被硬體 Timer 搶佔而未主動 Yield 達此閾值，即判定為無回應死鎖行程
 pub const UNRESPONSIVE_PREEMPT_THRESHOLD: u32 = 3;
 
-pub const SANDBOX_CODE_VADDR: u64 = 0x0000_0000_0040_6000;
-pub const SANDBOX_STACK_VADDR: u64 = 0x0000_0000_0080_0000;
-pub const SANDBOX_STACK_TOP: u64 = SANDBOX_STACK_VADDR + PAGE_4K;
-pub const SANDBOX_MAILBOX_VADDR: u64 = 0x0000_0000_0090_0000;
-pub const SANDBOX_CANVAS_VADDR: u64 = 0x0000_0000_00A0_0000;
-pub const SANDBOX_GUARD_VADDR: u64 = 0x0000_0000_00C0_0000;
+pub const SANDBOX_CODE_VADDR: u64 = USER_ABI_DEFAULT_CODE_VADDR;
+pub const SANDBOX_STACK_VADDR: u64 = USER_ABI_STACK_VADDR;
+pub const SANDBOX_STACK_PAGES: usize = USER_ABI_STACK_PAGES; // 16 KiB NX User Stack
+pub const SANDBOX_STACK_SIZE: u64 = USER_ABI_STACK_SIZE;
+pub const SANDBOX_STACK_TOP: u64 = SANDBOX_STACK_VADDR + SANDBOX_STACK_SIZE;
+/// 初始 SP 預留頂部 16B 已清零空間（16-byte 對齊，同時滿足 x86_64 / AArch64 / RISC-V `_start` ABI 與 `[sp]` 安全讀取）
+pub const SANDBOX_STACK_INIT_SP: u64 = SANDBOX_STACK_TOP - 16;
+pub const SANDBOX_MAILBOX_VADDR: u64 = USER_ABI_MAILBOX_VADDR;
+pub const SANDBOX_CANVAS_VADDR: u64 = USER_ABI_CANVAS_VADDR;
+pub const SANDBOX_GUARD_VADDR: u64 = USER_ABI_GUARD_VADDR;
 pub const SANDBOX_FAULT_TARGET: u64 = SANDBOX_GUARD_VADDR + 0x42;
+pub const SANDBOX_HEAP_VADDR: u64 = USER_ABI_HEAP_VADDR;
+pub const SANDBOX_HEAP_PAGES: usize = USER_ABI_HEAP_PAGES; // 32 KiB NX User Heap
+pub const SANDBOX_HEAP_SIZE: u64 = USER_ABI_HEAP_SIZE;
+
+pub const MAX_SANDBOX_IMAGE_PAGES: usize = 512; // 單一沙盒執行檔展開上限 2 MiB (512 頁)
+pub const MAX_SANDBOX_MAPPED_RUNS: usize = 16;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SandboxMappedRun {
+    pub base_vaddr: u64,
+    pub page_count: usize,
+    pub perms: MapPerms,
+}
+
+impl SandboxMappedRun {
+    pub const fn empty() -> Self {
+        Self {
+            base_vaddr: 0,
+            page_count: 0,
+            perms: MapPerms::READ,
+        }
+    }
+}
 
 pub const CANVAS_PIXELS_LEN: usize =
     (USER_WIN_CANVAS_WIDTH as usize) * (USER_WIN_CANVAS_HEIGHT as usize);
@@ -98,13 +144,60 @@ pub enum SandboxStepEvent {
     },
 }
 
-/// 沙盒專用微核心系統呼叫橋接器：
-/// - `SyscallId::Yield (0)` 永遠立即讓出 CPU 返回 `UserRunOutcome::Yielded`，將控制權交回合成器刷幀
-/// - `SyscallId::ThreadExit (2)` 結束該外部行程
+#[derive(Copy, Clone, Debug)]
+struct ActiveForeignSyscallState {
+    abi_mode: SyscallAbiMode,
+    arch_id: u8,
+    pending_nr: u64,
+    pending_args: [u64; 6],
+    has_pending: bool,
+}
+
+impl ActiveForeignSyscallState {
+    const fn idle() -> Self {
+        Self {
+            abi_mode: SyscallAbiMode::LiberateNative,
+            arch_id: 0,
+            pending_nr: 0,
+            pending_args: [0; 6],
+            has_pending: false,
+        }
+    }
+}
+
+static ACTIVE_SANDBOX_SYSCALL_CTX: kernel_hal::sync::SpinLock<ActiveForeignSyscallState> =
+    kernel_hal::sync::SpinLock::new(ActiveForeignSyscallState::idle());
+
+/// 沙盒專用微核心系統呼叫橋接器（支援原生 Liberate ABI 與多架構 Linux POSIX 人格層分流）
 fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
+    {
+        let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
+        let route_to_linux = match st.abi_mode {
+            SyscallAbiMode::LiberateNative => false,
+            SyscallAbiMode::StrictLinuxPosix => true,
+            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3) && nr >= 17,
+        };
+        if route_to_linux {
+            st.pending_nr = nr;
+            st.pending_args = args;
+            st.has_pending = true;
+            return UserSyscallAction::Yielded(0);
+        }
+    }
     match SyscallId::from_raw(nr) {
         Some(SyscallId::Yield) => UserSyscallAction::Yielded(0),
         Some(SyscallId::ThreadExit) => UserSyscallAction::Exit(args[0] as i64),
+        Some(SyscallId::CapInspect) => {
+            let val = match args[0] {
+                USER_ABI_INSPECT_HEAP_BASE => USER_ABI_HEAP_VADDR,
+                USER_ABI_INSPECT_HEAP_SIZE => USER_ABI_HEAP_SIZE,
+                USER_ABI_INSPECT_STACK_TOP => SANDBOX_STACK_INIT_SP,
+                USER_ABI_INSPECT_MAILBOX_BASE => USER_ABI_MAILBOX_VADDR,
+                USER_ABI_INSPECT_CANVAS_BASE => USER_ABI_CANVAS_VADDR,
+                _ => 0,
+            };
+            UserSyscallAction::Resume(val as i64)
+        }
         Some(SyscallId::DebugPing) => UserSyscallAction::Resume(args[1].wrapping_add(0x15B) as i64),
         _ => UserSyscallAction::Resume(0),
     }
@@ -960,14 +1053,22 @@ pub struct SandboxWindowProcess {
     pub exec_format: BinaryFormatKind,
     pub distro: LinuxDistroFlavor,
     pub loaded_from_disk: bool,
+    pub guest_arch: TargetCpuArch,
+    pub emulated: bool,
     pub last_clipboard_seq: u32,
     pub last_key_received: u16,
     pub pt_root: PhysAddr,
     pub vmar: Vmar,
     pub cspace: CSpace,
     pub ctx: UserContext,
+    pub entry_pc: u64,
+    /// 進入點所在之實體頁框別名（實際所有權與回收統一由 `image_frames` 管理）
     pub code_frame: PhysAddr,
-    pub stack_frame: PhysAddr,
+    pub image_frames: Vec<PhysAddr>,
+    pub mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+    pub mapped_run_count: usize,
+    pub stack_frames: [PhysAddr; SANDBOX_STACK_PAGES],
+    pub heap_frames: [PhysAddr; SANDBOX_HEAP_PAGES],
     pub guard_frame: PhysAddr,
     pub mailbox_frame: PhysAddr,
     pub canvas_frames: [PhysAddr; USER_WIN_CANVAS_PAGES],
@@ -976,6 +1077,11 @@ pub struct SandboxWindowProcess {
     pub consecutive_preempts: u32,
     pub simulated_hang: bool,
     pub cached_menu: GlobalMenuBarExport,
+    pub abi_mode: SyscallAbiMode,
+    pub linux_ctx: LinuxPersonalityState,
+    pub rv64_cpu: Option<Rv64CpuState>,
+    pub x86_cpu: Option<X86CpuState>,
+    pub win32_ctx: Win32PersonalityState,
 }
 
 impl SandboxWindowProcess {
@@ -1028,12 +1134,466 @@ impl SandboxWindowProcess {
         }
     }
 
-    /// 供 MockHal (arch_id == 0) 宿主機單元測試使用：驗證真實頁表項目權限後執行等價沙盒畫布語意
+    /// 跨 x86_64 / AArch64 / RISC-V Sv39-48 通用之硬體葉節點 PTE 權限旗標位元遮罩（排除中間 PFN/PPN 位址位元）
+    pub const PTE_HW_PERM_MASK: u64 = 0xFFF0_0000_0000_03FF;
+
+    pub fn active_mapped_runs(&self) -> &[SandboxMappedRun] {
+        &self.mapped_runs[..self.mapped_run_count]
+    }
+
+    pub fn lookup_vmar_perms(&self, vaddr: u64) -> Option<MapPerms> {
+        for run in self.active_mapped_runs() {
+            let end = run.base_vaddr + (run.page_count as u64) * PAGE_4K;
+            if vaddr >= run.base_vaddr && vaddr < end {
+                return Some(run.perms);
+            }
+        }
+        let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
+        if vaddr >= SANDBOX_STACK_VADDR && vaddr < SANDBOX_STACK_TOP {
+            return Some(user_rw);
+        }
+        if vaddr >= SANDBOX_HEAP_VADDR && vaddr < SANDBOX_HEAP_VADDR + SANDBOX_HEAP_SIZE {
+            return Some(user_rw);
+        }
+        if vaddr >= SANDBOX_MAILBOX_VADDR && vaddr < SANDBOX_MAILBOX_VADDR + PAGE_4K {
+            return Some(user_rw);
+        }
+        if vaddr >= SANDBOX_CANVAS_VADDR
+            && vaddr < SANDBOX_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K
+        {
+            return Some(user_rw);
+        }
+        if vaddr >= SANDBOX_GUARD_VADDR && vaddr < SANDBOX_GUARD_VADDR + PAGE_4K {
+            return Some(MapPerms::READ);
+        }
+        None
+    }
+
+    /// 查詢任意使用者態虛擬位址之有效權限（涵蓋多段 ELF、16 KiB Stack、32 KiB Heap、信箱與畫布；嚴拒核心哨兵頁）
+    pub fn effective_user_perms(&self, vaddr: u64) -> Option<MapPerms> {
+        if vaddr >= USER_ABI_GUARD_VADDR && vaddr < USER_ABI_GUARD_VADDR + PAGE_4K {
+            return None;
+        }
+        if let Some(p) = self.lookup_vmar_perms(vaddr) {
+            return Some(p);
+        }
+        let rw_user = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::USER);
+        if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
+            || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
+            || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= USER_ABI_CANVAS_VADDR
+                && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
+        {
+            return Some(rw_user);
+        }
+        None
+    }
+
+    pub fn copy_from_user_checked<H: ArchHal>(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), i64> {
+        let mode = H::mmu_mode();
+        let mut done = 0usize;
+        while done < dst.len() {
+            let cur_va = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+            let perms = self.effective_user_perms(cur_va).ok_or(LINUX_EFAULT)?;
+            if !perms.contains(MapPerms::USER) || !perms.contains(MapPerms::READ) {
+                return Err(LINUX_EFAULT);
+            }
+            let tr = PageTableWalker::translate::<H>(self.pt_root, mode, cur_va)
+                .map_err(|_| LINUX_EFAULT)?;
+            let frame_pa = tr.paddr & !(PAGE_4K - 1);
+            let page_off = (tr.paddr & (PAGE_4K - 1)) as usize;
+            let chunk = (dst.len() - done).min((PAGE_4K as usize) - page_off);
+            H::with_phys_frame_mut(frame_pa, 12, |buf| {
+                dst[done..done + chunk].copy_from_slice(&buf[page_off..page_off + chunk]);
+            })
+            .map_err(|_| LINUX_EFAULT)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn copy_to_user_checked<H: ArchHal>(&self, vaddr: u64, src: &[u8]) -> Result<(), i64> {
+        let mode = H::mmu_mode();
+        let mut done = 0usize;
+        while done < src.len() {
+            let cur_va = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+            let perms = self.effective_user_perms(cur_va).ok_or(LINUX_EFAULT)?;
+            if !perms.contains(MapPerms::USER) || !perms.contains(MapPerms::WRITE) {
+                return Err(LINUX_EFAULT);
+            }
+            let tr = PageTableWalker::translate::<H>(self.pt_root, mode, cur_va)
+                .map_err(|_| LINUX_EFAULT)?;
+            let frame_pa = tr.paddr & !(PAGE_4K - 1);
+            let page_off = (tr.paddr & (PAGE_4K - 1)) as usize;
+            let chunk = (src.len() - done).min((PAGE_4K as usize) - page_off);
+            H::with_phys_frame_mut(frame_pa, 12, |buf| {
+                buf[page_off..page_off + chunk].copy_from_slice(&src[done..done + chunk]);
+            })
+            .map_err(|_| LINUX_EFAULT)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn flush_host_canvas_to_vmo<H: ArchHal>(&self) {
+        let pixels = self.host_canvas_cache.as_slice();
+        for (pi, &frame_pa) in self.canvas_frames.iter().enumerate() {
+            let base = pi * 1024;
+            if base >= pixels.len() {
+                break;
+            }
+            let end = (base + 1024).min(pixels.len());
+            let _ = H::with_phys_frame_mut(frame_pa, 12, |buf| {
+                for (i, &px) in pixels[base..end].iter().enumerate() {
+                    buf[i * 4..i * 4 + 4].copy_from_slice(&px.to_le_bytes());
+                }
+            });
+        }
+    }
+
+    /// 於非 x86 宿主（AArch64 / RISC-V 64）或跨架構測試中執行 x86 / x86_64 時間片；x86_64 宿主維持硬體 Ring-3 原生執行
+    pub fn enable_x86_emulation(&mut self) {
+        self.x86_cpu = Some(X86CpuState::new(self.ctx.pc, self.ctx.sp, self.ctx.is_compat32()));
+    }
+
+    pub fn run_native_or_x86_user_step<H: ArchHal, V: SandboxVfsBackend>(
+        &mut self,
+        host_tick: u32,
+        vfs: &mut V,
+    ) -> Result<UserRunOutcome, kernel_hal::HalError> {
+        if let Some(mut x86) = self.x86_cpu.take() {
+            x86.sync_from_user_ctx(&self.ctx);
+            struct ProcX86Space {
+                pt_root: PhysAddr,
+                mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+                mapped_run_count: usize,
+            }
+            impl Rv64AddrSpace for ProcX86Space {
+                fn lookup_perms(&self, vaddr: u64) -> Option<MapPerms> {
+                    if vaddr >= USER_ABI_GUARD_VADDR && vaddr < USER_ABI_GUARD_VADDR + PAGE_4K {
+                        return None;
+                    }
+                    for i in 0..self.mapped_run_count {
+                        let r = self.mapped_runs[i];
+                        if vaddr >= r.base_vaddr
+                            && vaddr < r.base_vaddr.saturating_add((r.page_count as u64) * PAGE_4K)
+                        {
+                            return Some(r.perms);
+                        }
+                    }
+                    let rw = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::USER);
+                    if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
+                        || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
+                        || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+                        || (vaddr >= USER_ABI_CANVAS_VADDR
+                            && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
+                    {
+                        return Some(rw);
+                    }
+                    None
+                }
+                fn pt_root(&self) -> PhysAddr {
+                    self.pt_root
+                }
+            }
+            let space = ProcX86Space {
+                pt_root: self.pt_root,
+                mapped_runs: self.mapped_runs,
+                mapped_run_count: self.mapped_run_count,
+            };
+            let budget = rv64_adaptive_insn_budget(self.last_frame_seq, self.consecutive_preempts);
+            let out = step_x86_slice::<H, _, _>(
+                &mut x86,
+                &space,
+                self.abi_mode,
+                &mut self.linux_ctx,
+                host_tick,
+                vfs,
+                budget,
+            );
+            x86.sync_to_user_ctx(&mut self.ctx);
+            self.x86_cpu = Some(x86);
+            Ok(out)
+        } else {
+            H::run_user_context(&mut self.ctx, self.pt_root)
+        }
+    }
+
+    /// 執行 32-bit PE32 `stdcall` 呼叫慣例 API 跳板：從 `[esp]` 讀回傳 EIP、`[esp+4..]` 讀 32-bit 參數並由被呼叫方彈棧
+    pub fn invoke_win32_stdcall_thunk<H: ArchHal, V: SandboxVfsBackend>(
+        &mut self,
+        host_tick: u32,
+        vfs: &mut V,
+    ) -> Option<Win32ThunkOutcome> {
+        let thunk_va = self.ctx.pc & 0xFFFF_FFFF;
+        let api = self.win32_ctx.resolve_thunk(thunk_va)?;
+        let esp = self.ctx.sp & 0xFFFF_FFFF;
+
+        let mut ret_b = [0u8; 4];
+        self.copy_from_user_checked::<H>(esp, &mut ret_b).ok()?;
+        let ret_eip = u32::from_le_bytes(ret_b) as u64;
+
+        let argc = win32_stdcall_stack_arg_count(api);
+        let mut args = [0u64; 7];
+        for i in 0..argc.min(7) {
+            let mut ab = [0u8; 4];
+            if self
+                .copy_from_user_checked::<H>(esp.wrapping_add(4 + (i as u64) * 4), &mut ab)
+                .is_ok()
+            {
+                args[i] = u32::from_le_bytes(ab) as u64;
+            }
+        }
+
+        let outcome = self.invoke_win32_thunk::<H, V>(thunk_va, args, host_tick, vfs)?;
+        self.ctx.pc = ret_eip;
+        self.ctx.sp = esp.wrapping_add(4 + (argc as u64) * 4);
+        match outcome {
+            Win32ThunkOutcome::Continue(ret) | Win32ThunkOutcome::Yielded(ret) => {
+                self.ctx.gpr[0] = (ret as u32) as u64; // EAX
+                if api == Win32ApiKind::GetTickCount64 {
+                    self.ctx.gpr[3] = (ret >> 32) & 0xFFFF_FFFF; // EDX
+                }
+            }
+            Win32ThunkOutcome::Exited(_) => {}
+        }
+        Some(outcome)
+    }
+
+    pub fn invoke_win32_thunk<H: ArchHal, V: SandboxVfsBackend>(
+        &mut self,
+        thunk_vaddr: u64,
+        args: [u64; 7],
+        host_tick: u32,
+        vfs: &mut V,
+    ) -> Option<Win32ThunkOutcome> {
+        let api = self.win32_ctx.resolve_thunk(thunk_vaddr)?;
+        struct WinMemView<'a, H: ArchHal> {
+            pt_root: PhysAddr,
+            mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+            mapped_run_count: usize,
+            _hal: core::marker::PhantomData<&'a H>,
+        }
+        impl<H: ArchHal> WinMemView<'_, H> {
+            fn check(&self, vaddr: u64, write: bool) -> Result<(), i64> {
+                if vaddr >= USER_ABI_GUARD_VADDR && vaddr < USER_ABI_GUARD_VADDR + PAGE_4K {
+                    return Err(LINUX_EFAULT);
+                }
+                let mut perms = None;
+                for i in 0..self.mapped_run_count {
+                    let r = self.mapped_runs[i];
+                    if vaddr >= r.base_vaddr && vaddr < r.base_vaddr.saturating_add((r.page_count as u64) * PAGE_4K) {
+                        perms = Some(r.perms);
+                        break;
+                    }
+                }
+                if perms.is_none() {
+                    let rw = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::USER);
+                    if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
+                        || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
+                        || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+                        || (vaddr >= USER_ABI_CANVAS_VADDR && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
+                    {
+                        perms = Some(rw);
+                    }
+                }
+                let p = perms.ok_or(LINUX_EFAULT)?;
+                if !p.contains(MapPerms::USER) || !p.contains(MapPerms::READ) || (write && !p.contains(MapPerms::WRITE)) {
+                    return Err(LINUX_EFAULT);
+                }
+                Ok(())
+            }
+        }
+        impl<H: ArchHal> UserMemAccess for WinMemView<'_, H> {
+            fn read_user_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), i64> {
+                let mut done = 0usize;
+                while done < dst.len() {
+                    let cur = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+                    self.check(cur, false)?;
+                    let tr = PageTableWalker::translate::<H>(self.pt_root, H::mmu_mode(), cur).map_err(|_| LINUX_EFAULT)?;
+                    let pa = tr.paddr & !(PAGE_4K - 1);
+                    let off = (tr.paddr & (PAGE_4K - 1)) as usize;
+                    let chunk = (dst.len() - done).min((PAGE_4K as usize) - off);
+                    H::with_phys_frame_mut(pa, 12, |buf| dst[done..done + chunk].copy_from_slice(&buf[off..off + chunk]))
+                        .map_err(|_| LINUX_EFAULT)?;
+                    done += chunk;
+                }
+                Ok(())
+            }
+            fn write_user_bytes(&self, vaddr: u64, src: &[u8]) -> Result<(), i64> {
+                let mut done = 0usize;
+                while done < src.len() {
+                    let cur = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+                    self.check(cur, true)?;
+                    let tr = PageTableWalker::translate::<H>(self.pt_root, H::mmu_mode(), cur).map_err(|_| LINUX_EFAULT)?;
+                    let pa = tr.paddr & !(PAGE_4K - 1);
+                    let off = (tr.paddr & (PAGE_4K - 1)) as usize;
+                    let chunk = (src.len() - done).min((PAGE_4K as usize) - off);
+                    H::with_phys_frame_mut(pa, 12, |buf| buf[off..off + chunk].copy_from_slice(&src[done..done + chunk]))
+                        .map_err(|_| LINUX_EFAULT)?;
+                    done += chunk;
+                }
+                Ok(())
+            }
+        }
+
+        let view = WinMemView::<H> {
+            pt_root: self.pt_root,
+            mapped_runs: self.mapped_runs,
+            mapped_run_count: self.mapped_run_count,
+            _hal: core::marker::PhantomData,
+        };
+        Some(dispatch_win32_thunk(&mut self.win32_ctx, api, args, host_tick, &view, vfs))
+    }
+
+    pub fn invoke_linux_syscall<H: ArchHal, V: SandboxVfsBackend>(
+        &mut self,
+        arch_id: u8,
+        nr: u64,
+        args: [u64; 6],
+        host_tick: u32,
+        vfs: &mut V,
+    ) -> LinuxSyscallOutcome {
+        struct ProcMemView<'a, H: ArchHal> {
+            pt_root: PhysAddr,
+            mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+            mapped_run_count: usize,
+            _hal: core::marker::PhantomData<&'a H>,
+        }
+        impl<H: ArchHal> ProcMemView<'_, H> {
+            fn check_perms(&self, vaddr: u64, require_write: bool) -> Result<(), i64> {
+                if vaddr >= USER_ABI_GUARD_VADDR && vaddr < USER_ABI_GUARD_VADDR + PAGE_4K {
+                    return Err(LINUX_EFAULT);
+                }
+                let mut perms = None;
+                for i in 0..self.mapped_run_count {
+                    let r = self.mapped_runs[i];
+                    let end = r.base_vaddr.saturating_add((r.page_count as u64) * PAGE_4K);
+                    if vaddr >= r.base_vaddr && vaddr < end {
+                        perms = Some(r.perms);
+                        break;
+                    }
+                }
+                if perms.is_none() {
+                    let rw_user = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::USER);
+                    if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
+                        || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
+                        || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+                        || (vaddr >= USER_ABI_CANVAS_VADDR
+                            && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
+                    {
+                        perms = Some(rw_user);
+                    }
+                }
+                let p = perms.ok_or(LINUX_EFAULT)?;
+                if !p.contains(MapPerms::USER) || !p.contains(MapPerms::READ) {
+                    return Err(LINUX_EFAULT);
+                }
+                if require_write && !p.contains(MapPerms::WRITE) {
+                    return Err(LINUX_EFAULT);
+                }
+                Ok(())
+            }
+        }
+        impl<H: ArchHal> UserMemAccess for ProcMemView<'_, H> {
+            fn read_user_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), i64> {
+                let mode = H::mmu_mode();
+                let mut done = 0usize;
+                while done < dst.len() {
+                    let cur_va = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+                    self.check_perms(cur_va, false)?;
+                    let tr = PageTableWalker::translate::<H>(self.pt_root, mode, cur_va)
+                        .map_err(|_| LINUX_EFAULT)?;
+                    let frame_pa = tr.paddr & !(PAGE_4K - 1);
+                    let page_off = (tr.paddr & (PAGE_4K - 1)) as usize;
+                    let chunk = (dst.len() - done).min((PAGE_4K as usize) - page_off);
+                    H::with_phys_frame_mut(frame_pa, 12, |buf| {
+                        dst[done..done + chunk].copy_from_slice(&buf[page_off..page_off + chunk]);
+                    })
+                    .map_err(|_| LINUX_EFAULT)?;
+                    done += chunk;
+                }
+                Ok(())
+            }
+            fn write_user_bytes(&self, vaddr: u64, src: &[u8]) -> Result<(), i64> {
+                let mode = H::mmu_mode();
+                let mut done = 0usize;
+                while done < src.len() {
+                    let cur_va = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
+                    self.check_perms(cur_va, true)?;
+                    let tr = PageTableWalker::translate::<H>(self.pt_root, mode, cur_va)
+                        .map_err(|_| LINUX_EFAULT)?;
+                    let frame_pa = tr.paddr & !(PAGE_4K - 1);
+                    let page_off = (tr.paddr & (PAGE_4K - 1)) as usize;
+                    let chunk = (src.len() - done).min((PAGE_4K as usize) - page_off);
+                    H::with_phys_frame_mut(frame_pa, 12, |buf| {
+                        buf[page_off..page_off + chunk].copy_from_slice(&src[done..done + chunk]);
+                    })
+                    .map_err(|_| LINUX_EFAULT)?;
+                    done += chunk;
+                }
+                Ok(())
+            }
+        }
+
+        let view = ProcMemView::<H> {
+            pt_root: self.pt_root,
+            mapped_runs: self.mapped_runs,
+            mapped_run_count: self.mapped_run_count,
+            _hal: core::marker::PhantomData,
+        };
+        dispatch_linux_syscall(&mut self.linux_ctx, arch_id, nr, args, host_tick, &view, vfs)
+    }
+
+    /// 供 MockHal (arch_id == 0) 宿主機單元測試使用：逐段驗證真實硬體頁表映射與 W^X 權限後執行等價沙盒畫布語意
     fn step_mock_verified<H: ArchHal>(&mut self) -> Result<UserRunOutcome, &'static str> {
         let mode = H::mmu_mode();
-        // 驗證程式碼頁、信箱頁與畫布首尾頁皆真實映射於獨立頁表且具備合法權限
-        PageTableWalker::translate::<H>(self.pt_root, mode, SANDBOX_CODE_VADDR)
-            .map_err(|_| "mock verify: code page missing")?;
+        let entry_tr = PageTableWalker::translate::<H>(self.pt_root, mode, self.entry_pc)
+            .map_err(|_| "mock verify: entry_pc page missing")?;
+        if entry_tr.paddr != self.code_frame + (self.entry_pc & (PAGE_4K - 1)) {
+            return Err("mock verify: entry_pc paddr mismatch");
+        }
+        let entry_perms = self
+            .lookup_vmar_perms(self.entry_pc)
+            .ok_or("mock verify: entry_pc missing in VMAR")?;
+        if !entry_perms.contains(MapPerms::USER)
+            || !entry_perms.contains(MapPerms::EXEC)
+            || entry_perms.contains(MapPerms::WRITE)
+        {
+            return Err("mock verify: entry_pc violates W^X USER|EXEC");
+        }
+        for run in self.active_mapped_runs() {
+            if run.perms.contains(MapPerms::WRITE) && run.perms.contains(MapPerms::EXEC) {
+                return Err("mock verify: W^X violation on segment run");
+            }
+            for pi in 0..run.page_count {
+                let va = run.base_vaddr + (pi as u64) * PAGE_4K;
+                PageTableWalker::translate::<H>(self.pt_root, mode, va)
+                    .map_err(|_| "mock verify: segment page missing")?;
+            }
+        }
+        for pi in 0..SANDBOX_STACK_PAGES {
+            let tr = PageTableWalker::translate::<H>(
+                self.pt_root,
+                mode,
+                SANDBOX_STACK_VADDR + (pi as u64) * PAGE_4K,
+            )
+            .map_err(|_| "mock verify: stack page missing")?;
+            if tr.paddr != self.stack_frames[pi] {
+                return Err("mock verify: stack paddr mismatch");
+            }
+        }
+        for pi in 0..SANDBOX_HEAP_PAGES {
+            let tr = PageTableWalker::translate::<H>(
+                self.pt_root,
+                mode,
+                SANDBOX_HEAP_VADDR + (pi as u64) * PAGE_4K,
+            )
+            .map_err(|_| "mock verify: heap page missing")?;
+            if tr.paddr != self.heap_frames[pi] {
+                return Err("mock verify: heap paddr mismatch");
+            }
+        }
         let mb_tr = PageTableWalker::translate::<H>(self.pt_root, mode, SANDBOX_MAILBOX_VADDR)
             .map_err(|_| "mock verify: mailbox page missing")?;
         if mb_tr.paddr != self.mailbox_frame {
@@ -1112,7 +1672,7 @@ impl SandboxWindowProcess {
                         reason: TrapReason::PageFault,
                         access: FaultAccessKind::Read,
                         fault_vaddr: SANDBOX_FAULT_TARGET,
-                        ip: SANDBOX_CODE_VADDR + 0x2A,
+                        ip: self.entry_pc + 0x2A,
                     });
                 }
                 return Err("guard page erroneously granted USER permission");
@@ -1290,6 +1850,29 @@ impl UserWindowProcessManager {
         distro_hint: LinuxDistroFlavor,
         alloc: &mut A,
     ) -> Result<u32, &'static str> {
+        self.spawn_sandbox_window_from_image_with_arch::<H, A>(
+            window_id,
+            origin,
+            disk_image,
+            format_hint,
+            distro_hint,
+            TargetCpuArch::Any,
+            alloc,
+        )
+    }
+
+    /// 階段 16A-3：支援任意原生或異質處理器架構（x86_32/64, ARM32/64, RV32/64, MIPS32/64）載入與模擬執行
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_sandbox_window_from_image_with_arch<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        window_id: u32,
+        origin: AppPersonalityOrigin,
+        disk_image: Option<&[u8]>,
+        format_hint: Option<BinaryFormatKind>,
+        distro_hint: LinuxDistroFlavor,
+        target_arch_hint: TargetCpuArch,
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
         let slot_idx = self
             .procs
             .iter()
@@ -1300,7 +1883,8 @@ impl UserWindowProcessManager {
         let pt_root = create_isolated_user_pt::<H, A>(alloc)
             .map_err(|_| "alloc isolated user_pt_root failed")?;
 
-        let mut allocated: Vec<PhysAddr> = Vec::with_capacity(USER_WIN_CANVAS_PAGES + 4);
+        let mut allocated: Vec<PhysAddr> =
+            Vec::with_capacity(USER_WIN_CANVAS_PAGES + SANDBOX_STACK_PAGES + SANDBOX_HEAP_PAGES + 16);
         let mut alloc_zero = |a: &mut A| -> Result<PhysAddr, &'static str> {
             let pa = a.alloc_frame_4k().ok_or("out of 4k frames for sandbox")?;
             let _ = H::with_phys_frame_mut(pa, 12, |b| b.fill(0));
@@ -1309,8 +1893,14 @@ impl UserWindowProcessManager {
         };
 
         let setup_res: Result<SandboxWindowProcess, &'static str> = (|| {
-            let code_frame = alloc_zero(alloc)?;
-            let stack_frame = alloc_zero(alloc)?;
+            let mut stack_frames = [0 as PhysAddr; SANDBOX_STACK_PAGES];
+            for sf in &mut stack_frames {
+                *sf = alloc_zero(alloc)?;
+            }
+            let mut heap_frames = [0 as PhysAddr; SANDBOX_HEAP_PAGES];
+            for hf in &mut heap_frames {
+                *hf = alloc_zero(alloc)?;
+            }
             let guard_frame = alloc_zero(alloc)?;
             let mailbox_frame = alloc_zero(alloc)?;
             let mut canvas_frames = [0 as PhysAddr; USER_WIN_CANVAS_PAGES];
@@ -1326,7 +1916,20 @@ impl UserWindowProcessManager {
             });
             let mut resolved_distro = distro_hint;
             let mut loaded_from_disk = false;
-            let mut disk_native_code: Option<Vec<u8>> = None;
+            let host_arch_u16 = H::user_code_arch_id() as u16;
+            let mut resolved_guest_arch = if target_arch_hint != TargetCpuArch::Any {
+                target_arch_hint
+            } else {
+                TargetCpuArch::from_id(host_arch_u16)
+            };
+            let mut emulated = resolved_guest_arch.requires_emulation_on(host_arch_u16);
+
+            // 階段 16B-1：多段多頁 PT_LOAD 實體頁框表（page_vaddr -> (PhysAddr, MapPerms)）
+            let mut seg_page_map: BTreeMap<u64, (PhysAddr, MapPerms)> = BTreeMap::new();
+            let mut entry_pc = SANDBOX_CODE_VADDR;
+            let mut mapped_multiseg_native = false;
+            let mut pe32_bindings: Vec<crate::win32_abi::PeImportBinding> = Vec::new();
+            let mut pe_is_32bit = false;
 
             if let Some(raw_bin) = disk_image {
                 if !raw_bin.is_empty() {
@@ -1335,7 +1938,15 @@ impl UserWindowProcessManager {
                         .parse_auto(raw_bin, H::user_code_arch_id(), distro_hint)
                         .map_err(|_| "binfmt rejected disk executable")?;
                     resolved_format = plan.format;
-                    resolved_origin = plan.personality;
+                    if origin != AppPersonalityOrigin::NativeLiberate {
+                        resolved_origin = plan.personality;
+                    }
+                    let bin_arch = plan.guest_arch.to_target_arch();
+                    if bin_arch != TargetCpuArch::Any {
+                        resolved_guest_arch = bin_arch;
+                    }
+                    emulated = plan.requires_jit
+                        || resolved_guest_arch.requires_emulation_on(host_arch_u16);
                     if let Some(ov) = plan.linux_overlay {
                         if ov.distro != LinuxDistroFlavor::Generic {
                             resolved_distro = ov.distro;
@@ -1343,31 +1954,231 @@ impl UserWindowProcessManager {
                     }
                     loaded_from_disk = true;
 
-                    if plan.format == BinaryFormatKind::Elf64 && !plan.requires_jit {
+                    let allow_rv64_emulated = plan.format == BinaryFormatKind::Elf64
+                        && resolved_guest_arch == TargetCpuArch::Riscv64
+                        && host_arch_u16 != 3;
+                    let allow_x86_emulated = plan.format == BinaryFormatKind::Elf64
+                        && matches!(resolved_guest_arch, TargetCpuArch::X86_64 | TargetCpuArch::X86_32)
+                        && matches!(host_arch_u16, 2 | 3);
+                    let allow_native_elf = !emulated
+                        && !plan.requires_jit
+                        && matches!(plan.format, BinaryFormatKind::Elf64 | BinaryFormatKind::Elf32);
+                    if allow_native_elf || allow_rv64_emulated || allow_x86_emulated
+                    {
+                        plan.verify_entry_executable()
+                            .map_err(|_| "elf64 entry point not in executable PT_LOAD")?;
+
                         for seg in plan.active_segments() {
-                            if seg.active && seg.perms.contains(MapPerms::EXEC) && seg.file_size > 0 && seg.file_size <= PAGE_4K as usize {
-                                let end = seg.file_offset.saturating_add(seg.file_size);
-                                if end <= raw_bin.len() {
-                                    disk_native_code = Some(raw_bin[seg.file_offset..end].to_vec());
+                            if !seg.active || seg.mem_size == 0 {
+                                continue;
+                            }
+                            let file_end = seg
+                                .file_offset
+                                .checked_add(seg.file_size)
+                                .ok_or("elf64 segment file offset overflow")?;
+                            if file_end > raw_bin.len() {
+                                return Err("elf64 segment file bytes truncated");
+                            }
+                            let seg_end = seg
+                                .vaddr
+                                .checked_add(seg.mem_size)
+                                .ok_or("elf64 segment vaddr overflow")?;
+                            let page_base = seg.vaddr & !(PAGE_4K - 1);
+                            let page_end = seg_end
+                                .checked_add(PAGE_4K - 1)
+                                .ok_or("elf64 segment page_end overflow")?
+                                & !(PAGE_4K - 1);
+
+                            // 防止惡意執行檔區段覆蓋零頁、Stack、信箱、畫布、防護哨兵頁、Heap 或超出 VMAR
+                            let in_low_elf_zone = page_base >= USER_ABI_ELF_MIN_VADDR
+                                && page_end <= USER_ABI_ELF_MAX_VADDR;
+                            let vmar_ceiling = (USER_SPACE_BASE + USER_SPACE_SIZE).min(
+                                kernel_hal::ArchVmarProfile::for_mmu_mode(H::mmu_mode())
+                                    .user_vmar_max_limit,
+                            );
+                            let in_high_elf_zone = page_base >= (SANDBOX_HEAP_VADDR + SANDBOX_HEAP_SIZE + PAGE_4K)
+                                && page_end <= vmar_ceiling;
+                            if !in_low_elf_zone && !in_high_elf_zone {
+                                return Err("elf64 PT_LOAD overlaps reserved sandbox VMAR region");
+                            }
+
+                            let seg_pages = ((page_end - page_base) / PAGE_4K) as usize;
+                            if seg_pages == 0
+                                || seg_page_map.len().saturating_add(seg_pages) > MAX_SANDBOX_IMAGE_PAGES
+                            {
+                                return Err("elf64 PT_LOAD exceeds sandbox image page budget");
+                            }
+
+                            let user_perms = seg.perms.union(MapPerms::USER);
+                            if user_perms.contains(MapPerms::WRITE)
+                                && user_perms.contains(MapPerms::EXEC)
+                            {
+                                return Err("elf64 PT_LOAD violates W^X");
+                            }
+
+                            for pi in 0..seg_pages {
+                                let page_va = page_base + (pi as u64) * PAGE_4K;
+                                if let Some((_, existing_perms)) = seg_page_map.get_mut(&page_va) {
+                                    let merged = existing_perms.union(user_perms);
+                                    if merged.contains(MapPerms::WRITE)
+                                        && merged.contains(MapPerms::EXEC)
+                                    {
+                                        return Err("elf64 shared boundary page violates W^X");
+                                    }
+                                    *existing_perms = merged;
+                                } else {
+                                    let pa = alloc_zero(alloc)?;
+                                    seg_page_map.insert(page_va, (pa, user_perms));
+                                }
+                            }
+
+                            // 逐頁拷貝檔案初始內容；超過 file_size 之 .bss 區段已由 alloc_zero 保證全零
+                            let mut copied = 0usize;
+                            while copied < seg.file_size {
+                                let cur_va = seg.vaddr + (copied as u64);
+                                let page_va = cur_va & !(PAGE_4K - 1);
+                                let page_off = (cur_va - page_va) as usize;
+                                let take =
+                                    (seg.file_size - copied).min((PAGE_4K as usize) - page_off);
+                                let &(pa, _) = seg_page_map
+                                    .get(&page_va)
+                                    .ok_or("internal: missing allocated segment page")?;
+                                let src =
+                                    &raw_bin[seg.file_offset + copied..seg.file_offset + copied + take];
+                                H::with_phys_frame_mut(pa, 12, |dst| {
+                                    dst[page_off..page_off + take].copy_from_slice(src);
+                                })
+                                .map_err(|_| "write elf64 segment frame")?;
+                                copied += take;
+                            }
+                        }
+
+                        if seg_page_map.is_empty() {
+                            return Err("elf64 image contains no loadable pages");
+                        }
+                        entry_pc = plan.entry_pc;
+                        mapped_multiseg_native = true;
+                    } else if plan.format == BinaryFormatKind::Pe32Plus
+                        || plan.format == BinaryFormatKind::Pe32
+                    {
+                        if let Ok(parsed_pe) = parse_pe_image_and_imports(raw_bin) {
+                            let mut pe_ok = !parsed_pe.imports.is_empty();
+                            for sec in &parsed_pe.sections {
+                                let span = sec.virtual_size.max(sec.raw_size) as u64;
+                                if span == 0 {
+                                    continue;
+                                }
+                                let sec_va = parsed_pe.image_base.wrapping_add(sec.virtual_address as u64);
+                                let page_base = sec_va & !(PAGE_4K - 1);
+                                let page_end = (sec_va.saturating_add(span).saturating_add(PAGE_4K - 1)) & !(PAGE_4K - 1);
+                                let in_low = page_base >= USER_ABI_ELF_MIN_VADDR && page_end <= USER_ABI_ELF_MAX_VADDR;
+                                if !in_low {
+                                    pe_ok = false;
                                     break;
                                 }
+                                let pages = ((page_end - page_base) / PAGE_4K) as usize;
+                                if seg_page_map.len().saturating_add(pages) > MAX_SANDBOX_IMAGE_PAGES {
+                                    pe_ok = false;
+                                    break;
+                                }
+                                for pi in 0..pages {
+                                    let pva = page_base + (pi as u64) * PAGE_4K;
+                                    if let Some((_, ex)) = seg_page_map.get_mut(&pva) {
+                                        let m = ex.union(sec.perms);
+                                        if m.contains(MapPerms::WRITE) && m.contains(MapPerms::EXEC) {
+                                            pe_ok = false;
+                                            break;
+                                        }
+                                        *ex = m;
+                                    } else if let Ok(pa) = alloc_zero(alloc) {
+                                        seg_page_map.insert(pva, (pa, sec.perms));
+                                    } else {
+                                        pe_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !pe_ok {
+                                    break;
+                                }
+                                let file_sz = (sec.raw_size as usize).min(raw_bin.len().saturating_sub(sec.raw_offset as usize));
+                                let mut copied = 0usize;
+                                while copied < file_sz {
+                                    let cur_va = sec_va + copied as u64;
+                                    let pva = cur_va & !(PAGE_4K - 1);
+                                    let poff = (cur_va - pva) as usize;
+                                    let take = (file_sz - copied).min((PAGE_4K as usize) - poff);
+                                    if let Some(&(pa, _)) = seg_page_map.get(&pva) {
+                                        let src = &raw_bin[(sec.raw_offset as usize) + copied..(sec.raw_offset as usize) + copied + take];
+                                        let _ = H::with_phys_frame_mut(pa, 12, |dst| {
+                                            dst[poff..poff + take].copy_from_slice(src);
+                                        });
+                                    }
+                                    copied += take;
+                                }
+                            }
+                            if pe_ok && !seg_page_map.is_empty() {
+                                // 將已解析之 IAT 槽位修補為未映射安全陷阱位址 (PE32=4B u32 / PE32+=8B u64)
+                                let is_32 = parsed_pe.bitness == PeBitness::Pe32;
+                                let slot_sz = if is_32 { 4usize } else { 8usize };
+                                for imp in &parsed_pe.imports {
+                                    let pva = imp.iat_vaddr & !(PAGE_4K - 1);
+                                    let poff = (imp.iat_vaddr - pva) as usize;
+                                    if poff + slot_sz <= PAGE_4K as usize {
+                                        if let Some(&(pa, _)) = seg_page_map.get(&pva) {
+                                            let _ = H::with_phys_frame_mut(pa, 12, |dst| {
+                                                if is_32 {
+                                                    dst[poff..poff + 4]
+                                                        .copy_from_slice(&(imp.thunk_vaddr as u32).to_le_bytes());
+                                                } else {
+                                                    dst[poff..poff + 8]
+                                                        .copy_from_slice(&imp.thunk_vaddr.to_le_bytes());
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                pe_is_32bit = is_32;
+                                pe32_bindings = parsed_pe.imports;
+                                entry_pc = parsed_pe.entry_vaddr;
+                                mapped_multiseg_native = true;
+                            } else {
+                                seg_page_map.clear();
                             }
                         }
                     }
                 }
             }
 
-            let code_bytes = disk_native_code
-                .unwrap_or_else(|| emit_host_sandbox_code_bytes(H::user_code_arch_id()));
-            if code_bytes.len() > PAGE_4K as usize {
-                return Err("sandbox payload exceeds 4KB code page");
+            if !mapped_multiseg_native {
+                let code_bytes = emit_host_sandbox_code_bytes(H::user_code_arch_id());
+                if code_bytes.len() > PAGE_4K as usize {
+                    return Err("sandbox fallback payload exceeds 4KB code page");
+                }
+                let pa = alloc_zero(alloc)?;
+                H::with_phys_frame_mut(pa, 12, |buf| {
+                    buf.fill(0);
+                    buf[..code_bytes.len()].copy_from_slice(&code_bytes);
+                })
+                .map_err(|_| "write fallback code_frame")?;
+                let user_rx = MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC);
+                seg_page_map.insert(SANDBOX_CODE_VADDR, (pa, user_rx));
+                entry_pc = SANDBOX_CODE_VADDR;
             }
-            H::with_phys_frame_mut(code_frame, 12, |buf| {
-                buf.fill(0);
-                buf[..code_bytes.len()].copy_from_slice(&code_bytes);
-            })
-            .map_err(|_| "write code_frame")?;
-            H::sync_user_code_frame(code_frame);
+
+            // 對所有具備 EXEC 權限的程式碼頁執行硬體 I-Cache 同步（AArch64 / RISC-V 多頁程式碼必備）
+            for &(pa, perms) in seg_page_map.values() {
+                if perms.contains(MapPerms::EXEC) {
+                    H::sync_user_code_frame(pa);
+                }
+            }
+
+            let entry_page_va = entry_pc & !(PAGE_4K - 1);
+            let &(code_frame, entry_perms) = seg_page_map
+                .get(&entry_page_va)
+                .ok_or("entry_pc page not present in segment map")?;
+            if !entry_perms.contains(MapPerms::EXEC) {
+                return Err("entry_pc page lacks EXEC permission");
+            }
 
             // 初始化防護哨兵頁內容（僅核心可讀）
             let _ = H::with_phys_frame_mut(guard_frame, 12, |b| b.fill(0xDE));
@@ -1390,36 +2201,105 @@ impl UserWindowProcessManager {
             H::with_phys_frame_mut(mailbox_frame, 12, |b| b.copy_from_slice(&mb_page))
                 .map_err(|_| "write mailbox_frame")?;
 
-            // 建立獨立 VMAR 與硬體頁表映射（嚴格 W^X 與 User/Supervisor 隔離）
+            // 建立獨立 VMAR 與硬體頁表映射：自動將相鄰且同權限的段頁面合併為連續 Run 以節省 VMAR 槽位
             let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
-            let user_rx = MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC);
             let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
             let sup_ro = MapPerms::READ; // 無 USER 位元：Ring-3/EL0/U-Mode 存取必觸發硬體異常
 
-            vmar.map_frame_slice::<H, A>(&[code_frame], SANDBOX_CODE_VADDR, user_rx, pt_root, mode, alloc)
-                .map_err(|_| "map code_frame")?;
-            vmar.map_frame_slice::<H, A>(&[stack_frame], SANDBOX_STACK_VADDR, user_rw, pt_root, mode, alloc)
-                .map_err(|_| "map stack_frame")?;
+            let mut image_frames: Vec<PhysAddr> = Vec::with_capacity(seg_page_map.len());
+            let mut mapped_runs = [SandboxMappedRun::empty(); MAX_SANDBOX_MAPPED_RUNS];
+            let mut mapped_run_count = 0usize;
+
+            let mut cur_run_base = 0u64;
+            let mut cur_run_perms = MapPerms::READ;
+            let mut cur_run_frames: Vec<PhysAddr> = Vec::new();
+
+            for (&va, &(pa, perms)) in &seg_page_map {
+                image_frames.push(pa);
+                if !cur_run_frames.is_empty()
+                    && va == cur_run_base + (cur_run_frames.len() as u64) * PAGE_4K
+                    && perms == cur_run_perms
+                {
+                    cur_run_frames.push(pa);
+                } else {
+                    if !cur_run_frames.is_empty() {
+                        if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS {
+                            return Err("too many disjoint segment runs in ELF64");
+                        }
+                        vmar.map_frame_slice::<H, A>(
+                            &cur_run_frames,
+                            cur_run_base,
+                            cur_run_perms,
+                            pt_root,
+                            mode,
+                            alloc,
+                        )
+                        .map_err(|_| "map segment run failed")?;
+                        mapped_runs[mapped_run_count] = SandboxMappedRun {
+                            base_vaddr: cur_run_base,
+                            page_count: cur_run_frames.len(),
+                            perms: cur_run_perms,
+                        };
+                        mapped_run_count += 1;
+                        cur_run_frames.clear();
+                    }
+                    cur_run_base = va;
+                    cur_run_perms = perms;
+                    cur_run_frames.push(pa);
+                }
+            }
+            if !cur_run_frames.is_empty() {
+                if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS {
+                    return Err("too many disjoint segment runs in ELF64");
+                }
+                vmar.map_frame_slice::<H, A>(
+                    &cur_run_frames,
+                    cur_run_base,
+                    cur_run_perms,
+                    pt_root,
+                    mode,
+                    alloc,
+                )
+                .map_err(|_| "map final segment run failed")?;
+                mapped_runs[mapped_run_count] = SandboxMappedRun {
+                    base_vaddr: cur_run_base,
+                    page_count: cur_run_frames.len(),
+                    perms: cur_run_perms,
+                };
+                mapped_run_count += 1;
+            }
+
+            vmar.map_frame_slice::<H, A>(&stack_frames, SANDBOX_STACK_VADDR, user_rw, pt_root, mode, alloc)
+                .map_err(|_| "map stack_frames")?;
             vmar.map_frame_slice::<H, A>(&[mailbox_frame], SANDBOX_MAILBOX_VADDR, user_rw, pt_root, mode, alloc)
                 .map_err(|_| "map mailbox_frame")?;
             vmar.map_frame_slice::<H, A>(&canvas_frames, SANDBOX_CANVAS_VADDR, user_rw, pt_root, mode, alloc)
                 .map_err(|_| "map canvas_frames")?;
             vmar.map_frame_slice::<H, A>(&[guard_frame], SANDBOX_GUARD_VADDR, sup_ro, pt_root, mode, alloc)
                 .map_err(|_| "map guard_frame")?;
+            vmar.map_frame_slice::<H, A>(&heap_frames, SANDBOX_HEAP_VADDR, user_rw, pt_root, mode, alloc)
+                .map_err(|_| "map heap_frames")?;
 
-            // 為行程鑄造專屬 CSpace 權限表（包含畫布 VMO 與信箱 VMO 能力控制碼）
+            // 為行程鑄造專屬 CSpace 權限表（畫布 VMO、信箱 VMO 與 32KiB User Heap VMO）
             let mut cspace = CSpace::new(pid as u16);
             let _ = cspace.mint(
                 CapObject::Vmo {
-                    vmo_id: pid * 2,
+                    vmo_id: pid * 3,
                     page_count: USER_WIN_CANVAS_PAGES as u32,
                 },
                 CapRights::READ.union(CapRights::WRITE),
             );
             let _ = cspace.mint(
                 CapObject::Vmo {
-                    vmo_id: pid * 2 + 1,
+                    vmo_id: pid * 3 + 1,
                     page_count: 1,
+                },
+                CapRights::READ.union(CapRights::WRITE),
+            );
+            let _ = cspace.mint(
+                CapObject::Vmo {
+                    vmo_id: pid * 3 + 2,
+                    page_count: SANDBOX_HEAP_PAGES as u32,
                 },
                 CapRights::READ.union(CapRights::WRITE),
             );
@@ -1437,22 +2317,71 @@ impl UserWindowProcessManager {
                 exec_format: resolved_format,
                 distro: resolved_distro,
                 loaded_from_disk,
+                guest_arch: resolved_guest_arch,
+                emulated,
                 last_clipboard_seq: 0,
                 last_key_received: 0,
                 pt_root,
                 vmar,
                 cspace,
-                ctx: UserContext::new_entry(SANDBOX_CODE_VADDR, SANDBOX_STACK_TOP),
+                ctx: {
+                    let mut c = UserContext::new_entry(entry_pc, SANDBOX_STACK_INIT_SP);
+                    if pe_is_32bit {
+                        c.set_compat32(true);
+                    }
+                    c
+                },
+                entry_pc,
                 code_frame,
-                stack_frame,
+                image_frames,
+                mapped_runs,
+                mapped_run_count,
+                stack_frames,
+                heap_frames,
                 guard_frame,
                 mailbox_frame,
                 canvas_frames,
                 host_canvas_cache,
                 last_frame_seq: 0,
-            consecutive_preempts: 0,
-            simulated_hang: false,
+                consecutive_preempts: 0,
+                simulated_hang: false,
                 cached_menu: default_menu,
+                abi_mode: if origin == AppPersonalityOrigin::LinuxElf64 {
+                    SyscallAbiMode::HybridLinux
+                } else {
+                    SyscallAbiMode::LiberateNative
+                },
+                linux_ctx: LinuxPersonalityState::new(pid, resolved_distro),
+                rv64_cpu: if mapped_multiseg_native
+                    && resolved_format == BinaryFormatKind::Elf64
+                    && resolved_guest_arch == TargetCpuArch::Riscv64
+                    && host_arch_u16 != 3
+                {
+                    Some(Rv64CpuState::new(entry_pc, SANDBOX_STACK_INIT_SP, SANDBOX_STACK_INIT_SP))
+                } else {
+                    None
+                },
+                x86_cpu: if mapped_multiseg_native
+                    && matches!(host_arch_u16, 2 | 3)
+                    && (matches!(
+                        resolved_format,
+                        BinaryFormatKind::Pe32 | BinaryFormatKind::Pe32Plus
+                    ) || (resolved_format == BinaryFormatKind::Elf64
+                        && matches!(
+                            resolved_guest_arch,
+                            TargetCpuArch::X86_64 | TargetCpuArch::X86_32
+                        )))
+                {
+                    Some(X86CpuState::new(entry_pc, SANDBOX_STACK_INIT_SP, pe_is_32bit))
+                } else {
+                    None
+                },
+                win32_ctx: {
+                    let mut w = Win32PersonalityState::new(pid);
+                    w.is_pe32 = pe_is_32bit;
+                    w.bindings = pe32_bindings;
+                    w
+                },
             })
         })();
 
@@ -1612,7 +2541,25 @@ impl UserWindowProcessManager {
         .unwrap_or(0);
 
         let mut data_freed = 0usize;
-        for pa in [p.code_frame, p.stack_frame, p.guard_frame, p.mailbox_frame] {
+        for pa in p.image_frames.drain(..) {
+            if pa != 0 {
+                alloc.free_frame_4k(pa);
+                data_freed += 1;
+            }
+        }
+        for pa in p.stack_frames {
+            if pa != 0 {
+                alloc.free_frame_4k(pa);
+                data_freed += 1;
+            }
+        }
+        for pa in p.heap_frames {
+            if pa != 0 {
+                alloc.free_frame_4k(pa);
+                data_freed += 1;
+            }
+        }
+        for pa in [p.guard_frame, p.mailbox_frame] {
             if pa != 0 {
                 alloc.free_frame_4k(pa);
                 data_freed += 1;
@@ -1651,14 +2598,26 @@ impl UserWindowProcessManager {
         Some((pid, streak, unresp, freed))
     }
 
-    /// 推進所有活躍外部沙盒視窗行程執行一個非特權時間片（直至 Yield / Preempted / Exit / Hardware Fault）
+    /// 推進所有活躍外部沙盒視窗行程執行一個非特權時間片（無外部磁碟後端時之相容包裝）
     pub fn step_all_processes<H: ArchHal, A: FrameAllocator>(
         &mut self,
         host_tick: u32,
         alloc: &mut A,
     ) -> Vec<SandboxStepEvent> {
+        let mut noop = NoopVfsBackend;
+        self.step_all_processes_with_vfs::<H, A, NoopVfsBackend>(host_tick, alloc, &mut noop)
+    }
+
+    /// 階段 16C-1：推進所有外部行程，並對 Linux ABI 行程執行多架構 Syscall 翻譯與受控 VFS 持久化讀寫
+    pub fn step_all_processes_with_vfs<H: ArchHal, A: FrameAllocator, V: SandboxVfsBackend>(
+        &mut self,
+        host_tick: u32,
+        alloc: &mut A,
+        vfs: &mut V,
+    ) -> Vec<SandboxStepEvent> {
         let mut events = Vec::new();
-        if H::user_code_arch_id() != 0 {
+        let host_arch = H::user_code_arch_id();
+        if host_arch != 0 {
             H::register_syscall_hook(sandbox_syscall_bridge);
         }
         crate::sched::ensure_live_user_preemption_armed::<H, A>(alloc, 250);
@@ -1668,7 +2627,6 @@ impl UserWindowProcessManager {
                 let Some(ref mut p) = self.procs[slot_idx] else {
                     continue;
                 };
-                // 寫入最新 host_tick
                 let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |buf| {
                     let mut page = [0u8; 4096];
                     page.copy_from_slice(buf);
@@ -1676,23 +2634,268 @@ impl UserWindowProcessManager {
                     buf.copy_from_slice(&page);
                 });
 
-                let run_res = if H::user_code_arch_id() == 0 {
-                    p.step_mock_verified::<H>()
+                let mut final_out = UserRunOutcome::Yielded;
+                if let Some(mut rv_cpu) = p.rv64_cpu.take() {
+                    struct ProcRvSpace {
+                        pt_root: PhysAddr,
+                        mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+                        mapped_run_count: usize,
+                    }
+                    impl Rv64AddrSpace for ProcRvSpace {
+                        fn lookup_perms(&self, vaddr: u64) -> Option<MapPerms> {
+                            if vaddr >= USER_ABI_GUARD_VADDR && vaddr < USER_ABI_GUARD_VADDR + PAGE_4K {
+                                return None;
+                            }
+                            for i in 0..self.mapped_run_count {
+                                let r = self.mapped_runs[i];
+                                if vaddr >= r.base_vaddr && vaddr < r.base_vaddr.saturating_add((r.page_count as u64) * PAGE_4K) {
+                                    return Some(r.perms);
+                                }
+                            }
+                            let rw = MapPerms::READ.union(MapPerms::WRITE).union(MapPerms::USER);
+                            if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
+                                || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
+                                || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+                                || (vaddr >= USER_ABI_CANVAS_VADDR && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
+                            {
+                                return Some(rw);
+                            }
+                            None
+                        }
+                        fn pt_root(&self) -> PhysAddr {
+                            self.pt_root
+                        }
+                    }
+                    let rv_space = ProcRvSpace {
+                        pt_root: p.pt_root,
+                        mapped_runs: p.mapped_runs,
+                        mapped_run_count: p.mapped_run_count,
+                    };
+                    let slice_budget =
+                        rv64_adaptive_insn_budget(p.last_frame_seq, p.consecutive_preempts);
+                    final_out = step_rv64_slice::<H, _, _>(
+                        &mut rv_cpu,
+                        &rv_space,
+                        p.abi_mode,
+                        &mut p.linux_ctx,
+                        host_tick,
+                        vfs,
+                        slice_budget,
+                    );
+                    p.ctx.pc = rv_cpu.pc;
+                    p.ctx.sp = rv_cpu.x[2];
+                    p.rv64_cpu = Some(rv_cpu);
                 } else {
-                    H::run_user_context(&mut p.ctx, p.pt_root)
-                        .map_err(|_| "run_user_context failed")
-                };
+                for _step_budget in 0..32usize {
+                    if host_arch != 0 {
+                        let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
+                        *st = ActiveForeignSyscallState {
+                            abi_mode: p.abi_mode,
+                            arch_id: host_arch,
+                            pending_nr: 0,
+                            pending_args: [0; 6],
+                            has_pending: false,
+                        };
+                    }
 
-                let out = match run_res {
-                    Ok(o) => o,
-                    Err(_) => UserRunOutcome::Faulted {
-                        reason: TrapReason::IllegalInstruction,
-                        access: FaultAccessKind::Execute,
-                        fault_vaddr: p.ctx.pc,
-                        ip: p.ctx.pc,
-                    },
-                };
-                (p.window_id, p.pid, out)
+                    let run_res = if host_arch == 0 && p.x86_cpu.is_none() {
+                        p.step_mock_verified::<H>()
+                    } else {
+                        p.run_native_or_x86_user_step::<H, V>(host_tick, vfs)
+                            .map_err(|_| "run_user_context failed")
+                    };
+
+                    let mut step_out = match run_res {
+                        Ok(o) => o,
+                        Err(_) => UserRunOutcome::Faulted {
+                            reason: TrapReason::IllegalInstruction,
+                            access: FaultAccessKind::Execute,
+                            fault_vaddr: p.ctx.pc,
+                            ip: p.ctx.pc,
+                        },
+                    };
+
+                    let pending_linux = if host_arch != 0 {
+                        let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
+                        if st.has_pending {
+                            st.has_pending = false;
+                            Some((st.pending_nr, st.pending_args))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((nr, args)) = pending_linux {
+                        match p.invoke_linux_syscall::<H, V>(host_arch, nr, args, host_tick, vfs) {
+                            LinuxSyscallOutcome::Continue(ret) => {
+                                match host_arch {
+                                    3 => p.ctx.gpr[10] = ret as u64,
+                                    _ => p.ctx.gpr[0] = ret as u64,
+                                }
+                                continue;
+                            }
+                            LinuxSyscallOutcome::Yielded(ret) => {
+                                match host_arch {
+                                    3 => p.ctx.gpr[10] = ret as u64,
+                                    _ => p.ctx.gpr[0] = ret as u64,
+                                }
+                                final_out = UserRunOutcome::Yielded;
+                                break;
+                            }
+                            LinuxSyscallOutcome::Exited(code) => {
+                                final_out = UserRunOutcome::Exited(code);
+                                break;
+                            }
+                        }
+                    }
+
+                    // x86_64 原生 Linux ELF64 `syscall` 指令 (0x0F 0x05) 零 unsafe 陷阱攔截
+                    if host_arch == 1
+                        && p.abi_mode != SyscallAbiMode::LiberateNative
+                        && matches!(
+                            step_out,
+                            UserRunOutcome::Faulted {
+                                reason: TrapReason::IllegalInstruction,
+                                ..
+                            }
+                        )
+                    {
+                        let mut insn = [0u8; 2];
+                        if p.copy_from_user_checked::<H>(p.ctx.pc, &mut insn).is_ok()
+                            && insn == [0x0F, 0x05]
+                        {
+                            let nr = p.ctx.gpr[0];
+                            let args = [
+                                p.ctx.gpr[5],
+                                p.ctx.gpr[4],
+                                p.ctx.gpr[3],
+                                p.ctx.gpr[9],
+                                p.ctx.gpr[7],
+                                p.ctx.gpr[8],
+                            ];
+                            p.ctx.pc = p.ctx.pc.wrapping_add(2);
+                            p.ctx.gpr[2] = p.ctx.pc;
+                            p.ctx.gpr[10] = p.ctx.flags;
+                            match p.invoke_linux_syscall::<H, V>(1, nr, args, host_tick, vfs) {
+                                LinuxSyscallOutcome::Continue(ret) => {
+                                    p.ctx.gpr[0] = ret as u64;
+                                    continue;
+                                }
+                                LinuxSyscallOutcome::Yielded(ret) => {
+                                    p.ctx.gpr[0] = ret as u64;
+                                    step_out = UserRunOutcome::Yielded;
+                                }
+                                LinuxSyscallOutcome::Exited(code) => {
+                                    step_out = UserRunOutcome::Exited(code);
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) Win32 PE32 (stdcall) 與 PE32+ (Microsoft x64) IAT 安全跳板攔截（支援原生 x86_64 及跨架構 x86_exec）
+                    if (host_arch == 1 || p.x86_cpu.is_some())
+                        && matches!(
+                            p.exec_format,
+                            BinaryFormatKind::Pe32 | BinaryFormatKind::Pe32Plus
+                        )
+                        && matches!(
+                            step_out,
+                            UserRunOutcome::Faulted {
+                                reason: TrapReason::PageFault,
+                                access: FaultAccessKind::Execute,
+                                fault_vaddr,
+                                ..
+                            } if fault_vaddr >= WIN32_THUNK_BASE && fault_vaddr < WIN32_THUNK_END
+                        )
+                    {
+                        if p.win32_ctx.is_pe32 {
+                            if let Some(outcome) = p.invoke_win32_stdcall_thunk::<H, V>(host_tick, vfs) {
+                                match outcome {
+                                    Win32ThunkOutcome::Continue(_) => continue,
+                                    Win32ThunkOutcome::Yielded(_) => {
+                                        step_out = UserRunOutcome::Yielded;
+                                    }
+                                    Win32ThunkOutcome::Exited(code) => {
+                                        step_out = UserRunOutcome::Exited(code);
+                                    }
+                                }
+                            }
+                        } else {
+                            let thunk_va = p.ctx.pc;
+                            let mut ret_b = [0u8; 8];
+                            if p.copy_from_user_checked::<H>(p.ctx.sp, &mut ret_b).is_ok() {
+                                let ret_rip = u64::from_le_bytes(ret_b);
+                                let caller_sp = p.ctx.sp.wrapping_add(8);
+                                let mut s5 = [0u8; 8];
+                                let mut s6 = [0u8; 8];
+                                let mut s7 = [0u8; 8];
+                                let a5 = if p.copy_from_user_checked::<H>(caller_sp.wrapping_add(32), &mut s5).is_ok() {
+                                    u64::from_le_bytes(s5)
+                                } else {
+                                    0
+                                };
+                                let a6 = if p.copy_from_user_checked::<H>(caller_sp.wrapping_add(40), &mut s6).is_ok() {
+                                    u64::from_le_bytes(s6)
+                                } else {
+                                    0
+                                };
+                                let a7 = if p.copy_from_user_checked::<H>(caller_sp.wrapping_add(48), &mut s7).is_ok() {
+                                    u64::from_le_bytes(s7)
+                                } else {
+                                    0
+                                };
+                                let args = [p.ctx.gpr[2], p.ctx.gpr[3], p.ctx.gpr[7], p.ctx.gpr[8], a5, a6, a7];
+                                p.ctx.sp = caller_sp;
+                                p.ctx.pc = ret_rip;
+                                if let Some(outcome) = p.invoke_win32_thunk::<H, V>(thunk_va, args, host_tick, vfs) {
+                                    match outcome {
+                                        Win32ThunkOutcome::Continue(ret) => {
+                                            p.ctx.gpr[0] = ret;
+                                            continue;
+                                        }
+                                        Win32ThunkOutcome::Yielded(ret) => {
+                                            p.ctx.gpr[0] = ret;
+                                            step_out = UserRunOutcome::Yielded;
+                                        }
+                                        Win32ThunkOutcome::Exited(code) => {
+                                            step_out = UserRunOutcome::Exited(code);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    final_out = step_out;
+                    break;
+                }
+                }
+
+                if p.win32_ctx.take_console_dirty() {
+                    render_win32_console_to_canvas(&p.win32_ctx, p.host_canvas_cache.as_mut_slice());
+                    p.flush_host_canvas_to_vmo::<H>();
+                    let next_seq = p.last_frame_seq.wrapping_add(1);
+                    let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |buf| {
+                        let mut page = [0u8; 4096];
+                        page.copy_from_slice(buf);
+                        mb_write_u32(&mut page, MAILBOX_OFF_USER_FRAME_SEQ, next_seq);
+                        buf.copy_from_slice(&page);
+                    });
+                } else if p.linux_ctx.take_console_dirty() {
+                    render_linux_console_to_canvas(&p.linux_ctx, p.host_canvas_cache.as_mut_slice());
+                    p.flush_host_canvas_to_vmo::<H>();
+                    let next_seq = p.last_frame_seq.wrapping_add(1);
+                    let _ = H::with_phys_frame_mut(p.mailbox_frame, 12, |buf| {
+                        let mut page = [0u8; 4096];
+                        page.copy_from_slice(buf);
+                        mb_write_u32(&mut page, MAILBOX_OFF_USER_FRAME_SEQ, next_seq);
+                        buf.copy_from_slice(&page);
+                    });
+                }
+
+                (p.window_id, p.pid, final_out)
             };
 
             match outcome {
@@ -1996,5 +3199,789 @@ mod tests {
             alloc.live_frames(),
             "zero physical frame leak after force-killing hung process"
         );
+    }
+
+    #[test]
+    fn verify_step16b1_multiseg_multipage_elf64_wx_bss_heap_stack_and_zero_leak_reclaim() {
+        let _serial = BOOT_TEST_MUTEX.lock();
+        let mut alloc = AccountingAlloc::new(0x0500_0000);
+        let mut mgr = UserWindowProcessManager::new();
+
+        // 建構跨越 10 個 4KiB 頁的 4 段 ELF64 映像：
+        // 1) .text (3 頁 = 12 KiB, USER|R|X, vaddr=0x0041_0000, entry_pc 位於第 2 頁 0x0041_1080)
+        // 2) .rodata (2 頁 = 8 KiB, USER|R, vaddr=0x0042_0120 帶非頁對齊頁內偏移!)
+        // 3) .data + .bss (file_size=5000 B, mem_size=16384 B = 4 頁, USER|R|W, vaddr=0x0043_0000)
+        // 4) 純 .bss 段 (file_size=0 B, mem_size=4096 B = 1 頁, USER|R|W, vaddr=0x0044_0000)
+        let mut text_bytes = vec![0x90u8; 3 * 4096];
+        let stub = emit_x86_64_sandbox_app();
+        text_bytes[0x1080..0x1080 + stub.len()].copy_from_slice(&stub);
+
+        let mut rodata_bytes = vec![0u8; 5000];
+        for (i, b) in rodata_bytes.iter_mut().enumerate() {
+            *b = ((i * 29 + 0x41) & 0xFF) as u8;
+        }
+
+        let mut data_bytes = vec![0u8; 5000];
+        for (i, b) in data_bytes.iter_mut().enumerate() {
+            *b = ((i * 17 + 0xA5) & 0xFF) as u8;
+        }
+
+        let specs = [
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: 0x0041_0000,
+                p_flags: 5, // PF_R | PF_X
+                file_bytes: &text_bytes,
+                mem_size: text_bytes.len() as u64,
+            },
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: 0x0042_0120,
+                p_flags: 4, // PF_R
+                file_bytes: &rodata_bytes,
+                mem_size: rodata_bytes.len() as u64,
+            },
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: 0x0043_0000,
+                p_flags: 6, // PF_R | PF_W
+                file_bytes: &data_bytes,
+                mem_size: 4 * 4096, // 後續 11,384 B 必須全零 (.bss)
+            },
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: 0x0044_0000,
+                p_flags: 6, // PF_R | PF_W (純零填充 .bss 段)
+                file_bytes: &[],
+                mem_size: 4096,
+            },
+        ];
+
+        let mut elf_buf = vec![0u8; 64 * 1024];
+        let elf_len = crate::binfmt::write_multiseg_elf64_image(
+            &mut elf_buf,
+            62, // EM_X86_64
+            0x0041_1080,
+            &specs,
+            None,
+        )
+        .expect("build 4-segment multi-page ELF64");
+
+        let pid = mgr
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                301,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(&elf_buf[..elf_len]),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::X86_64,
+                &mut alloc,
+            )
+            .expect("spawn 4-segment multi-page ELF64");
+        assert!(pid >= 1);
+
+        {
+            let p = mgr.find_by_window(301).expect("proc 301");
+            assert!(p.loaded_from_disk);
+            assert!(!p.emulated);
+            assert_eq!(p.entry_pc, 0x0041_1080);
+            assert_eq!(p.ctx.pc, 0x0041_1080);
+            assert_eq!(p.ctx.sp, SANDBOX_STACK_INIT_SP);
+            assert_eq!(p.ctx.sp & 0xF, 0, "initial SP must be 16-byte aligned");
+            assert_eq!(p.image_frames.len(), 3 + 2 + 4 + 1);
+
+            let mode = MockHal::mmu_mode();
+
+            let mask = SandboxWindowProcess::PTE_HW_PERM_MASK;
+            let mut hw_rx_flags = 0u64;
+
+            // 驗證 .text 3 頁皆為 USER|R|X 且不可寫
+            for pi in 0..3u64 {
+                let va = 0x0041_0000 + pi * PAGE_4K;
+                let tr = PageTableWalker::translate::<MockHal>(p.pt_root, mode, va)
+                    .expect(".text page mapped");
+                hw_rx_flags = tr.raw_pte & mask;
+                let perms = p.lookup_vmar_perms(va).unwrap();
+                assert!(perms.contains(MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC)));
+                assert!(!perms.contains(MapPerms::WRITE));
+            }
+
+            // 驗證非頁對齊 .rodata (0x0042_0120..0x0042_14A8) 橫跨 2 頁，為 USER|R (無 W 無 X)，且位元組精準對齊
+            let tr_ro0 =
+                PageTableWalker::translate::<MockHal>(p.pt_root, mode, 0x0042_0000).unwrap();
+            let tr_ro1 =
+                PageTableWalker::translate::<MockHal>(p.pt_root, mode, 0x0042_1000).unwrap();
+            let hw_ro_flags = tr_ro0.raw_pte & mask;
+            assert_eq!(hw_ro_flags, tr_ro1.raw_pte & mask);
+            for va in [0x0042_0000u64, 0x0042_1000u64] {
+                let perms = p.lookup_vmar_perms(va).unwrap();
+                assert!(perms.contains(MapPerms::USER.union(MapPerms::READ)));
+                assert!(!perms.contains(MapPerms::WRITE));
+                assert!(!perms.contains(MapPerms::EXEC));
+            }
+            let mut ro_page0 = [0u8; 4096];
+            MockHal::with_phys_frame_mut(tr_ro0.paddr, 12, |b| ro_page0.copy_from_slice(b)).unwrap();
+            assert!(ro_page0[..0x120].iter().all(|&x| x == 0), "leading intra-page padding zeroed");
+            assert_eq!(&ro_page0[0x120..], &rodata_bytes[..4096 - 0x120]);
+
+            // 驗證 .data + .bss 4 頁皆為 USER|R|W (NX)，前 5000 B 為初始值、後續 11384 B 全零
+            let mut data_merged = vec![0u8; 4 * 4096];
+            let mut hw_rw_flags = 0u64;
+            for pi in 0..4u64 {
+                let va = 0x0043_0000 + pi * PAGE_4K;
+                let tr = PageTableWalker::translate::<MockHal>(p.pt_root, mode, va)
+                    .expect(".data/.bss page mapped");
+                hw_rw_flags = tr.raw_pte & mask;
+                let perms = p.lookup_vmar_perms(va).unwrap();
+                assert!(perms.contains(MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE)));
+                assert!(!perms.contains(MapPerms::EXEC));
+                MockHal::with_phys_frame_mut(tr.paddr, 12, |b| {
+                    let dst_off = (pi as usize) * 4096;
+                    data_merged[dst_off..dst_off + 4096].copy_from_slice(b);
+                })
+                .unwrap();
+            }
+            assert_eq!(&data_merged[..5000], &data_bytes[..]);
+            assert!(
+                data_merged[5000..].iter().all(|&x| x == 0),
+                ".bss tail across multiple pages must be strictly zero-filled"
+            );
+
+            // 硬體 PTE 旗標位元交叉驗證：RX / RO / RW / Supervisor Guard 四種保護等級在硬體頁表皆嚴格區分
+            let tr_guard =
+                PageTableWalker::translate::<MockHal>(p.pt_root, mode, SANDBOX_GUARD_VADDR)
+                    .expect("guard page mapped");
+            let hw_guard_flags = tr_guard.raw_pte & mask;
+            assert_ne!(hw_rx_flags, hw_ro_flags, "HW PTE must distinguish RX vs RO");
+            assert_ne!(hw_ro_flags, hw_rw_flags, "HW PTE must distinguish RO vs RW");
+            assert_ne!(hw_rx_flags, hw_rw_flags, "HW PTE must enforce W^X between RX and RW");
+            assert_ne!(hw_ro_flags, hw_guard_flags, "HW PTE must distinguish USER|RO vs Supervisor Guard");
+
+            // 驗證 16 KiB Stack (4 頁) 與 32 KiB Heap (8 頁) 全數映射為相同之 USER|R|W|NX 硬體權限
+            for pi in 0..SANDBOX_STACK_PAGES {
+                let va = SANDBOX_STACK_VADDR + (pi as u64) * PAGE_4K;
+                let tr = PageTableWalker::translate::<MockHal>(p.pt_root, mode, va)
+                    .expect("stack page mapped");
+                assert_eq!(tr.paddr, p.stack_frames[pi]);
+                assert_eq!(tr.raw_pte & mask, hw_rw_flags);
+            }
+            for pi in 0..SANDBOX_HEAP_PAGES {
+                let va = SANDBOX_HEAP_VADDR + (pi as u64) * PAGE_4K;
+                let tr = PageTableWalker::translate::<MockHal>(p.pt_root, mode, va)
+                    .expect("heap page mapped");
+                assert_eq!(tr.paddr, p.heap_frames[pi]);
+                assert_eq!(tr.raw_pte & mask, hw_rw_flags);
+            }
+        }
+
+        // 執行一幀並驗證 CapInspect 幾何查詢與零實體頁框洩漏回收
+        assert_eq!(
+            sandbox_syscall_bridge(SyscallId::CapInspect as u64, [USER_ABI_INSPECT_HEAP_BASE, 0, 0, 0, 0, 0]),
+            UserSyscallAction::Resume(SANDBOX_HEAP_VADDR as i64)
+        );
+        assert_eq!(
+            sandbox_syscall_bridge(SyscallId::CapInspect as u64, [USER_ABI_INSPECT_HEAP_SIZE, 0, 0, 0, 0, 0]),
+            UserSyscallAction::Resume(SANDBOX_HEAP_SIZE as i64)
+        );
+
+        let ev = mgr.step_all_processes::<MockHal, _>(1, &mut alloc);
+        assert_eq!(ev.len(), 1);
+        assert!(matches!(ev[0], SandboxStepEvent::FrameYielded { window_id: 301, .. }));
+
+        let reclaimed = mgr.terminate_and_reclaim::<MockHal, _>(301, &mut alloc);
+        assert!(reclaimed >= USER_WIN_CANVAS_PAGES + SANDBOX_STACK_PAGES + SANDBOX_HEAP_PAGES + 10);
+        assert_eq!(
+            alloc.live_frames(),
+            0,
+            "zero physical frame leak after 4-segment multi-page ELF64 termination"
+        );
+    }
+
+    #[test]
+    fn verify_step16b1_malicious_segment_overlapping_mailbox_or_guard_rejected_with_zero_leak() {
+        let _serial = BOOT_TEST_MUTEX.lock();
+        let mut alloc = AccountingAlloc::new(0x0580_0000);
+        let mut mgr = UserWindowProcessManager::new();
+
+        // 構造試圖將 PT_LOAD 覆蓋至共享信箱 (0x0090_0000) 之惡意 ELF64
+        let bad_specs = [
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: 0x0041_0000,
+                p_flags: 5,
+                file_bytes: &[0xC3; 64],
+                mem_size: 4096,
+            },
+            crate::binfmt::Elf64LoadSegmentSpec {
+                vaddr: SANDBOX_MAILBOX_VADDR,
+                p_flags: 6,
+                file_bytes: &[0xAA; 64],
+                mem_size: 4096,
+            },
+        ];
+        let mut bad_elf = vec![0u8; 32 * 1024];
+        let bad_len = crate::binfmt::write_multiseg_elf64_image(
+            &mut bad_elf,
+            62,
+            0x0041_0000,
+            &bad_specs,
+            None,
+        )
+        .unwrap();
+
+        let res = mgr.spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+            302,
+            AppPersonalityOrigin::NativeLiberate,
+            Some(&bad_elf[..bad_len]),
+            Some(BinaryFormatKind::Elf64),
+            LinuxDistroFlavor::Generic,
+            TargetCpuArch::X86_64,
+            &mut alloc,
+        );
+        assert!(res.is_err(), "overlapping sandbox mailbox region must be rejected");
+        assert_eq!(mgr.active_count(), 0);
+        assert_eq!(
+            alloc.live_frames(),
+            0,
+            "failed multi-segment load must roll back 100% of allocated frames and page tables"
+        );
+    }
+
+    #[test]
+    fn verify_step16c1_sandbox_process_page_table_checked_linux_syscalls_and_zero_leak() {
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+        struct InMemVfs {
+            files: BTreeMap<alloc::string::String, Vec<u8>>,
+        }
+        impl SandboxVfsBackend for InMemVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<Vec<u8>, i64> {
+                self.files.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.files.insert(alloc::string::String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.files.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mut alloc = TestAlloc { next_pa: 0x0700_0000, allocated: 0, freed: 0 };
+        let mut vfs = InMemVfs { files: BTreeMap::new() };
+        let mut mgr = UserWindowProcessManager::new();
+        let _pid = mgr
+            .spawn_sandbox_window_from_image::<kernel_hal::MockHal, _>(
+                88,
+                AppPersonalityOrigin::LinuxElf64,
+                None,
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Debian,
+                &mut alloc,
+            )
+            .expect("spawn linux sandbox");
+
+        {
+            let proc = mgr.find_by_window_mut(88).unwrap();
+            let path_va = USER_ABI_HEAP_VADDR + 0x0FF8;
+            let msg_va = USER_ABI_HEAP_VADDR + 0x1040;
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(path_va, b"/home/cross.txt ")
+                .expect("cross-page heap write");
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(msg_va, b"CROSS-PAGE-OK
+")
+                .expect("heap msg write");
+
+            assert_eq!(
+                proc.copy_to_user_checked::<kernel_hal::MockHal>(proc.entry_pc, b"X"),
+                Err(LINUX_EFAULT)
+            );
+            assert_eq!(
+                proc.copy_from_user_checked::<kernel_hal::MockHal>(USER_ABI_GUARD_VADDR + 0x42, &mut [0u8; 4]),
+                Err(LINUX_EFAULT)
+            );
+
+            let fd = match proc.invoke_linux_syscall::<kernel_hal::MockHal, _>(
+                1,
+                257,
+                [crate::linux_abi::AT_FDCWD as u64, path_va, crate::linux_abi::O_RDWR | crate::linux_abi::O_CREAT, 0o644, 0, 0],
+                10,
+                &mut vfs,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected openat: {:?}", other),
+            };
+            assert_eq!(fd, 3);
+            assert_eq!(
+                proc.invoke_linux_syscall::<kernel_hal::MockHal, _>(1, 1, [3, msg_va, 14, 0, 0, 0], 10, &mut vfs),
+                LinuxSyscallOutcome::Continue(14)
+            );
+            assert_eq!(
+                proc.invoke_linux_syscall::<kernel_hal::MockHal, _>(1, 1, [1, msg_va, 14, 0, 0, 0], 10, &mut vfs),
+                LinuxSyscallOutcome::Continue(14)
+            );
+            assert_eq!(vfs.files.get("/home/cross.txt").unwrap(), b"CROSS-PAGE-OK
+");
+            assert_eq!(proc.linux_ctx.stdout_str(), "CROSS-PAGE-OK
+");
+        }
+
+        let _ = mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(88, &mut alloc);
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after Linux ABI process exit");
+    }
+
+    #[test]
+    fn verify_step16c2_real_rustc_riscv64_calcpad_runs_on_cross_arch_rv64imac_engine() {
+        let lbp_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/pkgs/riscv64/calc-pad.lbp");
+        let raw_lbp = std::fs::read(lbp_path)
+            .expect("build/pkgs/riscv64/calc-pad.lbp must exist from build-userspace.sh");
+        let parsed = services_vfs_server::pkg::parse_and_verify_lbp(&raw_lbp, services_vfs_server::pkg::LBP_ARCH_ANY)
+            .expect("valid riscv64 calc-pad.lbp");
+        let elf_bytes = parsed.binary;
+
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        let mut alloc = TestAlloc { next_pa: 0x0800_0000, allocated: 0, freed: 0 };
+        let mut mgr = UserWindowProcessManager::new();
+        let pid = mgr
+            .spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+                91,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(elf_bytes),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn cross-arch riscv64 calc-pad.elf");
+
+        {
+            let proc = mgr.find_by_window(91).unwrap();
+            assert!(proc.rv64_cpu.is_some(), "cross-arch riscv64 ELF64 must activate real RV64IMAC engine");
+            assert!(proc.mapped_run_count >= 3, "must map all 3 W^X PT_LOAD segments");
+        }
+
+        // 執行真實 RISC-V 64 機器碼繪製首幀並推送 CalcPad 頂部選單 (含 Copy Result)
+        let evs1 = mgr.step_all_processes::<kernel_hal::MockHal, _>(1, &mut alloc);
+        assert!(
+            evs1.iter().any(|e| matches!(
+                e,
+                SandboxStepEvent::FrameYielded { window_id: 91, frame_seq, menu_updated: true, .. } if *frame_seq >= 1
+            )),
+            "expected real RV64 CalcPad frame yield + hoisted menu, got: {:?}",
+            evs1
+        );
+
+        {
+            let proc = mgr.find_by_window(91).unwrap();
+            assert!(proc.rv64_cpu.as_ref().unwrap().total_insns > 10_000, "must execute real RV64 instructions");
+            let non_zero_pixels = proc.host_canvas_cache.iter().filter(|&&px| px != 0).count();
+            assert_eq!(non_zero_pixels, CANVAS_PIXELS_LEN, "real RV64 CalcPad must render full 320x200 frame");
+            let has_copy = proc.cached_menu.items[0].subitems[..proc.cached_menu.items[0].subitem_count as usize]
+                .iter()
+                .any(|s| core::str::from_utf8(&s.label[..s.label_len as usize]).unwrap_or("").contains("Copy Result"));
+            assert!(has_copy, "hoisted menu from RV64 CalcPad must include Copy Result");
+        }
+
+        // 注入鍵盤數字 7 + '+' + 8 + '=' + Ctrl+C，驗證真實 RV64 運算並回寫桌面雙向剪貼簿
+        let _ = mgr.push_key_event::<kernel_hal::MockHal>(91, 8, 0, true);     // '7'
+        let _ = mgr.push_key_event::<kernel_hal::MockHal>(91, 13, 0x01, true); // '+' (Shift+=)
+        let _ = mgr.push_key_event::<kernel_hal::MockHal>(91, 9, 0, true);     // '8'
+        let _ = mgr.push_key_event::<kernel_hal::MockHal>(91, 28, 0, true);    // Enter ('=')
+        let _ = mgr.push_key_event::<kernel_hal::MockHal>(91, 46, 0x02, true); // Ctrl+C
+        let _ = mgr.step_all_processes::<kernel_hal::MockHal, _>(2, &mut alloc);
+        let clip = mgr.poll_sandbox_clipboard::<kernel_hal::MockHal>(91);
+        assert!(
+            clip.as_ref().map_or(false, |(_, txt)| txt.contains("= 15")),
+            "real RV64 CalcPad 7+8= via Ctrl+C must export '= 15' to host clipboard, got: {:?}",
+            clip
+        );
+
+        // 觸發 #PF 保護哨兵頁測試，驗證 RV64 Software TLB 精準攔截並 100% 回收所有實體頁框
+        assert!(mgr.send_menu_command::<kernel_hal::MockHal>(91, SANDBOX_CMD_TRIGGER_FAULT));
+        let evs_pf = mgr.step_all_processes::<kernel_hal::MockHal, _>(3, &mut alloc);
+        assert!(
+            evs_pf.iter().any(|e| matches!(
+                e,
+                SandboxStepEvent::FaultIsolated {
+                    window_id: 91,
+                    pid: p,
+                    reason: TrapReason::PageFault,
+                    fault_vaddr,
+                    ..
+                } if *p == pid && *fault_vaddr == USER_ABI_GUARD_VADDR + 0x42
+            )),
+            "expected RV64 guard-page #PF isolation at 0x00C0_0042, got: {:?}",
+            evs_pf
+        );
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after RV64 #PF isolation");
+    }
+
+    #[test]
+    fn verify_step16c2_pe32plus_iat_loader_patch_and_sandbox_thunk_execution() {
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+        struct InMemVfs(BTreeMap<alloc::string::String, Vec<u8>>);
+        impl SandboxVfsBackend for InMemVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<Vec<u8>, i64> {
+                self.0.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.0.insert(alloc::string::String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.0.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let pe = crate::win32_abi::build_minimal_pe32plus_with_imports(
+            0x0040_0000,
+            &[0x90, 0xC3],
+            &[("KERNEL32.dll", &["GetStdHandle", "CreateFileA", "WriteFile", "ExitProcess"])],
+        );
+        let mut alloc = TestAlloc { next_pa: 0x0900_0000, allocated: 0, freed: 0 };
+        let mut vfs = InMemVfs(BTreeMap::new());
+        let mut mgr = UserWindowProcessManager::new();
+        let _ = mgr
+            .spawn_sandbox_window_from_image::<kernel_hal::MockHal, _>(
+                92,
+                AppPersonalityOrigin::WindowsPe32Plus,
+                Some(&pe),
+                Some(BinaryFormatKind::Pe32Plus),
+                LinuxDistroFlavor::Generic,
+                &mut alloc,
+            )
+            .expect("spawn real PE32+ with IAT");
+
+        {
+            let proc = mgr.find_by_window_mut(92).unwrap();
+            assert_eq!(proc.win32_ctx.bindings.len(), 4);
+            let iat0_va = proc.win32_ctx.bindings[0].iat_vaddr;
+            let expected_thunk0 = proc.win32_ctx.bindings[0].thunk_vaddr;
+            let mut patched = [0u8; 8];
+            proc.copy_from_user_checked::<kernel_hal::MockHal>(iat0_va, &mut patched)
+                .expect("read patched IAT slot");
+            assert_eq!(u64::from_le_bytes(patched), expected_thunk0);
+
+            // 經由 Win32 Thunk 寫入 stdout 與 C:\home\pe.txt
+            let path_va = USER_ABI_HEAP_VADDR + 0x200;
+            let msg_va = USER_ABI_HEAP_VADDR + 0x240;
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(path_va, b"C:\\home\\pe.txt\0").unwrap();
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(msg_va, b"PE32+ LIVE").unwrap();
+
+            let create_thunk = proc.win32_ctx.bindings[1].thunk_vaddr;
+            let write_thunk = proc.win32_ctx.bindings[2].thunk_vaddr;
+            let h = match proc.invoke_win32_thunk::<kernel_hal::MockHal, _>(
+                create_thunk,
+                [path_va, crate::win32_abi::WIN32_GENERIC_WRITE as u64, 0, 0, crate::win32_abi::WIN32_CREATE_ALWAYS as u64, 0, 0],
+                5,
+                &mut vfs,
+            ) {
+                Some(Win32ThunkOutcome::Continue(v)) => v,
+                other => panic!("unexpected CreateFileA: {:?}", other),
+            };
+            assert_eq!(
+                proc.invoke_win32_thunk::<kernel_hal::MockHal, _>(write_thunk, [h, msg_va, 10, 0, 0, 0, 0], 5, &mut vfs),
+                Some(Win32ThunkOutcome::Continue(1))
+            );
+            assert_eq!(vfs.0.get("/home/pe.txt").unwrap(), b"PE32+ LIVE");
+        }
+
+        let _ = mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(92, &mut alloc);
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after PE32+ process exit");
+    }
+
+    #[test]
+    fn verify_step16c2_pe32_32bit_compat32_loader_u32_iat_and_stdcall_stack_cleanup() {
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+        struct InMemVfs(BTreeMap<alloc::string::String, Vec<u8>>);
+        impl SandboxVfsBackend for InMemVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<Vec<u8>, i64> {
+                self.0.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.0.insert(alloc::string::String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.0.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let pe32 = crate::win32_abi::build_minimal_pe32_with_imports(
+            0x0040_0000,
+            &[0x90, 0xC3],
+            &[("KERNEL32.dll", &["CreateFileA", "WriteFile", "CloseHandle", "ExitProcess"])],
+        );
+        let mut alloc = TestAlloc { next_pa: 0x0A00_0000, allocated: 0, freed: 0 };
+        let mut vfs = InMemVfs(BTreeMap::new());
+        let mut mgr = UserWindowProcessManager::new();
+        let _ = mgr
+            .spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+                93,
+                AppPersonalityOrigin::WindowsPe32Plus,
+                Some(&pe32),
+                Some(BinaryFormatKind::Pe32),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::X86_32,
+                &mut alloc,
+            )
+            .expect("spawn 32-bit PE32 with 4-byte IAT");
+
+        {
+            let proc = mgr.find_by_window_mut(93).unwrap();
+            assert!(proc.win32_ctx.is_pe32, "must mark win32_ctx as 32-bit PE32");
+            assert!(proc.ctx.is_compat32(), "UserContext must enable Compat32 (CS=0x23) for PE32");
+            assert_eq!(proc.win32_ctx.bindings.len(), 4);
+
+            let iat0_va = proc.win32_ctx.bindings[0].iat_vaddr;
+            let expected_thunk0 = proc.win32_ctx.bindings[0].thunk_vaddr as u32;
+            let mut raw4 = [0u8; 4];
+            proc.copy_from_user_checked::<kernel_hal::MockHal>(iat0_va, &mut raw4).unwrap();
+            assert_eq!(u32::from_le_bytes(raw4), expected_thunk0);
+
+            let path_va = (USER_ABI_HEAP_VADDR + 0x100) as u32;
+            let msg_va = (USER_ABI_HEAP_VADDR + 0x140) as u32;
+            let written_va = (USER_ABI_HEAP_VADDR + 0x180) as u32;
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(path_va as u64, b"C:\\home\\pe32.txt\0").unwrap();
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(msg_va as u64, b"PE32 32BIT OK").unwrap();
+
+            let base_esp = (SANDBOX_STACK_INIT_SP - 64) as u32;
+            let mut frame = [0u8; 32];
+            frame[0..4].copy_from_slice(&0x0040_1020u32.to_le_bytes());
+            frame[4..8].copy_from_slice(&path_va.to_le_bytes());
+            frame[8..12].copy_from_slice(&crate::win32_abi::WIN32_GENERIC_WRITE.to_le_bytes());
+            frame[20..24].copy_from_slice(&crate::win32_abi::WIN32_CREATE_ALWAYS.to_le_bytes());
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(base_esp as u64, &frame).unwrap();
+            proc.ctx.sp = base_esp as u64;
+            proc.ctx.pc = proc.win32_ctx.bindings[0].thunk_vaddr;
+
+            let out_cf = proc.invoke_win32_stdcall_thunk::<kernel_hal::MockHal, _>(10, &mut vfs);
+            assert!(matches!(out_cf, Some(Win32ThunkOutcome::Continue(h)) if h >= 0x300));
+            assert_eq!(proc.ctx.pc, 0x0040_1020, "stdcall must return to saved 32-bit EIP");
+            assert_eq!(proc.ctx.sp, (base_esp + 32) as u64, "CreateFileA (7 args) must clean 4 + 28 bytes");
+            let handle = proc.ctx.gpr[0] as u32;
+
+            let wf_esp = (SANDBOX_STACK_INIT_SP - 64) as u32;
+            let mut wframe = [0u8; 24];
+            wframe[0..4].copy_from_slice(&0x0040_1040u32.to_le_bytes());
+            wframe[4..8].copy_from_slice(&handle.to_le_bytes());
+            wframe[8..12].copy_from_slice(&msg_va.to_le_bytes());
+            wframe[12..16].copy_from_slice(&13u32.to_le_bytes());
+            wframe[16..20].copy_from_slice(&written_va.to_le_bytes());
+            proc.copy_to_user_checked::<kernel_hal::MockHal>(wf_esp as u64, &wframe).unwrap();
+            proc.ctx.sp = wf_esp as u64;
+            proc.ctx.pc = proc.win32_ctx.bindings[1].thunk_vaddr;
+
+            let out_wf = proc.invoke_win32_stdcall_thunk::<kernel_hal::MockHal, _>(10, &mut vfs);
+            assert_eq!(out_wf, Some(Win32ThunkOutcome::Continue(1)));
+            assert_eq!(proc.ctx.pc, 0x0040_1040);
+            assert_eq!(proc.ctx.sp, (wf_esp + 24) as u64, "WriteFile (5 args) must clean 4 + 20 bytes");
+            assert_eq!(vfs.0.get("/home/pe32.txt").unwrap(), b"PE32 32BIT OK");
+        }
+
+        let _ = mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(93, &mut alloc);
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after 32-bit PE32 exit");
+    }
+
+    #[test]
+    fn verify_step16c3_real_riscv64_calcpad_hang_preempts_fast_without_freezing_host() {
+        let lbp_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/pkgs/riscv64/calc-pad.lbp");
+        let raw_lbp = std::fs::read(lbp_path).expect("riscv64/calc-pad.lbp");
+        let parsed = services_vfs_server::pkg::parse_and_verify_lbp(
+            &raw_lbp,
+            services_vfs_server::pkg::LBP_ARCH_ANY,
+        )
+        .expect("valid calc-pad.lbp");
+
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        let mut alloc = TestAlloc { next_pa: 0x0C00_0000, allocated: 0, freed: 0 };
+        let mut mgr = UserWindowProcessManager::new();
+        let _ = mgr
+            .spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+                94,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(parsed.binary),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn cross-arch riscv64 calc-pad");
+
+        // 首幀正常渲染並 Yield
+        let _ = mgr.step_all_processes::<kernel_hal::MockHal, _>(1, &mut alloc);
+        let insns_before_hang = mgr.find_by_window(94).unwrap().rv64_cpu.as_ref().unwrap().total_insns;
+
+        // 注入 #HANG 指令並連續推進 8 個桌面 Tick，確認迅速搶佔且進入降頻節流（唔會每 Tick 燒 200 萬條指令）
+        assert!(mgr.send_menu_command::<kernel_hal::MockHal>(94, SANDBOX_CMD_TRIGGER_HANG));
+        for tick in 2..10 {
+            let _ = mgr.step_all_processes::<kernel_hal::MockHal, _>(tick, &mut alloc);
+        }
+
+        let proc = mgr.find_by_window(94).unwrap();
+        assert!(proc.consecutive_preempts >= 6, "RV64 #HANG must accumulate consecutive_preempts");
+        let hang_insns_delta = proc.rv64_cpu.as_ref().unwrap().total_insns - insns_before_hang;
+        assert!(
+            hang_insns_delta < 1_600_000,
+            "8 ticks of #HANG must be throttled far below 8*2M (16M) insns, actual={}",
+            hang_insns_delta
+        );
+
+        // 模擬點擊「強制結束」並驗證實體頁框零洩漏回收
+        assert!(mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(94, &mut alloc) > 0);
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after force-killing hung RV64 process");
+    }
+
+    #[test]
+    fn verify_step16c3_cross_arch_x86_engine_executes_live_win32_pe32_and_pe32plus_end_to_end() {
+        struct TestAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TestAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+        struct InMemVfs(BTreeMap<alloc::string::String, Vec<u8>>);
+        impl SandboxVfsBackend for InMemVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<Vec<u8>, i64> {
+                self.0.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.0.insert(alloc::string::String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.0.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mut alloc = TestAlloc { next_pa: 0x0D00_0000, allocated: 0, freed: 0 };
+        let mut vfs = InMemVfs(BTreeMap::new());
+        let mut mgr = UserWindowProcessManager::new();
+
+        let pe64 = crate::win32_abi::build_live_win32_x64_demo_pe32plus();
+        let _ = mgr
+            .spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+                95,
+                AppPersonalityOrigin::WindowsPe32Plus,
+                Some(&pe64),
+                Some(BinaryFormatKind::Pe32Plus),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::X86_64,
+                &mut alloc,
+            )
+            .expect("spawn live win32-x64");
+        mgr.find_by_window_mut(95).unwrap().enable_x86_emulation();
+
+        let pe32 = crate::win32_abi::build_live_win32_x86_demo_pe32();
+        let _ = mgr
+            .spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+                96,
+                AppPersonalityOrigin::WindowsPe32Plus,
+                Some(&pe32),
+                Some(BinaryFormatKind::Pe32),
+                LinuxDistroFlavor::Generic,
+                TargetCpuArch::X86_32,
+                &mut alloc,
+            )
+            .expect("spawn live win32-x86");
+        mgr.find_by_window_mut(96).unwrap().enable_x86_emulation();
+
+        let _ = mgr.step_all_processes_with_vfs::<kernel_hal::MockHal, _, _>(1, &mut alloc, &mut vfs);
+        let _ = mgr.step_all_processes_with_vfs::<kernel_hal::MockHal, _, _>(2, &mut alloc, &mut vfs);
+
+        assert_eq!(
+            vfs.0.get("/home/win32-x64.txt").map(|v| v.as_slice()),
+            Some(&b"WIN32 PE32+ 64-BIT IAT THUNK OK\n"[..])
+        );
+        assert_eq!(
+            vfs.0.get("/home/win32-x86.txt").map(|v| v.as_slice()),
+            Some(&b"WIN32 PE32 32-BIT STDCALL OK\n"[..])
+        );
+        assert!(mgr.find_by_window(95).unwrap().win32_ctx.console_str().contains("[MSGBOX] Liberate Win64"));
+        assert!(mgr.find_by_window(96).unwrap().win32_ctx.console_str().contains("[MSGBOX] Liberate Win32"));
+
+        assert!(mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(95, &mut alloc) > 0);
+        assert!(mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(96, &mut alloc) > 0);
+        assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after cross-arch Win32 x86 & x64 exit");
     }
 }

@@ -7,11 +7,18 @@ use kernel_hal::sync::SpinLock;
 use crate::iommu::{DmaPerms, IommuError, IOMMU_GATE};
 use crate::syscall::{BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::{FrameAllocator, PAGE_4K};
+use kernel_hal::ccw_bus::{
+    ccw_exec_sync, ccw_virtio_notify, enumerate_virtio_ccw_devices, CcwDeviceInfo,
+    CcwSubchannelId, CcwTransferDir, CCW_CMD_READ_CONF, CCW_CMD_READ_FEAT, CCW_CMD_READ_STATUS,
+    CCW_CMD_READ_VQ_CONF, CCW_CMD_SET_VIRTIO_REV, CCW_CMD_SET_VQ, CCW_CMD_VDEV_RESET,
+    CCW_CMD_WRITE_CONF, CCW_CMD_WRITE_FEAT, CCW_CMD_WRITE_STATUS,
+};
 use kernel_hal::virtio_mmio_pio::{
     map_mmio_page_slot, mmio_read_u16, mmio_read_u32, mmio_read_u8, mmio_write_u16,
-    mmio_write_u32, mmio_write_u8, pci_cfg_read16, pci_cfg_read32, pci_cfg_read8, pci_cfg_write32,
+    mmio_write_u32, mmio_write_u8, pci_cfg_read32_ecam, pci_cfg_write32_ecam,
+    pci_ecam_base, register_pci_ecam_base,
 };
-use kernel_hal::{ArchHal, BootHandOff, PhysAddr};
+use kernel_hal::{ArchHal, BootHandOff, BootIoBusHint, PhysAddr};
 use abi::ipc_proto::InputEventMsg;
 use services_drv_virtio_blk::{BlkError, VirtioBlkDriver};
 use services_drv_virtio_input::VirtioInputDriver;
@@ -317,11 +324,260 @@ impl VirtioTransport for PciModernVirtioTransport {
     }
 }
 
-/// 統一硬體傳輸枚舉（令驅動服務無需關心底層係 PCI Modern 定 MMIO v1/v2）
+
+/// IBM Z (`s390x`) Channel I/O (`virtio-ccw`) 硬體傳輸層（VirtIO 1.2 §4.3，Big-Endian 控制塊 + DIAG 0x500 通知）
+#[derive(Copy, Clone, Debug)]
+pub struct CcwVirtioTransport {
+    schid: CcwSubchannelId,
+    devno: u16,
+    dev_id: u32,
+    revision: u8,
+    cached_status: u8,
+    notify_cookie: u64,
+    hw_device_tag: u32,
+}
+
+impl CcwVirtioTransport {
+    pub fn negotiate_revision(info: CcwDeviceInfo) -> Self {
+        let mut rev_buf = [0u8; 8];
+        // 優先協商 VirtIO-CCW Rev 1（完整 64-bit Split Virtqueue + Modern Features）
+        rev_buf[0..4].copy_from_slice(&1u32.to_be_bytes());
+        rev_buf[4..8].copy_from_slice(&0u32.to_be_bytes());
+        let rev = if ccw_exec_sync(
+            info.schid,
+            CCW_CMD_SET_VIRTIO_REV,
+            CcwTransferDir::WriteToDevice,
+            &mut rev_buf,
+        )
+        .is_ok()
+        {
+            2u8
+        } else {
+            1u8
+        };
+        Self {
+            schid: info.schid,
+            devno: info.devno,
+            dev_id: info.virtio_dev_id,
+            revision: rev,
+            cached_status: 0,
+            notify_cookie: 0,
+            hw_device_tag: 0xCC00_0000 | (info.devno as u32),
+        }
+    }
+
+    pub const fn hw_device_tag(&self) -> u32 {
+        self.hw_device_tag
+    }
+
+    pub const fn schid(&self) -> CcwSubchannelId {
+        self.schid
+    }
+
+    pub const fn devno(&self) -> u16 {
+        self.devno
+    }
+}
+
+impl VirtioTransport for CcwVirtioTransport {
+    fn device_id(&self) -> u32 {
+        self.dev_id
+    }
+
+    fn version(&self) -> u8 {
+        self.revision
+    }
+
+    fn read_status(&self) -> u8 {
+        let mut b = [0u8; 1];
+        if ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_STATUS,
+            CcwTransferDir::ReadFromDevice,
+            &mut b,
+        )
+        .is_ok()
+        {
+            b[0]
+        } else {
+            self.cached_status
+        }
+    }
+
+    fn write_status(&mut self, status: u8) {
+        if status == 0 {
+            let mut empty = [0u8; 0];
+            let _ = ccw_exec_sync(
+                self.schid,
+                CCW_CMD_VDEV_RESET,
+                CcwTransferDir::NoData,
+                &mut empty,
+            );
+            self.cached_status = 0;
+            return;
+        }
+        let mut b = [status];
+        if ccw_exec_sync(
+            self.schid,
+            CCW_CMD_WRITE_STATUS,
+            CcwTransferDir::WriteToDevice,
+            &mut b,
+        )
+        .is_ok()
+        {
+            self.cached_status = status;
+        }
+    }
+
+    fn read_device_features(&mut self) -> u64 {
+        let mut blk = [0u8; 8];
+        blk[4] = 0;
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_FEAT,
+            CcwTransferDir::ReadFromDevice,
+            &mut blk,
+        );
+        let lo = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as u64;
+
+        blk.fill(0);
+        blk[4] = 1;
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_FEAT,
+            CcwTransferDir::ReadFromDevice,
+            &mut blk,
+        );
+        let hi = u32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as u64;
+        (hi << 32) | lo
+    }
+
+    fn write_driver_features(&mut self, features: u64) {
+        let mut blk = [0u8; 8];
+        blk[0..4].copy_from_slice(&((features & 0xFFFF_FFFF) as u32).to_le_bytes());
+        blk[4] = 0;
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_WRITE_FEAT,
+            CcwTransferDir::WriteToDevice,
+            &mut blk,
+        );
+
+        blk.fill(0);
+        blk[0..4].copy_from_slice(&((features >> 32) as u32).to_le_bytes());
+        blk[4] = 1;
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_WRITE_FEAT,
+            CcwTransferDir::WriteToDevice,
+            &mut blk,
+        );
+    }
+
+    fn queue_max_size(&mut self, queue_idx: u16) -> u16 {
+        let mut blk = [0u8; 4];
+        blk[0..2].copy_from_slice(&queue_idx.to_be_bytes());
+        if ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_VQ_CONF,
+            CcwTransferDir::ReadFromDevice,
+            &mut blk,
+        )
+        .is_ok()
+        {
+            u16::from_be_bytes([blk[2], blk[3]])
+        } else {
+            0
+        }
+    }
+
+    fn setup_queue(&mut self, queue_idx: u16, size: u16, page_iova: u64) -> Result<(), VirtioError> {
+        if (page_iova & 0xFFF) != 0 {
+            return Err(VirtioError::UnalignedDmaPage);
+        }
+        let max_sz = self.queue_max_size(queue_idx);
+        if max_sz == 0 {
+            return Err(VirtioError::QueueUnavailable);
+        }
+        if size > max_sz {
+            return Err(VirtioError::QueueTooSmall {
+                max: max_sz,
+                requested: size,
+            });
+        }
+        let desc = page_iova + (DESC_OFFSET as u64);
+        let avail = page_iova + (AVAIL_OFFSET as u64);
+        let used = page_iova + (USED_OFFSET as u64);
+        let mut info_blk = [0u8; 32];
+        info_blk[0..8].copy_from_slice(&desc.to_be_bytes());
+        info_blk[12..14].copy_from_slice(&queue_idx.to_be_bytes());
+        info_blk[14..16].copy_from_slice(&size.to_be_bytes());
+        info_blk[16..24].copy_from_slice(&avail.to_be_bytes());
+        info_blk[24..32].copy_from_slice(&used.to_be_bytes());
+        ccw_exec_sync(
+            self.schid,
+            CCW_CMD_SET_VQ,
+            CcwTransferDir::WriteToDevice,
+            &mut info_blk,
+        )
+        .map_err(|_| VirtioError::QueueUnavailable)?;
+        Ok(())
+    }
+
+    fn notify_queue(&mut self, queue_idx: u16) {
+        self.notify_cookie = ccw_virtio_notify(self.schid, queue_idx, self.notify_cookie);
+    }
+
+    fn ack_interrupt(&mut self) -> u32 {
+        1
+    }
+
+    fn read_config_u8(&self, offset: usize) -> u8 {
+        if offset >= 64 {
+            return 0;
+        }
+        let mut cfg = [0u8; 64];
+        if ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_CONF,
+            CcwTransferDir::ReadFromDevice,
+            &mut cfg,
+        )
+        .is_ok()
+        {
+            cfg[offset]
+        } else {
+            0
+        }
+    }
+
+    fn write_config_u8(&mut self, offset: usize, val: u8) {
+        if offset >= 64 {
+            return;
+        }
+        let mut cfg = [0u8; 64];
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_READ_CONF,
+            CcwTransferDir::ReadFromDevice,
+            &mut cfg,
+        );
+        cfg[offset] = val;
+        let _ = ccw_exec_sync(
+            self.schid,
+            CCW_CMD_WRITE_CONF,
+            CcwTransferDir::WriteToDevice,
+            &mut cfg,
+        );
+    }
+}
+
+/// 統一硬體傳輸枚舉（令驅動服務無需關心底層係 PCI Modern、FDT MMIO 定 IBM Z Channel I/O CCW）
 #[derive(Copy, Clone, Debug)]
 pub enum KernelVirtioTransport {
     Mmio(MmioVirtioTransport),
     PciModern(PciModernVirtioTransport),
+    Ccw(CcwVirtioTransport),
 }
 
 impl KernelVirtioTransport {
@@ -329,46 +585,103 @@ impl KernelVirtioTransport {
         match self {
             Self::Mmio(m) => m.hw_device_tag(),
             Self::PciModern(p) => p.hw_device_tag(),
+            Self::Ccw(c) => c.hw_device_tag(),
+        }
+    }
+
+    pub const fn bus_kind_label(&self) -> &'static str {
+        match self {
+            Self::Mmio(_) => "MMIO",
+            Self::PciModern(_) => "PCI-Modern",
+            Self::Ccw(_) => "s390x-CCW",
         }
     }
 }
 
 impl VirtioTransport for KernelVirtioTransport {
     fn device_id(&self) -> u32 {
-        match self { Self::Mmio(t) => t.device_id(), Self::PciModern(t) => t.device_id() }
+        match self {
+            Self::Mmio(t) => t.device_id(),
+            Self::PciModern(t) => t.device_id(),
+            Self::Ccw(t) => t.device_id(),
+        }
     }
     fn version(&self) -> u8 {
-        match self { Self::Mmio(t) => t.version(), Self::PciModern(t) => t.version() }
+        match self {
+            Self::Mmio(t) => t.version(),
+            Self::PciModern(t) => t.version(),
+            Self::Ccw(t) => t.version(),
+        }
     }
     fn read_status(&self) -> u8 {
-        match self { Self::Mmio(t) => t.read_status(), Self::PciModern(t) => t.read_status() }
+        match self {
+            Self::Mmio(t) => t.read_status(),
+            Self::PciModern(t) => t.read_status(),
+            Self::Ccw(t) => t.read_status(),
+        }
     }
     fn write_status(&mut self, s: u8) {
-        match self { Self::Mmio(t) => t.write_status(s), Self::PciModern(t) => t.write_status(s) }
+        match self {
+            Self::Mmio(t) => t.write_status(s),
+            Self::PciModern(t) => t.write_status(s),
+            Self::Ccw(t) => t.write_status(s),
+        }
     }
     fn read_device_features(&mut self) -> u64 {
-        match self { Self::Mmio(t) => t.read_device_features(), Self::PciModern(t) => t.read_device_features() }
+        match self {
+            Self::Mmio(t) => t.read_device_features(),
+            Self::PciModern(t) => t.read_device_features(),
+            Self::Ccw(t) => t.read_device_features(),
+        }
     }
     fn write_driver_features(&mut self, f: u64) {
-        match self { Self::Mmio(t) => t.write_driver_features(f), Self::PciModern(t) => t.write_driver_features(f) }
+        match self {
+            Self::Mmio(t) => t.write_driver_features(f),
+            Self::PciModern(t) => t.write_driver_features(f),
+            Self::Ccw(t) => t.write_driver_features(f),
+        }
     }
     fn queue_max_size(&mut self, q: u16) -> u16 {
-        match self { Self::Mmio(t) => t.queue_max_size(q), Self::PciModern(t) => t.queue_max_size(q) }
+        match self {
+            Self::Mmio(t) => t.queue_max_size(q),
+            Self::PciModern(t) => t.queue_max_size(q),
+            Self::Ccw(t) => t.queue_max_size(q),
+        }
     }
     fn setup_queue(&mut self, q: u16, sz: u16, iova: u64) -> Result<(), VirtioError> {
-        match self { Self::Mmio(t) => t.setup_queue(q, sz, iova), Self::PciModern(t) => t.setup_queue(q, sz, iova) }
+        match self {
+            Self::Mmio(t) => t.setup_queue(q, sz, iova),
+            Self::PciModern(t) => t.setup_queue(q, sz, iova),
+            Self::Ccw(t) => t.setup_queue(q, sz, iova),
+        }
     }
     fn notify_queue(&mut self, q: u16) {
-        match self { Self::Mmio(t) => t.notify_queue(q), Self::PciModern(t) => t.notify_queue(q) }
+        match self {
+            Self::Mmio(t) => t.notify_queue(q),
+            Self::PciModern(t) => t.notify_queue(q),
+            Self::Ccw(t) => t.notify_queue(q),
+        }
     }
     fn ack_interrupt(&mut self) -> u32 {
-        match self { Self::Mmio(t) => t.ack_interrupt(), Self::PciModern(t) => t.ack_interrupt() }
+        match self {
+            Self::Mmio(t) => t.ack_interrupt(),
+            Self::PciModern(t) => t.ack_interrupt(),
+            Self::Ccw(t) => t.ack_interrupt(),
+        }
     }
     fn read_config_u8(&self, o: usize) -> u8 {
-        match self { Self::Mmio(t) => t.read_config_u8(o), Self::PciModern(t) => t.read_config_u8(o) }
+        match self {
+            Self::Mmio(t) => t.read_config_u8(o),
+            Self::PciModern(t) => t.read_config_u8(o),
+            Self::Ccw(t) => t.read_config_u8(o),
+        }
     }
     fn write_config_u8(&mut self, o: usize, v: u8) {
-        match self { Self::Mmio(t) => t.write_config_u8(o, v), Self::PciModern(t) => t.write_config_u8(o, v) }
+        match self {
+            Self::Mmio(t) => t.write_config_u8(o, v),
+            Self::PciModern(t) => t.write_config_u8(o, v),
+            Self::Ccw(t) => t.write_config_u8(o, v),
+        }
     }
 }
 
@@ -407,19 +720,47 @@ fn map_mmio_range<H: ArchHal, A: FrameAllocator>(
     })
 }
 
-fn read_pci_bar_phys(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<PhysAddr> {
+#[inline]
+fn pci_rd32<H: ArchHal, A: FrameAllocator>(bus: u8, dev: u8, func: u8, off: u8, alloc: &mut A) -> u32 {
+    pci_cfg_read32_ecam::<H, _>(bus, dev, func, off, || alloc.alloc_frame_4k())
+}
+
+#[inline]
+fn pci_wr32<H: ArchHal, A: FrameAllocator>(bus: u8, dev: u8, func: u8, off: u8, val: u32, alloc: &mut A) {
+    pci_cfg_write32_ecam::<H, _>(bus, dev, func, off, val, || alloc.alloc_frame_4k());
+}
+
+#[inline]
+fn pci_rd8<H: ArchHal, A: FrameAllocator>(bus: u8, dev: u8, func: u8, off: u8, alloc: &mut A) -> u8 {
+    let w = pci_rd32::<H, A>(bus, dev, func, off & 0xFC, alloc);
+    ((w >> ((off & 3) * 8)) & 0xFF) as u8
+}
+
+#[inline]
+fn pci_rd16<H: ArchHal, A: FrameAllocator>(bus: u8, dev: u8, func: u8, off: u8, alloc: &mut A) -> u16 {
+    let w = pci_rd32::<H, A>(bus, dev, func, off & 0xFC, alloc);
+    ((w >> ((off & 2) * 8)) & 0xFFFF) as u16
+}
+
+fn read_pci_bar_phys<H: ArchHal, A: FrameAllocator>(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    bar_idx: u8,
+    alloc: &mut A,
+) -> Option<PhysAddr> {
     if bar_idx >= 6 {
         return None;
     }
     let off = 0x10 + bar_idx * 4;
-    let lo = pci_cfg_read32(bus, dev, func, off);
+    let lo = pci_rd32::<H, A>(bus, dev, func, off, alloc);
     if lo == 0 || lo == 0xFFFF_FFFF || (lo & 1) != 0 {
-        return None; // 未分配或為 I/O Port BAR
+        return None;
     }
     let mem_type = (lo >> 1) & 0x3;
     let base_lo = (lo & 0xFFFF_FFF0) as u64;
     if mem_type == 0x2 && bar_idx < 5 {
-        let hi = pci_cfg_read32(bus, dev, func, off + 4) as u64;
+        let hi = pci_rd32::<H, A>(bus, dev, func, off + 4, alloc) as u64;
         let full = (hi << 32) | base_lo;
         if full == 0 { None } else { Some(full) }
     } else if base_lo == 0 {
@@ -429,11 +770,17 @@ fn read_pci_bar_phys(bus: u8, dev: u8, func: u8, bar_idx: u8) -> Option<PhysAddr
     }
 }
 
-fn decode_virtio_pci_device_id(bus: u8, dev: u8, func: u8, pci_dev_id: u16) -> Option<u32> {
+fn decode_virtio_pci_device_id<H: ArchHal, A: FrameAllocator>(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    pci_dev_id: u16,
+    alloc: &mut A,
+) -> Option<u32> {
     if (0x1040..=0x107F).contains(&pci_dev_id) {
         Some((pci_dev_id - 0x1040) as u32)
     } else if (0x1000..=0x103F).contains(&pci_dev_id) {
-        let subsys = pci_cfg_read16(bus, dev, func, 0x2E);
+        let subsys = pci_rd16::<H, A>(bus, dev, func, 0x2E, alloc);
         if subsys != 0 { Some(subsys as u32) } else { None }
     } else {
         None
@@ -448,7 +795,7 @@ fn probe_pci_bus0<H: ArchHal, A: FrameAllocator>(
 ) {
     for dev in 0..32u8 {
         for func in 0..8u8 {
-            let id_reg = pci_cfg_read32(0, dev, func, 0x00);
+            let id_reg = pci_rd32::<H, A>(0, dev, func, 0x00, alloc);
             let vendor = (id_reg & 0xFFFF) as u16;
             if vendor == 0xFFFF || vendor == 0 {
                 if func == 0 {
@@ -460,7 +807,7 @@ fn probe_pci_bus0<H: ArchHal, A: FrameAllocator>(
 
             let pci_dev_id = (id_reg >> 16) as u16;
             if vendor == PCI_VENDOR_VIRTIO {
-                if let Some(vdev_id) = decode_virtio_pci_device_id(0, dev, func, pci_dev_id) {
+                if let Some(vdev_id) = decode_virtio_pci_device_id::<H, A>(0, dev, func, pci_dev_id, alloc) {
                     if let Some(tr) = parse_virtio_pci_caps::<H, A>(0, dev, func, vdev_id, alloc) {
                         if *found_len < MAX_DISCOVERED_VIRTIO {
                             out[*found_len] = Some(KernelVirtioTransport::PciModern(tr));
@@ -471,7 +818,7 @@ fn probe_pci_bus0<H: ArchHal, A: FrameAllocator>(
             }
 
             if func == 0 {
-                let hdr_type = pci_cfg_read8(0, dev, 0, 0x0E);
+                let hdr_type = pci_rd8::<H, A>(0, dev, 0, 0x0E, alloc);
                 if (hdr_type & 0x80) == 0 {
                     break;
                 }
@@ -495,15 +842,15 @@ fn parse_virtio_pci_caps<H: ArchHal, A: FrameAllocator>(
     virtio_dev_id: u32,
     alloc: &mut A,
 ) -> Option<PciModernVirtioTransport> {
-    let status = pci_cfg_read16(bus, dev, func, 0x06);
+    let status = pci_rd16::<H, A>(bus, dev, func, 0x06, alloc);
     if (status & 0x0010) == 0 {
         return None;
     }
 
     // 啟用 PCI Memory Space (bit 1) 與 Bus Master DMA (bit 2)
-    let cmd_stat = pci_cfg_read32(bus, dev, func, 0x04);
+    let cmd_stat = pci_rd32::<H, A>(bus, dev, func, 0x04, alloc);
     if (cmd_stat & 0x06) != 0x06 {
-        pci_cfg_write32(bus, dev, func, 0x04, cmd_stat | 0x06);
+        pci_wr32::<H, A>(bus, dev, func, 0x04, cmd_stat | 0x06, alloc);
     }
 
     let mut common_cap: Option<RawPciCapLoc> = None;
@@ -511,29 +858,29 @@ fn parse_virtio_pci_caps<H: ArchHal, A: FrameAllocator>(
     let mut isr_cap: Option<RawPciCapLoc> = None;
     let mut dev_cap: Option<RawPciCapLoc> = None;
 
-    let mut ptr = pci_cfg_read8(bus, dev, func, 0x34) & 0xFC;
+    let mut ptr = pci_rd8::<H, A>(bus, dev, func, 0x34, alloc) & 0xFC;
     let mut hops = 0usize;
     while ptr >= 0x40 && hops < 32 {
         hops += 1;
-        let cap_id = pci_cfg_read8(bus, dev, func, ptr);
-        let next = pci_cfg_read8(bus, dev, func, ptr.wrapping_add(1)) & 0xFC;
-        let cap_len = pci_cfg_read8(bus, dev, func, ptr.wrapping_add(2));
+        let cap_id = pci_rd8::<H, A>(bus, dev, func, ptr, alloc);
+        let next = pci_rd8::<H, A>(bus, dev, func, ptr.wrapping_add(1), alloc) & 0xFC;
+        let cap_len = pci_rd8::<H, A>(bus, dev, func, ptr.wrapping_add(2), alloc);
 
         if cap_id == PCI_CAP_ID_VNDR && cap_len >= 16 && (ptr as usize) + 16 <= 256 {
-            let cfg_type = pci_cfg_read8(bus, dev, func, ptr + 3);
-            let bar = pci_cfg_read8(bus, dev, func, ptr + 4);
-            let offset = pci_cfg_read32(bus, dev, func, ptr + 8);
-            let length = pci_cfg_read32(bus, dev, func, ptr + 12);
+            let cfg_type = pci_rd8::<H, A>(bus, dev, func, ptr + 3, alloc);
+            let bar = pci_rd8::<H, A>(bus, dev, func, ptr + 4, alloc);
+            let offset = pci_rd32::<H, A>(bus, dev, func, ptr + 8, alloc);
+            let length = pci_rd32::<H, A>(bus, dev, func, ptr + 12, alloc);
             let mult = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG
                 && cap_len >= 20
                 && (ptr as usize) + 20 <= 256
             {
-                pci_cfg_read32(bus, dev, func, ptr + 16)
+                pci_rd32::<H, A>(bus, dev, func, ptr + 16, alloc)
             } else {
                 0
             };
 
-            if read_pci_bar_phys(bus, dev, func, bar).is_none() {
+            if read_pci_bar_phys::<H, A>(bus, dev, func, bar, alloc).is_none() {
                 ptr = next;
                 continue;
             }
@@ -559,7 +906,7 @@ fn parse_virtio_pci_caps<H: ArchHal, A: FrameAllocator>(
     let i = isr_cap?;
 
     let map_cap = |cap: RawPciCapLoc, min_len: usize, a: &mut A| -> Option<MappedRegRegion> {
-        let bar_pa = read_pci_bar_phys(bus, dev, func, cap.bar)?;
+        let bar_pa = read_pci_bar_phys::<H, A>(bus, dev, func, cap.bar, a)?;
         let len = (cap.length as usize).max(min_len).min(4096);
         map_mmio_range::<H, A>(bar_pa + (cap.offset as u64), len, a)
     };
@@ -629,8 +976,12 @@ fn read_phys_bytes<H: ArchHal>(mut pa: PhysAddr, mut dst: &mut [u8]) -> Option<(
     Some(())
 }
 
-/// 掃描 FDT / DeviceTree 內所有 `compatible = "virtio,mmio"` 節點（支援 RISC-V 與 FDT ARM64）
-fn scan_fdt_virtio_mmio<H: ArchHal>(dtb_phys: PhysAddr, addrs: &mut [PhysAddr; 32]) -> usize {
+/// 掃描 FDT / DeviceTree 內所有 `virtio,mmio` 槽位與 `pci-host-ecam-generic` PCIe ECAM 基底
+fn scan_fdt_bus_nodes<H: ArchHal>(
+    dtb_phys: PhysAddr,
+    addrs: &mut [PhysAddr; 32],
+    ecam_out: &mut Option<PhysAddr>,
+) -> usize {
     if dtb_phys == 0 {
         return 0;
     }
@@ -659,6 +1010,7 @@ fn scan_fdt_virtio_mmio<H: ArchHal>(dtb_phys: PhysAddr, addrs: &mut [PhysAddr; 3
     let mut ac_stack = [2u32; 16];
     let mut sc_stack = [2u32; 16];
     let mut is_virtio = [false; 16];
+    let mut is_ecam = [false; 16];
     let mut reg_base = [0u64; 16];
     let mut found = 0usize;
     let mut buf = [0u8; 64];
@@ -696,6 +1048,7 @@ fn scan_fdt_virtio_mmio<H: ArchHal>(dtb_phys: PhysAddr, addrs: &mut [PhysAddr; 3
                 ac_stack[depth] = if depth > 0 { ac_stack[depth - 1] } else { 2 };
                 sc_stack[depth] = if depth > 0 { sc_stack[depth - 1] } else { 2 };
                 is_virtio[depth] = false;
+                is_ecam[depth] = false;
                 reg_base[depth] = 0;
                 depth += 1;
             }
@@ -707,6 +1060,9 @@ fn scan_fdt_virtio_mmio<H: ArchHal>(dtb_phys: PhysAddr, addrs: &mut [PhysAddr; 3
                 if is_virtio[depth] && reg_base[depth] != 0 && found < 32 {
                     addrs[found] = reg_base[depth];
                     found += 1;
+                }
+                if is_ecam[depth] && reg_base[depth] != 0 && ecam_out.is_none() {
+                    *ecam_out = Some(reg_base[depth]);
                 }
             }
             FDT_PROP => {
@@ -742,10 +1098,14 @@ fn scan_fdt_virtio_mmio<H: ArchHal>(dtb_phys: PhysAddr, addrs: &mut [PhysAddr; 3
                     }
                 } else if pname == b"compatible" && plen > 0 {
                     let take = plen.min(64);
-                    if read_phys_bytes::<H>(vpa, &mut buf[..take]).is_some()
-                        && buf[..take].split(|&b| b == 0).any(|s| s == b"virtio,mmio")
-                    {
-                        is_virtio[d] = true;
+                    if read_phys_bytes::<H>(vpa, &mut buf[..take]).is_some() {
+                        for item in buf[..take].split(|&b| b == 0) {
+                            if item == b"virtio,mmio" {
+                                is_virtio[d] = true;
+                            } else if item == b"pci-host-ecam-generic" {
+                                is_ecam[d] = true;
+                            }
+                        }
                     }
                 } else if pname == b"reg" && plen >= 8 {
                     let pac = if d > 0 { ac_stack[d - 1] } else { 2 } as usize;
@@ -780,15 +1140,40 @@ fn is_qemu_acpi_oem<H: ArchHal>(rsdp_phys: Option<PhysAddr>) -> bool {
     oem == b"BOCHS " || oem == b"QEMU  "
 }
 
+fn probe_ccw_subchannels(
+    out: &mut [Option<KernelVirtioTransport>; MAX_DISCOVERED_VIRTIO],
+    found_len: &mut usize,
+    ccw_seen: &mut usize,
+) {
+    let mut devs = [CcwDeviceInfo {
+        schid: CcwSubchannelId(0),
+        devno: 0,
+        cu_type: 0,
+        virtio_dev_id: 0,
+    }; MAX_DISCOVERED_VIRTIO];
+    let n = enumerate_virtio_ccw_devices(&mut devs);
+    *ccw_seen += n;
+    for &info in &devs[..n] {
+        if *found_len >= MAX_DISCOVERED_VIRTIO {
+            break;
+        }
+        let tr = CcwVirtioTransport::negotiate_revision(info);
+        out[*found_len] = Some(KernelVirtioTransport::Ccw(tr));
+        *found_len += 1;
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct VirtioBusDiscovery {
     pub pci_functions_seen: usize,
     pub mmio_magic_slots: usize,
+    pub ccw_subchannels_seen: usize,
+    pub pci_ecam_base: Option<PhysAddr>,
     pub active_count: usize,
     pub transports: [Option<KernelVirtioTransport>; MAX_DISCOVERED_VIRTIO],
 }
 
-/// 跨架構探測所有可用之 VirtIO-PCI Modern 與 VirtIO-MMIO 裝置
+/// 跨架構探測所有可用之 VirtIO-PCI Modern (PIO/ECAM)、VirtIO-MMIO (FDT/ACPI) 與 IBM Z VirtIO-CCW 裝置
 #[inline(never)]
 pub fn discover_virtio_transports<H: ArchHal, A: FrameAllocator>(
     handoff: &BootHandOff<'_>,
@@ -798,41 +1183,82 @@ pub fn discover_virtio_transports<H: ArchHal, A: FrameAllocator>(
     let mut active_count = 0usize;
     let mut pci_functions_seen = 0usize;
     let mut mmio_magic_slots = 0usize;
+    let mut ccw_subchannels_seen = 0usize;
+    let mut discovered_ecam: Option<PhysAddr> = None;
+    let arch_id = H::user_code_arch_id();
 
-    // 1. x86_64 (或宿主單元測試)：掃描 PCI Bus 0 VirtIO-PCI Modern 能力
-    if H::user_code_arch_id() == 1 || cfg!(test) {
+    // 0. 專屬 IBM Z (s390x) Channel I/O 匯流排路由
+    if matches!(handoff.io_bus_hint, BootIoBusHint::S390ChannelCcw) || arch_id == 10 {
+        probe_ccw_subchannels(&mut transports, &mut active_count, &mut ccw_subchannels_seen);
+        return VirtioBusDiscovery {
+            pci_functions_seen,
+            mmio_magic_slots,
+            ccw_subchannels_seen,
+            pci_ecam_base: None,
+            active_count,
+            transports,
+        };
+    }
+
+    // 1. 優先解析 DeviceTree FDT（同步擷取 `virtio,mmio` 與 `pci-host-ecam-generic` PCIe ECAM 基底）
+    let mut fdt_mmio_addrs = [0u64; 32];
+    let mut fdt_mmio_count = 0usize;
+    if let Some(dtb_pa) = handoff.dtb_phys {
+        fdt_mmio_count = scan_fdt_bus_nodes::<H>(dtb_pa, &mut fdt_mmio_addrs, &mut discovered_ecam);
+        if let Some(ecam_pa) = discovered_ecam {
+            register_pci_ecam_base(ecam_pa);
+        }
+    } else if pci_ecam_base() != 0 {
+        discovered_ecam = Some(pci_ecam_base());
+    }
+
+    // 2. PCI Modern 掃描（x86_64 / x86_32 PIO、LoongArch64/RISC-V/ARM64 ECAM，或顯式 PciModern 提示）
+    let allow_pci = matches!(handoff.io_bus_hint, BootIoBusHint::PciModern)
+        || (matches!(handoff.io_bus_hint, BootIoBusHint::AutoProbe)
+            && (matches!(arch_id, 1 | 4 | 9) || discovered_ecam.is_some() || cfg!(test)));
+    if allow_pci {
         probe_pci_bus0::<H, A>(&mut transports, &mut active_count, &mut pci_functions_seen, alloc);
     }
 
-    // 2. DeviceTree FDT `virtio,mmio` 探測（RISC-V `virt` 及 FDT ARM64）
-    if let Some(dtb_pa) = handoff.dtb_phys {
-        let mut addrs = [0u64; 32];
-        let n = scan_fdt_virtio_mmio::<H>(dtb_pa, &mut addrs);
-        for &pa in &addrs[..n] {
-            probe_mmio_slot::<H, A>(
-                pa,
-                &mut transports,
-                &mut active_count,
-                &mut mmio_magic_slots,
-                alloc,
-            );
+    // 3. VirtIO-MMIO 掃描（FDT `virtio,mmio` 或 QEMU AArch64 UEFI ACPI 固定槽位）
+    let allow_mmio = matches!(handoff.io_bus_hint, BootIoBusHint::MmioFdt | BootIoBusHint::AutoProbe);
+    if allow_mmio {
+        if fdt_mmio_count > 0 {
+            for &pa in &fdt_mmio_addrs[..fdt_mmio_count] {
+                probe_mmio_slot::<H, A>(
+                    pa,
+                    &mut transports,
+                    &mut active_count,
+                    &mut mmio_magic_slots,
+                    alloc,
+                );
+            }
+        } else if handoff.dtb_phys.is_none()
+            && arch_id == 2
+            && is_qemu_acpi_oem::<H>(handoff.acpi_rsdp_phys)
+        {
+            for slot in 0..32u64 {
+                probe_mmio_slot::<H, A>(
+                    0x0A00_0000 + slot * 0x200,
+                    &mut transports,
+                    &mut active_count,
+                    &mut mmio_magic_slots,
+                    alloc,
+                );
+            }
         }
-    } else if H::user_code_arch_id() == 2 && is_qemu_acpi_oem::<H>(handoff.acpi_rsdp_phys) {
-        // 3. QEMU AArch64 `-M virt` UEFI ACPI 模式：探測標準 0x0a00_0000..0x0a00_4000 (32 個 0x200 槽位)
-        for slot in 0..32u64 {
-            probe_mmio_slot::<H, A>(
-                0x0A00_0000 + slot * 0x200,
-                &mut transports,
-                &mut active_count,
-                &mut mmio_magic_slots,
-                alloc,
-            );
-        }
+    }
+
+    // 4. AutoProbe 模式下若 CCW 子通道有掛載裝置亦一併收錄
+    if matches!(handoff.io_bus_hint, BootIoBusHint::AutoProbe) && active_count < MAX_DISCOVERED_VIRTIO {
+        probe_ccw_subchannels(&mut transports, &mut active_count, &mut ccw_subchannels_seen);
     }
 
     VirtioBusDiscovery {
         pci_functions_seen,
         mmio_magic_slots,
+        ccw_subchannels_seen,
+        pci_ecam_base: discovered_ecam,
         active_count,
         transports,
     }
@@ -1352,12 +1778,15 @@ mod tests {
 
         let mut alloc = BumpAlloc(0x01C0_0000);
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
 
         let mut disc = discover_virtio_transports::<MockHal, _>(&handoff, &mut alloc);
@@ -1385,5 +1814,127 @@ mod tests {
         let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 4];
         assert_eq!(poll_bound_virtio_input::<MockHal>(&mut bound, &mut msgs), 0);
         release_bound_virtio_input(&mut rt.cspaces[0], bound, &mut alloc);
+    }
+
+    #[test]
+    fn verify_step17a4_s390x_ccw_virtio_transport_and_fdt_ecam_bus_routing() {
+        use kernel_hal::ccw_bus::{
+            host_mock_ccw_inspect, host_mock_ccw_reset, host_mock_ccw_seed_virtio, CcwSubchannelId,
+        };
+        use services_virtio_core::{
+            finish_driver_ok, negotiate_device, QUEUE_SIZE_16, STATUS_DRIVER_OK, VIRTIO_F_VERSION_1,
+        };
+
+        let _lock = BOOT_TEST_MUTEX.lock();
+        let mut alloc = BumpAlloc(0x0A00_0000);
+
+        // 1. 模擬 IBM Z (s390x) QEMU `s390-ccw-virtio`：掛載一顆 16 扇區 VirtIO-Blk CCW 裝置 (devno=0x0001)
+        host_mock_ccw_reset();
+        let mut blk_cfg = [0u8; 16];
+        blk_cfg[0..8].copy_from_slice(&16u64.to_le_bytes());
+        host_mock_ccw_seed_virtio(
+            0,
+            0x0007,
+            0x0001,
+            VIRTIO_DEV_BLK,
+            VIRTIO_F_VERSION_1,
+            &blk_cfg,
+        );
+
+        let s390_handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::S390Ipl,
+            io_bus_hint: BootIoBusHint::S390ChannelCcw,
+            phys_strategy: kernel_hal::PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+            font_modules: &[],
+            package_modules: &[],
+        };
+
+        let disc = discover_virtio_transports::<MockHal, _>(&s390_handoff, &mut alloc);
+        assert_eq!(disc.ccw_subchannels_seen, 1);
+        assert_eq!(disc.pci_functions_seen, 0, "S390ChannelCcw hint must bypass PCI scan");
+        assert_eq!(disc.active_count, 1);
+        let mut tr = disc.transports[0].expect("ccw blk transport discovered");
+        assert_eq!(tr.bus_kind_label(), "s390x-CCW");
+        assert_eq!(tr.device_id(), VIRTIO_DEV_BLK);
+        assert_eq!(tr.hw_device_tag(), 0xCC00_0001);
+
+        // 驗證通用 VirtioTransport 完整生命週期：Feature 協商 -> Split Virtqueue 下發 -> Config 讀取 -> DIAG 0x500 通知
+        let feats = negotiate_device(&mut tr, VIRTIO_DEV_BLK, 0).expect("ccw negotiate");
+        assert_ne!(feats & VIRTIO_F_VERSION_1, 0);
+        let dma_pa: PhysAddr = 0x0A01_0000;
+        tr.setup_queue(0, QUEUE_SIZE_16, dma_pa).expect("ccw setup_queue");
+        finish_driver_ok(&mut tr);
+
+        let mut cap_bytes = [0u8; 8];
+        for (i, slot) in cap_bytes.iter_mut().enumerate() {
+            *slot = tr.read_config_u8(i);
+        }
+        assert_eq!(u64::from_le_bytes(cap_bytes), 16, "VirtIO-Blk CCW capacity sectors");
+
+        tr.notify_queue(0);
+        let (notifies, desc_pa, status, rev) = host_mock_ccw_inspect(CcwSubchannelId::new_css0(0x0007));
+        assert_eq!(rev, 1, "must negotiate VirtIO-CCW Rev 1");
+        assert_eq!(desc_pa, dma_pa);
+        assert_ne!(status & STATUS_DRIVER_OK, 0);
+        assert_eq!(notifies, 1, "DIAG 0x500 notify_queue must fire once");
+        host_mock_ccw_reset();
+
+        // 2. 構造極簡 Big-Endian FDT Blob 含 `pci-host-ecam-generic` @ 0x2000_0000 (LoongArch64 QEMU virt)
+        let dtb_pa: PhysAddr = 0x0A10_0000;
+        let mut fdt = [0u8; 256];
+        let strings = b"compatible\0reg\0#address-cells\0#size-cells\0";
+        let mut s_off = 40usize;
+        let push_u32 = |buf: &mut [u8], pos: &mut usize, v: u32| {
+            buf[*pos..*pos + 4].copy_from_slice(&v.to_be_bytes());
+            *pos += 4;
+        };
+        push_u32(&mut fdt, &mut s_off, FDT_BEGIN_NODE);
+        push_u32(&mut fdt, &mut s_off, 0);
+        push_u32(&mut fdt, &mut s_off, FDT_BEGIN_NODE);
+        fdt[s_off..s_off + 13].copy_from_slice(b"pci@20000000\0");
+        s_off += 16;
+        push_u32(&mut fdt, &mut s_off, FDT_PROP);
+        push_u32(&mut fdt, &mut s_off, 22);
+        push_u32(&mut fdt, &mut s_off, 0);
+        fdt[s_off..s_off + 22].copy_from_slice(b"pci-host-ecam-generic\0");
+        s_off += 24;
+        push_u32(&mut fdt, &mut s_off, FDT_PROP);
+        push_u32(&mut fdt, &mut s_off, 16);
+        push_u32(&mut fdt, &mut s_off, 11);
+        push_u32(&mut fdt, &mut s_off, 0);
+        push_u32(&mut fdt, &mut s_off, 0x2000_0000);
+        push_u32(&mut fdt, &mut s_off, 0);
+        push_u32(&mut fdt, &mut s_off, 0x1000_0000);
+        push_u32(&mut fdt, &mut s_off, FDT_END_NODE);
+        push_u32(&mut fdt, &mut s_off, FDT_END_NODE);
+        push_u32(&mut fdt, &mut s_off, FDT_END);
+
+        let struct_size = (s_off - 40) as u32;
+        let off_strings = s_off as u32;
+        fdt[s_off..s_off + strings.len()].copy_from_slice(strings);
+        let totalsize = ((s_off + strings.len() + 3) & !3) as u32;
+
+        fdt[0..4].copy_from_slice(&FDT_MAGIC.to_be_bytes());
+        fdt[4..8].copy_from_slice(&totalsize.to_be_bytes());
+        fdt[8..12].copy_from_slice(&40u32.to_be_bytes());
+        fdt[12..16].copy_from_slice(&off_strings.to_be_bytes());
+        fdt[32..36].copy_from_slice(&(strings.len() as u32).to_be_bytes());
+        fdt[36..40].copy_from_slice(&struct_size.to_be_bytes());
+
+        MockHal::with_phys_frame_mut(dtb_pa, 12, |b| {
+            b.fill(0);
+            b[..fdt.len()].copy_from_slice(&fdt);
+        })
+        .unwrap();
+
+        let mut mmio_addrs = [0u64; 32];
+        let mut ecam_found = None;
+        let mmio_n = scan_fdt_bus_nodes::<MockHal>(dtb_pa, &mut mmio_addrs, &mut ecam_found);
+        assert_eq!(mmio_n, 0);
+        assert_eq!(ecam_found, Some(0x2000_0000), "must extract LoongArch64 PCIe ECAM base from FDT");
     }
 }

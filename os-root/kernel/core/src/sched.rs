@@ -495,11 +495,15 @@ impl Scheduler {
 // 真實硬體計時器中斷驅動搶佔排程（100% 零 unsafe，由 kernel_hal::sync::SpinLock 保護）
 // ============================================================================
 use crate::vmm::{FrameAllocator, MapPerms, PageTableWalker, PAGE_4K};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
+use kernel_hal::sync::PortableAtomicU64;
 use kernel_hal::sync::SpinLock;
 use kernel_hal::ArchHal;
 
-const TIMER_MMIO_VADDR_BASE: u64 = 0xFFFF_FFFF_C000_2000;
+#[inline]
+const fn timer_mmio_vaddr_base(mode: kernel_hal::ArchMmuMode) -> u64 {
+    kernel_hal::ArchVmarProfile::for_mmu_mode(mode).kernel_timer_mmio_base
+}
 
 static LIVE_USER_PREEMPT_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -527,7 +531,7 @@ pub fn ensure_live_user_preemption_armed<H: ArchHal, A: FrameAllocator>(
             .union(MapPerms::WRITE)
             .union(MapPerms::DEVICE_MMIO);
         for i in 0..spec.count.min(4) {
-            let va = TIMER_MMIO_VADDR_BASE + (i as u64) * PAGE_4K;
+            let va = timer_mmio_vaddr_base(mode) + (i as u64) * PAGE_4K;
             if PageTableWalker::translate::<H>(kernel_root, mode, va).is_err() {
                 let _ = PageTableWalker::map_4k::<H, A>(
                     kernel_root,
@@ -549,8 +553,8 @@ pub fn ensure_live_user_preemption_armed<H: ArchHal, A: FrameAllocator>(
 
 
 static PREEMPT_SCHED: SpinLock<Scheduler> = SpinLock::new(Scheduler::new());
-static HW_TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
-static HW_TIMER_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+static HW_TIMER_TICKS: PortableAtomicU64 = PortableAtomicU64::new(0);
+static HW_TIMER_PREEMPTS: PortableAtomicU64 = PortableAtomicU64::new(0);
 
 /// 由三大架構硬體計時器中斷直接呼叫之核心排程滴答處理器
 fn kernel_timer_irq_handler() {
@@ -594,7 +598,7 @@ pub fn run_timer_preempt_boot_test<H: ArchHal, A: FrameAllocator>(
             .union(MapPerms::WRITE)
             .union(MapPerms::DEVICE_MMIO);
         for i in 0..spec.count.min(4) {
-            let va = TIMER_MMIO_VADDR_BASE + (i as u64) * PAGE_4K;
+            let va = timer_mmio_vaddr_base(mode) + (i as u64) * PAGE_4K;
             PageTableWalker::map_4k::<H, A>(
                 kernel_root,
                 mode,

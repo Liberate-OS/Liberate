@@ -25,6 +25,10 @@ pub mod virtio_gpu;
 pub mod boot_splash;
 pub mod sandbox_win;
 pub mod binfmt;
+pub mod linux_abi;
+pub mod rv64_exec;
+pub mod x86_exec;
+pub mod win32_abi;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -63,6 +67,16 @@ impl<H: ArchHal> vmm::FrameAllocator for PmmFrameAlloc<'_, H> {
 
     fn free_frame_4k(&mut self, paddr: kernel_hal::PhysAddr) {
         let _ = self.pmm.free_frames::<H>(paddr, 1);
+    }
+}
+
+pub use crate::shell_boot::{clear_boot_lbp_modules, register_boot_lbp_module};
+
+fn stage_boot_package_modules(handoff: &BootHandOff<'_>) {
+    for pm in handoff.package_modules {
+        if !pm.name.is_empty() && !pm.bytes.is_empty() {
+            let _ = register_boot_lbp_module(pm.name, pm.bytes);
+        }
     }
 }
 
@@ -140,12 +154,15 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     }
     H::init_fb_console(handoff.framebuffer, hhdm_for_fb);
     init_boot_font_modules::<H>(handoff);
+    stage_boot_package_modules(handoff);
 
     let mut out = CoreConsole::<H>::new();
     let _ = writeln!(
         out,
-        "\n[KERNEL] Microkernel v0.1 booting on arch: {}",
-        H::arch_name()
+        "\n[KERNEL] Microkernel v0.1 booting on arch: {} (proto={}, bus={:?})",
+        H::arch_name(),
+        handoff.protocol.label(),
+        handoff.io_bus_hint
     );
 
     // 2. 接管架構異常/中斷向量表並執行非破壞性斷點自檢
@@ -612,6 +629,8 @@ mod tests {
     #[test]
     fn verify_both_64bit_hhdm_and_32bit_fixmap_contracts() {
         let hhdm_boot = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm {
                 base_offset: 0xffff_8000_0000_0000,
             },
@@ -620,16 +639,20 @@ mod tests {
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         kernel_bootstrap_once::<MockHal>(&hhdm_boot);
 
         let fixmap_boot = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::ScopedFixmap { slots_per_cpu: 4 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         kernel_bootstrap_once::<MockHal>(&fixmap_boot);
 
@@ -677,5 +700,56 @@ mod tests {
             .unwrap();
         assert_eq!(pmm.free_frames::<MockHal>(p, 1), Ok(1));
         assert_eq!(pmm.free_frames::<MockHal>(p, 1), Err(PmmError::DoubleFree));
+    }
+
+    #[test]
+    fn verify_step17a1_multi_protocol_boot_handoff_lowcore_carve_and_pkg_staging() {
+        let raw_s390_map = [PhysMemRegion {
+            base: 0x0000_0000,
+            len: 64 * 1024 * 1024,
+            kind: PhysRegionKind::Usable,
+        }];
+        let mut carved = [PhysMemRegion {
+            base: 0,
+            len: 0,
+            kind: PhysRegionKind::Reserved,
+        }; 4];
+        let n = kernel_hal::carve_lowcore_reserved(&raw_s390_map, 0x2000, &mut carved);
+        assert_eq!(n, 2);
+        assert_eq!(carved[0].base, 0x0000);
+        assert_eq!(carved[0].len, 0x2000);
+        assert_eq!(carved[0].kind, PhysRegionKind::LowCoreReserved);
+        assert_eq!(carved[1].base, 0x2000);
+        assert_eq!(carved[1].kind, PhysRegionKind::Usable);
+
+        let mut pmm = Pmm::init::<MockHal>(&carved[..n]).expect("PMM init with s390x LowCoreReserved");
+        let f0 = pmm
+            .alloc_frames::<MockHal>(AllocRequest::page_4k(abi::VmoFlags::ANONYMOUS))
+            .expect("alloc first frame");
+        assert!(
+            f0 >= 0x2000,
+            "PMM allocated s390x Low-Core physical page below 0x2000 (got 0x{:x})",
+            f0
+        );
+
+        static DUMMY_LBP: [u8; 40] = [0x4C; 40];
+        let pkgs = [kernel_hal::BootPackageModule {
+            name: "s390x-probe.lbp",
+            bytes: &DUMMY_LBP,
+        }];
+        clear_boot_lbp_modules();
+        let s390_handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::S390Ipl,
+            io_bus_hint: kernel_hal::BootIoBusHint::S390ChannelCcw,
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &[],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+            font_modules: &[],
+            package_modules: &pkgs,
+        };
+        kernel_bootstrap_once::<MockHal>(&s390_handoff);
+        clear_boot_lbp_modules();
     }
 }

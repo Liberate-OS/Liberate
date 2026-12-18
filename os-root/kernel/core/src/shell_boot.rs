@@ -313,6 +313,127 @@ pub struct LiveDesktopSession {
     last_sandbox_step_us: u64,
     lbfs_bins_seeded: bool,
     last_synced_clipboard_seq: u32,
+    host_arch_id: u16,
+    boot_pkgs_synced: bool,
+}
+
+pub const MAX_BOOT_LBP_MODULES: usize = 8;
+
+#[derive(Copy, Clone)]
+pub struct BootLbpModule {
+    pub name_len: u8,
+    pub name: [u8; services_vfs_server::MAX_NAME_BYTES],
+    pub bytes: &'static [u8],
+}
+
+impl BootLbpModule {
+    pub const fn empty() -> Self {
+        Self {
+            name_len: 0,
+            name: [0u8; services_vfs_server::MAX_NAME_BYTES],
+            bytes: &[],
+        }
+    }
+
+    pub fn name_str(&self) -> &str {
+        let n = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
+}
+
+static BOOT_LBP_MODULES: kernel_hal::sync::SpinLock<([BootLbpModule; MAX_BOOT_LBP_MODULES], usize)> =
+    kernel_hal::sync::SpinLock::new(([BootLbpModule::empty(); MAX_BOOT_LBP_MODULES], 0));
+
+/// 由 Bootloader 註冊隨開機載入之 `.lbp` 套件模組（零 `unsafe` 靜態切片交接，掛載 LBFS 時自動同步至 `/apps/pkgs/`）
+pub fn register_boot_lbp_module(file_name: &str, bytes: &'static [u8]) -> bool {
+    let nb = file_name.as_bytes();
+    if nb.is_empty()
+        || nb.len() > services_vfs_server::MAX_NAME_BYTES
+        || !file_name.ends_with(".lbp")
+        || file_name.contains('/')
+        || file_name.contains("..")
+    {
+        return false;
+    }
+    if bytes.len() < services_vfs_server::LBP_HEADER_BYTES + services_vfs_server::LBP_TRAILER_BYTES
+        || bytes.len() > services_vfs_server::MAX_FILE_BYTES
+    {
+        return false;
+    }
+    let mut guard = BOOT_LBP_MODULES.lock();
+    let mut fixed = [0u8; services_vfs_server::MAX_NAME_BYTES];
+    fixed[..nb.len()].copy_from_slice(nb);
+    let entry = BootLbpModule {
+        name_len: nb.len() as u8,
+        name: fixed,
+        bytes,
+    };
+    let count = guard.1;
+    for i in 0..count {
+        if guard.0[i].name_str() == file_name {
+            guard.0[i] = entry;
+            return true;
+        }
+    }
+    if count >= MAX_BOOT_LBP_MODULES {
+        return false;
+    }
+    guard.0[count] = entry;
+    guard.1 = count + 1;
+    true
+}
+
+pub fn clear_boot_lbp_modules() {
+    let mut guard = BOOT_LBP_MODULES.lock();
+    *guard = ([BootLbpModule::empty(); MAX_BOOT_LBP_MODULES], 0);
+}
+
+const fn compile_time_host_arch_id() -> u16 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        1
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        2
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        3
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        4
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        5
+    }
+    #[cfg(target_arch = "riscv32")]
+    {
+        6
+    }
+    #[cfg(target_arch = "mips")]
+    {
+        7
+    }
+    #[cfg(target_arch = "mips64")]
+    {
+        8
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "mips",
+        target_arch = "mips64"
+    )))]
+    {
+        1
+    }
 }
 
 impl LiveDesktopSession {
@@ -570,6 +691,9 @@ impl LiveDesktopSession {
     }
 
     pub fn process_vfs_requests_with_dev<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        if self.lbfs_mounted && !self.boot_pkgs_synced {
+            self.sync_boot_lbp_modules_to_lbfs(dev);
+        }
         if !self.lbfs_mounted {
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
             let mount_res = {
@@ -578,6 +702,7 @@ impl LiveDesktopSession {
             };
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
+                self.sync_boot_lbp_modules_to_lbfs(dev);
                 self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
                 self.sync_app_registry_from_lbfs(dev);
                 self.refresh_shell_dir(dev, "/");
@@ -771,6 +896,269 @@ impl LiveDesktopSession {
                         }
                     }
                 }
+                VfsShellOp::PkgListTerm => {
+                    let mut list = [services_vfs_server::InstalledPackageInfo::empty(); 24];
+                    let res = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.list_installed_packages(&mut adapter, &mut list)
+                    };
+                    match res {
+                        Ok(0) => {
+                            let mut l = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Muted,
+                            );
+                            let _ = core::fmt::Write::write_str(
+                                &mut l,
+                                "(no .lbp packages installed — try 'pkg avail' and 'pkg install <name>')",
+                            );
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                        Ok(n) => {
+                            let mut hdr = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Accent,
+                            );
+                            let _ = core::fmt::Write::write_fmt(
+                                &mut hdr,
+                                format_args!("Installed .lbp packages ({}):", n),
+                            );
+                            self.shell.terminal_mut_push_line(hdr);
+                            for info in &list[..n] {
+                                let emu = info.is_emulated_on(self.host_arch_id);
+                                let mode_tag = if emu { "EMU" } else { "NATIVE" };
+                                let mut row = services_desktop_shell::terminal::TermLine::with_tone(
+                                    services_desktop_shell::terminal::TermLineTone::Normal,
+                                );
+                                let _ = core::fmt::Write::write_fmt(
+                                    &mut row,
+                                    format_args!(
+                                        "  {} v{} [{} | {}] {} ({} B)",
+                                        info.pkg_id_str(),
+                                        info.pkg_ver_str(),
+                                        info.arch_label(),
+                                        mode_tag,
+                                        info.bin_path_str(),
+                                        info.binary_size
+                                    ),
+                                );
+                                self.shell.terminal_mut_push_line(row);
+                            }
+                        }
+                        Err(_) => {
+                            let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Error,
+                            );
+                            let _ = core::fmt::Write::write_str(&mut err, "pkg list: failed to read /apps/pkgs");
+                            self.shell.terminal_mut_push_line(err);
+                        }
+                    }
+                    self.dirty.mark_full();
+                }
+                VfsShellOp::PkgAvailTerm => {
+                    let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
+                    match self.lbfs.list_dir("/apps/pkgs", &mut raw_entries) {
+                        Ok(n) => {
+                            let mut found = 0usize;
+                            for ent in &raw_entries[..n] {
+                                if ent.kind != services_vfs_server::NodeKind::File
+                                    || !ent.name_str().ends_with(".lbp")
+                                {
+                                    continue;
+                                }
+                                found += 1;
+                                let full_p = alloc::format!("/apps/pkgs/{}", ent.name_str());
+                                let mut hdr_buf = [0u8; services_vfs_server::LBP_HEADER_BYTES];
+                                let rd = {
+                                    let mut adapter = LbfsBlkAdapter(dev);
+                                    self.lbfs.read_file_range(&mut adapter, &full_p, 0, &mut hdr_buf)
+                                };
+                                let (arch_lbl, mode_lbl) = if rd == Ok(services_vfs_server::LBP_HEADER_BYTES)
+                                    && hdr_buf[0..4] == services_vfs_server::LBP_MAGIC
+                                {
+                                    let aid = u16::from_le_bytes([hdr_buf[6], hdr_buf[7]]);
+                                    let emu = services_vfs_server::lbp_arch_requires_emulation(
+                                        aid,
+                                        self.host_arch_id,
+                                    );
+                                    (
+                                        services_vfs_server::lbp_arch_label(aid),
+                                        if emu { "EMU" } else { "NATIVE" },
+                                    )
+                                } else {
+                                    ("unknown", "?")
+                                };
+                                let mut row = services_desktop_shell::terminal::TermLine::with_tone(
+                                    services_desktop_shell::terminal::TermLineTone::Accent,
+                                );
+                                let _ = core::fmt::Write::write_fmt(
+                                    &mut row,
+                                    format_args!(
+                                        "  /apps/pkgs/{} ({} KiB) [{} | {}]",
+                                        ent.name_str(),
+                                        (ent.size_bytes as usize).div_ceil(1024),
+                                        arch_lbl,
+                                        mode_lbl
+                                    ),
+                                );
+                                self.shell.terminal_mut_push_line(row);
+                            }
+                            if found == 0 {
+                                let mut m = services_desktop_shell::terminal::TermLine::with_tone(
+                                    services_desktop_shell::terminal::TermLineTone::Muted,
+                                );
+                                let _ = core::fmt::Write::write_str(&mut m, "(no .lbp archives in /apps/pkgs)");
+                                self.shell.terminal_mut_push_line(m);
+                            }
+                        }
+                        Err(_) => {
+                            let mut m = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Muted,
+                            );
+                            let _ = core::fmt::Write::write_str(&mut m, "(/apps/pkgs directory not initialized yet)");
+                            self.shell.terminal_mut_push_line(m);
+                        }
+                    }
+                    self.dirty.mark_full();
+                }
+                VfsShellOp::PkgInstallTerm => {
+                    let mut resolved = alloc::string::String::from(p);
+                    if self.lbfs.stat(&resolved).is_err() {
+                        let leaf = p.trim_start_matches('/');
+                        let cand1 = alloc::format!("/apps/pkgs/{}", leaf);
+                        let cand2 = alloc::format!("/apps/pkgs/{}.lbp", leaf);
+                        if self.lbfs.stat(&cand1).is_ok() {
+                            resolved = cand1;
+                        } else if self.lbfs.stat(&cand2).is_ok() {
+                            resolved = cand2;
+                        }
+                    }
+                    match self.lbfs.stat(&resolved) {
+                        Ok(st) if st.kind == services_vfs_server::NodeKind::File => {
+                            let sz = (st.size_bytes as usize).min(services_vfs_server::MAX_FILE_BYTES);
+                            let mut scratch = alloc::vec![0u8; sz];
+                            let inst_res = {
+                                let mut adapter = LbfsBlkAdapter(dev);
+                                self.lbfs.install_lbp_from_path(
+                                    &mut adapter,
+                                    &resolved,
+                                    &mut scratch,
+                                    self.host_arch_id,
+                                    now_s,
+                                )
+                            };
+                            match inst_res {
+                                Ok(info) => {
+                                    let g = self.lbfs.stats().generation;
+                                    self.shell.set_live_vfs_state(true, g, &mut self.dirty);
+                                    self.sync_app_registry_from_lbfs(dev);
+                                    self.refresh_current_shell_dir(dev);
+                                    let mut ok_l = services_desktop_shell::terminal::TermLine::with_tone(
+                                        services_desktop_shell::terminal::TermLineTone::Accent,
+                                    );
+                                    let _ = core::fmt::Write::write_fmt(
+                                        &mut ok_l,
+                                        format_args!(
+                                            "installed {} v{} [{}] -> {} ({} B, gen #{})",
+                                            info.pkg_id_str(),
+                                            info.pkg_ver_str(),
+                                            info.arch_label(),
+                                            info.bin_path_str(),
+                                            info.binary_size,
+                                            g
+                                        ),
+                                    );
+                                    self.shell.terminal_mut_push_line(ok_l);
+
+                                    if info.is_emulated_on(self.host_arch_id) {
+                                        let host_lbl = abi::ipc_proto::TargetCpuArch::from_id(self.host_arch_id).label();
+                                        let pkg_lbl = abi::ipc_proto::TargetCpuArch::from_id(info.arch_id).label();
+                                        let mut adv = services_desktop_shell::terminal::TermLine::with_tone(
+                                            services_desktop_shell::terminal::TermLineTone::Normal,
+                                        );
+                                        let _ = core::fmt::Write::write_fmt(
+                                            &mut adv,
+                                            format_args!(
+                                                "[提示] 跨架構套件 ({} -> {})：可模擬執行，建議尋找原生版本以提升效率",
+                                                pkg_lbl, host_lbl
+                                            ),
+                                        );
+                                        self.shell.terminal_mut_push_line(adv);
+                                        let toast = alloc::format!(
+                                            "跨架構套件已安裝 ({} -> {})：支援模擬執行，建議尋找原生版本以獲更佳效率",
+                                            pkg_lbl, host_lbl
+                                        );
+                                        self.shell.notify_sandbox_toast(&toast, &mut self.dirty);
+                                    }
+                                }
+                                Err(e) => {
+                                    let reason = match e {
+                                        services_vfs_server::LbpError::IntegrityMismatch => "BLAKE2s-256 integrity mismatch",
+                                        services_vfs_server::LbpError::ProtectedSystemPackage => "cannot overwrite protected system app",
+                                        services_vfs_server::LbpError::InvalidMagic => "not a valid LBP1 package",
+                                        _ => "invalid or corrupt .lbp package",
+                                    };
+                                    let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                                        services_desktop_shell::terminal::TermLineTone::Error,
+                                    );
+                                    let _ = core::fmt::Write::write_fmt(
+                                        &mut err,
+                                        format_args!("pkg install failed: {}", reason),
+                                    );
+                                    self.shell.terminal_mut_push_line(err);
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Error,
+                            );
+                            let _ = core::fmt::Write::write_fmt(
+                                &mut err,
+                                format_args!("pkg install: package '{}' not found", p),
+                            );
+                            self.shell.terminal_mut_push_line(err);
+                        }
+                    }
+                    self.dirty.mark_full();
+                }
+                VfsShellOp::PkgRemoveTerm => {
+                    let pkg_id = p.trim().trim_start_matches('/');
+                    let rm_res = {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        self.lbfs.remove_lbp_package(&mut adapter, pkg_id)
+                    };
+                    match rm_res {
+                        Ok(()) => {
+                            let g = self.lbfs.stats().generation;
+                            self.shell.set_live_vfs_state(true, g, &mut self.dirty);
+                            self.sync_app_registry_from_lbfs(dev);
+                            self.refresh_current_shell_dir(dev);
+                            let mut ok_l = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Accent,
+                            );
+                            let _ = core::fmt::Write::write_fmt(
+                                &mut ok_l,
+                                format_args!("removed package '{}' (blocks reclaimed, gen #{})", pkg_id, g),
+                            );
+                            self.shell.terminal_mut_push_line(ok_l);
+                        }
+                        Err(e) => {
+                            let reason = match e {
+                                services_vfs_server::LbpError::PackageNotFound => "package not installed",
+                                services_vfs_server::LbpError::ProtectedSystemPackage => "cannot remove protected system app",
+                                _ => "invalid package id",
+                            };
+                            let mut err = services_desktop_shell::terminal::TermLine::with_tone(
+                                services_desktop_shell::terminal::TermLineTone::Error,
+                            );
+                            let _ = core::fmt::Write::write_fmt(
+                                &mut err,
+                                format_args!("pkg remove '{}': {}", pkg_id, reason),
+                            );
+                            self.shell.terminal_mut_push_line(err);
+                        }
+                    }
+                    self.dirty.mark_full();
+                }
                 VfsShellOp::None => {}
             }
         }
@@ -923,7 +1311,59 @@ impl LiveDesktopSession {
 
 
     /// 階段 15C-3：確保 LBFS `/apps/bin/` 目錄內已寫入宿主原生 ELF64 沙盒執行檔與多格式示範二進位檔
+    fn sync_boot_lbp_modules_to_lbfs<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        if !self.lbfs_mounted || self.boot_pkgs_synced {
+            return;
+        }
+        self.boot_pkgs_synced = true;
+        let (mods, mod_cnt) = *BOOT_LBP_MODULES.lock();
+        if mod_cnt == 0 {
+            return;
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        if self.lbfs.stat("/apps").is_err() {
+            let _ = self.lbfs.mkdir(&mut adapter, "/apps", now_s);
+        }
+        if self.lbfs.stat("/apps/pkgs").is_err() {
+            let _ = self.lbfs.mkdir(&mut adapter, "/apps/pkgs", now_s);
+        }
+        for m in &mods[..mod_cnt] {
+            let fname = m.name_str();
+            if fname.is_empty() || m.bytes.len() < 32 {
+                continue;
+            }
+            let dst = alloc::format!("/apps/pkgs/{}", fname);
+            let mut up_to_date = false;
+            if let Ok(st) = self.lbfs.stat(&dst) {
+                if st.kind == services_vfs_server::NodeKind::File
+                    && (st.size_bytes as usize) == m.bytes.len()
+                {
+                    let mut disk_tail = [0u8; 32];
+                    if self
+                        .lbfs
+                        .read_file_range(&mut adapter, &dst, m.bytes.len() - 32, &mut disk_tail)
+                        == Ok(32)
+                        && disk_tail == m.bytes[m.bytes.len() - 32..]
+                    {
+                        up_to_date = true;
+                    }
+                }
+            }
+            if !up_to_date {
+                let _ = self.lbfs.write_file_with_flags(
+                    &mut adapter,
+                    &dst,
+                    m.bytes,
+                    services_vfs_server::INODE_FLAG_PACKAGE,
+                    now_s,
+                );
+            }
+        }
+    }
+
     pub fn seed_lbfs_executable_bins<H: ArchHal, D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        self.sync_boot_lbp_modules_to_lbfs(dev);
         if !self.lbfs_mounted || self.lbfs_bins_seeded {
             return;
         }
@@ -937,6 +1377,7 @@ impl LiveDesktopSession {
         }
 
         let arch_id = H::user_code_arch_id();
+        self.host_arch_id = arch_id as u16;
         let (e_machine, interp) = match arch_id {
             2 => (183u16, "/lib/ld-linux-aarch64.so.1"),
             3 => (243u16, "/lib/ld-linux-riscv64-lp64d.so.1"),
@@ -1006,6 +1447,193 @@ impl LiveDesktopSession {
                 );
             }
         }
+        if self.lbfs.stat("/apps/pkgs").is_err() {
+            let _ = self.lbfs.mkdir(&mut adapter, "/apps/pkgs", now_s);
+        }
+
+        // 1) 原生架構 24 KiB 大檔 .lbp（突破舊 LBFS v1 16 KiB 上限，驗證單間接區塊封包安裝與執行）
+        if self.lbfs.stat("/apps/pkgs/studio-native.lbp").is_err() {
+            let mut large_elf = alloc::vec![0u8; 24 * 1024];
+            let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
+            if let Some(hdr_code_len) = crate::binfmt::write_minimal_elf64_image(
+                &mut large_elf,
+                e_machine,
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+                &code,
+                Some(interp),
+            ) {
+                for (i, b) in large_elf[hdr_code_len..].iter_mut().enumerate() {
+                    *b = ((i * 13 + 0x5A) & 0xFF) as u8;
+                }
+                let man = b"id=ext.studio\npersonality=lb-native\nexec=/apps/bin/studio-native.elf\nformat=elf64\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Studio 24K\nname.zh-HK=\xE5\x8E\x9F\xE7\x94\x9F\xE7\x95\xAB\xE5\xAE\xA4 24K\n";
+                let mut pkg_raw = alloc::vec![0u8; large_elf.len() + 1024];
+                if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                    "ext.studio",
+                    "1.0.0",
+                    arch_id as u16,
+                    0,
+                    "studio-native.elf",
+                    man,
+                    &large_elf,
+                    &mut pkg_raw,
+                ) {
+                    let _ = self.lbfs.write_file_with_flags(
+                        &mut adapter,
+                        "/apps/pkgs/studio-native.lbp",
+                        &pkg_raw[..plen],
+                        services_vfs_server::INODE_FLAG_PACKAGE,
+                        now_s,
+                    );
+                }
+            }
+        }
+
+        // 2) MIPS64 異質架構 Liberate 原生應用程式 .lbp（於 x86_64 / AArch64 / RISC-V 64 皆觸發跨架構模擬提示並照常執行）
+        if self.lbfs.stat("/apps/pkgs/mips64-radar.lbp").is_err() {
+            bin_buf.fill(0);
+            if let Some(mlen) = crate::binfmt::write_minimal_elf64_image(
+                &mut bin_buf,
+                8, // EM_MIPS (MIPS64)
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+                &[0x03, 0xE0, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00],
+                None,
+            ) {
+                let man = b"id=ext.mips64-radar\npersonality=lb-native\narch=mips64\nexec=/apps/bin/mips64-radar.elf\nformat=elf64\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=MIPS64 Radar\nname.zh-HK=MIPS64 \xE9\x9B\xB7\xE9\x81\x94\n";
+                let mut pkg_raw = alloc::vec![0u8; mlen + 1024];
+                if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                    "ext.mips64-radar",
+                    "1.1.0",
+                    services_vfs_server::LBP_ARCH_MIPS64,
+                    0,
+                    "mips64-radar.elf",
+                    man,
+                    &bin_buf[..mlen],
+                    &mut pkg_raw,
+                ) {
+                    let _ = self.lbfs.write_file_with_flags(
+                        &mut adapter,
+                        "/apps/pkgs/mips64-radar.lbp",
+                        &pkg_raw[..plen],
+                        services_vfs_server::INODE_FLAG_PACKAGE,
+                        now_s,
+                    );
+                }
+            }
+        }
+
+        // 3) ARM32 32 位元 Linux Debian ELF32 跨架構應用程式 .lbp
+        if self.lbfs.stat("/apps/pkgs/arm32-retro.lbp").is_err() {
+            bin_buf.fill(0);
+            if let Some(alen) = crate::binfmt::write_minimal_elf32_image(&mut bin_buf, 40, 0x0804_8000, &[0x00, 0xF0, 0x20, 0xE3], Some("/lib/ld-linux-armhf.so.3")) {
+                let man = b"id=ext.arm32-retro\npersonality=linux\narch=arm32\ndistro=debian\nexec=/apps/bin/arm32-retro.elf\nformat=elf32\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=ARM32 Retro\nname.zh-HK=ARM32 \xE6\xA8\xA1\xE6\x93\xAC\xE5\x99\xA8\n";
+                let mut pkg_raw = alloc::vec![0u8; alen + 1024];
+                if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                    "ext.arm32-retro",
+                    "0.9.4",
+                    services_vfs_server::LBP_ARCH_ARM32,
+                    0,
+                    "arm32-retro.elf",
+                    man,
+                    &bin_buf[..alen],
+                    &mut pkg_raw,
+                ) {
+                    let _ = self.lbfs.write_file_with_flags(
+                        &mut adapter,
+                        "/apps/pkgs/arm32-retro.lbp",
+                        &pkg_raw[..plen],
+                        services_vfs_server::INODE_FLAG_PACKAGE,
+                        now_s,
+                    );
+                }
+            }
+        }
+
+        // 4) 階段 16C-3：三架構原生真實 Linux ABI ELF64 探針 .lbp（真 syscall/svc/ecall 讀 /etc/os-release + 寫 /home/linux-probe.txt）
+        if self.lbfs.stat("/apps/pkgs/linux-probe.lbp").is_err() {
+            let probe_code = crate::linux_abi::emit_linux_probe_code_bytes(
+                arch_id,
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+            );
+            bin_buf.fill(0);
+            if let Some(plen_elf) = crate::binfmt::write_minimal_elf64_image(
+                &mut bin_buf,
+                e_machine,
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+                &probe_code,
+                Some(interp),
+            ) {
+                let man = b"id=ext.linux-probe\npersonality=linux\ndistro=debian\nexec=/apps/bin/linux-probe.elf\nformat=elf64\nicon=terminal\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Linux ABI Probe\nname.zh-HK=Linux ABI \xE6\x8E\xA2\xE9\x87\x9D\n";
+                let mut pkg_raw = alloc::vec![0u8; plen_elf + 1024];
+                if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                    "ext.linux-probe",
+                    "1.0.0",
+                    arch_id as u16,
+                    0,
+                    "linux-probe.elf",
+                    man,
+                    &bin_buf[..plen_elf],
+                    &mut pkg_raw,
+                ) {
+                    let _ = self.lbfs.write_file_with_flags(
+                        &mut adapter,
+                        "/apps/pkgs/linux-probe.lbp",
+                        &pkg_raw[..plen],
+                        services_vfs_server::INODE_FLAG_PACKAGE,
+                        now_s,
+                    );
+                }
+            }
+        }
+
+        // 5) 階段 16C-3：真實 64-bit Win32 PE32+ IAT 跳板實機驗證 .lbp
+        if self.lbfs.stat("/apps/pkgs/win32-x64.lbp").is_err() {
+            let pe64 = crate::win32_abi::build_live_win32_x64_demo_pe32plus();
+            let man = b"id=ext.win32-x64\npersonality=win32\narch=x86_64\nexec=/apps/bin/win32-x64.exe\nformat=pe32plus\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Win32 PE32+ x64\nname.zh-HK=Win32 64\xE4\xBD\x8D\xE5\x85\x83\xE7\xA4\xBA\xE7\xAF\x84\n";
+            let mut pkg_raw = alloc::vec![0u8; pe64.len() + 1024];
+            if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                "ext.win32-x64",
+                "1.0.0",
+                services_vfs_server::LBP_ARCH_X86_64,
+                0,
+                "win32-x64.exe",
+                man,
+                &pe64,
+                &mut pkg_raw,
+            ) {
+                let _ = self.lbfs.write_file_with_flags(
+                    &mut adapter,
+                    "/apps/pkgs/win32-x64.lbp",
+                    &pkg_raw[..plen],
+                    services_vfs_server::INODE_FLAG_PACKAGE,
+                    now_s,
+                );
+            }
+        }
+
+        // 6) 階段 16C-3：真實 32-bit Win32 PE32 (Compat32 CS=0x23 + stdcall) 實機驗證 .lbp
+        if self.lbfs.stat("/apps/pkgs/win32-x86.lbp").is_err() {
+            let pe32 = crate::win32_abi::build_live_win32_x86_demo_pe32();
+            let man = b"id=ext.win32-x86\npersonality=win32\narch=x86_32\nexec=/apps/bin/win32-x86.exe\nformat=pe32\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Win32 PE32 x86\nname.zh-HK=Win32 32\xE4\xBD\x8D\xE5\x85\x83\xE7\xA4\xBA\xE7\xAF\x84\n";
+            let mut pkg_raw = alloc::vec![0u8; pe32.len() + 1024];
+            if let Ok(plen) = services_vfs_server::pkg::encode_lbp_package(
+                "ext.win32-x86",
+                "1.0.0",
+                services_vfs_server::LBP_ARCH_X86_32,
+                0,
+                "win32-x86.exe",
+                man,
+                &pe32,
+                &mut pkg_raw,
+            ) {
+                let _ = self.lbfs.write_file_with_flags(
+                    &mut adapter,
+                    "/apps/pkgs/win32-x86.lbp",
+                    &pkg_raw[..plen],
+                    services_vfs_server::INODE_FLAG_PACKAGE,
+                    now_s,
+                );
+            }
+        }
         self.lbfs_bins_seeded = true;
     }
 
@@ -1032,6 +1660,7 @@ impl LiveDesktopSession {
         mut disk_dev: Option<&mut D>,
         force_step: bool,
     ) -> usize {
+        self.host_arch_id = H::user_code_arch_id() as u16;
         if let Some(dev) = disk_dev.as_deref_mut() {
             if self.lbfs_mounted && !self.lbfs_bins_seeded {
                 self.seed_lbfs_executable_bins::<H, D>(dev);
@@ -1085,41 +1714,64 @@ impl LiveDesktopSession {
             let mut disk_bytes: Option<alloc::vec::Vec<u8>> = None;
             if !exec_path.is_empty() && self.lbfs_mounted {
                 if let Some(dev) = disk_dev.as_deref_mut() {
-                    let mut tmp = alloc::vec![0u8; services_vfs_server::MAX_FILE_BYTES];
-                    let rd = {
-                        let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.read_file(&mut adapter, exec_path, &mut tmp)
-                    };
-                    if let Ok(n) = rd {
-                        if n > 0 {
-                            tmp.truncate(n);
-                            disk_bytes = Some(tmp);
+                    if let Ok(st) = self.lbfs.stat(exec_path) {
+                        let sz = (st.size_bytes as usize).min(services_vfs_server::MAX_FILE_BYTES);
+                        if sz > 0 {
+                            let mut tmp = alloc::vec![0u8; sz];
+                            let rd = {
+                                let mut adapter = LbfsBlkAdapter(dev);
+                                self.lbfs.read_file(&mut adapter, exec_path, &mut tmp)
+                            };
+                            if let Ok(n) = rd {
+                                if n > 0 {
+                                    tmp.truncate(n);
+                                    disk_bytes = Some(tmp);
+                                }
+                            }
                         }
                     }
                 }
             }
-            match self.sandbox_mgr.spawn_sandbox_window_from_image::<H, A>(
-                wid,
-                req.origin,
-                disk_bytes.as_deref(),
-                req.format_hint,
-                req.distro,
-                alloc,
-            ) {
+            match self
+                .sandbox_mgr
+                .spawn_sandbox_window_from_image_with_arch::<H, A>(
+                    wid,
+                    req.origin,
+                    disk_bytes.as_deref(),
+                    req.format_hint,
+                    req.distro,
+                    req.target_arch,
+                    alloc,
+                )
+            {
                 Ok(pid) => {
                     if let Some(p) = self.sandbox_mgr.find_by_window(wid) {
                         let menu = p.cached_menu;
                         let fmt = p.exec_format;
                         let distro = p.distro;
                         let from_disk = p.loaded_from_disk;
+                        let g_arch = p.guest_arch;
+                        let emulated = p.emulated;
                         self.shell.attach_sandbox_pid(wid, pid, menu, &mut self.dirty);
-                        self.shell.attach_sandbox_exec_meta(
+                        self.shell.attach_sandbox_exec_meta_ext(
                             wid,
                             fmt,
                             distro,
                             from_disk,
+                            g_arch,
+                            emulated,
                             &mut self.dirty,
                         );
+                        if emulated {
+                            let host_lbl =
+                                abi::ipc_proto::TargetCpuArch::from_id(self.host_arch_id).label();
+                            let toast = alloc::format!(
+                                "跨架構模擬執行 ({} -> {})：建議尋找原生版本以獲得更佳執行效率",
+                                g_arch.label(),
+                                host_lbl
+                            );
+                            self.shell.notify_sandbox_toast(&toast, &mut self.dirty);
+                        }
                     }
                     had_activity = true;
                 }
@@ -1172,9 +1824,88 @@ impl LiveDesktopSession {
         self.last_sandbox_step_us = now_us;
         self.sandbox_host_tick = self.sandbox_host_tick.wrapping_add(1);
 
-        let events = self
-            .sandbox_mgr
-            .step_all_processes::<H, A>(self.sandbox_host_tick, alloc);
+        struct LbfsSandboxVfs<'a, D: BlockDeviceIo> {
+            lbfs: &'a mut LbfsVolume,
+            dev: &'a mut D,
+            now_s: u64,
+            wrote_any: bool,
+        }
+        impl<D: BlockDeviceIo> crate::linux_abi::SandboxVfsBackend for LbfsSandboxVfs<'_, D> {
+            fn vfs_read_file(&mut self, canonical_path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+                let st = self
+                    .lbfs
+                    .stat(canonical_path)
+                    .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+                let total = (st.size_bytes as usize).min(crate::linux_abi::MAX_LINUX_FILE_BYTES);
+                let mut out = alloc::vec![0u8; total];
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut off = 0usize;
+                while off < total {
+                    let chunk = (total - off).min(4096);
+                    let n = self
+                        .lbfs
+                        .read_file_range(&mut adapter, canonical_path, off, &mut out[off..off + chunk])
+                        .map_err(|_| crate::linux_abi::LINUX_EINVAL)?;
+                    if n == 0 {
+                        out.truncate(off);
+                        break;
+                    }
+                    off += n;
+                }
+                Ok(out)
+            }
+            fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64> {
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                if canonical_path.starts_with("/tmp/") && self.lbfs.stat("/tmp").is_err() {
+                    let _ = self.lbfs.mkdir(&mut adapter, "/tmp", self.now_s);
+                }
+                if canonical_path.starts_with("/home/") && self.lbfs.stat("/home").is_err() {
+                    let _ = self.lbfs.mkdir(&mut adapter, "/home", self.now_s);
+                }
+                self.lbfs
+                    .write_file(&mut adapter, canonical_path, data, self.now_s)
+                    .map_err(|_| crate::linux_abi::LINUX_EACCES)?;
+                self.wrote_any = true;
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64> {
+                self.lbfs
+                    .stat(canonical_path)
+                    .map(|st| st.size_bytes as u64)
+                    .map_err(|_| crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mut linux_vfs_dirty = false;
+        let events = if self.lbfs_mounted {
+            if let Some(dev) = disk_dev.as_deref_mut() {
+                let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+                let mut vfs_bridge = LbfsSandboxVfs {
+                    lbfs: &mut self.lbfs,
+                    dev,
+                    now_s,
+                    wrote_any: false,
+                };
+                let evs = self.sandbox_mgr.step_all_processes_with_vfs::<H, A, _>(
+                    self.sandbox_host_tick,
+                    alloc,
+                    &mut vfs_bridge,
+                );
+                linux_vfs_dirty = vfs_bridge.wrote_any;
+                evs
+            } else {
+                self.sandbox_mgr
+                    .step_all_processes::<H, A>(self.sandbox_host_tick, alloc)
+            }
+        } else {
+            self.sandbox_mgr
+                .step_all_processes::<H, A>(self.sandbox_host_tick, alloc)
+        };
+        if linux_vfs_dirty {
+            let latest_gen = self.lbfs.stats().generation;
+            self.shell
+                .set_live_vfs_state(true, latest_gen, &mut self.dirty);
+        }
         let ev_count = events.len();
         for ev in events {
             match ev {
@@ -1543,6 +2274,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         last_sandbox_step_us: 0,
         lbfs_bins_seeded: false,
         last_synced_clipboard_seq: 0,
+            host_arch_id: compile_time_host_arch_id(),
+            boot_pkgs_synced: false,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -1625,6 +2358,8 @@ pub fn start_custom_virtio_gpu_desktop(
         last_sandbox_step_us: 0,
         lbfs_bins_seeded: false,
         last_synced_clipboard_seq: 0,
+            host_arch_id: compile_time_host_arch_id(),
+            boot_pkgs_synced: false,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -1712,12 +2447,15 @@ mod tests {
         assert!(rep.overlay_lock_blocked_input);
 
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         let strips = present_live_liberate_desktop::<MockHal>(&handoff);
         assert!(strips >= 64);
@@ -1762,12 +2500,15 @@ mod tests {
         }
 
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         let mut sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
         assert_eq!(sess.shell().locale(), LocaleId::ZhHk);
@@ -1849,12 +2590,15 @@ mod tests {
         }
 
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         let sess = start_live_liberate_desktop::<MockHal>(&handoff).unwrap();
         let vfx = sess.shell().visual_effects();
@@ -1919,12 +2663,15 @@ mod tests {
                 .unwrap();
         }
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         let mut disk = ColdDisk([[0u8; SECTOR_SIZE]; 64]);
         let expected_shadows;
@@ -2089,12 +2836,15 @@ mod tests {
                 .unwrap();
         }
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
 
         let mut disk = TermDisk([[0u8; SECTOR_SIZE]; 64]);
@@ -2339,12 +3089,15 @@ mod tests {
                 .unwrap();
         }
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &[],
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
         let mut disk = IconPersistDisk([[0u8; SECTOR_SIZE]; 64]);
 
@@ -2736,5 +3489,426 @@ mod tests {
         );
         assert_eq!(session.sandbox_mgr.active_count(), 0);
         assert_eq!(alloc.allocated, alloc.freed, "zero physical frame leak");
+    }
+
+    #[test]
+    fn verify_step16a3_pkg_cli_24k_indirect_lbp_and_cross_arch_mips64_arm32_emulation_advisory() {
+        let _guard = crate::syscall::BOOT_TEST_MUTEX.lock();
+        struct Step16a3Disk {
+            sectors: ::std::vec::Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step16a3Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    chunk.copy_from_slice(&self.sectors[lba]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks_exact(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    self.sectors[lba].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+        struct Step16a3Alloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for Step16a3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        let mut disk = Step16a3Disk {
+            sectors: ::std::vec![[0u8; 512]; 2048], // 1 MiB LBFS v2 disk
+        };
+        let mut alloc = Step16a3Alloc {
+            next_pa: 0x0420_0000,
+            allocated: 0,
+            freed: 0,
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+
+        // 1. 掛載 LBFS v2 並預置 /apps/pkgs/*.lbp（含 >16KiB 的 24K 原生大檔、MIPS64 原生套件、ARM32 Linux 套件）
+        session.process_vfs_requests_with_dev(&mut disk);
+        session.seed_lbfs_executable_bins::<kernel_hal::MockHal, _>(&mut disk);
+        assert!(session.lbfs.stat("/apps/pkgs/studio-native.lbp").is_ok());
+        assert!(session.lbfs.stat("/apps/pkgs/mips64-radar.lbp").is_ok());
+        assert!(session.lbfs.stat("/apps/pkgs/arm32-retro.lbp").is_ok());
+        assert!(session.lbfs.is_file_indirect("/apps/pkgs/studio-native.lbp").unwrap());
+        assert_eq!(session.shell().external_app_count(), 0);
+
+        // 2. 透過 VfsShellRequest 執行終端機 `pkg install` 安裝全部三個套件（永不因跨架構阻擋）
+        let mut dirty = DirtyRegionSet::new(1280, 800);
+        for pkg_arg in ["studio-native", "mips64-radar", "/apps/pkgs/arm32-retro.lbp"] {
+            session.shell.submit_vfs_request(
+                services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                    VfsShellOp::PkgInstallTerm,
+                    pkg_arg,
+                    &[],
+                ),
+                &mut dirty,
+            );
+            session.process_vfs_requests_with_dev(&mut disk);
+        }
+        assert_eq!(session.shell().external_app_count(), 3);
+        assert!(session.lbfs.is_file_indirect("/apps/bin/studio-native.elf").unwrap());
+
+        // 3. 啟動 24K 本機原生架構套件：不彈出模擬警告，直接原生執行
+        let mock_host_arch = abi::ipc_proto::TargetCpuArch::from_id(
+            kernel_hal::MockHal::user_code_arch_id() as u16,
+        );
+        let wid_native = session.shell.launch_external_sandbox_full(
+            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+            "/apps/bin/studio-native.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Generic,
+            mock_host_arch,
+            &mut dirty,
+        );
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+        let p_nat = session.sandbox_mgr.find_by_window(wid_native).expect("native 24K proc");
+        assert!(p_nat.loaded_from_disk);
+        assert!(!p_nat.emulated);
+
+        // 4. 啟動 MIPS64 Liberate 原生程式與 ARM32 Linux 程式：照常執行且自動彈出「建議尋找原生版本」友善提示
+        let wid_mips = session.shell.launch_external_sandbox_full(
+            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+            "/apps/bin/mips64-radar.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Generic,
+            abi::ipc_proto::TargetCpuArch::Mips64,
+            &mut dirty,
+        );
+        let wid_arm32 = session.shell.launch_external_sandbox_full(
+            abi::ipc_proto::AppPersonalityOrigin::LinuxElf64,
+            "/apps/bin/arm32-retro.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf32),
+            abi::ipc_proto::LinuxDistroFlavor::Debian,
+            abi::ipc_proto::TargetCpuArch::Arm32,
+            &mut dirty,
+        );
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+
+        let p_mips = session.sandbox_mgr.find_by_window(wid_mips).expect("mips64 proc");
+        assert!(p_mips.loaded_from_disk);
+        assert!(p_mips.emulated);
+        assert_eq!(p_mips.origin, abi::ipc_proto::AppPersonalityOrigin::NativeLiberate);
+        assert_eq!(p_mips.guest_arch, abi::ipc_proto::TargetCpuArch::Mips64);
+        assert!(session
+            .shell
+            .sandbox_window_status_text(wid_mips)
+            .unwrap()
+            .contains("EMU(MIPS64)"));
+
+        let p_arm = session.sandbox_mgr.find_by_window(wid_arm32).expect("arm32 proc");
+        assert!(p_arm.loaded_from_disk);
+        assert!(p_arm.emulated);
+        assert_eq!(p_arm.guest_arch, abi::ipc_proto::TargetCpuArch::Arm32);
+        assert!(session
+            .shell
+            .sandbox_window_status_text(wid_arm32)
+            .unwrap()
+            .contains("EMU(ARM32)"));
+        assert!(
+            session.shell.sandbox_toast_str().contains("建議尋找原生版本"),
+            "expected cross-arch emulation advisory toast, got: {}",
+            session.shell.sandbox_toast_str()
+        );
+
+        // 5. 關閉視窗並透過 `pkg remove` 卸載套件，驗證零實體頁框洩漏與應用程式註冊表熱移除
+        for wid in [wid_native, wid_mips, wid_arm32] {
+            let _ = session.shell.close_window(wid, &mut dirty);
+        }
+        session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            true,
+        );
+        assert_eq!(alloc.allocated, alloc.freed);
+
+        for pkg_id in ["ext.studio", "ext.mips64-radar", "ext.arm32-retro"] {
+            session.shell.submit_vfs_request(
+                services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                    VfsShellOp::PkgRemoveTerm,
+                    pkg_id,
+                    &[],
+                ),
+                &mut dirty,
+            );
+            session.process_vfs_requests_with_dev(&mut disk);
+        }
+        assert_eq!(session.shell().external_app_count(), 0);
+        assert!(session.lbfs.stat("/apps/bin/studio-native.elf").is_err());
+    }
+
+    #[test]
+    fn verify_step16b3_real_rustc_compiled_multiseg_calcpad_lbp_install_and_vmar_load() {
+        let _guard = crate::syscall::BOOT_TEST_MUTEX.lock();
+        clear_boot_lbp_modules();
+
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let root_dir = ::std::path::Path::new(manifest_dir)
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("os-root path");
+
+        struct Step16b3Disk {
+            sectors: ::std::vec::Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step16b3Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    chunk.copy_from_slice(&self.sectors[lba]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks_exact(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    self.sectors[lba].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+        struct Step16b3Alloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for Step16b3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next_pa;
+                self.next_pa += 4096;
+                self.allocated += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        // 逐一驗證三架構真實 rustc + rust-lld 編譯並由 pack-lbp.py 封裝之 calc-pad.lbp
+        let arch_cases = [
+            ("x86_64", 1u8, abi::ipc_proto::TargetCpuArch::X86_64, false),
+            ("aarch64", 2u8, abi::ipc_proto::TargetCpuArch::Aarch64, true),
+            ("riscv64", 3u8, abi::ipc_proto::TargetCpuArch::Riscv64, true),
+        ];
+
+        for (arch_dir, expected_arch_id, target_arch, expect_emu_on_x86_mock) in arch_cases {
+            let lbp_file = root_dir
+                .join("build")
+                .join("pkgs")
+                .join(arch_dir)
+                .join("calc-pad.lbp");
+            let raw_pkg = ::std::fs::read(&lbp_file).unwrap_or_else(|e| {
+                panic!("missing real compiled {}: {}", lbp_file.display(), e)
+            });
+            let leaked_static: &'static [u8] = ::std::boxed::Box::leak(raw_pkg.into_boxed_slice());
+
+            let view = services_vfs_server::pkg::parse_and_verify_lbp(leaked_static, 1)
+                .expect("BLAKE2s-256 verify real calc-pad.lbp");
+            assert_eq!(view.header.pkg_id_str(), "ext.calcpad");
+            assert_eq!(view.header.arch_id, expected_arch_id as u16);
+
+            // 確認真實 rust-lld 產出之 ELF64 具備獨立 .text (RX)、.rodata (RO)、.data+.bss (RW) 多個 W^X PT_LOAD 段
+            let reg = crate::binfmt::BinaryFormatRegistry::with_defaults();
+            let plan = reg
+                .parse_auto(
+                    view.binary,
+                    expected_arch_id,
+                    abi::ipc_proto::LinuxDistroFlavor::Generic,
+                )
+                .expect("Elf64Probe parse real rust-lld calc-pad ELF64");
+            assert!(!plan.requires_jit);
+            assert!(plan.verify_entry_executable().is_ok());
+            assert!(
+                plan.segment_count >= 3,
+                "expected >= 3 W^X PT_LOAD segments (.text, .rodata, .data/.bss) in {} ELF64, got {}",
+                arch_dir,
+                plan.segment_count
+            );
+
+            clear_boot_lbp_modules();
+            assert!(register_boot_lbp_module("calc-pad.lbp", leaked_static));
+
+            let mut disk = Step16b3Disk {
+                sectors: ::std::vec![[0u8; 512]; 4096], // 2 MiB LBFS v2
+            };
+            let mut alloc = Step16b3Alloc {
+                next_pa: 0x0600_0000,
+                allocated: 0,
+                freed: 0,
+            };
+            let mut session = start_custom_virtio_gpu_desktop(1280, 800, 1024, 25, 1);
+
+            // 驗證開機自動將 Limine 模組寫入 /apps/pkgs/calc-pad.lbp，並透過終端機 `pkg install calc-pad` 熱安裝
+            session.process_vfs_requests_with_dev(&mut disk);
+            assert!(session.lbfs.stat("/apps/pkgs/calc-pad.lbp").is_ok());
+
+            let mut dirty = DirtyRegionSet::new(1280, 800);
+            session.shell.submit_vfs_request(
+                services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                    VfsShellOp::PkgInstallTerm,
+                    "calc-pad",
+                    &[],
+                ),
+                &mut dirty,
+            );
+            session.process_vfs_requests_with_dev(&mut disk);
+            assert_eq!(session.shell().external_app_count(), 1);
+            assert!(session.lbfs.stat("/apps/bin/calc-pad.elf").is_ok());
+
+            let wid = session.shell.launch_external_sandbox_full(
+                abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+                "/apps/bin/calc-pad.elf",
+                Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+                abi::ipc_proto::LinuxDistroFlavor::Generic,
+                target_arch,
+                &mut dirty,
+            );
+            session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+                &mut alloc,
+                Some(&mut disk),
+                true,
+            );
+
+            {
+                let p = session.sandbox_mgr.find_by_window(wid).expect("spawned calc-pad proc");
+                assert!(p.loaded_from_disk);
+                if !expect_emu_on_x86_mock {
+                    assert!(!p.emulated);
+                    assert!(
+                        p.mapped_run_count >= 3,
+                        "expected >= 3 distinct W^X VMAR runs for real x86_64 calc-pad, got {}",
+                        p.mapped_run_count
+                    );
+                    assert!(p.image_frames.len() >= 4);
+                } else {
+                    assert!(p.emulated);
+                }
+            }
+
+            let _ = session.shell.close_window(wid, &mut dirty);
+            session.step_sandbox_processes_with_alloc_and_dev::<kernel_hal::MockHal, _, _>(
+                &mut alloc,
+                Some(&mut disk),
+                true,
+            );
+            assert_eq!(
+                alloc.allocated, alloc.freed,
+                "zero physical frame leak for {} calc-pad",
+                arch_dir
+            );
+        }
+        clear_boot_lbp_modules();
+    }
+
+    #[test]
+    fn verify_step16c3_seeded_linux_probe_and_win32_pe32_pe32plus_live_packages() {
+        for arch_id in [1u8, 2u8, 3u8] {
+            let code = crate::linux_abi::emit_linux_probe_code_bytes(
+                arch_id,
+                crate::sandbox_win::SANDBOX_CODE_VADDR,
+            );
+            assert!(code.len() >= 0x400 && code.len() <= 4096);
+        }
+        // 在 RV64IMAC 引擎上實跑 RISC-V 64 版 linux-probe，驗證真 ecall 讀取 /etc/os-release 與寫檔 /home/linux-probe.txt
+        let rv_code = crate::linux_abi::emit_linux_probe_code_bytes(
+            3,
+            crate::sandbox_win::SANDBOX_CODE_VADDR,
+        );
+        let mut rv_elf = alloc::vec![0u8; 8192];
+        let elf_len = crate::binfmt::write_minimal_elf64_image(
+            &mut rv_elf,
+            243, // EM_RISCV
+            crate::sandbox_win::SANDBOX_CODE_VADDR,
+            &rv_code,
+            Some("/lib/ld-linux-riscv64-lp64d.so.1"),
+        )
+        .expect("build riscv64 linux-probe ELF64");
+
+        struct LocalAlloc(u64);
+        impl super::FrameAllocator for LocalAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.0;
+                self.0 += 4096;
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _p: PhysAddr) {}
+        }
+        struct LocalVfs(alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>);
+        impl crate::linux_abi::SandboxVfsBackend for LocalVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+                self.0.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, d: &[u8]) -> Result<(), i64> {
+                self.0.insert(alloc::string::String::from(p), d.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.0.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mut alloc = LocalAlloc(0x0B00_0000);
+        let mut vfs = LocalVfs(alloc::collections::BTreeMap::new());
+        let mut mgr = crate::sandbox_win::UserWindowProcessManager::new();
+        mgr.spawn_sandbox_window_from_image_with_arch::<kernel_hal::MockHal, _>(
+            99,
+            abi::ipc_proto::AppPersonalityOrigin::LinuxElf64,
+            Some(&rv_elf[..elf_len]),
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Debian,
+            abi::ipc_proto::TargetCpuArch::Riscv64,
+            &mut alloc,
+        )
+        .expect("spawn riscv64 linux-probe");
+
+        let evs = mgr.step_all_processes_with_vfs::<kernel_hal::MockHal, _, _>(1, &mut alloc, &mut vfs);
+        assert!(evs.iter().any(|e| matches!(e, crate::sandbox_win::SandboxStepEvent::FrameYielded { window_id: 99, .. })));
+        let proc = mgr.find_by_window(99).unwrap();
+        assert!(core::str::from_utf8(&proc.linux_ctx.stdout_buf).unwrap_or("").contains("LIBERATE 16C LINUX ABI LIVE"));
+        assert!(core::str::from_utf8(&proc.linux_ctx.stdout_buf).unwrap_or("").contains("ID=debian"));
+        assert_eq!(
+            vfs.0.get("/home/linux-probe.txt").map(|v| v.as_slice()),
+            Some(&b"LINUX ABI 16C VERIFIED ON LIBERATE OS\n"[..])
+        );
+
+        // 校驗真實 PE32+ 與 PE32 實機示範檔可完整解析 6 個 Win32 IAT 匯入項
+        let p64 = crate::win32_abi::parse_pe_image_and_imports(&crate::win32_abi::build_live_win32_x64_demo_pe32plus())
+            .expect("valid live PE32+");
+        assert_eq!(p64.bitness, crate::win32_abi::PeBitness::Pe32Plus);
+        assert_eq!(p64.imports.len(), 6);
+        let p32 = crate::win32_abi::parse_pe_image_and_imports(&crate::win32_abi::build_live_win32_x86_demo_pe32())
+            .expect("valid live PE32");
+        assert_eq!(p32.bitness, crate::win32_abi::PeBitness::Pe32);
+        assert_eq!(p32.imports.len(), 6);
     }
 }

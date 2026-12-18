@@ -158,12 +158,14 @@ pub fn create_isolated_user_pt<H: ArchHal, A: FrameAllocator>(
     if H::clone_kernel_upper_half_needed() {
         let kernel_root = H::current_kernel_pt_root();
         if kernel_root != 0 {
+            let start_off = H::mmu_mode().kernel_upper_half_byte_offset();
+            let copy_len = 4096 - start_off;
             let mut upper_half = [0u8; 2048];
             H::with_phys_frame_mut(kernel_root, 12, |kbuf| {
-                upper_half.copy_from_slice(&kbuf[2048..4096]);
+                upper_half[..copy_len].copy_from_slice(&kbuf[start_off..4096]);
             })?;
             H::with_phys_frame_mut(user_root, 12, |ubuf| {
-                ubuf[2048..4096].copy_from_slice(&upper_half);
+                ubuf[start_off..4096].copy_from_slice(&upper_half[..copy_len]);
             })?;
         }
     }

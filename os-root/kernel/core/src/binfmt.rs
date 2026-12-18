@@ -36,6 +36,15 @@ pub enum BinaryExecArch {
     Aarch64,
     Arm32,
     Riscv64,
+    Riscv32,
+    Mips32,
+    Mips64,
+    LoongArch64,
+    S390x,
+    Ppc32,
+    Ppc64,
+    Sparc32,
+    Sparc64,
     M68k,
     Wasm32,
     Custom(u16),
@@ -47,12 +56,78 @@ impl BinaryExecArch {
             1 => Self::X86_64,
             2 => Self::Aarch64,
             3 => Self::Riscv64,
+            4 => Self::X86_32,
+            5 => Self::Arm32,
+            6 => Self::Riscv32,
+            7 => Self::Mips32,
+            8 => Self::Mips64,
+            9 => Self::LoongArch64,
+            10 => Self::S390x,
+            11 => Self::Ppc32,
+            12 => Self::Ppc64,
+            13 => Self::Sparc32,
+            14 => Self::Sparc64,
             _ => Self::X86_64,
         }
     }
 
+    pub const fn to_target_arch(self) -> abi::ipc_proto::TargetCpuArch {
+        match self {
+            Self::X86_64 => abi::ipc_proto::TargetCpuArch::X86_64,
+            Self::Aarch64 => abi::ipc_proto::TargetCpuArch::Aarch64,
+            Self::Riscv64 => abi::ipc_proto::TargetCpuArch::Riscv64,
+            Self::X86_32 | Self::X86_16 => abi::ipc_proto::TargetCpuArch::X86_32,
+            Self::Arm32 => abi::ipc_proto::TargetCpuArch::Arm32,
+            Self::Riscv32 => abi::ipc_proto::TargetCpuArch::Riscv32,
+            Self::Mips32 => abi::ipc_proto::TargetCpuArch::Mips32,
+            Self::Mips64 => abi::ipc_proto::TargetCpuArch::Mips64,
+            Self::LoongArch64 => abi::ipc_proto::TargetCpuArch::LoongArch64,
+            Self::S390x => abi::ipc_proto::TargetCpuArch::S390x,
+            Self::Ppc32 => abi::ipc_proto::TargetCpuArch::Ppc32,
+            Self::Ppc64 => abi::ipc_proto::TargetCpuArch::Ppc64,
+            Self::Sparc32 => abi::ipc_proto::TargetCpuArch::Sparc32,
+            Self::Sparc64 => abi::ipc_proto::TargetCpuArch::Sparc64,
+            Self::M68k | Self::Wasm32 | Self::Custom(_) => abi::ipc_proto::TargetCpuArch::Any,
+        }
+    }
+
+    pub const fn accepts_elf_endian(self, endian: abi::endian::DataEndian) -> bool {
+        match self {
+            // 固定小端序架構
+            Self::X86_64
+            | Self::X86_32
+            | Self::X86_16
+            | Self::Riscv64
+            | Self::Riscv32
+            | Self::LoongArch64
+            | Self::Wasm32 => matches!(endian, abi::endian::DataEndian::Little),
+            // 固定大端序架構（IBM Z s390x、SPARC 32/64、Motorola 68k）
+            Self::S390x | Self::Sparc32 | Self::Sparc64 | Self::M68k => {
+                matches!(endian, abi::endian::DataEndian::Big)
+            }
+            // 雙端序架構（AArch64/ARM、MIPS/MIPSEL、PowerPC BE/LE）
+            Self::Aarch64
+            | Self::Arm32
+            | Self::Mips32
+            | Self::Mips64
+            | Self::Ppc32
+            | Self::Ppc64
+            | Self::Custom(_) => true,
+        }
+    }
+
     pub const fn is_64bit(self) -> bool {
-        matches!(self, Self::X86_64 | Self::Aarch64 | Self::Riscv64)
+        matches!(
+            self,
+            Self::X86_64
+                | Self::Aarch64
+                | Self::Riscv64
+                | Self::Mips64
+                | Self::LoongArch64
+                | Self::S390x
+                | Self::Ppc64
+                | Self::Sparc64
+        )
     }
 
     pub const fn resolve_exec_mode(
@@ -69,8 +144,22 @@ impl BinaryExecArch {
                 (GuestExecutionMode::Segmented16, need_jit)
             }
             BinaryFormatKind::Pe32 | BinaryFormatKind::Elf32 => match (host, self) {
-                (Self::X86_64, Self::X86_32) => (GuestExecutionMode::Compat32, false),
-                (Self::Aarch64, Self::Arm32) => (GuestExecutionMode::Compat32, false),
+                (Self::X86_64, Self::X86_32) | (Self::X86_32, Self::X86_32) => {
+                    (GuestExecutionMode::Compat32, false)
+                }
+                (Self::Aarch64, Self::Arm32) | (Self::Arm32, Self::Arm32) => {
+                    (GuestExecutionMode::Compat32, false)
+                }
+                (Self::Riscv32, Self::Riscv32) => (GuestExecutionMode::Compat32, false),
+                (Self::Mips64, Self::Mips32) | (Self::Mips32, Self::Mips32) => {
+                    (GuestExecutionMode::Compat32, false)
+                }
+                (Self::Ppc64, Self::Ppc32) | (Self::Ppc32, Self::Ppc32) => {
+                    (GuestExecutionMode::Compat32, false)
+                }
+                (Self::Sparc64, Self::Sparc32) | (Self::Sparc32, Self::Sparc32) => {
+                    (GuestExecutionMode::Compat32, false)
+                }
                 _ => (GuestExecutionMode::TranslatedJit, true),
             },
             BinaryFormatKind::Elf64 | BinaryFormatKind::Pe32Plus => {
@@ -79,6 +168,11 @@ impl BinaryExecArch {
                     (Self::X86_64, Self::X86_64)
                         | (Self::Aarch64, Self::Aarch64)
                         | (Self::Riscv64, Self::Riscv64)
+                        | (Self::Mips64, Self::Mips64)
+                        | (Self::LoongArch64, Self::LoongArch64)
+                        | (Self::S390x, Self::S390x)
+                        | (Self::Ppc64, Self::Ppc64)
+                        | (Self::Sparc64, Self::Sparc64)
                 ) {
                     (GuestExecutionMode::Native64, false)
                 } else {
@@ -296,6 +390,7 @@ pub struct ExtBinaryImagePlan {
     pub dos_layout: Option<DosRealModeLayout>,
     pub win16_seg_count: u16,
     pub win16_auto_data_seg: u16,
+    pub image_endian: abi::endian::DataEndian,
     pub requires_jit: bool,
     pub plugin_tag: u16,
 }
@@ -317,6 +412,7 @@ impl ExtBinaryImagePlan {
             dos_layout: None,
             win16_seg_count: 0,
             win16_auto_data_seg: 0,
+            image_endian: abi::endian::DataEndian::Little,
             requires_jit: false,
             plugin_tag: 0,
         }
@@ -422,6 +518,21 @@ fn rd_u64_le(b: &[u8], off: usize) -> Result<u64, BinFmtError> {
 }
 
 #[inline]
+fn rd_u16_end(b: &[u8], off: usize, endian: abi::endian::DataEndian) -> Result<u16, BinFmtError> {
+    endian.read_u16(b, off).ok_or(BinFmtError::TruncatedImage)
+}
+
+#[inline]
+fn rd_u32_end(b: &[u8], off: usize, endian: abi::endian::DataEndian) -> Result<u32, BinFmtError> {
+    endian.read_u32(b, off).ok_or(BinFmtError::TruncatedImage)
+}
+
+#[inline]
+fn rd_u64_end(b: &[u8], off: usize, endian: abi::endian::DataEndian) -> Result<u64, BinFmtError> {
+    endian.read_u64(b, off).ok_or(BinFmtError::TruncatedImage)
+}
+
+#[inline]
 fn elf_flags_to_perms(p_flags: u32) -> MapPerms {
     let mut perms = MapPerms::USER;
     if (p_flags & 0x4) != 0 {
@@ -453,7 +564,7 @@ impl BinaryFormatProbe for Elf64Probe {
         bytes.len() >= 64
             && &bytes[0..4] == b"\x7fELF"
             && bytes[4] == 2 // ELFCLASS64
-            && bytes[5] == 1 // ELFDATA2LSB
+            && matches!(bytes[5], 1 | 2) // ELFDATA2LSB | ELFDATA2MSB
     }
     fn parse(
         &self,
@@ -464,17 +575,28 @@ impl BinaryFormatProbe for Elf64Probe {
         if !self.matches(bytes) {
             return Err(BinFmtError::MalformedHeader);
         }
-        let e_machine = rd_u16_le(bytes, 18)?;
+        let endian = abi::endian::DataEndian::from_elf_ei_data(bytes[5])
+            .ok_or(BinFmtError::MalformedHeader)?;
+        let e_machine = rd_u16_end(bytes, 18, endian)?;
         let guest_arch = match e_machine {
             62 => BinaryExecArch::X86_64,
             183 => BinaryExecArch::Aarch64,
             243 => BinaryExecArch::Riscv64,
+            8 | 10 => BinaryExecArch::Mips64,
+            258 => BinaryExecArch::LoongArch64,
+            22 => BinaryExecArch::S390x,
+            21 => BinaryExecArch::Ppc64,
+            43 => BinaryExecArch::Sparc64,
             other => return Err(BinFmtError::UnsupportedMachine(other)),
         };
-        let e_entry = rd_u64_le(bytes, 24)?;
-        let e_phoff = rd_u64_le(bytes, 32)? as usize;
-        let e_phentsize = rd_u16_le(bytes, 54)? as usize;
-        let e_phnum = rd_u16_le(bytes, 56)? as usize;
+        if !guest_arch.accepts_elf_endian(endian) {
+            return Err(BinFmtError::MalformedHeader);
+        }
+        let e_entry = rd_u64_end(bytes, 24, endian)?;
+        let e_phoff =
+            usize::try_from(rd_u64_end(bytes, 32, endian)?).map_err(|_| BinFmtError::TruncatedImage)?;
+        let e_phentsize = rd_u16_end(bytes, 54, endian)? as usize;
+        let e_phnum = rd_u16_end(bytes, 56, endian)? as usize;
         if e_phentsize < 56 || e_phnum == 0 {
             return Err(BinFmtError::MalformedHeader);
         }
@@ -482,6 +604,7 @@ impl BinaryFormatProbe for Elf64Probe {
         let mut plan =
             ExtBinaryImagePlan::empty(BinaryFormatKind::Elf64, VmarAddressPolicy::modern_64bit());
         plan.guest_arch = guest_arch;
+        plan.image_endian = endian;
         let (mode, need_jit) =
             guest_arch.resolve_exec_mode(host_arch_id, BinaryFormatKind::Elf64);
         plan.exec_mode = mode;
@@ -498,15 +621,20 @@ impl BinaryFormatProbe for Elf64Probe {
             if ph + 56 > bytes.len() {
                 return Err(BinFmtError::TruncatedImage);
             }
-            let p_type = rd_u32_le(bytes, ph)?;
-            let p_flags = rd_u32_le(bytes, ph + 4)?;
-            let p_offset = rd_u64_le(bytes, ph + 8)? as usize;
-            let p_vaddr = rd_u64_le(bytes, ph + 16)?;
-            let p_filesz = rd_u64_le(bytes, ph + 32)? as usize;
-            let p_memsz = rd_u64_le(bytes, ph + 40)?;
+            let p_type = rd_u32_end(bytes, ph, endian)?;
+            let p_flags = rd_u32_end(bytes, ph + 4, endian)?;
+            let p_offset = usize::try_from(rd_u64_end(bytes, ph + 8, endian)?)
+                .map_err(|_| BinFmtError::TruncatedImage)?;
+            let p_vaddr = rd_u64_end(bytes, ph + 16, endian)?;
+            let p_filesz = usize::try_from(rd_u64_end(bytes, ph + 32, endian)?)
+                .map_err(|_| BinFmtError::TruncatedImage)?;
+            let p_memsz = rd_u64_end(bytes, ph + 40, endian)?;
 
             match p_type {
                 1 => {
+                    if p_memsz == 0 {
+                        continue;
+                    }
                     if p_offset.checked_add(p_filesz).map_or(true, |e| e > bytes.len()) {
                         return Err(BinFmtError::TruncatedImage);
                     }
@@ -562,7 +690,7 @@ impl BinaryFormatProbe for Elf32Probe {
         bytes.len() >= 52
             && &bytes[0..4] == b"\x7fELF"
             && bytes[4] == 1 // ELFCLASS32
-            && bytes[5] == 1 // ELFDATA2LSB
+            && matches!(bytes[5], 1 | 2) // ELFDATA2LSB | ELFDATA2MSB
     }
     fn parse(
         &self,
@@ -573,16 +701,26 @@ impl BinaryFormatProbe for Elf32Probe {
         if !self.matches(bytes) {
             return Err(BinFmtError::MalformedHeader);
         }
-        let e_machine = rd_u16_le(bytes, 18)?;
+        let endian = abi::endian::DataEndian::from_elf_ei_data(bytes[5])
+            .ok_or(BinFmtError::MalformedHeader)?;
+        let e_machine = rd_u16_end(bytes, 18, endian)?;
         let guest_arch = match e_machine {
             3 => BinaryExecArch::X86_32,
             40 => BinaryExecArch::Arm32,
+            243 => BinaryExecArch::Riscv32,
+            8 | 10 => BinaryExecArch::Mips32,
+            20 => BinaryExecArch::Ppc32,
+            2 | 18 => BinaryExecArch::Sparc32,
+            4 => BinaryExecArch::M68k,
             other => return Err(BinFmtError::UnsupportedMachine(other)),
         };
-        let e_entry = rd_u32_le(bytes, 24)? as u64;
-        let e_phoff = rd_u32_le(bytes, 28)? as usize;
-        let e_phentsize = rd_u16_le(bytes, 42)? as usize;
-        let e_phnum = rd_u16_le(bytes, 44)? as usize;
+        if !guest_arch.accepts_elf_endian(endian) {
+            return Err(BinFmtError::MalformedHeader);
+        }
+        let e_entry = rd_u32_end(bytes, 24, endian)? as u64;
+        let e_phoff = rd_u32_end(bytes, 28, endian)? as usize;
+        let e_phentsize = rd_u16_end(bytes, 42, endian)? as usize;
+        let e_phnum = rd_u16_end(bytes, 44, endian)? as usize;
         if e_phentsize < 32 || e_phnum == 0 {
             return Err(BinFmtError::MalformedHeader);
         }
@@ -590,6 +728,7 @@ impl BinaryFormatProbe for Elf32Probe {
         let mut plan =
             ExtBinaryImagePlan::empty(BinaryFormatKind::Elf32, VmarAddressPolicy::elf32_compat());
         plan.guest_arch = guest_arch;
+        plan.image_endian = endian;
         let (mode, need_jit) =
             guest_arch.resolve_exec_mode(host_arch_id, BinaryFormatKind::Elf32);
         plan.exec_mode = mode;
@@ -606,15 +745,18 @@ impl BinaryFormatProbe for Elf32Probe {
             if ph + 32 > bytes.len() {
                 return Err(BinFmtError::TruncatedImage);
             }
-            let p_type = rd_u32_le(bytes, ph)?;
-            let p_offset = rd_u32_le(bytes, ph + 4)? as usize;
-            let p_vaddr = rd_u32_le(bytes, ph + 8)? as u64;
-            let p_filesz = rd_u32_le(bytes, ph + 16)? as usize;
-            let p_memsz = rd_u32_le(bytes, ph + 20)? as u64;
-            let p_flags = rd_u32_le(bytes, ph + 24)?;
+            let p_type = rd_u32_end(bytes, ph, endian)?;
+            let p_offset = rd_u32_end(bytes, ph + 4, endian)? as usize;
+            let p_vaddr = rd_u32_end(bytes, ph + 8, endian)? as u64;
+            let p_filesz = rd_u32_end(bytes, ph + 16, endian)? as usize;
+            let p_memsz = rd_u32_end(bytes, ph + 20, endian)? as u64;
+            let p_flags = rd_u32_end(bytes, ph + 24, endian)?;
 
             match p_type {
                 1 => {
+                    if p_memsz == 0 {
+                        continue;
+                    }
                     if p_offset.checked_add(p_filesz).map_or(true, |e| e > bytes.len()) {
                         return Err(BinFmtError::TruncatedImage);
                     }
@@ -693,8 +835,12 @@ fn parse_pe_common(
     let guest_arch = match (expect_pe32_plus, machine) {
         (true, 0x8664) => BinaryExecArch::X86_64,
         (true, 0xAA64) => BinaryExecArch::Aarch64,
+        (true, 0x5064) => BinaryExecArch::Riscv64,
+        (true, 0x6264) => BinaryExecArch::LoongArch64,
         (false, 0x014C) => BinaryExecArch::X86_32,
-        (false, 0x01C4) => BinaryExecArch::Arm32,
+        (false, 0x01C0 | 0x01C2 | 0x01C4) => BinaryExecArch::Arm32,
+        (false, 0x5032) => BinaryExecArch::Riscv32,
+        (false, 0x0166) => BinaryExecArch::Mips32,
         _ => return Err(BinFmtError::UnsupportedMachine(machine)),
     };
 
@@ -1104,6 +1250,111 @@ impl BinaryFormatRegistry {
 // =============================================================================
 // 零 Heap 標準多格式二進位寫入器（供 no_std 核心打包 LBFS /apps/bin/ 與單元測試共用）
 // =============================================================================
+/// 多段 ELF64 `PT_LOAD` 建構描述（支援獨立 `.text` RX、`.rodata` RO、`.data`/`.bss` RW）
+#[derive(Copy, Clone, Debug)]
+pub struct Elf64LoadSegmentSpec<'a> {
+    pub vaddr: u64,
+    /// ELF `p_flags`：`PF_X = 1`, `PF_W = 2`, `PF_R = 4`（例如 RX=5, RO=4, RW=6）
+    pub p_flags: u32,
+    pub file_bytes: &'a [u8],
+    pub mem_size: u64,
+}
+
+pub fn write_multiseg_elf64_image(
+    out: &mut [u8],
+    e_machine: u16,
+    entry_pc: u64,
+    segments: &[Elf64LoadSegmentSpec<'_>],
+    interp_path: Option<&str>,
+) -> Option<usize> {
+    if segments.is_empty() || segments.len() > MAX_EXT_SEGMENTS {
+        return None;
+    }
+    let has_interp = interp_path.map(|s| !s.is_empty()).unwrap_or(false);
+    let phnum = segments.len() + 1 + usize::from(has_interp);
+    let phoff: usize = 64;
+    let ph_end = phoff.checked_add(phnum.checked_mul(56)?)?;
+    let interp_off: usize = (ph_end + 15) & !15;
+    let interp_bytes = interp_path.map(|s| s.as_bytes()).unwrap_or(&[]);
+    let after_interp = if has_interp {
+        interp_off.checked_add(interp_bytes.len() + 1)?
+    } else {
+        interp_off
+    };
+    if after_interp > 0x1000 {
+        return None;
+    }
+
+    // 計算每個 PT_LOAD 在檔案內的偏移，保持 (p_offset % 4096) == (p_vaddr % 4096) 符合標準 ELF 規範
+    let mut file_cursor: usize = 0x1000;
+    let mut seg_offsets = [0usize; MAX_EXT_SEGMENTS];
+    for (i, seg) in segments.iter().enumerate() {
+        let page_aligned = (file_cursor + 0xFFF) & !0xFFF;
+        let vaddr_rem = (seg.vaddr as usize) & 0xFFF;
+        let off = page_aligned.checked_add(vaddr_rem)?;
+        seg_offsets[i] = off;
+        file_cursor = off.checked_add(seg.file_bytes.len())?;
+    }
+    let total_len = file_cursor.max(0x1010);
+    if out.len() < total_len {
+        return None;
+    }
+    out[..total_len].fill(0);
+
+    out[0..4].copy_from_slice(b"\x7fELF");
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[24..32].copy_from_slice(&entry_pc.to_le_bytes());
+    out[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+    let mut ph_cursor = phoff;
+    for (i, seg) in segments.iter().enumerate() {
+        let fsz = seg.file_bytes.len() as u64;
+        let msz = seg.mem_size.max(fsz);
+        if msz == 0 {
+            return None;
+        }
+        let off = seg_offsets[i];
+        out[ph_cursor..ph_cursor + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        out[ph_cursor + 4..ph_cursor + 8].copy_from_slice(&seg.p_flags.to_le_bytes());
+        out[ph_cursor + 8..ph_cursor + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        out[ph_cursor + 16..ph_cursor + 24].copy_from_slice(&seg.vaddr.to_le_bytes());
+        out[ph_cursor + 24..ph_cursor + 32].copy_from_slice(&seg.vaddr.to_le_bytes());
+        out[ph_cursor + 32..ph_cursor + 40].copy_from_slice(&fsz.to_le_bytes());
+        out[ph_cursor + 40..ph_cursor + 48].copy_from_slice(&msz.to_le_bytes());
+        out[ph_cursor + 48..ph_cursor + 56].copy_from_slice(&4096u64.to_le_bytes());
+        if !seg.file_bytes.is_empty() {
+            out[off..off + seg.file_bytes.len()].copy_from_slice(seg.file_bytes);
+        }
+        ph_cursor += 56;
+    }
+
+    // PT_GNU_STACK (NX RW)
+    out[ph_cursor..ph_cursor + 4].copy_from_slice(&0x6474_e551u32.to_le_bytes());
+    out[ph_cursor + 4..ph_cursor + 8].copy_from_slice(&6u32.to_le_bytes());
+    ph_cursor += 56;
+
+    if has_interp {
+        let interp_len_nul = interp_bytes.len() + 1;
+        out[interp_off..interp_off + interp_bytes.len()].copy_from_slice(interp_bytes);
+        out[interp_off + interp_bytes.len()] = 0;
+        out[ph_cursor..ph_cursor + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
+        out[ph_cursor + 4..ph_cursor + 8].copy_from_slice(&4u32.to_le_bytes());
+        out[ph_cursor + 8..ph_cursor + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
+        out[ph_cursor + 32..ph_cursor + 40].copy_from_slice(&(interp_len_nul as u64).to_le_bytes());
+        out[ph_cursor + 40..ph_cursor + 48].copy_from_slice(&(interp_len_nul as u64).to_le_bytes());
+    }
+
+    Some(total_len)
+}
+
 pub fn write_minimal_elf64_image(
     out: &mut [u8],
     e_machine: u16,
@@ -1487,5 +1738,106 @@ mod tests {
         assert_eq!(plan.plugin_tag, 0x5741);
         assert_eq!(plan.exec_mode, GuestExecutionMode::TranslatedJit);
         assert!(plan.requires_jit);
+    }
+
+    #[test]
+    fn verify_step17a3_big_endian_elf64_s390x_ppc64_sparc64_and_elf32_ppc32_sparc32_parsing() {
+        use abi::endian::DataEndian;
+
+        fn build_be_elf64(e_machine: u16, ei_data: u8, entry: u64) -> [u8; 256] {
+            let mut b = [0u8; 256];
+            b[0..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2; // ELFCLASS64
+            b[5] = ei_data;
+            b[6] = 1;
+            let end = DataEndian::from_elf_ei_data(ei_data).unwrap();
+            end.write_u16(&mut b, 16, 2); // ET_EXEC
+            end.write_u16(&mut b, 18, e_machine);
+            end.write_u32(&mut b, 20, 1);
+            end.write_u64(&mut b, 24, entry);
+            end.write_u64(&mut b, 32, 64); // e_phoff
+            end.write_u16(&mut b, 52, 64);
+            end.write_u16(&mut b, 54, 56); // e_phentsize
+            end.write_u16(&mut b, 56, 2);  // e_phnum = 2 (RX + RW)
+
+            // Phdr 0: PT_LOAD RX @ 0x40_0000
+            end.write_u32(&mut b, 64, 1);
+            end.write_u32(&mut b, 68, 0x5); // PF_R | PF_X
+            end.write_u64(&mut b, 72, 192);
+            end.write_u64(&mut b, 80, 0x0040_0000);
+            end.write_u64(&mut b, 96, 32);
+            end.write_u64(&mut b, 104, 4096);
+
+            // Phdr 1: PT_GNU_STACK NX (RW, no X)
+            end.write_u32(&mut b, 120, 0x6474_e551);
+            end.write_u32(&mut b, 124, 0x6);
+            b
+        }
+
+        fn build_be_elf32(e_machine: u16, ei_data: u8, entry: u32) -> [u8; 192] {
+            let mut b = [0u8; 192];
+            b[0..4].copy_from_slice(b"\x7fELF");
+            b[4] = 1; // ELFCLASS32
+            b[5] = ei_data;
+            b[6] = 1;
+            let end = DataEndian::from_elf_ei_data(ei_data).unwrap();
+            end.write_u16(&mut b, 16, 2);
+            end.write_u16(&mut b, 18, e_machine);
+            end.write_u32(&mut b, 20, 1);
+            end.write_u32(&mut b, 24, entry);
+            end.write_u32(&mut b, 28, 52); // e_phoff
+            end.write_u16(&mut b, 40, 52);
+            end.write_u16(&mut b, 42, 32); // e_phentsize
+            end.write_u16(&mut b, 44, 1);  // e_phnum
+
+            // Phdr 0: PT_LOAD RX @ 0x0040_0000
+            end.write_u32(&mut b, 52, 1);
+            end.write_u32(&mut b, 56, 128);
+            end.write_u32(&mut b, 60, 0x0040_0000);
+            end.write_u32(&mut b, 68, 16);
+            end.write_u32(&mut b, 72, 4096);
+            end.write_u32(&mut b, 76, 0x5);
+            b
+        }
+
+        let reg = BinaryFormatRegistry::with_defaults();
+
+        // 1. IBM Z (s390x, e_machine=22, host_arch_id=10) Big-Endian 原生執行藍圖
+        let s390_img = build_be_elf64(22, 2, 0x0040_0100);
+        let s390_plan = reg.parse_auto(&s390_img, 10, LinuxDistroFlavor::Debian).expect("s390x BE ELF64");
+        assert_eq!(s390_plan.guest_arch, BinaryExecArch::S390x);
+        assert_eq!(s390_plan.image_endian, DataEndian::Big);
+        assert_eq!(s390_plan.entry_pc, 0x0040_0100);
+        assert!(!s390_plan.requires_jit, "s390x ELF64 on s390x host (id=10) must be Native64");
+
+        // 2. PowerPC64 (21) 與 SPARC64 (43) Big-Endian ELF64
+        let ppc64_plan = reg.parse_auto(&build_be_elf64(21, 2, 0x0040_0200), 12, LinuxDistroFlavor::Fedora).expect("ppc64 BE");
+        assert_eq!(ppc64_plan.guest_arch, BinaryExecArch::Ppc64);
+        assert_eq!(ppc64_plan.image_endian, DataEndian::Big);
+        assert!(!ppc64_plan.requires_jit);
+
+        let sparc64_plan = reg.parse_auto(&build_be_elf64(43, 2, 0x0040_0300), 14, LinuxDistroFlavor::Generic).expect("sparc64 BE");
+        assert_eq!(sparc64_plan.guest_arch, BinaryExecArch::Sparc64);
+        assert!(!sparc64_plan.requires_jit);
+
+        // 3. PowerPC32 (20) 與 SPARC32 (2) Big-Endian ELF32
+        let ppc32_plan = reg.parse_auto(&build_be_elf32(20, 2, 0x0040_0080), 11, LinuxDistroFlavor::Debian).expect("ppc32 BE");
+        assert_eq!(ppc32_plan.guest_arch, BinaryExecArch::Ppc32);
+        assert_eq!(ppc32_plan.image_endian, DataEndian::Big);
+        assert!(!ppc32_plan.requires_jit);
+
+        let sparc32_plan = reg.parse_auto(&build_be_elf32(2, 2, 0x0040_0040), 13, LinuxDistroFlavor::Generic).expect("sparc32 BE");
+        assert_eq!(sparc32_plan.guest_arch, BinaryExecArch::Sparc32);
+        assert!(!sparc32_plan.requires_jit);
+
+        // 4. 端序與架構矛盾防呆：Little-Endian s390x 或 Big-Endian x86_64 必須被拒絕
+        assert_eq!(
+            reg.parse_auto(&build_be_elf64(22, 1, 0x0040_0000), 10, LinuxDistroFlavor::Generic),
+            Err(BinFmtError::MalformedHeader)
+        );
+        assert_eq!(
+            reg.parse_auto(&build_be_elf64(62, 2, 0x0040_0000), 1, LinuxDistroFlavor::Generic),
+            Err(BinFmtError::MalformedHeader)
+        );
     }
 }

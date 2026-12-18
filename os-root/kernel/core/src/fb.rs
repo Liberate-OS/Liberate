@@ -12,7 +12,11 @@ use kernel_hal::sync::SpinLock;
 use kernel_hal::{ArchHal, HalError, PhysAddr};
 
 /// 微核心高半核專用 Write-Combining 顯存虛擬視窗（相容 Sv39 / Sv48 / x86_64 / AArch64 TTBR1，上限 16 MiB）
+#[cfg(target_pointer_width = "64")]
 pub const KERNEL_FB_WC_VADDR: u64 = 0xFFFF_FFFF_4000_0000;
+/// 32-bit 核心高 1GiB 空間專用 16MiB Write-Combining 顯存視窗（`0xFE00_0000..0xFF00_0000`）
+#[cfg(target_pointer_width = "32")]
+pub const KERNEL_FB_WC_VADDR: u64 = 0x0000_0000_FE00_0000;
 pub const MAX_FB_MAPPED_PAGES: usize = 4096; // 16 MiB (足以覆蓋 1920x1200x32bpp / 2560x1440x32bpp)
 pub const USER_DEFAULT_FB_WC_VADDR: u64 = 0x0000_0000_0100_0000;
 

@@ -25,6 +25,11 @@ pub enum ExecArch {
     X86_64,
     Aarch64,
     Riscv64,
+    Mips64,
+    LoongArch64,
+    S390x,
+    Ppc64,
+    Sparc64,
     M68k,
 }
 
@@ -34,7 +39,33 @@ impl ExecArch {
             1 => Self::X86_64,
             2 => Self::Aarch64,
             3 => Self::Riscv64,
+            8 => Self::Mips64,
+            9 => Self::LoongArch64,
+            10 => Self::S390x,
+            12 => Self::Ppc64,
+            14 => Self::Sparc64,
             _ => Self::Aarch64,
+        }
+    }
+
+    pub const fn accepts_elf_endian(self, endian: abi::endian::DataEndian) -> bool {
+        match self {
+            Self::X86_64 | Self::Riscv64 | Self::LoongArch64 => {
+                matches!(endian, abi::endian::DataEndian::Little)
+            }
+            Self::S390x | Self::Sparc64 | Self::M68k => {
+                matches!(endian, abi::endian::DataEndian::Big)
+            }
+            Self::Aarch64 | Self::Mips64 | Self::Ppc64 => true,
+        }
+    }
+
+    pub const fn default_elf_endian(self) -> abi::endian::DataEndian {
+        match self {
+            Self::S390x | Self::Ppc64 | Self::Sparc64 | Self::M68k => abi::endian::DataEndian::Big,
+            Self::X86_64 | Self::Aarch64 | Self::Riscv64 | Self::Mips64 | Self::LoongArch64 => {
+                abi::endian::DataEndian::Little
+            }
         }
     }
 }
@@ -185,6 +216,7 @@ impl MacA5Layout {
 pub struct LoadedImagePlan {
     pub personality: PersonalityKind,
     pub arch: ExecArch,
+    pub endian: abi::endian::DataEndian,
     pub source_fork: BinarySourceFork,
     pub image_base: u64,
     pub entry_pc: u64,
@@ -199,6 +231,7 @@ impl LoadedImagePlan {
         Self {
             personality: PersonalityKind::MicrokernelNative,
             arch: ExecArch::X86_64,
+            endian: abi::endian::DataEndian::Little,
             source_fork: BinarySourceFork::PrimaryData,
             image_base: 0,
             entry_pc: 0,
@@ -406,22 +439,32 @@ fn parse_elf64_open_stream<H: ArchHal>(
     let mut ehdr = [0u8; 64];
     read_exact_stream::<H>(vfs, store, cspace, stream_cap, 0, &mut ehdr)?;
 
-    if &ehdr[0..4] != b"\x7FELF" || ehdr[4] != 2 || ehdr[5] != 1 || ehdr[6] != 1 {
+    if &ehdr[0..4] != b"\x7FELF" || ehdr[4] != 2 || ehdr[6] != 1 {
         return Err(LoaderError::MalformedHeader);
     }
+    let endian = abi::endian::DataEndian::from_elf_ei_data(ehdr[5])
+        .ok_or(LoaderError::MalformedHeader)?;
 
-    let e_type = rd_u16_le(&ehdr, 16).ok_or(LoaderError::MalformedHeader)?;
+    let e_type = endian.read_u16(&ehdr, 16).ok_or(LoaderError::MalformedHeader)?;
     if e_type != 2 && e_type != 3 {
         return Err(LoaderError::MalformedHeader);
     }
 
-    let e_machine = rd_u16_le(&ehdr, 18).ok_or(LoaderError::MalformedHeader)?;
+    let e_machine = endian.read_u16(&ehdr, 18).ok_or(LoaderError::MalformedHeader)?;
     let arch = match e_machine {
         62 => ExecArch::X86_64,
         183 => ExecArch::Aarch64,
         243 => ExecArch::Riscv64,
+        8 | 10 => ExecArch::Mips64,
+        258 => ExecArch::LoongArch64,
+        22 => ExecArch::S390x,
+        21 => ExecArch::Ppc64,
+        43 => ExecArch::Sparc64,
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
+    if !arch.accepts_elf_endian(endian) {
+        return Err(LoaderError::MalformedHeader);
+    }
     if arch != policy.expected_host_arch {
         return Err(LoaderError::ArchMismatch {
             expected: policy.expected_host_arch,
@@ -430,13 +473,14 @@ fn parse_elf64_open_stream<H: ArchHal>(
     }
 
     let slide = if e_type == 3 { policy.pie_base } else { 0 };
-    let e_entry = rd_u64_le(&ehdr, 24).ok_or(LoaderError::MalformedHeader)?;
+    let e_entry = endian.read_u64(&ehdr, 24).ok_or(LoaderError::MalformedHeader)?;
     let entry_pc = e_entry
         .checked_add(slide)
         .ok_or(LoaderError::MalformedHeader)?;
-    let e_phoff = rd_u64_le(&ehdr, 32).ok_or(LoaderError::MalformedHeader)? as usize;
-    let e_phentsize = rd_u16_le(&ehdr, 54).ok_or(LoaderError::MalformedHeader)? as usize;
-    let e_phnum = rd_u16_le(&ehdr, 56).ok_or(LoaderError::MalformedHeader)? as usize;
+    let e_phoff = usize::try_from(endian.read_u64(&ehdr, 32).ok_or(LoaderError::MalformedHeader)?)
+        .map_err(|_| LoaderError::TruncatedSegment)?;
+    let e_phentsize = endian.read_u16(&ehdr, 54).ok_or(LoaderError::MalformedHeader)? as usize;
+    let e_phnum = endian.read_u16(&ehdr, 56).ok_or(LoaderError::MalformedHeader)? as usize;
 
     if !(56..=128).contains(&e_phentsize) || e_phnum == 0 || e_phnum > 16 {
         return Err(LoaderError::MalformedHeader);
@@ -455,6 +499,7 @@ fn parse_elf64_open_stream<H: ArchHal>(
     let mut plan = LoadedImagePlan::empty();
     plan.personality = PersonalityKind::LinuxElf;
     plan.arch = arch;
+    plan.endian = endian;
     plan.source_fork = BinarySourceFork::PrimaryData;
     plan.entry_pc = entry_pc;
 
@@ -465,13 +510,13 @@ fn parse_elf64_open_stream<H: ArchHal>(
         let off = e_phoff + idx * e_phentsize;
         read_exact_stream::<H>(vfs, store, cspace, stream_cap, off, &mut phdr)?;
 
-        let p_type = rd_u32_le(&phdr, 0).ok_or(LoaderError::MalformedHeader)?;
-        let p_flags = rd_u32_le(&phdr, 4).ok_or(LoaderError::MalformedHeader)?;
-        let p_offset = rd_u64_le(&phdr, 8).ok_or(LoaderError::MalformedHeader)?;
-        let p_vaddr = rd_u64_le(&phdr, 16).ok_or(LoaderError::MalformedHeader)?;
-        let p_filesz = rd_u64_le(&phdr, 32).ok_or(LoaderError::MalformedHeader)?;
-        let p_memsz = rd_u64_le(&phdr, 40).ok_or(LoaderError::MalformedHeader)?;
-        let p_align = rd_u64_le(&phdr, 48).ok_or(LoaderError::MalformedHeader)?;
+        let p_type = endian.read_u32(&phdr, 0).ok_or(LoaderError::MalformedHeader)?;
+        let p_flags = endian.read_u32(&phdr, 4).ok_or(LoaderError::MalformedHeader)?;
+        let p_offset = endian.read_u64(&phdr, 8).ok_or(LoaderError::MalformedHeader)?;
+        let p_vaddr = endian.read_u64(&phdr, 16).ok_or(LoaderError::MalformedHeader)?;
+        let p_filesz = endian.read_u64(&phdr, 32).ok_or(LoaderError::MalformedHeader)?;
+        let p_memsz = endian.read_u64(&phdr, 40).ok_or(LoaderError::MalformedHeader)?;
+        let p_align = endian.read_u64(&phdr, 48).ok_or(LoaderError::MalformedHeader)?;
 
         match p_type {
             1 => {
@@ -622,6 +667,7 @@ fn parse_pe32plus_open_stream<H: ArchHal>(
         0x8664 => ExecArch::X86_64,
         0xAA64 => ExecArch::Aarch64,
         0x5064 => ExecArch::Riscv64,
+        0x6264 => ExecArch::LoongArch64,
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
     if arch != policy.expected_host_arch {
@@ -969,6 +1015,7 @@ fn parse_mac_rsrc_open_stream<H: ArchHal>(
     let mut plan = LoadedImagePlan::empty();
     plan.personality = PersonalityKind::ClassicMacM68k;
     plan.arch = ExecArch::M68k;
+    plan.endian = abi::endian::DataEndian::Big;
     plan.source_fork = BinarySourceFork::AppleResourceFork;
     plan.image_base = MAC_M68K_CODE_VADDR;
     plan.entry_pc = MAC_M68K_CODE_VADDR + (entry_off as u64);
@@ -1132,8 +1179,14 @@ pub fn write_elf64_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::X86_64 => 62,
         ExecArch::Aarch64 => 183,
         ExecArch::Riscv64 => 243,
+        ExecArch::Mips64 => 8,
+        ExecArch::LoongArch64 => 258,
+        ExecArch::S390x => 22,
+        ExecArch::Ppc64 => 21,
+        ExecArch::Sparc64 => 43,
         ExecArch::M68k => 4,
     };
+    let endian = arch.default_elf_endian();
 
     let phnum: u16 = if !tdata_bytes.is_empty() || tbss_extra > 0 {
         3
@@ -1147,16 +1200,16 @@ pub fn write_elf64_image_to_vfs<H: ArchHal, A: FrameAllocator>(
     let mut ehdr = [0u8; 64];
     ehdr[0..4].copy_from_slice(b"\x7FELF");
     ehdr[4] = 2; // 64-bit
-    ehdr[5] = 1; // Little-Endian
+    ehdr[5] = endian.to_elf_ei_data();
     ehdr[6] = 1; // EV_CURRENT
-    ehdr[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    ehdr[18..20].copy_from_slice(&e_machine.to_le_bytes());
-    ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
-    ehdr[24..32].copy_from_slice(&code_vaddr.to_le_bytes());
-    ehdr[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
-    ehdr[52..54].copy_from_slice(&64u16.to_le_bytes());
-    ehdr[54..56].copy_from_slice(&56u16.to_le_bytes());
-    ehdr[56..58].copy_from_slice(&phnum.to_le_bytes());
+    endian.write_u16(&mut ehdr, 16, 2); // ET_EXEC
+    endian.write_u16(&mut ehdr, 18, e_machine);
+    endian.write_u32(&mut ehdr, 20, 1);
+    endian.write_u64(&mut ehdr, 24, code_vaddr);
+    endian.write_u64(&mut ehdr, 32, 64); // e_phoff = 64
+    endian.write_u16(&mut ehdr, 52, 64);
+    endian.write_u16(&mut ehdr, 54, 56);
+    endian.write_u16(&mut ehdr, 56, phnum);
     vfs.write_stream::<H, A>(store, cspace, stream_cap, 0, &ehdr, alloc)?;
 
     let encode_phdr = |p_type: u32,
@@ -1168,14 +1221,14 @@ pub fn write_elf64_image_to_vfs<H: ArchHal, A: FrameAllocator>(
                        p_align: u64|
      -> [u8; 56] {
         let mut p = [0u8; 56];
-        p[0..4].copy_from_slice(&p_type.to_le_bytes());
-        p[4..8].copy_from_slice(&p_flags.to_le_bytes());
-        p[8..16].copy_from_slice(&p_off.to_le_bytes());
-        p[16..24].copy_from_slice(&p_va.to_le_bytes());
-        p[24..32].copy_from_slice(&p_va.to_le_bytes());
-        p[32..40].copy_from_slice(&p_fsz.to_le_bytes());
-        p[40..48].copy_from_slice(&p_msz.to_le_bytes());
-        p[48..56].copy_from_slice(&p_align.to_le_bytes());
+        endian.write_u32(&mut p, 0, p_type);
+        endian.write_u32(&mut p, 4, p_flags);
+        endian.write_u64(&mut p, 8, p_off);
+        endian.write_u64(&mut p, 16, p_va);
+        endian.write_u64(&mut p, 24, p_va);
+        endian.write_u64(&mut p, 32, p_fsz);
+        endian.write_u64(&mut p, 40, p_msz);
+        endian.write_u64(&mut p, 48, p_align);
         p
     };
 
@@ -1269,7 +1322,12 @@ pub fn write_pe32plus_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::X86_64 => 0x8664,
         ExecArch::Aarch64 => 0xAA64,
         ExecArch::Riscv64 => 0x5064,
-        ExecArch::M68k => 0x0268,
+        ExecArch::LoongArch64 => 0x6264,
+        ExecArch::M68k
+        | ExecArch::Mips64
+        | ExecArch::S390x
+        | ExecArch::Ppc64
+        | ExecArch::Sparc64 => 0x0268,
     };
 
     let pe_off: usize = 0x80;
@@ -2005,20 +2063,18 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
                     return Err(LoaderError::TlsBlockTooLarge);
                 }
 
+                let tcb_end = plan.endian;
                 let (elf_tp_vaddr, tls_data_in_page) = match plan.arch {
-                    ExecArch::X86_64 => {
+                    ExecArch::X86_64 | ExecArch::S390x | ExecArch::Sparc64 => {
+                        // ELF TLS Variant II（x86_64 %fs / s390x %a0:%a1 / SPARC64 %g7）：負向靜態 TLS + 客體端序 TCB 標頭
                         let data_off = ELF_TCB_PIVOT_OFFSET - aligned_total;
                         let tp_va = ELF_TCB_PIVOT_VADDR;
                         let data_va = LOADER_PERSONALITY_TLS_VADDR + (data_off as u64);
                         H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
-                            buf[ELF_TCB_PIVOT_OFFSET..ELF_TCB_PIVOT_OFFSET + 8]
-                                .copy_from_slice(&tp_va.to_le_bytes()); // %fs:0x0 self
-                            buf[ELF_TCB_PIVOT_OFFSET + 8..ELF_TCB_PIVOT_OFFSET + 16]
-                                .copy_from_slice(&(tp_va + 16).to_le_bytes()); // dtv ptr
-                            buf[ELF_TCB_PIVOT_OFFSET + 16..ELF_TCB_PIVOT_OFFSET + 24]
-                                .copy_from_slice(&data_va.to_le_bytes()); // dtv[0]
-                            buf[ELF_TCB_PIVOT_OFFSET + 0x28..ELF_TCB_PIVOT_OFFSET + 0x30]
-                                .copy_from_slice(&abi_canary.to_le_bytes()); // %fs:0x28 canary
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET, tp_va);
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET + 8, tp_va + 16);
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET + 16, data_va);
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET + 0x28, abi_canary);
                         })
                         .map_err(VmmError::Hal)?;
                         (tp_va, data_off)
@@ -2032,26 +2088,25 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
                         let tp_va = ELF_TCB_PIVOT_VADDR;
                         let data_va = LOADER_PERSONALITY_TLS_VADDR + (data_off as u64);
                         H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
-                            buf[ELF_TCB_PIVOT_OFFSET..ELF_TCB_PIVOT_OFFSET + 8]
-                                .copy_from_slice(&data_va.to_le_bytes()); // DTV / module0
-                            buf[ELF_TCB_PIVOT_OFFSET + 8..ELF_TCB_PIVOT_OFFSET + 16]
-                                .copy_from_slice(&tp_va.to_le_bytes()); // TCB self
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET, data_va);
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET + 8, tp_va);
                         })
                         .map_err(VmmError::Hal)?;
                         (tp_va, data_off)
                     }
-                    ExecArch::Riscv64 => {
-                        // RISC-V ELF psABI: tp 直接指向靜態 TLS 區起點，前 16 Bytes [tp-16..tp) 為 TCB 標頭
+                    ExecArch::Riscv64
+                    | ExecArch::LoongArch64
+                    | ExecArch::Ppc64
+                    | ExecArch::Mips64 => {
+                        // ELF TLS Variant I (TP 指向靜態 TLS 區起點，前 16 Bytes [tp-16..tp) 為客體端序 TCB 標頭)
                         let data_off = ELF_TCB_PIVOT_OFFSET;
                         if data_off + aligned_total > (PAGE_4K as usize) {
                             return Err(LoaderError::TlsBlockTooLarge);
                         }
                         let tp_va = ELF_TCB_PIVOT_VADDR;
                         H::with_phys_frame_mut(foreign_tls_frame, 12, |buf| {
-                            buf[ELF_TCB_PIVOT_OFFSET - 16..ELF_TCB_PIVOT_OFFSET - 8]
-                                .copy_from_slice(&tp_va.to_le_bytes());
-                            buf[ELF_TCB_PIVOT_OFFSET - 8..ELF_TCB_PIVOT_OFFSET]
-                                .copy_from_slice(&tp_va.to_le_bytes());
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET - 16, tp_va);
+                            tcb_end.write_u64(buf, ELF_TCB_PIVOT_OFFSET - 8, tp_va);
                         })
                         .map_err(VmmError::Hal)?;
                         (tp_va, data_off)
@@ -2502,7 +2557,13 @@ fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
             out[..n].copy_from_slice(X86_64_ELF64_DUAL_TLS_CODE);
             n
         }
-        ExecArch::Aarch64 | ExecArch::M68k => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
+        ExecArch::Aarch64
+        | ExecArch::M68k
+        | ExecArch::Mips64
+        | ExecArch::LoongArch64
+        | ExecArch::S390x
+        | ExecArch::Ppc64
+        | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
     }
 }
@@ -2520,7 +2581,13 @@ fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
             out[..n].copy_from_slice(X86_64_PE32_DUAL_TLS_CODE);
             n
         }
-        ExecArch::Aarch64 | ExecArch::M68k => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
+        ExecArch::Aarch64
+        | ExecArch::M68k
+        | ExecArch::Mips64
+        | ExecArch::LoongArch64
+        | ExecArch::S390x
+        | ExecArch::Ppc64
+        | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 => encode_u32_le_words(RISCV64_PE32_DUAL_TLS_WORDS, out),
     }
 }
@@ -3868,4 +3935,105 @@ mod tests {
         assert!(rep.frames_reclaimed);
     }
 
+
+    #[test]
+    fn verify_step17a3_big_endian_s390x_vfs_stream_and_be_tcb() {
+        use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+        use crate::vmm::VmarFlags;
+
+        let _b = BOOT_TEST_MUTEX.lock();
+        let _c = COW_TEST_MUTEX.lock();
+        let mut alloc = BumpReclaimAlloc {
+            next: 0x0190_0000,
+            live: 0,
+        };
+
+        let mut rt = KERNEL_RUNTIME.lock();
+        rt.reset();
+        let mut store = COW_STORE.lock();
+        store.reset();
+        store.init_volume_kek::<MockHal>(b"step17a3-s390x-be-kek", 1);
+        let mut vfs = VFS_MANAGER.lock();
+        let root_cap = vfs.mount(&mut rt.cspaces[0], 0, root_rights()).unwrap();
+
+        let create_rw = VfsOpenFlags::CREATE
+            .union(VfsOpenFlags::READ)
+            .union(VfsOpenFlags::WRITE);
+        let cap = vfs
+            .open_stream::<MockHal>(&mut store, &mut rt.cspaces[0], root_cap, "/bin/s390x_be", create_rw)
+            .unwrap();
+
+        write_elf64_image_to_vfs::<MockHal, _>(
+            &vfs,
+            &mut store,
+            &rt.cspaces[0],
+            cap,
+            ExecArch::S390x,
+            0x0040_0000,
+            &[0x0A, 0x01, 0x07, 0xFE], // s390x `svc 1; br %r14`
+            0x0040_4000,
+            b"IBMZ-BE!",
+            24,
+            b"S390X-TLS!",
+            16,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+
+        // 確認落盤為 ELFDATA2MSB (2) 與 Big-Endian EM_S390 (0x0016)
+        let mut ehdr = [0u8; 24];
+        read_exact_stream::<MockHal>(&vfs, &store, &rt.cspaces[0], cap, 0, &mut ehdr).unwrap();
+        assert_eq!(ehdr[5], 2);
+        assert_eq!(&ehdr[18..20], &[0x00, 0x16]);
+
+        let pt_root = create_isolated_user_pt::<MockHal, _>(&mut alloc).unwrap();
+        let mut vmos = VmoTable::new();
+        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let mut policy = LoaderPolicy::strict_for_hal::<MockHal>();
+        policy.expected_host_arch = ExecArch::S390x;
+
+        let mut img = materialize_vfs_executable::<MockHal, _>(
+            &mut vfs,
+            &mut store,
+            &mut rt.cspaces[0],
+            root_cap,
+            "/bin/s390x_be",
+            &policy,
+            &mut vmos,
+            &mut vmar,
+            pt_root,
+            &mut alloc,
+        )
+        .expect("materialize s390x Big-Endian ELF64 + TCB");
+
+        let tls_paddr = PageTableWalker::translate::<MockHal>(
+            pt_root,
+            MockHal::mmu_mode(),
+            LOADER_PERSONALITY_TLS_VADDR,
+        )
+        .unwrap()
+        .paddr;
+        MockHal::with_phys_frame_mut(tls_paddr, 12, |ram| {
+            let self_be = u64::from_be_bytes(
+                ram[ELF_TCB_PIVOT_OFFSET..ELF_TCB_PIVOT_OFFSET + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let canary_be = u64::from_be_bytes(
+                ram[ELF_TCB_PIVOT_OFFSET + 0x28..ELF_TCB_PIVOT_OFFSET + 0x30]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(self_be, ELF_TCB_PIVOT_VADDR, "s390x TCB self ptr must be Big-Endian");
+            assert_eq!(canary_be, img.dual_tls.abi_canary, "s390x TCB canary must be Big-Endian");
+        })
+        .unwrap();
+
+        let expected = img.payload_frame_count;
+        assert_eq!(img.reclaim_payload_frames::<MockHal, _>(&mut alloc), expected);
+        store.reset_and_reclaim::<MockHal, _>(&mut alloc);
+        vfs.reset();
+        rt.reset();
+    }
 }

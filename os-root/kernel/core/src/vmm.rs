@@ -562,13 +562,13 @@ impl PageTableWalker {
         let mut freed = 0usize;
         if level >= 1 {
             for idx in 0..entry_limit {
-                let pte = Self::read_pte::<H>(table_pa, idx)?;
+                let pte = Self::read_pte::<H>(mode, table_pa, idx)?;
                 if let Some(child_pa) = Self::decode_branch(mode, pte)? {
                     if level > 1 {
                         freed += Self::free_branch_subtree::<H, A>(
                             child_pa,
                             level - 1,
-                            512,
+                            mode.entries_per_table(),
                             mode,
                             alloc,
                         )?;
@@ -577,7 +577,7 @@ impl PageTableWalker {
                         alloc.free_frame_4k(child_pa);
                         freed += 1;
                     }
-                    Self::write_pte::<H>(table_pa, idx, 0)?;
+                    Self::write_pte::<H>(mode, table_pa, idx, 0)?;
                 }
             }
         }
@@ -593,15 +593,17 @@ impl PageTableWalker {
         alloc: &mut A,
     ) -> Result<usize, VmmError> {
         let levels = Self::levels_of(mode)?;
-        let root_limit = if cloned_upper_half { 256 } else { 512 };
+        let root_limit = mode.user_root_entry_limit(cloned_upper_half);
         Self::free_branch_subtree::<H, A>(user_pt_root, levels - 1, root_limit, mode, alloc)
     }
 
     fn levels_of(mode: ArchMmuMode) -> Result<u8, VmmError> {
         match mode {
+            ArchMmuMode::Riscv32Sv32 | ArchMmuMode::X86_32 => Ok(2),
             ArchMmuMode::X86_64 { levels, .. }
             | ArchMmuMode::Aarch64 { levels, .. }
-            | ArchMmuMode::Riscv64 { levels } => {
+            | ArchMmuMode::Riscv64 { levels }
+            | ArchMmuMode::LoongArch64 { levels } => {
                 if (3..=5).contains(&levels) {
                     Ok(levels)
                 } else {
@@ -612,35 +614,55 @@ impl PageTableWalker {
     }
 
     #[inline]
-    fn level_index(vaddr: u64, level: u8) -> usize {
-        ((vaddr >> (12 + (level as u32) * 9)) & 0x1FF) as usize
+    fn level_index(mode: ArchMmuMode, vaddr: u64, level: u8) -> usize {
+        if mode.is_32bit_paging() {
+            ((vaddr >> (12 + (level as u32) * 10)) & 0x3FF) as usize
+        } else {
+            ((vaddr >> (12 + (level as u32) * 9)) & 0x1FF) as usize
+        }
     }
 
-    fn read_pte<H: ArchHal>(table_paddr: PhysAddr, idx: usize) -> Result<u64, VmmError> {
-        let off = idx * 8;
-        let val = H::with_phys_frame_mut(table_paddr, 12, |buf| {
-            let bytes: [u8; 8] = [
-                buf[off],
-                buf[off + 1],
-                buf[off + 2],
-                buf[off + 3],
-                buf[off + 4],
-                buf[off + 5],
-                buf[off + 6],
-                buf[off + 7],
-            ];
-            u64::from_le_bytes(bytes)
-        })?;
-        Ok(val)
+    fn read_pte<H: ArchHal>(mode: ArchMmuMode, table_paddr: PhysAddr, idx: usize) -> Result<u64, VmmError> {
+        if mode.is_32bit_paging() {
+            let off = idx * 4;
+            let val = H::with_phys_frame_mut(table_paddr, 12, |buf| {
+                u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as u64
+            })?;
+            Ok(val)
+        } else {
+            let off = idx * 8;
+            let val = H::with_phys_frame_mut(table_paddr, 12, |buf| {
+                u64::from_le_bytes([
+                    buf[off],
+                    buf[off + 1],
+                    buf[off + 2],
+                    buf[off + 3],
+                    buf[off + 4],
+                    buf[off + 5],
+                    buf[off + 6],
+                    buf[off + 7],
+                ])
+            })?;
+            Ok(val)
+        }
     }
 
-    fn write_pte<H: ArchHal>(table_paddr: PhysAddr, idx: usize, val: u64) -> Result<(), VmmError> {
-        let off = idx * 8;
-        let bytes = val.to_le_bytes();
-        H::with_phys_frame_mut(table_paddr, 12, |buf| {
-            buf[off..off + 8].copy_from_slice(&bytes);
-        })?;
-        Ok(())
+    fn write_pte<H: ArchHal>(mode: ArchMmuMode, table_paddr: PhysAddr, idx: usize, val: u64) -> Result<(), VmmError> {
+        if mode.is_32bit_paging() {
+            let off = idx * 4;
+            let bytes = (val as u32).to_le_bytes();
+            H::with_phys_frame_mut(table_paddr, 12, |buf| {
+                buf[off..off + 4].copy_from_slice(&bytes);
+            })?;
+            Ok(())
+        } else {
+            let off = idx * 8;
+            let bytes = val.to_le_bytes();
+            H::with_phys_frame_mut(table_paddr, 12, |buf| {
+                buf[off..off + 8].copy_from_slice(&bytes);
+            })?;
+            Ok(())
+        }
     }
 
     fn zero_table_frame<H: ArchHal>(paddr: PhysAddr) -> Result<(), VmmError> {
@@ -683,6 +705,31 @@ impl PageTableWalker {
                 }
                 Ok(Some(((pte >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12))
             }
+            ArchMmuMode::LoongArch64 { .. } => {
+                if (pte & (1u64 << 6)) != 0 {
+                    return Err(VmmError::HugePageConflict);
+                }
+                let child = pte & 0x0000_FFFF_FFFF_F000;
+                if child == 0 { Ok(None) } else { Ok(Some(child)) }
+            }
+            ArchMmuMode::Riscv32Sv32 => {
+                if (pte & 1) == 0 {
+                    return Ok(None);
+                }
+                if (pte & 0b1110) != 0 {
+                    return Err(VmmError::HugePageConflict);
+                }
+                Ok(Some(((pte >> 10) & 0x003F_FFFF) << 12))
+            }
+            ArchMmuMode::X86_32 => {
+                if (pte & 1) == 0 {
+                    return Ok(None);
+                }
+                if (pte & (1 << 7)) != 0 {
+                    return Err(VmmError::HugePageConflict);
+                }
+                Ok(Some(pte & 0xFFFF_F000))
+            }
         }
     }
 
@@ -697,6 +744,15 @@ impl PageTableWalker {
             }
             ArchMmuMode::Aarch64 { .. } => (child_paddr & 0x0000_FFFF_FFFF_F000) | 0b11,
             ArchMmuMode::Riscv64 { .. } => (((child_paddr >> 12) & 0x0000_0FFF_FFFF_FFFF) << 10) | 1,
+            ArchMmuMode::LoongArch64 { .. } => child_paddr & 0x0000_FFFF_FFFF_F000,
+            ArchMmuMode::Riscv32Sv32 => (((child_paddr >> 12) & 0x003F_FFFF) << 10) | 1,
+            ArchMmuMode::X86_32 => {
+                let mut f = (1u64 << 0) | (1u64 << 1); // P | W
+                if user {
+                    f |= 1u64 << 2; // U
+                }
+                (child_paddr & 0xFFFF_F000) | f
+            }
         }
     }
 
@@ -780,6 +836,69 @@ impl PageTableWalker {
                 }
                 (((paddr >> 12) & 0x0000_0FFF_FFFF_FFFF) << 10) | f
             }
+            ArchMmuMode::LoongArch64 { .. } => {
+                // V(0) | P(7)；可寫時設 D(1) | W(8)；MAT[5:4]: 0=SUC(MMIO), 1=CC(RAM), 2=WUC(WC)
+                let mut f = (1u64 << 0) | (1u64 << 7);
+                if perms.contains(MapPerms::WRITE) {
+                    f |= (1u64 << 1) | (1u64 << 8);
+                }
+                if perms.contains(MapPerms::USER) {
+                    f |= 0b11u64 << 2; // PLV3
+                } else {
+                    f |= 1u64 << 6; // Global kernel page
+                }
+                if perms.contains(MapPerms::DEVICE_MMIO) {
+                    // MAT = 0 (_CACHE_SUC Strong-ordered UnCached)
+                } else if perms.contains(MapPerms::WRITE_COMBINE) {
+                    f |= 2u64 << 4; // MAT = 2 (_CACHE_WUC Weak-ordered Write-Combining)
+                } else {
+                    f |= 1u64 << 4; // MAT = 1 (_CACHE_CC Coherent Cached)
+                }
+                if !perms.contains(MapPerms::READ)
+                    && !perms.contains(MapPerms::WRITE)
+                    && !perms.contains(MapPerms::EXEC)
+                {
+                    f |= 1u64 << 61; // NR
+                }
+                if !perms.contains(MapPerms::EXEC)
+                    || perms.contains(MapPerms::DEVICE_MMIO)
+                    || perms.contains(MapPerms::WRITE_COMBINE)
+                {
+                    f |= 1u64 << 62; // NX
+                }
+                (paddr & 0x0000_FFFF_FFFF_F000) | f
+            }
+            ArchMmuMode::Riscv32Sv32 => {
+                let mut f = (1u64 << 0) | (1u64 << 6); // V | A
+                if perms.contains(MapPerms::READ) || perms.contains(MapPerms::WRITE) {
+                    f |= 1u64 << 1; // R
+                }
+                if perms.contains(MapPerms::WRITE) {
+                    f |= (1u64 << 2) | (1u64 << 7); // W | D
+                }
+                if perms.contains(MapPerms::EXEC) && !perms.contains(MapPerms::DEVICE_MMIO) {
+                    f |= 1u64 << 3; // X
+                }
+                if perms.contains(MapPerms::USER) {
+                    f |= 1u64 << 4; // U
+                }
+                (((paddr >> 12) & 0x003F_FFFF) << 10) | f
+            }
+            ArchMmuMode::X86_32 => {
+                let mut f = (1u64 << 0) | (1u64 << 5); // P | A
+                if perms.contains(MapPerms::WRITE) {
+                    f |= (1u64 << 1) | (1u64 << 6); // W | D
+                }
+                if perms.contains(MapPerms::USER) {
+                    f |= 1u64 << 2; // U
+                }
+                if perms.contains(MapPerms::DEVICE_MMIO) {
+                    f |= (1u64 << 3) | (1u64 << 4); // PWT | PCD
+                } else if perms.contains(MapPerms::WRITE_COMBINE) {
+                    f |= 1u64 << 3; // PWT=1, PCD=0 -> PA1 WC
+                }
+                (paddr & 0xFFFF_F000) | f
+            }
         }
     }
 
@@ -788,8 +907,13 @@ impl PageTableWalker {
             ArchMmuMode::X86_64 { .. } => {
                 if (pte & 1) == 0 { None } else { Some(pte & 0x000F_FFFF_FFFF_F000) }
             }
-            ArchMmuMode::Aarch64 { .. } => {
-                if (pte & 0b11) != 0b11 { None } else { Some(pte & 0x0000_FFFF_FFFF_F000) }
+            ArchMmuMode::Aarch64 { .. } | ArchMmuMode::LoongArch64 { .. } => {
+                let ok = if matches!(mode, ArchMmuMode::Aarch64 { .. }) {
+                    (pte & 0b11) == 0b11
+                } else {
+                    (pte & 1) != 0
+                };
+                if !ok { None } else { Some(pte & 0x0000_FFFF_FFFF_F000) }
             }
             ArchMmuMode::Riscv64 { .. } => {
                 if (pte & 1) == 0 || (pte & 0b1110) == 0 {
@@ -797,6 +921,16 @@ impl PageTableWalker {
                 } else {
                     Some(((pte >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12)
                 }
+            }
+            ArchMmuMode::Riscv32Sv32 => {
+                if (pte & 1) == 0 || (pte & 0b1110) == 0 {
+                    None
+                } else {
+                    Some(((pte >> 10) & 0x003F_FFFF) << 12)
+                }
+            }
+            ArchMmuMode::X86_32 => {
+                if (pte & 1) == 0 { None } else { Some(pte & 0xFFFF_F000) }
             }
         }
     }
@@ -813,20 +947,29 @@ impl PageTableWalker {
         if (root_paddr & (PAGE_4K - 1)) != 0 || (vaddr & (PAGE_4K - 1)) != 0 || (paddr & (PAGE_4K - 1)) != 0 {
             return Err(VmmError::Unaligned);
         }
+        if mode.is_32bit_paging() && (vaddr >> 32) != 0 {
+            return Err(VmmError::OutOfBounds);
+        }
+        if matches!(mode, ArchMmuMode::Riscv32Sv32) && (paddr >> 34) != 0 {
+            return Err(VmmError::OutOfBounds);
+        }
+        if matches!(mode, ArchMmuMode::X86_32) && (paddr >> 32) != 0 {
+            return Err(VmmError::OutOfBounds);
+        }
         let levels = Self::levels_of(mode)?;
         let mut table = root_paddr;
 
         for level in (1..levels).rev() {
-            let idx = Self::level_index(vaddr, level);
-            let pte = Self::read_pte::<H>(table, idx)?;
+            let idx = Self::level_index(mode, vaddr, level);
+            let pte = Self::read_pte::<H>(mode, table, idx)?;
             let next_table = match Self::decode_branch(mode, pte)? {
                 Some(child) => {
-                    // x86_64 若子樹新增 User 映射，同步補上中間層 U 位元
-                    if matches!(mode, ArchMmuMode::X86_64 { .. })
+                    // x86_64 / x86_32 若子樹新增 User 映射，同步補上中間層 U 位元
+                    if matches!(mode, ArchMmuMode::X86_64 { .. } | ArchMmuMode::X86_32)
                         && perms.contains(MapPerms::USER)
                         && (pte & (1 << 2)) == 0
                     {
-                        Self::write_pte::<H>(table, idx, pte | (1 << 2))?;
+                        Self::write_pte::<H>(mode, table, idx, pte | (1 << 2))?;
                     }
                     child
                 }
@@ -834,16 +977,16 @@ impl PageTableWalker {
                     let fresh = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
                     Self::zero_table_frame::<H>(fresh)?;
                     let branch = Self::encode_branch(mode, fresh, perms.contains(MapPerms::USER));
-                    Self::write_pte::<H>(table, idx, branch)?;
+                    Self::write_pte::<H>(mode, table, idx, branch)?;
                     fresh
                 }
             };
             table = next_table;
         }
 
-        let leaf_idx = Self::level_index(vaddr, 0);
+        let leaf_idx = Self::level_index(mode, vaddr, 0);
         let leaf = Self::encode_leaf(mode, paddr, perms);
-        Self::write_pte::<H>(table, leaf_idx, leaf)?;
+        Self::write_pte::<H>(mode, table, leaf_idx, leaf)?;
         H::tlb_flush_page(vaddr);
         Ok(())
     }
@@ -856,17 +999,20 @@ impl PageTableWalker {
         if (vaddr & (PAGE_4K - 1)) != 0 {
             return Err(VmmError::Unaligned);
         }
+        if mode.is_32bit_paging() && (vaddr >> 32) != 0 {
+            return Err(VmmError::OutOfBounds);
+        }
         let levels = Self::levels_of(mode)?;
         let mut table = root_paddr;
         for level in (1..levels).rev() {
-            let idx = Self::level_index(vaddr, level);
-            let pte = Self::read_pte::<H>(table, idx)?;
+            let idx = Self::level_index(mode, vaddr, level);
+            let pte = Self::read_pte::<H>(mode, table, idx)?;
             table = Self::decode_branch(mode, pte)?.ok_or(VmmError::NotMapped)?;
         }
-        let leaf_idx = Self::level_index(vaddr, 0);
-        let old = Self::read_pte::<H>(table, leaf_idx)?;
+        let leaf_idx = Self::level_index(mode, vaddr, 0);
+        let old = Self::read_pte::<H>(mode, table, leaf_idx)?;
         let old_paddr = Self::decode_leaf(mode, old).ok_or(VmmError::NotMapped)?;
-        Self::write_pte::<H>(table, leaf_idx, 0)?;
+        Self::write_pte::<H>(mode, table, leaf_idx, 0)?;
         H::tlb_flush_page(vaddr);
         Ok(old_paddr)
     }
@@ -876,15 +1022,18 @@ impl PageTableWalker {
         mode: ArchMmuMode,
         vaddr: u64,
     ) -> Result<TranslatedEntry, VmmError> {
+        if mode.is_32bit_paging() && (vaddr >> 32) != 0 {
+            return Err(VmmError::OutOfBounds);
+        }
         let levels = Self::levels_of(mode)?;
         let mut table = root_paddr;
         for level in (1..levels).rev() {
-            let idx = Self::level_index(vaddr, level);
-            let pte = Self::read_pte::<H>(table, idx)?;
+            let idx = Self::level_index(mode, vaddr, level);
+            let pte = Self::read_pte::<H>(mode, table, idx)?;
             table = Self::decode_branch(mode, pte)?.ok_or(VmmError::NotMapped)?;
         }
-        let leaf_idx = Self::level_index(vaddr, 0);
-        let raw_pte = Self::read_pte::<H>(table, leaf_idx)?;
+        let leaf_idx = Self::level_index(mode, vaddr, 0);
+        let raw_pte = Self::read_pte::<H>(mode, table, leaf_idx)?;
         let frame = Self::decode_leaf(mode, raw_pte).ok_or(VmmError::NotMapped)?;
         Ok(TranslatedEntry {
             paddr: frame + (vaddr & (PAGE_4K - 1)),
@@ -986,6 +1135,10 @@ pub fn apply_wc_leaf_pte_4k<H: ArchHal>(
         VmmMmuMode::Riscv64 { levels: 4, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[39, 30, 21, 12], 3)?,
         VmmMmuMode::Riscv64 { levels: 5, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[48, 39, 30, 21, 12], 3)?,
         VmmMmuMode::Riscv64 { .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[30, 21, 12], 3)?,
+        VmmMmuMode::LoongArch64 { .. } | VmmMmuMode::Riscv32Sv32 | VmmMmuMode::X86_32 => {
+            // encode_leaf 已於 map_4k 直接寫入精準 WC / W^X 硬體位元（_CACHE_WUC / PWT / X=0）
+            H::tlb_flush_page(vaddr);
+        }
         _ => return Err(VmmError::InvalidVmo),
     }
     Ok(())
@@ -1049,6 +1202,7 @@ fn shifts_for_paging_levels(levels: u8) -> Result<&'static [u32], VmmError> {
         5 => Ok(&[48, 39, 30, 21, 12]),
         4 => Ok(&[39, 30, 21, 12]),
         3 => Ok(&[30, 21, 12]),
+        2 => Ok(&[22, 12]),
         _ => Err(VmmError::InvalidVmo),
     }
 }
@@ -1373,6 +1527,9 @@ pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
     // 3. 在真實核心頁表中以硬件 MMU 執行實戰雙重映射寫讀驗證（ALIAS_A 寫入 -> ALIAS_B 讀回）
     let mut live_alias_ok = false;
     if kernel_root != 0 {
+        let profile = kernel_hal::ArchVmarProfile::for_mmu_mode(mode);
+        let alias_a = profile.kernel_vmm_alias_a;
+        let alias_b = profile.kernel_vmm_alias_b;
         let kern_rw = MapPerms::READ.union(MapPerms::WRITE);
         let shared_frame = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
         PageTableWalker::zero_table_frame::<H>(shared_frame)?;
@@ -1380,7 +1537,7 @@ pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
         PageTableWalker::map_4k::<H, A>(
             kernel_root,
             mode,
-            VMM_TEST_ALIAS_A,
+            alias_a,
             shared_frame,
             kern_rw,
             alloc,
@@ -1388,18 +1545,18 @@ pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
         PageTableWalker::map_4k::<H, A>(
             kernel_root,
             mode,
-            VMM_TEST_ALIAS_B,
+            alias_b,
             shared_frame,
             kern_rw,
             alloc,
         )?;
 
         const PATTERN: u64 = 0xCAFE_BABE_1337_C0DE;
-        let readback = H::probe_alias_u64(VMM_TEST_ALIAS_A, VMM_TEST_ALIAS_B, PATTERN);
+        let readback = H::probe_alias_u64(alias_a, alias_b, PATTERN);
         live_alias_ok = readback == PATTERN;
 
-        let _ = PageTableWalker::unmap_4k::<H>(kernel_root, mode, VMM_TEST_ALIAS_A);
-        let _ = PageTableWalker::unmap_4k::<H>(kernel_root, mode, VMM_TEST_ALIAS_B);
+        let _ = PageTableWalker::unmap_4k::<H>(kernel_root, mode, alias_a);
+        let _ = PageTableWalker::unmap_4k::<H>(kernel_root, mode, alias_b);
         alloc.free_frame_4k(shared_frame);
     }
 
@@ -1503,5 +1660,158 @@ mod tests {
         let rv_tr = PageTableWalker::translate::<MockHal>(rv_root, rv_mode, 0xFFFF_FFFF_C000_0456).unwrap();
         assert_eq!(rv_tr.paddr, 0x0005_6456);
         assert_eq!(rv_tr.raw_pte & 0b1100_0111, 0b1100_0111); // D|A|W|R|V
+    }
+
+    #[test]
+    fn verify_step17a2_sv32_x86_32_loongarch64_walkers_and_3g_1g_upper_half_preservation() {
+        struct CountingAlloc {
+            next: PhysAddr,
+            live_frames: usize,
+        }
+        impl FrameAllocator for CountingAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.next;
+                self.next += PAGE_4K;
+                self.live_frames += 1;
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.live_frames = self.live_frames.checked_sub(1).expect("double free");
+            }
+        }
+
+        let mut alloc = CountingAlloc {
+            next: 0x0060_0000,
+            live_frames: 0,
+        };
+
+        // 1. 驗證 32-bit 3G/1G ArchVmarProfile 各區段嚴格單調遞增且零重疊
+        let p32 = kernel_hal::ArchVmarProfile::for_mmu_mode(ArchMmuMode::Riscv32Sv32);
+        assert!(p32.is_32bit);
+        assert!(p32.user_vmar_max_limit < p32.kernel_space_base);
+        assert_eq!(p32.kernel_space_base, 0xC000_0000);
+        assert!(p32.kernel_fb_wc_base + 0x0100_0000 <= p32.kernel_timer_mmio_base);
+        assert!(p32.kernel_vmm_alias_b + PAGE_4K <= p32.kernel_virtio_mmio_base);
+        assert!(p32.kernel_virtio_mmio_base + 0x0040_0000 <= p32.kernel_fixmap_base);
+
+        // 2. RISC-V 32 Sv32：驗證 1024 項 4-byte PTE、34-bit 高位實體位址 (>4 GiB) 與 3G/1G 高半核保留回收
+        let sv32_kern_root = alloc.alloc_frame_4k().unwrap();
+        PageTableWalker::zero_table_frame::<MockHal>(sv32_kern_root).unwrap();
+        PageTableWalker::map_4k::<MockHal, _>(
+            sv32_kern_root,
+            ArchMmuMode::Riscv32Sv32,
+            0xC000_1000,
+            0x0080_1000,
+            MapPerms::READ.union(MapPerms::EXEC),
+            &mut alloc,
+        )
+        .unwrap();
+        let baseline_kern_frames = alloc.live_frames;
+
+        let sv32_user_root = alloc.alloc_frame_4k().unwrap();
+        PageTableWalker::zero_table_frame::<MockHal>(sv32_user_root).unwrap();
+        // 複製 32-bit 高 1GiB 核心根目錄 (bytes 3072..4096 = PDE 768..1024)
+        let off32 = ArchMmuMode::Riscv32Sv32.kernel_upper_half_byte_offset();
+        assert_eq!(off32, 3072);
+        let mut upper_1g = [0u8; 1024];
+        MockHal::with_phys_frame_mut(sv32_kern_root, 12, |kb| {
+            upper_1g.copy_from_slice(&kb[off32..4096]);
+        })
+        .unwrap();
+        MockHal::with_phys_frame_mut(sv32_user_root, 12, |ub| {
+            ub[off32..4096].copy_from_slice(&upper_1g);
+        })
+        .unwrap();
+
+        let high_34bit_pa: PhysAddr = 0x0002_4000_5000; // 9 GiB + 20 KiB
+        PageTableWalker::map_4k::<MockHal, _>(
+            sv32_user_root,
+            ArchMmuMode::Riscv32Sv32,
+            0xBFFF_E000,
+            high_34bit_pa,
+            MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE),
+            &mut alloc,
+        )
+        .unwrap();
+        // 超過 32-bit 虛擬位址必須被拒絕
+        assert_eq!(
+            PageTableWalker::map_4k::<MockHal, _>(
+                sv32_user_root,
+                ArchMmuMode::Riscv32Sv32,
+                0x1_0000_0000,
+                0x0010_0000,
+                MapPerms::USER.union(MapPerms::READ),
+                &mut alloc,
+            ),
+            Err(VmmError::OutOfBounds)
+        );
+        let tr_sv32 = PageTableWalker::translate::<MockHal>(
+            sv32_user_root,
+            ArchMmuMode::Riscv32Sv32,
+            0xBFFF_E789,
+        )
+        .unwrap();
+        assert_eq!(tr_sv32.paddr, high_34bit_pa + 0x789);
+        assert_eq!(
+            PageTableWalker::translate::<MockHal>(
+                sv32_user_root,
+                ArchMmuMode::Riscv32Sv32,
+                0xC000_1040,
+            )
+            .unwrap()
+            .paddr,
+            0x0080_1040
+        );
+        let freed_sv32 = PageTableWalker::free_user_page_tables::<MockHal, _>(
+            sv32_user_root,
+            ArchMmuMode::Riscv32Sv32,
+            true,
+            &mut alloc,
+        )
+        .unwrap();
+        assert_eq!(freed_sv32, 2, "must free user root + user L0 PT without touching shared kernel L0 PT");
+        assert_eq!(alloc.live_frames, baseline_kern_frames, "zero frame leak and kernel PT intact");
+
+        // 3. x86_32 (IA-32) 4-byte PDE/PTE + Write-Combining PWT 位元
+        let x32_root = alloc.alloc_frame_4k().unwrap();
+        PageTableWalker::zero_table_frame::<MockHal>(x32_root).unwrap();
+        map_contiguous_wc_pages::<MockHal, _>(
+            x32_root,
+            ArchMmuMode::X86_32,
+            0xFE00_0000,
+            0xFD00_0000,
+            1,
+            false,
+            &mut alloc,
+        )
+        .unwrap();
+        let tr_x32 =
+            PageTableWalker::translate::<MockHal>(x32_root, ArchMmuMode::X86_32, 0xFE00_0321)
+                .unwrap();
+        assert_eq!(tr_x32.paddr, 0xFD00_0321);
+        assert_ne!(tr_x32.raw_pte & (1 << 3), 0, "X86_32 WC must set PWT=1");
+
+        // 4. LoongArch64 4-level (LDDIR/LDPTE): 驗證 PLV3, _CACHE_WUC (2<<4) 與 NX (1<<62)
+        let la_root = alloc.alloc_frame_4k().unwrap();
+        PageTableWalker::zero_table_frame::<MockHal>(la_root).unwrap();
+        let la_mode = ArchMmuMode::LoongArch64 { levels: 4 };
+        PageTableWalker::map_4k::<MockHal, _>(
+            la_root,
+            la_mode,
+            0x0000_0000_00A0_0000,
+            0x0123_4000,
+            MapPerms::USER
+                .union(MapPerms::READ)
+                .union(MapPerms::WRITE)
+                .union(MapPerms::WRITE_COMBINE),
+            &mut alloc,
+        )
+        .unwrap();
+        let tr_la =
+            PageTableWalker::translate::<MockHal>(la_root, la_mode, 0x0000_0000_00A0_0ABC).unwrap();
+        assert_eq!(tr_la.paddr, 0x0123_4ABC);
+        assert_eq!((tr_la.raw_pte >> 2) & 0b11, 0b11, "LoongArch64 USER must set PLV=3");
+        assert_eq!((tr_la.raw_pte >> 4) & 0b11, 2, "LoongArch64 WC must set MAT=_CACHE_WUC (2)");
+        assert_ne!(tr_la.raw_pte & (1u64 << 62), 0, "LoongArch64 WC must enforce NX=1");
     }
 }

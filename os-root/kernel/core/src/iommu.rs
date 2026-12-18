@@ -1270,7 +1270,7 @@ pub fn run_step12b_iommu_boot_test<H: ArchHal>(
             break;
         }
         let kind = match r.kind {
-            PhysRegionKind::KernelAndModules => ProtectedRegionKind::KernelImage,
+            PhysRegionKind::KernelAndModules | PhysRegionKind::LowCoreReserved => ProtectedRegionKind::KernelImage,
             PhysRegionKind::Framebuffer => ProtectedRegionKind::Framebuffer,
             _ => continue,
         };
@@ -1903,12 +1903,15 @@ mod tests {
         ];
 
         let handoff = BootHandOff {
+            protocol: kernel_hal::BootProtocolKind::MockTest,
+            io_bus_hint: kernel_hal::BootIoBusHint::AutoProbe,
             phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
             memory_map: &regions,
             framebuffer: None,
             acpi_rsdp_phys: Some(rsdp_pa),
             dtb_phys: None,
             font_modules: &[],
+            package_modules: &[],
         };
 
         let rep = run_step12b_iommu_boot_test::<MockHal>(&handoff)
