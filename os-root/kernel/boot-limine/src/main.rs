@@ -8,7 +8,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::hint::black_box;
 use core::panic::PanicInfo;
 use kernel_hal::{
-    ArchHal, BootFontModule, BootFontRoleHint, BootHandOff, FramebufferInfo,
+    ArchHal, BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint, BootProtocolKind,
+    FramebufferInfo,
     PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
 };
 use limine::memmap;
@@ -615,6 +616,74 @@ fn collect_font_modules(hhdm_offset: usize) -> ([BootFontModule; 4], usize) {
     (out, count)
 }
 
+fn extract_lbp_leaf_filename(path_bytes: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(path_bytes).ok()?.trim();
+    let leaf = s.rsplit(['/', ':']).next()?;
+    if leaf.len() < 5 || leaf.len() > 39 {
+        return None;
+    }
+    let ext = &leaf[leaf.len() - 4..];
+    if ext.eq_ignore_ascii_case(".lbp") {
+        Some(leaf)
+    } else {
+        None
+    }
+}
+
+fn collect_and_register_package_modules(hhdm_offset: usize) -> usize {
+    // SAFETY: Limine 在跳轉至 _start 前已填入 RAW_MODULE_REQ.response
+    let resp_ptr = unsafe { core::ptr::read_volatile(RAW_MODULE_REQ.response.get()) };
+    if resp_ptr.is_null() {
+        return 0;
+    }
+    let resp = unsafe { &*resp_ptr };
+    if resp.modules.is_null() || resp.module_count == 0 {
+        return 0;
+    }
+    let total = (resp.module_count as usize).min(32);
+    let mut staged = 0usize;
+    let mut i = 0usize;
+    while i < total {
+        let f_ptr = unsafe { *resp.modules.add(i) };
+        i += 1;
+        if f_ptr.is_null() {
+            continue;
+        }
+        let f = unsafe { &*f_ptr };
+        if f.path.is_null() || f.address.is_null() || f.size == 0 {
+            continue;
+        }
+        let mut path_len = 0usize;
+        while path_len < 256 {
+            let b = unsafe { *f.path.add(path_len) };
+            if b == 0 {
+                break;
+            }
+            path_len += 1;
+        }
+        let path_bytes = unsafe { core::slice::from_raw_parts(f.path, path_len) };
+        let Some(leaf_name) = extract_lbp_leaf_filename(path_bytes) else {
+            continue;
+        };
+        let len = f.size as usize;
+        let addr_val = f.address as usize;
+        let virt = if addr_val >= hhdm_offset {
+            addr_val
+        } else {
+            addr_val.saturating_add(hhdm_offset)
+        };
+        if virt == 0 {
+            continue;
+        }
+        // SAFETY: Limine 保證載入之 boot module 記憶體於整個核心生命週期有效且唯讀（且已標為 KernelAndModules）
+        let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(virt as *const u8, len) };
+        if kernel_core::register_boot_lbp_module(leaf_name, slice) {
+            staged += 1;
+        }
+    }
+    staged
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     SelectedHal::early_init();
@@ -744,8 +813,11 @@ pub extern "C" fn _start() -> ! {
 
     let fb_info = collect_framebuffer(hhdm_offset, memmap_fb_phys);
     let (font_mods, font_mod_cnt) = collect_font_modules(hhdm_offset);
+    let _staged_pkgs = collect_and_register_package_modules(hhdm_offset);
 
     let handoff = BootHandOff {
+        protocol: BootProtocolKind::Limine,
+        io_bus_hint: BootIoBusHint::AutoProbe,
         phys_strategy: PhysAccessStrategy::LinearHhdm {
             base_offset: hhdm_offset,
         },
@@ -754,6 +826,7 @@ pub extern "C" fn _start() -> ! {
         acpi_rsdp_phys: collect_acpi_rsdp_phys(hhdm_offset),
         dtb_phys: collect_dtb_phys(hhdm_offset),
         font_modules: &font_mods[..font_mod_cnt],
+        package_modules: &[],
     };
 
     kernel_core::kernel_main::<SelectedHal>(&handoff)
