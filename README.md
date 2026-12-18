@@ -8,6 +8,30 @@ Liberate is a operating system. It manages hardware, system resources, and provi
 * Get the latest release: NOT AVALIBLE YET
 * Join the community: NOT AVALIBLE YET
 
+## System Requirements for Installation
+
+* Only for reference, to be detailed after the initial build being completed.
+
+### CPU:
+* 300 MHz or faster 32-bit x86, ARM, RISC-V, LoongArch, PowerPC, MIPS, SPARC or 64-bit S390X CPU
+* 1 GHz CPU is recommended for advanced graphics effects
+* 64-bit CPU is recommended
+* Dual-core or above is recommended for daily use
+
+### RAM:
+* 64 MB
+* 1 GB is recommended for daily use or advanced graphics effects
+* DDR RAM is recommended for daily use
+
+### Storage:
+* 5 GB Hard Disk (SSD is recommended)
+
+### GPU:
+* Optional, only required for advanced graphics effects
+
+### NPU:
+* Optional, only required for offline AI features
+
 ## Essential Documentation
 
 All users should be familiar with:
@@ -20,6 +44,8 @@ Documentation can be built with make htmldocs or viewed online at:
 
 ## License
 * Except specified parts, GNU General Public License v3.0 or later is applied.
+* Limine boot-loader is licensed under BSD-2-Clause.
+* Inter, JetBrains Mono and Noto Sans CJK fonts are licensed under SIL Open Font License 1.1 (OFL-1.1).
 
 ## Project status
 * Developing the initial build.
