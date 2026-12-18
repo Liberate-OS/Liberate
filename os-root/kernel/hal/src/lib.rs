@@ -4,10 +4,12 @@
 
 pub mod traits;
 pub use traits::{
-    ArchHal, ArchMmuMode, BootFontModule, BootFontRoleHint, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
-    PhysMemRegion, PhysRegionKind, TimerMmioSpec, UserContext, UserRunOutcome, UserSyscallAction,
+    ArchHal, ArchMmuMode, ArchVmarProfile, BootFontModule, BootFontRoleHint, BootHandOff, FramebufferInfo, HalError, IommuStatus, PhysAccessStrategy, PhysAddr,
+    BootIoBusHint, BootPackageModule, BootProtocolKind, carve_lowcore_reserved, PhysMemRegion,
+    PhysRegionKind, TimerMmioSpec, UserContext, UserRunOutcome, UserSyscallAction,
 };
 
+#[allow(unused_imports)]
 use abi::{
     CapPtr, PageGranularityMask, TeeInvocation, TeeProviderId, ThreadArchConfig, TrapEvent,
     TrapReason,
@@ -16,6 +18,7 @@ use abi::{
 // ============================================================================
 // 零依賴 8x8 點陣字型與 Framebuffer 螢幕主控台（日後 Recovery GUI 早期畫面共用）
 // ============================================================================
+#[allow(dead_code)]
 mod fb_console {
     use super::FramebufferInfo;
     use core::cell::UnsafeCell;
@@ -150,7 +153,7 @@ mod fb_console {
                 let off = (y + row) * st.pitch + (x + col) * 4;
                 // SAFETY: 座標已邊界檢查，寫入 32-bit 像素
                 unsafe {
-                    base.add(off).cast::<u32>().write_volatile(color);
+                    base.add(off).cast::<u32>().write_volatile(color.to_le());
                 }
             }
         }
@@ -204,6 +207,89 @@ mod fb_console {
 // 供 kernel/core (#![forbid(unsafe_code)]) 使用之零依賴自旋鎖與計時器回呼槽
 // ============================================================================
 pub mod sync {
+/// 跨 32/64 位元無鎖、中斷重入安全之 64-bit 原子計數與狀態原語：
+/// - 具備原生 64-bit 原子指令架構：直接封裝 `AtomicU64`
+/// - 32-bit 無 `AtomicU64` 架構（如 `riscv32imac`、`mips32`、`sparc32`）：以高低雙 `AtomicU32` 無鎖實作，絕不於 Timer ISR 死鎖
+#[cfg(target_has_atomic = "64")]
+pub struct PortableAtomicU64(core::sync::atomic::AtomicU64);
+
+#[cfg(target_has_atomic = "64")]
+impl PortableAtomicU64 {
+    pub const fn new(v: u64) -> Self {
+        Self(core::sync::atomic::AtomicU64::new(v))
+    }
+    #[inline]
+    pub fn load(&self, order: core::sync::atomic::Ordering) -> u64 {
+        self.0.load(order)
+    }
+    #[inline]
+    pub fn store(&self, val: u64, order: core::sync::atomic::Ordering) {
+        self.0.store(val, order);
+    }
+    #[inline]
+    pub fn fetch_add(&self, val: u64, order: core::sync::atomic::Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+pub struct PortableAtomicU64 {
+    lo: core::sync::atomic::AtomicU32,
+    hi: core::sync::atomic::AtomicU32,
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl PortableAtomicU64 {
+    pub const fn new(v: u64) -> Self {
+        Self {
+            lo: core::sync::atomic::AtomicU32::new(v as u32),
+            hi: core::sync::atomic::AtomicU32::new((v >> 32) as u32),
+        }
+    }
+    #[inline]
+    pub fn load(&self, _order: core::sync::atomic::Ordering) -> u64 {
+        use core::sync::atomic::Ordering;
+        loop {
+            let h1 = self.hi.load(Ordering::Acquire);
+            let l = self.lo.load(Ordering::Acquire);
+            let h2 = self.hi.load(Ordering::Acquire);
+            if h1 == h2 {
+                return ((h1 as u64) << 32) | (l as u64);
+            }
+        }
+    }
+    #[inline]
+    pub fn store(&self, val: u64, _order: core::sync::atomic::Ordering) {
+        use core::sync::atomic::Ordering;
+        self.hi.store((val >> 32) as u32, Ordering::Release);
+        self.lo.store(val as u32, Ordering::Release);
+    }
+    #[inline]
+    pub fn fetch_add(&self, val: u64, _order: core::sync::atomic::Ordering) -> u64 {
+        use core::sync::atomic::Ordering;
+        let add_lo = val as u32;
+        let add_hi = (val >> 32) as u32;
+        loop {
+            let old_hi = self.hi.load(Ordering::Acquire);
+            let old_lo = self.lo.load(Ordering::Acquire);
+            let (new_lo, carry) = old_lo.overflowing_add(add_lo);
+            if self
+                .lo
+                .compare_exchange_weak(old_lo, new_lo, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let hi_delta = add_hi.wrapping_add(if carry { 1 } else { 0 });
+                let prev_hi = if hi_delta != 0 {
+                    self.hi.fetch_add(hi_delta, Ordering::AcqRel)
+                } else {
+                    old_hi
+                };
+                return ((prev_hi as u64) << 32) | (old_lo as u64);
+            }
+        }
+    }
+}
+
     use core::cell::UnsafeCell;
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -388,15 +474,196 @@ fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
     }
 }
 
-mod phys_window {
+#[allow(dead_code)]
+pub mod phys_window {
     use super::{HalError, PhysAccessStrategy, PhysAddr};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+
+    /// 32-bit 核心高 1GiB 空間專用 Per-CPU ScopedFixmap 視窗（PDE 1022: `0xFF80_0000..0xFFC0_0000`）
+    pub const KERNEL_FIXMAP_32_BASE: usize = 0xFF80_0000;
+    pub const KERNEL_FIXMAP_32_PDE_INDEX: usize = 1022;
+    pub const KERNEL_FIXMAP_BITMAP_PAGES: usize = 32;
+
+    #[repr(u8)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Fixmap32PteKind {
+        Unconfigured = 0,
+        Riscv32Sv32 = 1,
+        X86_32 = 2,
+    }
+
+    #[repr(C, align(4096))]
+    pub struct Fixmap32LeafTable {
+        pub entries: [AtomicU32; 1024],
+    }
+
+    impl Fixmap32LeafTable {
+        const fn new() -> Self {
+            Self {
+                entries: [const { AtomicU32::new(0) }; 1024],
+            }
+        }
+    }
 
     static PHYS_WINDOW_STATE: AtomicUsize = AtomicUsize::new(0);
+    static FIXMAP_32_L0_PT: Fixmap32LeafTable = Fixmap32LeafTable::new();
+    static FIXMAP_BUSY_BITMAP: AtomicU32 = AtomicU32::new(0);
+    static FIXMAP_PTE_KIND: AtomicU8 = AtomicU8::new(Fixmap32PteKind::Unconfigured as u8);
+    static FIXMAP_HW_MMU_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-    #[allow(dead_code)]
+    #[cfg(not(target_os = "none"))]
+    static MOCK_FIXMAP_BACKING: crate::sync::SpinLock<[[u8; 4096]; KERNEL_FIXMAP_BITMAP_PAGES]> =
+        crate::sync::SpinLock::new([[0u8; 4096]; KERNEL_FIXMAP_BITMAP_PAGES]);
+
     pub fn hhdm_offset() -> usize {
         PHYS_WINDOW_STATE.load(Ordering::Acquire)
+    }
+
+    /// 回傳靜態 `.bss` 4KB 對齊之 `FIXMAP_32_L0_PT` 核心虛擬位址（供 32-bit 啟動器掛入根頁表 `PDE[1022]`）
+    pub fn fixmap_l0_table_vaddr() -> usize {
+        core::ptr::addr_of!(FIXMAP_32_L0_PT) as usize
+    }
+
+    pub fn read_fixmap_pte_raw(slot: usize) -> u32 {
+        if slot < 1024 {
+            FIXMAP_32_L0_PT.entries[slot].load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    /// 由 32-bit 架構 HAL 於啟用分頁並掛妥 `PDE[1022] -> FIXMAP_32_L0_PT` 後呼叫
+    pub fn activate_32bit_fixmap_hw(kind: Fixmap32PteKind, hw_mmu_live: bool) {
+        FIXMAP_PTE_KIND.store(kind as u8, Ordering::Release);
+        FIXMAP_HW_MMU_ACTIVE.store(hw_mmu_live, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn encode_fixmap_32_pte(kind: Fixmap32PteKind, paddr: PhysAddr) -> Result<u32, HalError> {
+        if (paddr & 0xFFF) != 0 {
+            return Err(HalError::InvalidAlignment);
+        }
+        match kind {
+            Fixmap32PteKind::Riscv32Sv32 => {
+                // Sv32 支援 34-bit 實體位址（22-bit PPN，最高 16 GiB RAM）
+                if (paddr >> 34) != 0 {
+                    return Err(HalError::HardwareFault);
+                }
+                let ppn = ((paddr >> 12) as u32) & 0x003F_FFFF;
+                Ok((ppn << 10) | 0xC7) // V(1) | R(2) | W(4) | A(64) | D(128)
+            }
+            Fixmap32PteKind::X86_32 => {
+                if (paddr >> 32) != 0 {
+                    return Err(HalError::HardwareFault);
+                }
+                Ok((paddr as u32 & 0xFFFF_F000) | 0x63) // P(1) | W(2) | A(32) | D(64)
+            }
+            Fixmap32PteKind::Unconfigured => Err(HalError::UnsupportedFeature),
+        }
+    }
+
+    #[inline]
+    fn flush_fixmap_tlb_page(va: usize) {
+        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        // SAFETY: 僅刷新當前核心剛更新之單一 Fixmap 虛擬頁 TLB
+        unsafe {
+            core::arch::asm!("sfence.vma {}, zero", in(reg) va, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "x86", target_os = "none"))]
+        // SAFETY: 僅刷新當前核心剛更新之單一 Fixmap 虛擬頁 TLB
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+        }
+        let _ = va;
+    }
+
+    struct FixmapRunGuard {
+        base_slot: usize,
+        num_pages: usize,
+        mask: u32,
+        flush_hw: bool,
+    }
+
+    impl Drop for FixmapRunGuard {
+        fn drop(&mut self) {
+            for i in 0..self.num_pages {
+                let slot = self.base_slot + i;
+                FIXMAP_32_L0_PT.entries[slot].store(0, Ordering::SeqCst);
+                if self.flush_hw {
+                    flush_fixmap_tlb_page(KERNEL_FIXMAP_32_BASE + slot * 4096);
+                }
+            }
+            FIXMAP_BUSY_BITMAP.fetch_and(!self.mask, Ordering::Release);
+        }
+    }
+
+    fn acquire_fixmap_run(
+        paddr: PhysAddr,
+        page_shift: u8,
+        kind: Fixmap32PteKind,
+        slot_cap: usize,
+        flush_hw: bool,
+    ) -> Result<FixmapRunGuard, HalError> {
+        if !(12..=16).contains(&page_shift) {
+            return Err(HalError::InvalidAlignment);
+        }
+        let frame_size = 1u64 << page_shift;
+        if (paddr & (frame_size - 1)) != 0 {
+            return Err(HalError::InvalidAlignment);
+        }
+        let num_pages = 1usize << (page_shift - 12);
+        let limit = slot_cap.min(KERNEL_FIXMAP_BITMAP_PAGES);
+        if num_pages > limit {
+            return Err(HalError::HardwareFault);
+        }
+
+        // 預先編碼所有連續頁 PTE（確保若超過 32/34-bit 實體位址上限時零副作用退出）
+        let mut encoded = [0u32; 16];
+        for (i, slot_pte) in encoded.iter_mut().enumerate().take(num_pages) {
+            *slot_pte = encode_fixmap_32_pte(kind, paddr + (i as u64) * 4096)?;
+        }
+
+        let block_bits: u32 = if num_pages == 32 {
+            u32::MAX
+        } else {
+            (1u32 << num_pages) - 1
+        };
+
+        let (base_slot, mask) = loop {
+            let cur = FIXMAP_BUSY_BITMAP.load(Ordering::Acquire);
+            let mut found = None;
+            for base in 0..=(limit - num_pages) {
+                let candidate = block_bits << base;
+                if (cur & candidate) == 0 {
+                    found = Some((base, candidate));
+                    break;
+                }
+            }
+            let Some((base, candidate)) = found else {
+                return Err(HalError::HardwareFault);
+            };
+            if FIXMAP_BUSY_BITMAP
+                .compare_exchange_weak(cur, cur | candidate, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break (base, candidate);
+            }
+        };
+
+        for (i, &pte) in encoded.iter().enumerate().take(num_pages) {
+            let slot = base_slot + i;
+            FIXMAP_32_L0_PT.entries[slot].store(pte, Ordering::SeqCst);
+            if flush_hw {
+                flush_fixmap_tlb_page(KERNEL_FIXMAP_32_BASE + slot * 4096);
+            }
+        }
+
+        Ok(FixmapRunGuard {
+            base_slot,
+            num_pages,
+            mask,
+            flush_hw,
+        })
     }
 
     pub fn init(strategy: PhysAccessStrategy) -> Result<(), HalError> {
@@ -415,7 +682,8 @@ mod phys_window {
                 if slots_per_cpu == 0 {
                     return Err(HalError::InvalidAlignment);
                 }
-                PHYS_WINDOW_STATE.store(slots_per_cpu as usize, Ordering::Release);
+                let cap = (slots_per_cpu as usize).min(KERNEL_FIXMAP_BITMAP_PAGES);
+                PHYS_WINDOW_STATE.store(cap, Ordering::Release);
                 Ok(())
             }
         }
@@ -445,23 +713,65 @@ mod phys_window {
             .ok_or(HalError::HardwareFault)?;
 
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(virt_addr);
-        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且非嵌套獨佔存取
+        // SAFETY: 呼叫方保證該實體頁屬於受控 RAM 且非同頁重疊可變借用
         let slice = unsafe { core::slice::from_raw_parts_mut(ptr, frame_size) };
         Ok(f(slice))
     }
 
     #[cfg(target_pointer_width = "32")]
-    pub fn with_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, _f: F) -> Result<R, HalError>
+    pub fn with_frame_mut<R, F>(paddr: PhysAddr, page_shift: u8, f: F) -> Result<R, HalError>
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        if page_shift != 12 || (paddr & 0xFFF) != 0 {
-            return Err(HalError::InvalidAlignment);
-        }
-        if PHYS_WINDOW_STATE.load(Ordering::Acquire) == 0 {
+        let slot_cap = PHYS_WINDOW_STATE.load(Ordering::Acquire);
+        if slot_cap == 0 || !FIXMAP_HW_MMU_ACTIVE.load(Ordering::Acquire) {
             return Err(HalError::HardwareFault);
         }
-        Err(HalError::UnsupportedFeature)
+        let kind = match FIXMAP_PTE_KIND.load(Ordering::Acquire) {
+            1 => Fixmap32PteKind::Riscv32Sv32,
+            2 => Fixmap32PteKind::X86_32,
+            _ => return Err(HalError::UnsupportedFeature),
+        };
+        let guard = acquire_fixmap_run(paddr, page_shift, kind, slot_cap, true)?;
+        let virt_addr = KERNEL_FIXMAP_32_BASE + guard.base_slot * 4096;
+        let frame_size = guard.num_pages * 4096;
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(virt_addr);
+        // SAFETY: FIXMAP_32_L0_PT[base_slot..base_slot+num_pages] 已映射並刷新 TLB，離開作用域由 FixmapRunGuard 自動卸載
+        let slice = unsafe { core::slice::from_raw_parts_mut(ptr, frame_size) };
+        Ok(f(slice))
+    }
+
+    /// 供跨平台宿主單元測試直接驗證 ScopedFixmap PTE 寫入、嵌套槽位分配、34-bit 實體位址編碼與 RAII 自動清零
+    #[cfg(not(target_os = "none"))]
+    pub fn host_test_scoped_fixmap_run<R, F>(
+        kind: Fixmap32PteKind,
+        slot_cap: usize,
+        paddr: PhysAddr,
+        page_shift: u8,
+        f: F,
+    ) -> Result<(usize, u32, R), HalError>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let guard = acquire_fixmap_run(paddr, page_shift, kind, slot_cap, false)?;
+        let slot = guard.base_slot;
+        let live_pte = read_fixmap_pte_raw(slot);
+        let mut scratch = [0u8; 16 * 4096];
+        let byte_len = guard.num_pages * 4096;
+        {
+            let pool = MOCK_FIXMAP_BACKING.lock();
+            for i in 0..guard.num_pages {
+                scratch[i * 4096..(i + 1) * 4096].copy_from_slice(&pool[slot + i]);
+            }
+        }
+        let ret = f(&mut scratch[..byte_len]);
+        {
+            let mut pool = MOCK_FIXMAP_BACKING.lock();
+            for i in 0..guard.num_pages {
+                pool[slot + i].copy_from_slice(&scratch[i * 4096..(i + 1) * 4096]);
+            }
+        }
+        Ok((slot, live_pte, ret))
     }
 
     pub fn zeroize_frame_volatile<H: super::ArchHal>(
@@ -476,6 +786,72 @@ mod phys_window {
                 }
             }
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn verify_step17a2_scoped_fixmap_32bit_sv32_34bit_pa_nested_and_raii_unmap() {
+            assert_eq!(fixmap_l0_table_vaddr() & 0xFFF, 0, "FIXMAP_32_L0_PT must be 4KB-aligned");
+
+            // 34-bit Sv32 高位實體位址 (> 4 GiB: 10 GiB + 0x3000) + 嵌套雙槽位同時映射與資料拷貝
+            let high_sv32_pa: PhysAddr = 0x0002_8000_3000;
+            let dst_sv32_pa: PhysAddr = 0x0001_4000_8000;
+
+            let (outer_slot, outer_pte, copied_ok) = host_test_scoped_fixmap_run(
+                Fixmap32PteKind::Riscv32Sv32,
+                2,
+                high_sv32_pa,
+                12,
+                |src_buf| {
+                    src_buf[..8].copy_from_slice(b"SV32PAE!");
+                    let (inner_slot, inner_pte, exhausted_third) = host_test_scoped_fixmap_run(
+                        Fixmap32PteKind::Riscv32Sv32,
+                        2,
+                        dst_sv32_pa,
+                        12,
+                        |dst_buf| {
+                            dst_buf[..8].copy_from_slice(&src_buf[..8]);
+                            // 容量設為 2 槽位時，第 3 層嵌套必須安全拒絕而不死鎖
+                            let third = host_test_scoped_fixmap_run(
+                                Fixmap32PteKind::Riscv32Sv32,
+                                2,
+                                0x0020_0000,
+                                12,
+                                |_| (),
+                            );
+                            third.is_err() && &dst_buf[..8] == b"SV32PAE!"
+                        },
+                    )
+                    .expect("nested slot 1 fixmap must succeed");
+                    assert_eq!(inner_slot, 1);
+                    assert_eq!(((inner_pte >> 10) as u64) << 12, dst_sv32_pa);
+                    assert_eq!(read_fixmap_pte_raw(inner_slot), 0, "RAII must zero inner slot PTE on drop");
+                    exhausted_third
+                },
+            )
+            .expect("outer slot 0 fixmap must succeed");
+
+            assert_eq!(outer_slot, 0);
+            assert_eq!(((outer_pte >> 10) as u64) << 12, high_sv32_pa);
+            assert!(copied_ok);
+            assert_eq!(read_fixmap_pte_raw(0), 0, "RAII must zero outer slot PTE on drop");
+
+            // 驗證 16KB (4 連續頁) 多粒度映射與 X86_32 >4GB 實體位址防呆
+            let (_s16, pte16, len16) = host_test_scoped_fixmap_run(
+                Fixmap32PteKind::X86_32,
+                8,
+                0x3F00_0000,
+                14,
+                |buf16k| buf16k.len(),
+            )
+            .expect("16KB contiguous fixmap run");
+            assert_eq!(len16, 16384);
+            assert_eq!((pte16 & 0xFFFF_F000) as u64, 0x3F00_0000);
+            assert!(encode_fixmap_32_pte(Fixmap32PteKind::X86_32, high_sv32_pa).is_err());
+        }
     }
 }
 
@@ -1025,7 +1401,12 @@ mod x86_64_traps {
         let mut ctx = X86_ACTIVE_USER_CTX.lock();
         ctx.pc = frame.rip;
         ctx.sp = frame.rsp;
-        ctx.flags = frame.rflags;
+        let compat_bit = if (frame.cs & 0xFFFC) == 0x20 {
+            crate::traits::USER_CTX_FLAG_COMPAT32
+        } else {
+            0
+        };
+        ctx.flags = (frame.rflags & 0x003F_FFFF) | compat_bit;
         ctx.gpr[0] = frame.rax;
         ctx.gpr[1] = frame.rbx;
         ctx.gpr[2] = frame.rcx;
@@ -1064,8 +1445,11 @@ mod x86_64_traps {
         "    or rax, 0x002",
         "    or rax, r8",
         "    push rax",
-        "    push 0x2b",
+        "    push r9",
         "    push qword ptr [rdi]",
+        "    mov ax, 0x1b",
+        "    mov ds, ax",
+        "    mov es, ax",
         "    mov rax, qword ptr [rdi + 24]",
         "    mov rbx, qword ptr [rdi + 32]",
         "    mov rcx, qword ptr [rdi + 40]",
@@ -1108,6 +1492,7 @@ mod x86_64_traps {
             trap_stack_top: u64,
             user_cr3: u64,
             extra_rflags: u64,
+            user_cs: u64,
         );
         fn x86_exit_user(saved_rsp: u64, kernel_cr3: u64) -> !;
     }
@@ -1140,12 +1525,36 @@ mod x86_64_traps {
             if preempt_on {
                 super::X86_64Hal::arm_user_quantum();
             }
+            // 確保 IA32_EFER.SCE (bit 0) 關閉，使 Ring-3 `syscall (0F 05)` 穩定經 #UD 進入微核心 Linux 人格翻譯層
+            {
+                let efer_lo: u32;
+                let efer_hi: u32;
+                core::arch::asm!(
+                    "rdmsr",
+                    in("ecx") 0xC000_0080u32,
+                    out("eax") efer_lo,
+                    out("edx") efer_hi,
+                    options(nomem, nostack, preserves_flags)
+                );
+                if (efer_lo & 1) != 0 {
+                    let cleared = efer_lo & !1u32;
+                    core::arch::asm!(
+                        "wrmsr",
+                        in("ecx") 0xC000_0080u32,
+                        in("eax") cleared,
+                        in("edx") efer_hi,
+                        options(nomem, nostack, preserves_flags)
+                    );
+                }
+            }
+            let user_cs: u64 = if entry_snapshot.is_compat32() { 0x23 } else { 0x2b };
             x86_enter_user_ctx(
                 &raw const entry_snapshot,
                 X86_SAVED_KERNEL_RSP.as_ptr(),
                 trap_top,
                 user_pt_root,
                 extra_rflags,
+                user_cs,
             );
             if preempt_on {
                 super::X86_64Hal::disarm_user_quantum();
@@ -3752,4 +4161,5 @@ impl ArchHal for MockHal {
     }
 }
 pub mod virtio_mmio_pio;
+pub mod ccw_bus;
 pub mod rtc_power;

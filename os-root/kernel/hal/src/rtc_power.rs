@@ -390,6 +390,28 @@ mod arch_rtc_power {
     }
 }
 
+#[cfg(all(
+    target_os = "none",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))
+))]
+mod arch_rtc_power {
+    use super::SystemPowerAction;
+
+    pub fn read_rtc_unix_secs() -> Option<u64> {
+        None
+    }
+
+    pub fn execute_power_action(_action: SystemPowerAction) {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 #[cfg(not(target_os = "none"))]
 mod arch_rtc_power {
     use super::{datetime_to_unix_secs, SystemPowerAction, MOCK_POWER_ACTION};

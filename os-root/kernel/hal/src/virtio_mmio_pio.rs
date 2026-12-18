@@ -5,8 +5,28 @@ use crate::sync::SpinLock;
 use crate::{ArchHal, HalError, PhysAddr};
 
 /// 跨 x86_64 (4/5-level)、AArch64 (TTBR1 39/48-bit) 與 RISC-V (Sv39/48/57) 皆合法且未佔用之高半核 MMIO 視窗
+#[cfg(target_pointer_width = "64")]
 pub const KERNEL_VIRTIO_MMIO_WINDOW_BASE: u64 = 0xFFFF_FFE0_1000_0000;
+/// 32-bit 核心高 1GiB 空間專用動態 MMIO 視窗（`0xFF40_0000..0xFF42_0000`，避開 `0xFF80_0000` Fixmap 區）
+#[cfg(target_pointer_width = "32")]
+pub const KERNEL_VIRTIO_MMIO_WINDOW_BASE: u64 = 0x0000_0000_FF40_0000;
 pub const MAX_MMIO_SLOTS: usize = 32;
+/// 單頁可重用之跨架構 PCIe ECAM 設定空間視窗（位於 VirtIO MMIO 32 槽位之後，零消耗一般 BAR 槽位）
+pub const KERNEL_PCI_ECAM_WINDOW_VADDR: u64 =
+    KERNEL_VIRTIO_MMIO_WINDOW_BASE + (MAX_MMIO_SLOTS as u64) * 4096;
+
+static PCI_ECAM_BASE: crate::sync::PortableAtomicU64 = crate::sync::PortableAtomicU64::new(0);
+static PCI_ECAM_LOCK: SpinLock<PhysAddr> = SpinLock::new(0);
+
+/// 註冊由 FDT (`pci-host-ecam-generic`) 或 ACPI MCFG 探測所得之 PCIe ECAM 實體基底位址
+pub fn register_pci_ecam_base(ecam_phys: PhysAddr) {
+    PCI_ECAM_BASE.store(ecam_phys & !0xFFF, core::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn pci_ecam_base() -> PhysAddr {
+    PCI_ECAM_BASE.load(core::sync::atomic::Ordering::Acquire)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MmioBusError {
@@ -67,6 +87,7 @@ pub fn host_mock_reset_and_seed_pci(dev_slot: usize, cfg_bytes: &[u8; 256]) {
     *trk = MmioSlotTracker::new();
     let mut bus = HOST_MOCK_BUS.lock();
     *bus = HostMockBusState::new();
+    PCI_ECAM_BASE.store(0, core::sync::atomic::Ordering::Release);
     if dev_slot < 4 {
         bus.pci_cfg[dev_slot] = *cfg_bytes;
     }
@@ -98,7 +119,7 @@ pub fn pci_cfg_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     }
     let aligned_off = offset & 0xFC;
 
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), target_os = "none"))]
     {
         let addr: u32 = 0x8000_0000
             | ((bus as u32) << 16)
@@ -124,7 +145,7 @@ pub fn pci_cfg_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
         val
     }
 
-    #[cfg(all(not(target_arch = "x86_64"), target_os = "none"))]
+    #[cfg(all(not(any(target_arch = "x86_64", target_arch = "x86")), target_os = "none"))]
     {
         let _ = (bus, aligned_off);
         0xFFFF_FFFF
@@ -152,7 +173,7 @@ pub fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     }
     let aligned_off = offset & 0xFC;
 
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), target_os = "none"))]
     {
         let addr: u32 = 0x8000_0000
             | ((bus as u32) << 16)
@@ -176,7 +197,7 @@ pub fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
         }
     }
 
-    #[cfg(all(not(target_arch = "x86_64"), target_os = "none"))]
+    #[cfg(all(not(any(target_arch = "x86_64", target_arch = "x86")), target_os = "none"))]
     {
         let _ = (bus, aligned_off, val);
     }
@@ -188,6 +209,107 @@ pub fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
             let o = aligned_off as usize;
             st.pci_cfg[dev as usize][o..o + 4].copy_from_slice(&val.to_le_bytes());
         }
+    }
+}
+
+
+/// 跨架構 PCI 設定空間讀取：x86/x86_64 走 PIO 0xCF8/0xCFC；ARM64 / LoongArch64 / RISC-V / PPC 若已註冊 ECAM 則走單頁重用 MMIO 視窗
+pub fn pci_cfg_read32_ecam<H, F>(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u8,
+    mut alloc_pt_frame: F,
+) -> u32
+where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    let ecam = pci_ecam_base();
+    if ecam == 0 || dev >= 32 || func >= 8 {
+        return pci_cfg_read32(bus, dev, func, offset);
+    }
+    let aligned_off = (offset & 0xFC) as usize;
+    let cfg_page = ecam
+        .saturating_add((bus as u64) << 20)
+        .saturating_add((dev as u64) << 15)
+        .saturating_add((func as u64) << 12);
+
+    #[cfg(target_os = "none")]
+    {
+        let mut cur_mapped = PCI_ECAM_LOCK.lock();
+        if *cur_mapped != cfg_page {
+            if arch_map_mmio_4k::<H, F>(KERNEL_PCI_ECAM_WINDOW_VADDR, cfg_page, &mut alloc_pt_frame).is_err() {
+                return 0xFFFF_FFFF;
+            }
+            *cur_mapped = cfg_page;
+        }
+        let va = KERNEL_PCI_ECAM_WINDOW_VADDR + (aligned_off as u64);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            let out: u32;
+            core::arch::asm!("ldr {0:w}, [{1}]", out(reg) out, in(reg) va, options(nostack, preserves_flags));
+            out
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            u32::from_le(unsafe { core::ptr::read_volatile((va as usize) as *const u32) })
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (cfg_page, aligned_off, &mut alloc_pt_frame, &PCI_ECAM_LOCK);
+        pci_cfg_read32(bus, dev, func, offset)
+    }
+}
+
+pub fn pci_cfg_write32_ecam<H, F>(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u8,
+    val: u32,
+    mut alloc_pt_frame: F,
+) where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    let ecam = pci_ecam_base();
+    if ecam == 0 || dev >= 32 || func >= 8 {
+        pci_cfg_write32(bus, dev, func, offset, val);
+        return;
+    }
+    let aligned_off = (offset & 0xFC) as usize;
+    let cfg_page = ecam
+        .saturating_add((bus as u64) << 20)
+        .saturating_add((dev as u64) << 15)
+        .saturating_add((func as u64) << 12);
+
+    #[cfg(target_os = "none")]
+    {
+        let mut cur_mapped = PCI_ECAM_LOCK.lock();
+        if *cur_mapped != cfg_page {
+            if arch_map_mmio_4k::<H, F>(KERNEL_PCI_ECAM_WINDOW_VADDR, cfg_page, &mut alloc_pt_frame).is_err() {
+                return;
+            }
+            *cur_mapped = cfg_page;
+        }
+        let va = KERNEL_PCI_ECAM_WINDOW_VADDR + (aligned_off as u64);
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("str {0:w}, [{1}]", in(reg) val, in(reg) va, options(nostack, preserves_flags));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            core::ptr::write_volatile((va as usize) as *mut u32, val.to_le());
+        }
+    }
+
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (cfg_page, aligned_off, &mut alloc_pt_frame);
+        pci_cfg_write32(bus, dev, func, offset, val);
     }
 }
 
@@ -234,6 +356,22 @@ where
     trk.phys_pages[slot] = phys_page;
     trk.count += 1;
     Ok(slot)
+}
+
+#[cfg(all(
+    target_os = "none",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ))
+))]
+fn arch_map_mmio_4k<H, F>(_vaddr: u64, _phys_page: PhysAddr, _alloc_pt: &mut F) -> Result<(), MmioBusError>
+where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    Err(MmioBusError::UnsupportedPagingMode)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -444,7 +582,7 @@ pub fn mmio_read_u8(slot: usize, offset: usize) -> u8 {
         out as u8
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::read_volatile(va as *const u8) }
+    unsafe { core::ptr::read_volatile((va as usize) as *const u8) }
     #[cfg(not(target_os = "none"))]
     { let _ = va; HOST_MOCK_BUS.lock().mmio_pages[slot][offset] }
 }
@@ -456,7 +594,7 @@ pub fn mmio_write_u8(slot: usize, offset: usize, val: u8) {
         core::arch::asm!("strb {0:w}, [{1}]", in(reg) (val as u32), in(reg) va, options(nostack, preserves_flags));
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::write_volatile(va as *mut u8, val) }
+    unsafe { core::ptr::write_volatile((va as usize) as *mut u8, val) }
     #[cfg(not(target_os = "none"))]
     { let _ = va; HOST_MOCK_BUS.lock().mmio_pages[slot][offset] = val; }
 }
@@ -470,7 +608,7 @@ pub fn mmio_read_u16(slot: usize, offset: usize) -> u16 {
         out as u16
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::read_volatile(va as *const u16) }
+    { u16::from_le(unsafe { core::ptr::read_volatile((va as usize) as *const u16) }) }
     #[cfg(not(target_os = "none"))]
     {
         let _ = va;
@@ -486,7 +624,7 @@ pub fn mmio_write_u16(slot: usize, offset: usize, val: u16) {
         core::arch::asm!("strh {0:w}, [{1}]", in(reg) (val as u32), in(reg) va, options(nostack, preserves_flags));
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::write_volatile(va as *mut u16, val) }
+    unsafe { core::ptr::write_volatile((va as usize) as *mut u16, val.to_le()) }
     #[cfg(not(target_os = "none"))]
     {
         let _ = va;
@@ -503,7 +641,7 @@ pub fn mmio_read_u32(slot: usize, offset: usize) -> u32 {
         out
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::read_volatile(va as *const u32) }
+    { u32::from_le(unsafe { core::ptr::read_volatile((va as usize) as *const u32) }) }
     #[cfg(not(target_os = "none"))]
     {
         let _ = va;
@@ -519,7 +657,7 @@ pub fn mmio_write_u32(slot: usize, offset: usize, val: u32) {
         core::arch::asm!("str {0:w}, [{1}]", in(reg) val, in(reg) va, options(nostack, preserves_flags));
     }
     #[cfg(all(not(target_arch = "aarch64"), target_os = "none"))]
-    unsafe { core::ptr::write_volatile(va as *mut u32, val) }
+    unsafe { core::ptr::write_volatile((va as usize) as *mut u32, val.to_le()) }
     #[cfg(not(target_os = "none"))]
     {
         let _ = va;
@@ -593,6 +731,32 @@ pub fn monotonic_micros() -> u64 {
         let t: u64;
         core::arch::asm!("csrr {}, time", out(reg) t, options(nomem, nostack, preserves_flags));
         t / 10 // QEMU RISC-V virt timebase = 10 MHz
+    }
+    #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+    unsafe {
+        let (mut hi1, mut lo, mut hi2): (u32, u32, u32);
+        loop {
+            core::arch::asm!("csrr {}, timeh", out(reg) hi1, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("csrr {}, time", out(reg) lo, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("csrr {}, timeh", out(reg) hi2, options(nomem, nostack, preserves_flags));
+            if hi1 == hi2 {
+                break;
+            }
+        }
+        (((hi1 as u64) << 32) | (lo as u64)) / 10
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "riscv32"
+        ))
+    ))]
+    {
+        static FALLBACK_US: crate::sync::PortableAtomicU64 = crate::sync::PortableAtomicU64::new(0);
+        FALLBACK_US.fetch_add(16_667, core::sync::atomic::Ordering::Relaxed) + 16_667
     }
     #[cfg(not(target_os = "none"))]
     {

@@ -10,7 +10,42 @@ pub enum PhysRegionKind {
     KernelAndModules,
     Framebuffer,
     AcpiReclaimable,
+    /// 硬體低位核心保留頁（例如 IBM Z `s390x` 物理 `0x0000..0x2000` Prefix/Low-Core 區、x86 BIOS IVT/BDA）
+    LowCoreReserved,
     Reserved,
+}
+
+/// 跨架構開機載入器協定種類（解耦 Limine 與 FDT / Multiboot2 / OpenFirmware / IBM Z IPL）
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BootProtocolKind {
+    Limine,
+    FdtDirect,
+    Multiboot2,
+    OpenFirmware,
+    S390Ipl,
+    MockTest,
+}
+
+impl BootProtocolKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Limine => "Limine",
+            Self::FdtDirect => "FDT/Direct",
+            Self::Multiboot2 => "Multiboot2",
+            Self::OpenFirmware => "OpenFirmware",
+            Self::S390Ipl => "s390-IPL",
+            Self::MockTest => "MockTest",
+        }
+    }
+}
+
+/// 平台主 I/O 匯流排拓撲提示（供 VirtioTransport 自動選擇 PCI / FDT-MMIO / s390x-CCW）
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BootIoBusHint {
+    AutoProbe,
+    PciModern,
+    MmioFdt,
+    S390ChannelCcw,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -57,13 +92,60 @@ pub struct BootFontModule {
     pub bytes: &'static [u8],
 }
 
+/// 跨啟動協定 `.lbp` 預載套件模組（統一服務 Limine module、FDT initrd 及 s390x IPL ramdisk）
+#[derive(Copy, Clone, Debug)]
+pub struct BootPackageModule<'a> {
+    pub name: &'a str,
+    pub bytes: &'static [u8],
+}
+
 pub struct BootHandOff<'a> {
+    pub protocol: BootProtocolKind,
+    pub io_bus_hint: BootIoBusHint,
     pub phys_strategy: PhysAccessStrategy,
     pub memory_map: &'a [PhysMemRegion],
     pub framebuffer: Option<FramebufferInfo>,
     pub acpi_rsdp_phys: Option<PhysAddr>,
     pub dtb_phys: Option<PhysAddr>,
     pub font_modules: &'a [BootFontModule],
+    pub package_modules: &'a [BootPackageModule<'a>],
+}
+
+/// 純安全低位實體頁保留切割器：將 `[0, lowcore_end)` 從任何 `Usable` 區段切離為 `LowCoreReserved`，
+/// 防止 `s390x`（`0x0000..0x2000` 硬體 Prefix 區）或 FDT/Multiboot2 裸機誤將物理第 0 頁分配予一般頁框。
+pub fn carve_lowcore_reserved(
+    src: &[PhysMemRegion],
+    lowcore_end: PhysAddr,
+    out: &mut [PhysMemRegion],
+) -> usize {
+    let mut n = 0usize;
+    for r in src {
+        if r.len == 0 || n >= out.len() {
+            continue;
+        }
+        let end = r.base.saturating_add(r.len);
+        if r.kind == PhysRegionKind::Usable && r.base < lowcore_end {
+            let cut = end.min(lowcore_end);
+            out[n] = PhysMemRegion {
+                base: r.base,
+                len: cut - r.base,
+                kind: PhysRegionKind::LowCoreReserved,
+            };
+            n += 1;
+            if cut < end && n < out.len() {
+                out[n] = PhysMemRegion {
+                    base: cut,
+                    len: end - cut,
+                    kind: PhysRegionKind::Usable,
+                };
+                n += 1;
+            }
+        } else {
+            out[n] = *r;
+            n += 1;
+        }
+    }
+    n
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -412,7 +494,8 @@ pub trait ArchHal {
         }
         #[cfg(target_os = "none")]
         unsafe {
-            let dst = (wc_page_vaddr + (in_page_off as u64)) as *mut u8;
+            let Ok(dst_va) = usize::try_from(wc_page_vaddr + (in_page_off as u64)) else { return Err(HalError::InvalidAlignment); };
+            let dst = core::ptr::with_exposed_provenance_mut::<u8>(dst_va);
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
             return Ok(());
         }
@@ -444,7 +527,8 @@ pub trait ArchHal {
         }
         #[cfg(target_os = "none")]
         unsafe {
-            let src = (wc_page_vaddr + (in_page_off as u64)) as *const u8;
+            let Ok(src_va) = usize::try_from(wc_page_vaddr + (in_page_off as u64)) else { return Err(HalError::InvalidAlignment); };
+            let src = core::ptr::with_exposed_provenance::<u8>(src_va);
             core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
             return Ok(());
         }
@@ -533,11 +617,11 @@ pub trait ArchHal {
 static HAL_MOCK_WC_ENABLED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[allow(dead_code)]
-static HAL_MOCK_NATIVE_TLS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+static HAL_MOCK_NATIVE_TLS: crate::sync::PortableAtomicU64 =
+    crate::sync::PortableAtomicU64::new(0);
 #[allow(dead_code)]
-static HAL_MOCK_PERSONALITY_TLS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+static HAL_MOCK_PERSONALITY_TLS: crate::sync::PortableAtomicU64 =
+    crate::sync::PortableAtomicU64::new(0);
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline]
@@ -605,7 +689,7 @@ fn hal_read_x64_fs_gs_msrs() -> (u64, u64) {
 /// 跨架構硬體分頁模式描述（供 kernel/core 零 unsafe 頁表遍歷器使用）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ArchMmuMode {
-    /// x86_64 4 級 (PML4) 或 5 級 (PML5) 4KB 分頁
+    /// x86_64 4 級 (PML4) 或 5 級 (PML5) 4KB 分頁（8-byte PTE，每頁 512 項）
     X86_64 { levels: u8, nx_enabled: bool },
     /// AArch64 4KB 基礎粒度分頁（39-bit 3 級 / 48-bit 4 級，附帶執行期探測之 MAIR 槽位）
     Aarch64 {
@@ -613,8 +697,99 @@ pub enum ArchMmuMode {
         normal_attr_idx: u8,
         device_attr_idx: u8,
     },
-    /// RISC-V 64 Sv39 (3 級) / Sv48 (4 級) / Sv57 (5 級)
+    /// RISC-V 64 Sv39 (3 級) / Sv48 (4 級) / Sv57 (5 級)（8-byte PTE，每頁 512 項）
     Riscv64 { levels: u8 },
+    /// LoongArch64 3 級 / 4 級 4KB 分頁（PWCL/PWCH + LDDIR/LDPTE，8-byte PTE，每頁 512 項）
+    LoongArch64 { levels: u8 },
+    /// RISC-V 32 Sv32 2 級 4KB 分頁（4-byte PTE，每頁 1024 項，支援 34-bit 實體位址）
+    Riscv32Sv32,
+    /// x86 (IA-32) 32-bit 2 級 4KB 分頁（4-byte PDE/PTE，每頁 1024 項）
+    X86_32,
+}
+
+impl ArchMmuMode {
+    #[inline]
+    pub const fn is_32bit_paging(self) -> bool {
+        matches!(self, Self::Riscv32Sv32 | Self::X86_32)
+    }
+
+    #[inline]
+    pub const fn pte_bytes(self) -> usize {
+        if self.is_32bit_paging() { 4 } else { 8 }
+    }
+
+    #[inline]
+    pub const fn entries_per_table(self) -> usize {
+        if self.is_32bit_paging() { 1024 } else { 512 }
+    }
+
+    /// 32-bit 採 3G/1G 切分（User PDE `0..768`，Kernel PDE `768..1024`）；64-bit 採對半切分（User `0..256`，Kernel `256..512`）
+    #[inline]
+    pub const fn user_root_entry_limit(self, cloned_upper_half: bool) -> usize {
+        if self.is_32bit_paging() {
+            if cloned_upper_half { 768 } else { 1024 }
+        } else if cloned_upper_half {
+            256
+        } else {
+            512
+        }
+    }
+
+    /// 建立獨立使用者根頁表時需由核心根頁表複製之位元組起點（32-bit: `3072..4096`；64-bit: `2048..4096`）
+    #[inline]
+    pub const fn kernel_upper_half_byte_offset(self) -> usize {
+        if self.is_32bit_paging() { 3072 } else { 2048 }
+    }
+}
+
+/// 跨 32/64 位元雙軌虛擬位址空間佈局契約（64-bit 高半核 HHDM vs 32-bit 3G/1G + ScopedFixmap）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ArchVmarProfile {
+    pub is_32bit: bool,
+    pub user_vmar_base: u64,
+    pub user_vmar_max_limit: u64,
+    pub kernel_space_base: u64,
+    pub kernel_fb_wc_base: u64,
+    pub kernel_timer_mmio_base: u64,
+    pub kernel_vmm_alias_a: u64,
+    pub kernel_vmm_alias_b: u64,
+    pub kernel_virtio_mmio_base: u64,
+    pub kernel_fixmap_base: u64,
+    pub kernel_fixmap_slots: usize,
+}
+
+impl ArchVmarProfile {
+    pub const fn for_mmu_mode(mode: ArchMmuMode) -> Self {
+        if mode.is_32bit_paging() {
+            Self {
+                is_32bit: true,
+                user_vmar_base: 0x0000_0000,
+                user_vmar_max_limit: 0x0000_0000_BFFF_F000,
+                kernel_space_base: 0x0000_0000_C000_0000,
+                kernel_fb_wc_base: 0x0000_0000_FE00_0000,
+                kernel_timer_mmio_base: 0x0000_0000_FF00_2000,
+                kernel_vmm_alias_a: 0x0000_0000_FF01_0000,
+                kernel_vmm_alias_b: 0x0000_0000_FF02_0000,
+                kernel_virtio_mmio_base: 0x0000_0000_FF40_0000,
+                kernel_fixmap_base: 0x0000_0000_FF80_0000,
+                kernel_fixmap_slots: 32,
+            }
+        } else {
+            Self {
+                is_32bit: false,
+                user_vmar_base: 0x0000_0000_0000_0000,
+                user_vmar_max_limit: 0x0000_7FFF_FFFF_F000,
+                kernel_space_base: 0xFFFF_8000_0000_0000,
+                kernel_fb_wc_base: 0xFFFF_FFFF_4000_0000,
+                kernel_timer_mmio_base: 0xFFFF_FFFF_C000_2000,
+                kernel_vmm_alias_a: 0xFFFF_FFFF_C001_0000,
+                kernel_vmm_alias_b: 0xFFFF_FFFF_C002_0000,
+                kernel_virtio_mmio_base: 0xFFFF_FFE0_1000_0000,
+                kernel_fixmap_base: 0,
+                kernel_fixmap_slots: 0,
+            }
+        }
+    }
 }
 
 
@@ -638,6 +813,9 @@ pub struct UserContext {
 
 const _: () = assert!(core::mem::size_of::<UserContext>() == 280);
 
+/// 使用者態 32-bit Compatibility Mode 旗標（儲存於 UserContext::flags 最高位，不影響硬體 RFLAGS 與 280B 佈局）
+pub const USER_CTX_FLAG_COMPAT32: u64 = 1u64 << 63;
+
 impl UserContext {
     pub const fn empty() -> Self {
         Self {
@@ -654,6 +832,20 @@ impl UserContext {
             sp,
             flags: 0,
             gpr: [0; 32],
+        }
+    }
+
+    #[inline]
+    pub const fn is_compat32(&self) -> bool {
+        (self.flags & USER_CTX_FLAG_COMPAT32) != 0
+    }
+
+    #[inline]
+    pub fn set_compat32(&mut self, enable: bool) {
+        if enable {
+            self.flags |= USER_CTX_FLAG_COMPAT32;
+        } else {
+            self.flags &= !USER_CTX_FLAG_COMPAT32;
         }
     }
 }
