@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "kernel-boot-limine"
+path = "src/main.rs"
+test = false
+bench = false
+
 [dependencies]
 abi = { workspace = true }
 kernel-hal = { workspace = true }
