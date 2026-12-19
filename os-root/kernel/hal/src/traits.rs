@@ -636,6 +636,11 @@ pub trait ArchHal {
             ctx.gpr[2] = native_tls;
             ctx.gpr[21] = personality_tls;
         }
+        #[cfg(all(target_arch = "s390x", target_os = "none"))]
+        {
+            ctx.gpr[12] = native_tls;
+            ctx.gpr[13] = personality_tls;
+        }
     }
 
     /// 讀回當前硬體／UserContext 雙 TLS 暫存器基底 `(native_tls, personality_tls)`
@@ -675,6 +680,10 @@ pub trait ArchHal {
         #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
         {
             return (ctx.gpr[2], ctx.gpr[21]);
+        }
+        #[cfg(all(target_arch = "s390x", target_os = "none"))]
+        {
+            return (ctx.gpr[12], ctx.gpr[13]);
         }
         (0, 0)
     }

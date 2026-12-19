@@ -83,9 +83,11 @@ impl CcwSenseId {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CcwVirtioRev {
-    pub revision: Be32,
-    pub length: Be32,
+    pub revision: Be16,
+    pub length: Be16,
 }
+
+const _: () = assert!(core::mem::size_of::<CcwVirtioRev>() == 4);
 
 /// `CCW_CMD_READ_VQ_CONF` (0x32) 查詢與回傳結構（Big-Endian）
 #[repr(C)]
@@ -290,15 +292,15 @@ mod host_mock {
                 Ok(0)
             }
             CCW_CMD_SET_VIRTIO_REV => {
-                if payload.len() < 8 {
+                if payload.len() < 4 {
                     return Err(CcwError::InvalidPayload);
                 }
-                let rev = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                if rev > 2 {
+                let rev = u16::from_be_bytes([payload[0], payload[1]]) as u32;
+                if rev > 1 {
                     return Err(CcwError::CommandRejected);
                 }
                 dev.revision = rev;
-                Ok(8)
+                Ok(4)
             }
             CCW_CMD_WRITE_STATUS => {
                 if payload.is_empty() {
@@ -420,9 +422,12 @@ pub fn enumerate_virtio_ccw_devices(out: &mut [CcwDeviceInfo]) -> usize {
     {
         host_mock::enumerate(out)
     }
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_arch = "s390x", target_os = "none"))]
     {
-        // 階段 17D 將於 s390x HAL 串接 STSCH / MSCH / SSCH 真實子通道掃描
+        crate::arch::s390x::s390x_ccw_enumerate(out)
+    }
+    #[cfg(all(not(target_arch = "s390x"), target_os = "none"))]
+    {
         let _ = out;
         0
     }
@@ -439,7 +444,11 @@ pub fn ccw_exec_sync(
     {
         host_mock::exec_ccw(schid, cmd_code, dir, payload)
     }
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_arch = "s390x", target_os = "none"))]
+    {
+        crate::arch::s390x::s390x_ccw_exec_sync(schid, cmd_code, dir, payload)
+    }
+    #[cfg(all(not(target_arch = "s390x"), target_os = "none"))]
     {
         let _ = (schid, cmd_code, dir, payload);
         Err(CcwError::UnsupportedArchitecture)
@@ -452,7 +461,11 @@ pub fn ccw_virtio_notify(schid: CcwSubchannelId, vq_idx: u16, cookie: u64) -> u6
     {
         host_mock::notify_diag500(schid, vq_idx, cookie)
     }
-    #[cfg(target_os = "none")]
+    #[cfg(all(target_arch = "s390x", target_os = "none"))]
+    {
+        crate::arch::s390x::s390x_ccw_virtio_notify(schid, vq_idx, cookie)
+    }
+    #[cfg(all(not(target_arch = "s390x"), target_os = "none"))]
     {
         let _ = (schid, vq_idx, cookie);
         0
