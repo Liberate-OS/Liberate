@@ -67,6 +67,10 @@ fn hw_pte_is_user_rx_wx_safe<H: ArchHal>(raw_pte: u64) -> bool {
                 && (raw_pte & (1u64 << 62)) == 0
                 && ((raw_pte >> 2) & 0b11) == 3
         }
+        10 => {
+            // s390x Format-0 PTE: I(0x400)=0 (valid) 且 P(0x200)=1 (read-only RX)
+            (raw_pte & 0x400) == 0 && (raw_pte & 0x200) != 0
+        }
         _ => raw_pte != 0,
     }
 }

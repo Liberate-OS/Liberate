@@ -113,7 +113,7 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             _ => LinuxSyscallOp::Unknown(nr),
         },
         // AArch64 (2)、RISC-V 64 (3) 與 LoongArch64 (9) 共用 Linux asm-generic/unistd.h
-        2 | 3 | 6 | 9 => match nr {
+        2 | 3 | 6 | 9 | 10 => match nr {
             17 => LinuxSyscallOp::GetCwd,
             56 => LinuxSyscallOp::OpenAt,
             57 => LinuxSyscallOp::Close,
@@ -492,6 +492,7 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
                 2 => "aarch64",
                 3 => "riscv64",
             9 => "loongarch64",
+            10 => "s390x",
             6 => "riscv32",
                 _ => "unknown",
             };
@@ -1088,6 +1089,59 @@ pub fn emit_linux_probe_code_bytes(arch_id: u8, code_base: u64) -> Vec<u8> {
             let delta_insns = (((loop_off as isize) - (c.len() as isize)) / 4) as i32;
             emit(&mut c, 0x1400_0000 | ((delta_insns as u32) & 0x03FF_FFFF));
         }
+        // IBM Z (s390x): `svc 0` (0x0A 0x00), %r1=nr, %r2..%r5=args, asm-generic Linux syscalls (>= 17)
+        10 => {
+            let lghi = |b: &mut Vec<u8>, r: u8, imm: i16| {
+                let ib = (imm as u16).to_be_bytes();
+                b.extend_from_slice(&[0xA7, ((r & 0xF) << 4) | 0x09, ib[0], ib[1]]);
+            };
+            let li_u64 = |b: &mut Vec<u8>, r: u8, val: u64| {
+                let lo = (val & 0xFFFF_FFFF) as u32;
+                let hi = (val >> 32) as u32;
+                if hi == 0 && lo <= 0x7FFF {
+                    lghi(b, r, lo as i16);
+                } else {
+                    lghi(b, r, 0);
+                    let lb = lo.to_be_bytes();
+                    b.extend_from_slice(&[0xC0, ((r & 0xF) << 4) | 0x09, lb[0], lb[1], lb[2], lb[3]]); // IILF
+                    if hi != 0 {
+                        let hb = hi.to_be_bytes();
+                        b.extend_from_slice(&[0xC0, ((r & 0xF) << 4) | 0x08, hb[0], hb[1], hb[2], hb[3]]); // IIHF
+                    }
+                }
+            };
+            let lgr = |b: &mut Vec<u8>, r1: u8, r2: u8| {
+                b.extend_from_slice(&[0xB9, 0x04, 0x00, ((r1 & 0xF) << 4) | (r2 & 0xF)]);
+            };
+            let svc0 = |b: &mut Vec<u8>| b.extend_from_slice(&[0x0A, 0x00]);
+
+            // 1. write(1, va_ban, len)
+            li_u64(&mut c, 1, 64); li_u64(&mut c, 2, 1); li_u64(&mut c, 3, va_ban); li_u64(&mut c, 4, STR_BANNER.len() as u64); svc0(&mut c);
+            // 2. openat(-100, va_os, O_RDONLY, 0) -> %r8 = fd
+            li_u64(&mut c, 1, 56); lghi(&mut c, 2, -100); li_u64(&mut c, 3, va_os); li_u64(&mut c, 4, O_RDONLY); li_u64(&mut c, 5, 0); svc0(&mut c);
+            lgr(&mut c, 8, 2);
+            // 3. read(%r8, BUF_VA, 192) -> %r9 = n
+            li_u64(&mut c, 1, 63); lgr(&mut c, 2, 8); li_u64(&mut c, 3, BUF_VA); li_u64(&mut c, 4, 192); svc0(&mut c);
+            lgr(&mut c, 9, 2);
+            // 4. write(1, BUF_VA, %r9)
+            li_u64(&mut c, 1, 64); li_u64(&mut c, 2, 1); li_u64(&mut c, 3, BUF_VA); lgr(&mut c, 4, 9); svc0(&mut c);
+            // 5. close(%r8)
+            li_u64(&mut c, 1, 57); lgr(&mut c, 2, 8); svc0(&mut c);
+            // 6. openat(-100, va_out, O_RDWR|O_CREAT|O_TRUNC, 0644) -> %r8 = fd2
+            li_u64(&mut c, 1, 56); lghi(&mut c, 2, -100); li_u64(&mut c, 3, va_out);
+            li_u64(&mut c, 4, O_RDWR | O_CREAT | O_TRUNC); li_u64(&mut c, 5, 0o644); svc0(&mut c);
+            lgr(&mut c, 8, 2);
+            // 7. write(%r8, va_data, len)
+            li_u64(&mut c, 1, 64); lgr(&mut c, 2, 8); li_u64(&mut c, 3, va_data); li_u64(&mut c, 4, STR_FILE_DATA.len() as u64); svc0(&mut c);
+            // 8. close(%r8)
+            li_u64(&mut c, 1, 57); lgr(&mut c, 2, 8); svc0(&mut c);
+            // 9. loop: sched_yield (124)
+            let loop_off = c.len();
+            li_u64(&mut c, 1, 124); svc0(&mut c);
+            let rel_hw = ((loop_off as isize) - (c.len() as isize)) / 2;
+            let rb = (rel_hw as i16).to_be_bytes();
+            c.extend_from_slice(&[0xA7, 0xF4, rb[0], rb[1]]); // BRC 15, rel_hw
+        }
         // RISC-V 64: `ecall` (0x00000073) + asm-generic Linux syscalls
         _ => {
             let emit = |b: &mut Vec<u8>, insn: u32| b.extend_from_slice(&insn.to_le_bytes());
@@ -1398,3 +1452,4 @@ mod tests {
         }
     }
 }
+

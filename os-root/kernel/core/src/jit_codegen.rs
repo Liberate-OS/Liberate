@@ -60,6 +60,7 @@ pub enum JitTargetArch {
     Riscv64,
     Riscv32,
     LoongArch64,
+    S390x,
 }
 
 impl JitTargetArch {
@@ -70,6 +71,7 @@ impl JitTargetArch {
             3 => Some(Self::Riscv64),
             6 => Some(Self::Riscv32),
             9 => Some(Self::LoongArch64),
+            10 => Some(Self::S390x),
             _ => None,
         }
     }
@@ -81,12 +83,13 @@ impl JitTargetArch {
             Self::Riscv64 => "riscv64",
             Self::Riscv32 => "riscv32",
             Self::LoongArch64 => "loongarch64",
+            Self::S390x => "s390x",
         }
     }
 
     pub const fn memory_model(self) -> HostMemoryModel {
         match self {
-            Self::X86_64 => HostMemoryModel::StrongTso,
+            Self::X86_64 | Self::S390x => HostMemoryModel::StrongTso,
             Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 => HostMemoryModel::WeaklyOrdered,
         }
     }
@@ -162,6 +165,11 @@ pub fn prepare_jit_user_context(
             ctx.gpr[4] = state_vaddr;
             ctx.gpr[5] = guest_mem_vaddr;
         }
+        10 => {
+            // s390x ELF64 ABI: %r2 (gpr[2]) = state_ptr, %r3 (gpr[3]) = guest_mem_base
+            ctx.gpr[2] = state_vaddr;
+            ctx.gpr[3] = guest_mem_vaddr;
+        }
         _ => {
             ctx.gpr[0] = state_vaddr;
             ctx.gpr[1] = guest_mem_vaddr;
@@ -199,6 +207,12 @@ pub fn fill_arch_trap_padding(arch: JitTargetArch, dst: &mut [u8]) {
             let brk = 0x002A_0000u32.to_le_bytes(); // break 0
             for chunk in dst.chunks_mut(4) {
                 chunk.copy_from_slice(&brk[..chunk.len()]);
+            }
+        }
+        JitTargetArch::S390x => {
+            let trap = 0x0001u16.to_be_bytes(); // Operation Exception (0x0001)
+            for chunk in dst.chunks_mut(2) {
+                chunk.copy_from_slice(&trap[..chunk.len()]);
             }
         }
     }
@@ -1601,6 +1615,312 @@ fn emit_loongarch64_block(
     Ok(())
 }
 
+
+// ============================================================================
+// 後端 5：IBM z/Architecture (s390x) 原生大端機器碼生成器
+// ABI: %r2 = state_ptr (Little-Endian GuestCpuState), %r3 = guest_mem_base
+// 利用硬體 LRVG (0xE3..0F) / STRVG (0xE3..2F) 零開銷直讀直寫 LE 狀態欄位
+// Scratch: %r8, %r9, %r10, %r11；StrongTso 記憶體模型（零額外 TSO 柵欄）
+// ============================================================================
+
+const S390_R1: u8 = 1;
+const S390_R2: u8 = 2;
+const S390_R3: u8 = 3;
+const S390_R4: u8 = 4;
+const S390_R8: u8 = 8;
+const S390_R9: u8 = 9;
+const S390_R10: u8 = 10;
+const S390_R11: u8 = 11;
+
+fn s390_rre(em: &mut CodeEmitter<'_>, op2: u8, r1: u8, r2: u8) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0xB9, op2, 0x00, (r1 << 4) | (r2 & 0x0F)])
+}
+
+fn s390_ri_a7(em: &mut CodeEmitter<'_>, minor: u8, r1: u8, imm: i16) -> Result<(), JitCodegenError> {
+    let ib = imm.to_be_bytes();
+    em.emit_bytes(&[0xA7, (r1 << 4) | (minor & 0x0F), ib[0], ib[1]])
+}
+
+fn s390_ril_c0(em: &mut CodeEmitter<'_>, minor: u8, r1: u8, imm: u32) -> Result<(), JitCodegenError> {
+    let ib = imm.to_be_bytes();
+    em.emit_bytes(&[0xC0, (r1 << 4) | (minor & 0x0F), ib[0], ib[1], ib[2], ib[3]])
+}
+
+fn s390_rxy(
+    em: &mut CodeEmitter<'_>,
+    op1: u8,
+    op2: u8,
+    r1: u8,
+    x2: u8,
+    b2: u8,
+    disp: u32,
+) -> Result<(), JitCodegenError> {
+    let dl = (disp & 0xFFF) as u16;
+    let dh = ((disp >> 12) & 0xFF) as u8;
+    em.emit_bytes(&[
+        op1,
+        (r1 << 4) | (x2 & 0x0F),
+        (b2 << 4) | (((dl >> 8) as u8) & 0x0F),
+        (dl & 0xFF) as u8,
+        dh,
+        op2,
+    ])
+}
+
+fn s390_rsy_shift(
+    em: &mut CodeEmitter<'_>,
+    op2: u8,
+    r1: u8,
+    r3: u8,
+    shift: u8,
+) -> Result<(), JitCodegenError> {
+    em.emit_bytes(&[0xEB, (r1 << 4) | (r3 & 0x0F), 0x00, shift & 0x3F, 0x00, op2])
+}
+
+fn s390_lrvg_state(em: &mut CodeEmitter<'_>, rd: u8, off: u32) -> Result<(), JitCodegenError> {
+    s390_rxy(em, 0xE3, 0x0F, rd, 0, S390_R2, off) // LRVG rd, off(%r2)
+}
+
+fn s390_strvg_state(em: &mut CodeEmitter<'_>, rs: u8, off: u32) -> Result<(), JitCodegenError> {
+    s390_rxy(em, 0xE3, 0x2F, rs, 0, S390_R2, off) // STRVG rs, off(%r2)
+}
+
+fn s390_load_u64(em: &mut CodeEmitter<'_>, rd: u8, val: u64) -> Result<(), JitCodegenError> {
+    let hi = (val >> 32) as u32;
+    let lo = val as u32;
+    if hi == 0 {
+        if lo <= 0x7FFF {
+            s390_ri_a7(em, 0x09, rd, lo as i16) // LGHI rd, lo
+        } else {
+            s390_ril_c0(em, 0x0F, rd, lo) // LLILF rd, lo
+        }
+    } else {
+        s390_ril_c0(em, 0x0E, rd, hi)?; // LLIHF rd, hi
+        if lo != 0 {
+            s390_ril_c0(em, 0x0D, rd, lo)?; // OILF rd, lo
+        }
+        Ok(())
+    }
+}
+
+fn s390_mask_r8_u8(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    s390_ri_a7(em, 0x09, S390_R11, 0x00FF)?;
+    s390_rre(em, 0x80, S390_R8, S390_R11) // NGR %r8, %r11
+}
+
+fn s390_update_zn_from_r8(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    s390_lrvg_state(em, S390_R9, OFF_FLAGS)?;
+    s390_ri_a7(em, 0x09, S390_R11, -4)?;
+    s390_rre(em, 0x80, S390_R9, S390_R11)?; // flags &= !3
+    // Z flag: %r8 == 0 -> bit 0
+    s390_rre(em, 0x02, S390_R8, S390_R8)?;  // LTGR %r8, %r8
+    s390_ri_a7(em, 0x09, S390_R10, 1)?;
+    em.emit_bytes(&[0xA7, 0x84, 0x00, 0x04])?; // BRC 8, +8 bytes
+    s390_ri_a7(em, 0x09, S390_R10, 0)?;
+    s390_rre(em, 0x81, S390_R9, S390_R10)?; // OGR %r9, %r10
+    // N flag: (%r8 >> 6) & 2 -> bit 1
+    s390_rsy_shift(em, 0x0C, S390_R10, S390_R8, 6)?; // SRLG %r10, %r8, 6
+    s390_ri_a7(em, 0x09, S390_R11, 2)?;
+    s390_rre(em, 0x80, S390_R10, S390_R11)?;
+    s390_rre(em, 0x81, S390_R9, S390_R10)?;
+    s390_strvg_state(em, S390_R9, OFF_FLAGS)
+}
+
+fn s390_update_zn_carry_from_raw_r8(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    // N|C = (%r8 >> 6) & 6
+    s390_rsy_shift(em, 0x0C, S390_R10, S390_R8, 6)?; // SRLG %r10, %r8, 6
+    s390_ri_a7(em, 0x09, S390_R11, 6)?;
+    s390_rre(em, 0x80, S390_R10, S390_R11)?;
+    if invert_carry {
+        s390_ril_c0(em, 0x07, S390_R10, 4)?; // XILF %r10, 4
+    }
+    s390_mask_r8_u8(em)?;
+    s390_lrvg_state(em, S390_R9, OFF_FLAGS)?;
+    s390_ri_a7(em, 0x09, S390_R11, -8)?;
+    s390_rre(em, 0x80, S390_R9, S390_R11)?; // flags &= !7
+    s390_rre(em, 0x81, S390_R9, S390_R10)?; // apply N|C
+    // Z flag: %r8 == 0 -> bit 0
+    s390_rre(em, 0x02, S390_R8, S390_R8)?;
+    s390_ri_a7(em, 0x09, S390_R10, 1)?;
+    em.emit_bytes(&[0xA7, 0x84, 0x00, 0x04])?; // BRC 8, +8 bytes
+    s390_ri_a7(em, 0x09, S390_R10, 0)?;
+    s390_rre(em, 0x81, S390_R9, S390_R10)?;
+    s390_strvg_state(em, S390_R9, OFF_FLAGS)
+}
+
+fn emit_s390x_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as i16;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_bytes(&[0x07, 0x00])?, // bcr 0, 0
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                s390_ri_a7(em, 0x09, S390_R8, imm as i16)?;
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    s390_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                s390_lrvg_state(em, S390_R8, (src.idx() * 8) as u32)?;
+                s390_mask_r8_u8(em)?;
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    s390_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                s390_lrvg_state(em, S390_R8, (lhs.idx() * 8) as u32)?;
+                s390_mask_r8_u8(em)?;
+                s390_lrvg_state(em, S390_R9, (rhs.idx() * 8) as u32)?;
+                s390_ri_a7(em, 0x09, S390_R11, 0x00FF)?;
+                s390_rre(em, 0x80, S390_R9, S390_R11)?;
+                s390_rre(em, 0x08, S390_R8, S390_R9)?; // AGR %r8, %r9
+                if update_flags {
+                    s390_update_zn_carry_from_raw_r8(em, false)?;
+                } else {
+                    s390_mask_r8_u8(em)?;
+                }
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                s390_lrvg_state(em, S390_R8, (src.idx() * 8) as u32)?;
+                s390_mask_r8_u8(em)?;
+                s390_ri_a7(em, 0x0B, S390_R8, imm as i16)?; // AGHI %r8, imm
+                if update_flags {
+                    s390_update_zn_carry_from_raw_r8(em, false)?;
+                } else {
+                    s390_mask_r8_u8(em)?;
+                }
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                s390_lrvg_state(em, S390_R8, (src.idx() * 8) as u32)?;
+                s390_mask_r8_u8(em)?;
+                s390_ri_a7(em, 0x09, S390_R9, imm as i16)?;
+                s390_rre(em, 0x09, S390_R8, S390_R9)?; // SGR %r8, %r9
+                if update_flags {
+                    s390_update_zn_carry_from_raw_r8(em, true)?;
+                } else {
+                    s390_mask_r8_u8(em)?;
+                }
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                s390_lrvg_state(em, S390_R8, (src.idx() * 8) as u32)?;
+                s390_ril_c0(em, 0x07, S390_R8, imm as u32)?; // XILF %r8, imm
+                s390_mask_r8_u8(em)?;
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    s390_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                s390_load_u64(em, S390_R9, guest_addr as u64)?;
+                s390_rxy(em, 0xE3, 0x90, S390_R8, S390_R9, S390_R3, 0)?; // LLGC %r8, 0(%r9,%r3)
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    s390_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                s390_lrvg_state(em, S390_R9, (index.idx() * 8) as u32)?;
+                s390_ri_a7(em, 0x09, S390_R11, 0x00FF)?;
+                s390_rre(em, 0x80, S390_R9, S390_R11)?;
+                s390_load_u64(em, S390_R10, base_addr as u64)?;
+                s390_rre(em, 0x08, S390_R9, S390_R10)?; // AGR %r9, %r10
+                s390_rxy(em, 0xE3, 0x90, S390_R8, S390_R9, S390_R3, 0)?; // LLGC %r8, 0(%r9,%r3)
+                s390_strvg_state(em, S390_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    s390_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                s390_lrvg_state(em, S390_R8, (src.idx() * 8) as u32)?;
+                s390_load_u64(em, S390_R9, guest_addr as u64)?;
+                // RX STC %r8, 0(%r9,%r3) (可由 s390x_decode_exact_fault_va 精確解碼 SMC 斷頁 byte)
+                em.emit_bytes(&[0x42, (S390_R8 << 4) | S390_R9, S390_R3 << 4, 0x00])?;
+            }
+            IrOp::Fence { kind } => {
+                let _ = kind;
+                em.emit_bytes(&[0x07, 0xE0])?; // bcr 14, 0 (fast serialization)
+                s390_lrvg_state(em, S390_R9, OFF_FENCES)?;
+                s390_ri_a7(em, 0x0B, S390_R9, 1)?;
+                s390_strvg_state(em, S390_R9, OFF_FENCES)?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                s390_lrvg_state(em, S390_R9, OFF_RETIRED)?;
+                s390_ri_a7(em, 0x0B, S390_R9, total_ops)?;
+                s390_strvg_state(em, S390_R9, OFF_RETIRED)?;
+
+                s390_load_u64(em, S390_R8, next_pc)?;
+                s390_strvg_state(em, S390_R8, OFF_PC)?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        s390_ri_a7(em, 0x09, S390_R2, reason_to_u32(reason) as i16)?;
+                        em.emit_bytes(&[0x07, 0xFE])?; // br %r14
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        let tag = pack_jit_exit_tag(reason, next_pc);
+                        s390_load_u64(em, S390_R2, tag)?;
+                        s390_ri_a7(em, 0x09, S390_R4, 0)?; // 清除 args[2] 防止誤撞 JIT3 哨兵
+                        s390_ri_a7(em, 0x09, S390_R1, 2)?; // SyscallId::ThreadExit
+                        em.emit_bytes(&[0x0A, 0x00])?;     // svc 0
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 統一跨架構 IR 後端編譯入口：將 `IrBlock` 直接編譯為指定目標架構之原生機器碼
 pub fn compile_ir_block(
     arch: JitTargetArch,
@@ -1616,6 +1936,7 @@ pub fn compile_ir_block(
         JitTargetArch::Riscv64 => emit_riscv64_block(ir, epilogue, &mut em)?,
         JitTargetArch::Riscv32 => emit_riscv32_block(ir, epilogue, &mut em)?,
         JitTargetArch::LoongArch64 => emit_loongarch64_block(ir, epilogue, &mut em)?,
+        JitTargetArch::S390x => emit_s390x_block(ir, epilogue, &mut em)?,
     }
     Ok(CompiledNativeInfo {
         arch,
@@ -1834,6 +2155,7 @@ impl WxJitCodeCache {
 
         if stage_paddr != expected_paddr || exec_paddr != expected_paddr {
             let _ = vmar.unmap::<H>(self.stage_rw_vaddr, pt_root, mode);
+            H::set_page_storage_key(expected_paddr, 0x80);
             zeroize_bytes(&mut self.scratch);
             return Err(JitCodegenError::AliasMismatch);
         }
@@ -1844,6 +2166,8 @@ impl WxJitCodeCache {
             frame_buf[in_page_off..in_page_off + JIT_SLOT_STRIDE].copy_from_slice(scratch_copy);
         });
         let unmap_res = vmar.unmap::<H>(self.stage_rw_vaddr, pt_root, mode);
+        // 還原 s390x 實體頁 Storage Key 為 User (ACC=8)，防止無 USER 權限之 staging 視窗覆寫 RX 頁權限
+        H::set_page_storage_key(expected_paddr, 0x80);
         zeroize_bytes(&mut self.scratch);
 
         write_res.map_err(VmmError::Hal)?;
@@ -2184,4 +2508,32 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn verify_s390x_big_endian_jit_backend_and_strong_tso() {
+        assert_eq!(JitTargetArch::S390x.memory_model(), HostMemoryModel::StrongTso);
+        assert_eq!(JitTargetArch::S390x.name(), "s390x");
+        let ctx = prepare_jit_user_context(10, 0x40_0000, 0x80_1000, 0x60_0000, 0x70_0000);
+        assert_eq!(ctx.gpr[2], 0x60_0000);
+        assert_eq!(ctx.gpr[3], 0x70_0000);
+        let code = [0xA9u8, 0x10, 0x69, 0x05, 0x8D, 0x01, 0x02, 0x60]; // LDA #$10; ADC #$05; STA $0201; RTS
+        let ir = translate_guest_block(
+            GuestIsa::Mos6502,
+            0x0200,
+            &code,
+            JitTargetArch::S390x.memory_model(),
+            true,
+        )
+        .unwrap();
+        let mut out = [0u8; JIT_SLOT_STRIDE];
+        let info = compile_ir_block(JitTargetArch::S390x, &ir, JitEpilogueKind::SyscallExit, &mut out).unwrap();
+        assert_eq!(info.fences_emitted, 0);
+        assert!(info.native_len > 0 && info.native_len < JIT_SLOT_STRIDE);
+        // 驗證結尾使用 0x0001 Operation Exception 陷阱填充，且最後以 svc 0 (0A 00) 結束
+        assert_eq!(&out[info.native_len - 2..info.native_len], &[0x0A, 0x00]);
+        assert_eq!(&out[JIT_SLOT_STRIDE - 2..JIT_SLOT_STRIDE], &[0x00, 0x01]);
+        // 驗證包含 LRVG (E3..0F) 與 STRVG (E3..2F) 及 STC (42)
+        assert!(out[..info.native_len].contains(&0x42));
+        assert!(out[..info.native_len].windows(2).any(|w| w[0] == 0xE3));
+    }
 }

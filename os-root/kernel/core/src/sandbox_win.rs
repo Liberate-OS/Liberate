@@ -175,7 +175,7 @@ fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
         let route_to_linux = match st.abi_mode {
             SyscallAbiMode::LiberateNative => false,
             SyscallAbiMode::StrictLinuxPosix => true,
-            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3 || st.arch_id == 6 || st.arch_id == 9) && nr >= 17,
+            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3 || st.arch_id == 6 || st.arch_id == 9 || st.arch_id == 10) && nr >= 17,
         };
         if route_to_linux {
             st.pending_nr = nr;
@@ -1473,6 +1473,321 @@ fn emit_loongarch64_sandbox_app() -> Vec<u8> {
     e.to_bytes()
 }
 
+struct S390xSandboxAsm {
+    buf: Vec<u8>,
+}
+
+impl S390xSandboxAsm {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(640),
+        }
+    }
+    fn pos(&self) -> usize {
+        self.buf.len()
+    }
+    fn emit(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+    fn lghi(&mut self, r: u8, imm16: i16) {
+        let hi = ((r & 0xF) << 4) | 0x09;
+        let ib = (imm16 as u16).to_be_bytes();
+        self.emit(&[0xA7, hi, ib[0], ib[1]]);
+    }
+    fn aghi(&mut self, r: u8, imm16: i16) {
+        let hi = ((r & 0xF) << 4) | 0x0B;
+        let ib = (imm16 as u16).to_be_bytes();
+        self.emit(&[0xA7, hi, ib[0], ib[1]]);
+    }
+    fn li32(&mut self, r: u8, val: u32) {
+        self.lghi(r, 0);
+        let hi = ((r & 0xF) << 4) | 0x09; // IILF r, val
+        let vb = val.to_be_bytes();
+        self.emit(&[0xC0, hi, vb[0], vb[1], vb[2], vb[3]]);
+    }
+    fn rre(&mut self, op2: u8, r1: u8, r2: u8) {
+        self.emit(&[0xB9, op2, 0x00, ((r1 & 0xF) << 4) | (r2 & 0xF)]);
+    }
+    fn lgr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x04, r1, r2);
+    }
+    fn agr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x08, r1, r2);
+    }
+    fn lgfr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x14, r1, r2);
+    }
+    fn llgfr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x16, r1, r2);
+    }
+    fn cgr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x20, r1, r2);
+    }
+    fn clgr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x21, r1, r2);
+    }
+    fn ngr(&mut self, r1: u8, r2: u8) {
+        self.rre(0x80, r1, r2);
+    }
+    fn sllg(&mut self, r1: u8, r3: u8, sh: u16) {
+        let b1 = ((r1 & 0xF) << 4) | (r3 & 0xF);
+        let d = (sh & 0xFFF).to_be_bytes();
+        self.emit(&[0xEB, b1, d[0], d[1], 0x00, 0x0D]);
+    }
+    fn rxy(&mut self, op2: u8, r1: u8, base: u8, disp12: u16) {
+        let b1 = (r1 & 0xF) << 4;
+        let bd = (((base as u16) & 0xF) << 12) | (disp12 & 0xFFF);
+        let d = bd.to_be_bytes();
+        self.emit(&[0xE3, b1, d[0], d[1], 0x00, op2]);
+    }
+    /// LRV (0xE3..0x1E): 自 Big-Endian s390x 直接載入 Little-Endian 32-bit 信箱欄位
+    fn lrv(&mut self, r1: u8, base: u8, disp12: u16) {
+        self.rxy(0x1E, r1, base, disp12);
+    }
+    /// STRV (0xE3..0x3E): 自 Big-Endian s390x 直接寫入 Little-Endian 32-bit 信箱／畫布像素
+    fn strv(&mut self, r1: u8, base: u8, disp12: u16) {
+        self.rxy(0x3E, r1, base, disp12);
+    }
+    /// LLGC (0xE3..0x90): 讀取單一無號位元組（供 #PF 越權讀取 0x00C0_0042 觸發硬體 DAT 保護例外）
+    fn llgc(&mut self, r1: u8, base: u8, disp12: u16) {
+        self.rxy(0x90, r1, base, disp12);
+    }
+    fn svc0(&mut self) {
+        self.emit(&[0x0A, 0x00]);
+    }
+    fn brcl_placeholder(&mut self, mask: u8) -> usize {
+        let at = self.pos();
+        self.emit(&[0xC0, ((mask & 0xF) << 4) | 0x04, 0, 0, 0, 0]);
+        at
+    }
+    fn patch_brcl(&mut self, at: usize, target: usize) {
+        let rel_hw = ((target as isize - at as isize) / 2) as i32;
+        self.buf[at + 2..at + 6].copy_from_slice(&rel_hw.to_be_bytes());
+    }
+    fn to_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+/// 生成原生 IBM Z (`s390x`) Problem-State 沙盒畫布行程（以 LRV/STRV 對齊 LE 信箱與畫布協定）
+fn emit_s390x_sandbox_app() -> Vec<u8> {
+    let mut e = S390xSandboxAsm::new();
+    // %r8=MAILBOX, %r9=CANVAS, %r10=need_clear(1), %r11=seq(0), %r12=bg, %r13=accent, %r14=brush
+    e.li32(8, SANDBOX_MAILBOX_VADDR as u32);
+    e.li32(9, SANDBOX_CANVAS_VADDR as u32);
+    e.lghi(10, 1);
+    e.lghi(11, 0);
+
+    let loop_start = e.pos();
+
+    // 1. 讀取並清零 MENU_CMD_IN (%r2)
+    e.lrv(2, 8, MAILBOX_OFF_MENU_CMD_IN as u16);
+    e.llgfr(2, 2);
+    e.lghi(3, 0);
+    e.clgr(2, 3);
+    let j_no_cmd = e.brcl_placeholder(8); // JE
+    e.strv(3, 8, MAILBOX_OFF_MENU_CMD_IN as u16);
+
+    // cmd == 900 (#HANG): 驗證 s390x SCKC Clock Comparator 搶佔
+    e.lghi(3, SANDBOX_CMD_TRIGGER_HANG as i16);
+    e.clgr(2, 3);
+    let j_not_hang = e.brcl_placeholder(7); // JNE
+    let hang_pc = e.pos();
+    let j_hang = e.brcl_placeholder(15);
+    e.patch_brcl(j_hang, hang_pc);
+    e.patch_brcl(j_not_hang, e.pos());
+
+    // cmd == 901 (#PF): 越權讀取 0x00C0_0042 觸發硬體 DAT + Storage Key 隔離
+    e.lghi(3, SANDBOX_CMD_TRIGGER_FAULT as i16);
+    e.clgr(2, 3);
+    let j_not_pf = e.brcl_placeholder(7);
+    e.li32(4, SANDBOX_FAULT_TARGET as u32);
+    e.llgc(2, 4, 0);
+    e.patch_brcl(j_not_pf, e.pos());
+
+    // cmd == 902 (Exit): ThreadExit(0)
+    e.lghi(3, SANDBOX_CMD_GRACEFUL_EXIT as i16);
+    e.clgr(2, 3);
+    let j_not_exit = e.brcl_placeholder(7);
+    e.lghi(1, SyscallId::ThreadExit as i16);
+    e.lghi(2, 0);
+    e.svc0();
+    e.patch_brcl(j_not_exit, e.pos());
+
+    for &(cmd, th) in &[
+        (SANDBOX_CMD_THEME_VIOLET, 0i16),
+        (SANDBOX_CMD_THEME_EMERALD, 1i16),
+        (SANDBOX_CMD_THEME_AMBER, 2i16),
+    ] {
+        e.lghi(3, cmd as i16);
+        e.clgr(2, 3);
+        let j_ne = e.brcl_placeholder(7);
+        e.lghi(4, th);
+        e.strv(4, 8, MAILBOX_OFF_APP_THEME as u16);
+        e.lghi(10, 1);
+        e.patch_brcl(j_ne, e.pos());
+    }
+
+    e.lghi(3, SANDBOX_CMD_CLEAR_CANVAS as i16);
+    e.clgr(2, 3);
+    let j_not_clr = e.brcl_placeholder(7);
+    e.lghi(10, 1);
+    e.patch_brcl(j_not_clr, e.pos());
+    e.patch_brcl(j_no_cmd, e.pos());
+
+    // 2. 載入主題三色：%r12=bg, %r13=accent, %r14=brush
+    e.li32(12, BG_VIOLET);
+    e.li32(13, ACCENT_VIOLET);
+    e.li32(14, BRUSH_VIOLET);
+    e.lrv(2, 8, MAILBOX_OFF_APP_THEME as u16);
+    e.llgfr(2, 2);
+    e.lghi(3, 1);
+    e.clgr(2, 3);
+    let j_not_em = e.brcl_placeholder(7);
+    e.li32(12, BG_EMERALD);
+    e.li32(13, ACCENT_EMERALD);
+    e.li32(14, BRUSH_EMERALD);
+    e.patch_brcl(j_not_em, e.pos());
+    e.lghi(3, 2);
+    e.clgr(2, 3);
+    let j_not_am = e.brcl_placeholder(7);
+    e.li32(12, BG_AMBER);
+    e.li32(13, ACCENT_AMBER);
+    e.li32(14, BRUSH_AMBER);
+    e.patch_brcl(j_not_am, e.pos());
+
+    // 3. 若 need_clear != 0：填滿畫布底色與頂部 4px 強調條
+    e.lghi(3, 0);
+    e.clgr(10, 3);
+    let j_skip_clr = e.brcl_placeholder(8);
+    e.lghi(10, 0);
+    e.lgr(2, 9);
+    e.li32(3, (USER_WIN_CANVAS_WIDTH * USER_WIN_CANVAS_HEIGHT * 4) as u32);
+    e.agr(3, 9);
+    let bg_loop = e.pos();
+    e.strv(12, 2, 0);
+    e.aghi(2, 4);
+    e.clgr(2, 3);
+    let j_bg = e.brcl_placeholder(4); // JL
+    e.patch_brcl(j_bg, bg_loop);
+
+    e.lgr(2, 9);
+    e.li32(3, (USER_WIN_CANVAS_WIDTH * 4 * 4) as u32);
+    e.agr(3, 9);
+    let ac_loop = e.pos();
+    e.strv(13, 2, 0);
+    e.aghi(2, 4);
+    e.clgr(2, 3);
+    let j_ac = e.brcl_placeholder(4);
+    e.patch_brcl(j_ac, ac_loop);
+    e.patch_brcl(j_skip_clr, e.pos());
+
+    // 4. 心跳條 (y = 6..10)
+    e.li32(2, (6 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.agr(2, 9);
+    e.li32(3, (10 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.agr(3, 9);
+    let hb_clr = e.pos();
+    e.strv(12, 2, 0);
+    e.aghi(2, 4);
+    e.clgr(2, 3);
+    let j_hb_clr = e.brcl_placeholder(4);
+    e.patch_brcl(j_hb_clr, hb_clr);
+
+    e.sllg(4, 11, 2);
+    e.li32(5, 0xFF);
+    e.ngr(4, 5);
+    e.aghi(4, 24);
+    e.sllg(4, 4, 2);
+    e.li32(5, (6 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.agr(5, 9);
+    e.agr(5, 4);
+    e.lghi(6, 4);
+    let hb_row = e.pos();
+    e.lgr(2, 5);
+    e.lgr(3, 5);
+    e.aghi(3, 20 * 4);
+    let hb_px = e.pos();
+    e.strv(14, 2, 0);
+    e.aghi(2, 4);
+    e.clgr(2, 3);
+    let j_hb_px = e.brcl_placeholder(4);
+    e.patch_brcl(j_hb_px, hb_px);
+    e.aghi(5, (USER_WIN_CANVAS_WIDTH * 4) as i16);
+    e.aghi(6, -1);
+    e.lghi(7, 0);
+    e.clgr(6, 7);
+    let j_hb_row = e.brcl_placeholder(7);
+    e.patch_brcl(j_hb_row, hb_row);
+
+    // 5. 滑鼠左鍵 6x6 筆刷繪圖
+    e.lrv(2, 8, MAILBOX_OFF_POINTER_BTN as u16);
+    e.llgfr(2, 2);
+    e.lghi(3, 1);
+    e.ngr(2, 3);
+    e.lghi(3, 0);
+    e.clgr(2, 3);
+    let j_no_btn = e.brcl_placeholder(8);
+    e.lrv(3, 8, MAILBOX_OFF_POINTER_X as u16);
+    e.lgfr(3, 3);
+    e.lrv(4, 8, MAILBOX_OFF_POINTER_Y as u16);
+    e.lgfr(4, 4);
+    e.lghi(5, 0);
+    e.cgr(3, 5);
+    let j_x_lt = e.brcl_placeholder(4);
+    e.lghi(5, (USER_WIN_CANVAS_WIDTH - 6) as i16);
+    e.cgr(3, 5);
+    let j_x_ge = e.brcl_placeholder(10); // JGE (CC=0|2)
+    e.lghi(5, 12);
+    e.cgr(4, 5);
+    let j_y_lt = e.brcl_placeholder(4);
+    e.lghi(5, (USER_WIN_CANVAS_HEIGHT - 6) as i16);
+    e.cgr(4, 5);
+    let j_y_ge = e.brcl_placeholder(10);
+
+    e.sllg(5, 4, 10);
+    e.sllg(6, 4, 8);
+    e.agr(5, 6);
+    e.sllg(6, 3, 2);
+    e.agr(5, 6);
+    e.agr(5, 9);
+    e.lghi(6, 6);
+    let br_row = e.pos();
+    e.lgr(2, 5);
+    e.lgr(3, 5);
+    e.aghi(3, 6 * 4);
+    let br_px = e.pos();
+    e.strv(14, 2, 0);
+    e.aghi(2, 4);
+    e.clgr(2, 3);
+    let j_br_px = e.brcl_placeholder(4);
+    e.patch_brcl(j_br_px, br_px);
+    e.aghi(5, (USER_WIN_CANVAS_WIDTH * 4) as i16);
+    e.aghi(6, -1);
+    e.lghi(7, 0);
+    e.clgr(6, 7);
+    let j_br_row = e.brcl_placeholder(7);
+    e.patch_brcl(j_br_row, br_row);
+
+    let after_brush = e.pos();
+    e.patch_brcl(j_no_btn, after_brush);
+    e.patch_brcl(j_x_lt, after_brush);
+    e.patch_brcl(j_x_ge, after_brush);
+    e.patch_brcl(j_y_lt, after_brush);
+    e.patch_brcl(j_y_ge, after_brush);
+
+    // 6. 遞增 USER_FRAME_SEQ 並呼叫 SyscallId::Yield
+    e.aghi(11, 1);
+    e.strv(11, 8, MAILBOX_OFF_USER_FRAME_SEQ as u16);
+    e.lghi(1, SyscallId::Yield as i16);
+    e.lghi(2, 0);
+    e.svc0();
+
+    let j_lp = e.brcl_placeholder(15);
+    e.patch_brcl(j_lp, loop_start);
+    e.to_bytes()
+}
+
 /// 取得對應目標硬體架構的原生 User-Space 沙盒視窗機器碼（用於打包 LBFS `/apps/bin/sandbox-canvas.elf`）
 pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
     match arch_id {
@@ -1481,6 +1796,7 @@ pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
         3 => emit_riscv64_sandbox_app(),
         6 => emit_riscv32_sandbox_app(),
         9 => emit_loongarch64_sandbox_app(),
+        10 => emit_s390x_sandbox_app(),
         _ => emit_x86_64_sandbox_app(),
     }
 }
@@ -3176,6 +3492,7 @@ impl UserWindowProcessManager {
                                 match host_arch {
                                     3 | 6 => p.ctx.gpr[10] = ret as u64,
                                     9 => p.ctx.gpr[4] = ret as u64,
+                                    10 => p.ctx.gpr[2] = ret as u64,
                                     _ => p.ctx.gpr[0] = ret as u64,
                                 }
                                 continue;
@@ -3184,6 +3501,7 @@ impl UserWindowProcessManager {
                                 match host_arch {
                                     3 | 6 => p.ctx.gpr[10] = ret as u64,
                                     9 => p.ctx.gpr[4] = ret as u64,
+                                    10 => p.ctx.gpr[2] = ret as u64,
                                     _ => p.ctx.gpr[0] = ret as u64,
                                 }
                                 final_out = UserRunOutcome::Yielded;

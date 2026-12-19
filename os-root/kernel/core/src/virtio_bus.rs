@@ -339,10 +339,10 @@ pub struct CcwVirtioTransport {
 
 impl CcwVirtioTransport {
     pub fn negotiate_revision(info: CcwDeviceInfo) -> Self {
-        let mut rev_buf = [0u8; 8];
-        // 優先協商 VirtIO-CCW Rev 1（完整 64-bit Split Virtqueue + Modern Features）
-        rev_buf[0..4].copy_from_slice(&1u32.to_be_bytes());
-        rev_buf[4..8].copy_from_slice(&0u32.to_be_bytes());
+        let mut rev_buf = [0u8; 4];
+        // VirtIO 1.2 §4.3.2.1: struct virtio_rev_info { __be16 revision; __be16 length; }
+        rev_buf[0..2].copy_from_slice(&1u16.to_be_bytes());
+        rev_buf[2..4].copy_from_slice(&0u16.to_be_bytes());
         let rev = if ccw_exec_sync(
             info.schid,
             CCW_CMD_SET_VIRTIO_REV,

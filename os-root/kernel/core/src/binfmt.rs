@@ -1376,43 +1376,54 @@ pub fn write_minimal_elf64_image(
     }
     out[..total_len].fill(0);
 
+    let is_be = matches!(e_machine, 22 | 43); // EM_S390 / EM_SPARCV9 Big-Endian
+    let w16 = |b: &mut [u8], off: usize, v: u16| {
+        b[off..off + 2].copy_from_slice(&if is_be { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
+    let w32 = |b: &mut [u8], off: usize, v: u32| {
+        b[off..off + 4].copy_from_slice(&if is_be { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
+    let w64 = |b: &mut [u8], off: usize, v: u64| {
+        b[off..off + 8].copy_from_slice(&if is_be { v.to_be_bytes() } else { v.to_le_bytes() });
+    };
+
     out[0..4].copy_from_slice(b"\x7fELF");
     out[4] = 2; // 64-bit
-    out[5] = 1; // LE
+    out[5] = if is_be { 2 } else { 1 }; // ELFDATA2MSB / ELFDATA2LSB
     out[6] = 1; // version
-    out[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    out[18..20].copy_from_slice(&e_machine.to_le_bytes());
-    out[20..24].copy_from_slice(&1u32.to_le_bytes());
-    out[24..32].copy_from_slice(&code_vaddr.to_le_bytes());
-    out[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
-    out[52..54].copy_from_slice(&64u16.to_le_bytes());
-    out[54..56].copy_from_slice(&56u16.to_le_bytes());
-    out[56..58].copy_from_slice(&phnum.to_le_bytes());
+    w16(out, 16, 2); // ET_EXEC
+    w16(out, 18, e_machine);
+    w32(out, 20, 1);
+    w64(out, 24, code_vaddr);
+    w64(out, 32, phoff as u64);
+    w16(out, 52, 64);
+    w16(out, 54, 56);
+    w16(out, 56, phnum);
 
     let p0 = phoff;
-    out[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    out[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-    out[p0 + 8..p0 + 16].copy_from_slice(&(code_off as u64).to_le_bytes());
-    out[p0 + 16..p0 + 24].copy_from_slice(&code_vaddr.to_le_bytes());
-    out[p0 + 24..p0 + 32].copy_from_slice(&code_vaddr.to_le_bytes());
-    out[p0 + 32..p0 + 40].copy_from_slice(&(code_bytes.len() as u64).to_le_bytes());
-    out[p0 + 40..p0 + 48].copy_from_slice(&((code_bytes.len().max(4096)) as u64).to_le_bytes());
-    out[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+    w32(out, p0, 1); // PT_LOAD
+    w32(out, p0 + 4, 5); // PF_R | PF_X
+    w64(out, p0 + 8, code_off as u64);
+    w64(out, p0 + 16, code_vaddr);
+    w64(out, p0 + 24, code_vaddr);
+    w64(out, p0 + 32, code_bytes.len() as u64);
+    w64(out, p0 + 40, code_bytes.len().max(4096) as u64);
+    w64(out, p0 + 48, 4096);
 
     let p1 = phoff + 56;
-    out[p1..p1 + 4].copy_from_slice(&0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK
-    out[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
+    w32(out, p1, 0x6474_e551); // PT_GNU_STACK
+    w32(out, p1 + 4, 6); // PF_R | PF_W
 
     if !interp_bytes.is_empty() {
         let interp_len_nul = interp_bytes.len() + 1;
         out[interp_off..interp_off + interp_bytes.len()].copy_from_slice(interp_bytes);
         out[interp_off + interp_bytes.len()] = 0;
         let p2 = phoff + 112;
-        out[p2..p2 + 4].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP
-        out[p2 + 4..p2 + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
-        out[p2 + 8..p2 + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
-        out[p2 + 32..p2 + 40].copy_from_slice(&(interp_len_nul as u64).to_le_bytes());
-        out[p2 + 40..p2 + 48].copy_from_slice(&(interp_len_nul as u64).to_le_bytes());
+        w32(out, p2, 3); // PT_INTERP
+        w32(out, p2 + 4, 4); // PF_R
+        w64(out, p2 + 8, interp_off as u64);
+        w64(out, p2 + 32, interp_len_nul as u64);
+        w64(out, p2 + 40, interp_len_nul as u64);
     }
 
     out[code_off..code_off + code_bytes.len()].copy_from_slice(code_bytes);

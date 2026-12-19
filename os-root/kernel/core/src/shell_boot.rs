@@ -229,6 +229,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
         2 => "aarch64",
         3 => "riscv64",
         9 => "loongarch64",
+        10 => "s390x",
             6 => "riscv32",
         _ => "generic",
     };
@@ -1415,6 +1416,7 @@ impl LiveDesktopSession {
             3 => (243u16, "/lib/ld-linux-riscv64-lp64d.so.1"),
             6 => (243u16, "/lib/ld-linux-riscv32-ilp32.so.1"),
             9 => (258u16, "/lib64/ld-linux-loongarch-lp64d.so.1"),
+            10 => (22u16, "/lib/ld64.so.1"),
             _ => (62u16, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
         };
 
@@ -2237,6 +2239,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         2 => "aarch64",
         3 => "riscv64",
         9 => "loongarch64",
+        10 => "s390x",
             6 => "riscv32",
         _ => "generic",
     };

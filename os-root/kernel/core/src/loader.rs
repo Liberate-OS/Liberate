@@ -676,6 +676,7 @@ fn parse_pe32plus_open_stream<H: ArchHal>(
         0x5064 => ExecArch::Riscv64,
         0x5032 => ExecArch::Riscv32,
         0x6264 => ExecArch::LoongArch64,
+        0x5390 => ExecArch::S390x, // Liberate internal PE32+ tag (COFF has no official s390x machine id)
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
     if arch != policy.expected_host_arch {
@@ -1332,9 +1333,9 @@ pub fn write_pe32plus_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::Riscv64 => 0x5064,
         ExecArch::Riscv32 => 0x5032,
         ExecArch::LoongArch64 => 0x6264,
+        ExecArch::S390x => 0x5390,
         ExecArch::M68k
         | ExecArch::Mips64
-        | ExecArch::S390x
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => 0x0268,
     };
@@ -1791,6 +1792,10 @@ fn hw_pte_respects_wx<H: ArchHal>(raw_pte: u64) -> bool {
             let writable = (raw_pte & (1u64 << 8)) != 0;
             let executable = (raw_pte & (1u64 << 62)) == 0;
             valid && !(writable && executable)
+        }
+        10 => {
+            // s390x Format-0 PTE: I(0x400)=0 表示有效（RX 頁另以 P=1 與 VMAR 權限強制 W^X）
+            (raw_pte & 0x400) == 0
         }
         _ => raw_pte != 0,
     }
@@ -2617,6 +2622,55 @@ const LOONGARCH64_PE32_DUAL_TLS_WORDS: &[u32] = &[
     0x002B_0000,                                    // syscall 0
 ];
 
+
+/// IBM Z (s390x) Problem-State Linux ELF64（Variant II Big-Endian TCB：%r12=elf_tp, %r13=SystemTcb）
+const S390X_ELF64_DUAL_TLS_CODE: &[u8] = &[
+    0xE3, 0x80, 0xC0, 0x10, 0x00, 0x04, // lg    %r8, 16(%r12)   (TCB->data_va, BE64)
+    0xE3, 0x90, 0x80, 0x00, 0x00, 0x90, // llgc  %r9, 0(%r8)     (.tdata[0] = 0x22)
+    0xE3, 0xA0, 0x80, 0x08, 0x00, 0x90, // llgc  %r10, 8(%r8)    (.tbss[0]  = 0x00)
+    0xB9, 0x08, 0x00, 0x9A,             // agr   %r9, %r10
+    0xE3, 0xA0, 0xD0, 0x30, 0x00, 0x90, // llgc  %r10, 48(%r13)  (SystemTcb.magic[0] = 0x43)
+    0xB9, 0x08, 0x00, 0x9A,             // agr   %r9, %r10
+    0xC0, 0x8F, 0x00, 0x40, 0x40, 0x00, // llilf %r8, 0x0040_4000
+    0xE3, 0xA0, 0x80, 0x00, 0x00, 0x90, // llgc  %r10, 0(%r8)    (.data[0] = 0x11)
+    0xB9, 0x08, 0x00, 0x9A,             // agr   %r9, %r10
+    0xE3, 0xA0, 0x80, 0x08, 0x00, 0x90, // llgc  %r10, 8(%r8)    (.bss[0]  = 0x00)
+    0xB9, 0x08, 0x00, 0x9A,             // agr   %r9, %r10       (%r9 = 0x76)
+    0x42, 0x90, 0x80, 0x08,             // stc   %r9, 8(%r8)     (寫回 .bss[0] = 0x76)
+    0xC0, 0x2F, 0x45, 0x4C, 0x46, 0x00, // llilf %r2, 0x454C_4600
+    0xB9, 0x81, 0x00, 0x29,             // ogr   %r2, %r9        (0x454C_4676)
+    0xA7, 0x19, 0x00, 0x02,             // lghi  %r1, 2          (SyscallId::ThreadExit)
+    0x0A, 0x00,                         // svc   0
+];
+
+/// IBM Z (s390x) Problem-State Windows PE32+（%r12=SystemTcb, %r13=TEB；以 LRVG/LRV 直讀 Little-Endian 結構）
+const S390X_PE32_DUAL_TLS_CODE: &[u8] = &[
+    0xE3, 0x80, 0xD0, 0x30, 0x00, 0x0F, // lrvg  %r8, 0x30(%r13)  (TEB->Self, LE64)
+    0xE3, 0x90, 0x80, 0x60, 0x00, 0x0F, // lrvg  %r9, 0x60(%r8)   (TEB->PEB, LE64)
+    0xE3, 0x90, 0x90, 0x10, 0x00, 0x0F, // lrvg  %r9, 0x10(%r9)   (PEB->ImageBase = 0x0040_0000)
+    0xEB, 0x99, 0x00, 0x10, 0x00, 0x0C, // srlg  %r9, %r9, 16     (%r9 = 0x40)
+    0xC0, 0xAF, 0x00, 0x40, 0x20, 0x00, // llilf %r10, 0x0040_2000
+    0xE3, 0xB0, 0xA0, 0x40, 0x00, 0x1E, // lrv   %r11, 0x40(%r10) (_tls_index LE32 = 0)
+    0xB9, 0x16, 0x00, 0xBB,             // llgfr %r11, %r11
+    0xEB, 0xBB, 0x00, 0x03, 0x00, 0x0D, // sllg  %r11, %r11, 3
+    0xE3, 0x70, 0x80, 0x58, 0x00, 0x0F, // lrvg  %r7, 0x58(%r8)   (TEB->ThreadLocalStoragePointer)
+    0xB9, 0x08, 0x00, 0x7B,             // agr   %r7, %r11
+    0xE3, 0x70, 0x70, 0x00, 0x00, 0x0F, // lrvg  %r7, 0(%r7)      (Module0 .tls = 0x00B0_1400)
+    0xE3, 0xB0, 0x70, 0x00, 0x00, 0x90, // llgc  %r11, 0(%r7)     (.tls[0] = 0x50)
+    0xB9, 0x08, 0x00, 0x9B,             // agr   %r9, %r11
+    0xE3, 0xB0, 0x70, 0x08, 0x00, 0x90, // llgc  %r11, 8(%r7)     (.tls zero-fill = 0x00)
+    0xB9, 0x08, 0x00, 0x9B,             // agr   %r9, %r11
+    0xE3, 0xB0, 0xA0, 0x00, 0x00, 0x90, // llgc  %r11, 0(%r10)    (.data[0] = 0x05)
+    0xB9, 0x08, 0x00, 0x9B,             // agr   %r9, %r11
+    0xE3, 0xB0, 0xC0, 0x08, 0x00, 0x90, // llgc  %r11, 8(%r12)    (SystemTcb.personality = 0x02)
+    0xB9, 0x08, 0x00, 0x9B,             // agr   %r9, %r11        (%r9 = 0x97)
+    0x42, 0x90, 0xA0, 0x08,             // stc   %r9, 8(%r10)     (寫回 .data[8] = 0x97)
+    0xC0, 0x2F, 0x50, 0x45, 0x00, 0x00, // llilf %r2, 0x5045_0000
+    0xB9, 0x81, 0x00, 0x29,             // ogr   %r2, %r9         (0x5045_0097)
+    0xA7, 0x19, 0x00, 0x02,             // lghi  %r1, 2           (SyscallId::ThreadExit)
+    0x0A, 0x00,                         // svc   0
+];
+
 /// Classic Mac Big-Endian Motorola 68000 `CODE#1`（讀取 -(A5) DATA#128 與 A5+0x20 跳躍表並寫回 A5+8）
 const CLASSIC_MAC_M68K_CODE1: &[u8] = &[
     0x10, 0x38, 0x03, 0xC0, // MOVE.B ($03C0).W, D0  (DATA#128[0] = 0x60)
@@ -2651,10 +2705,14 @@ fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
             out[..n].copy_from_slice(X86_64_ELF64_DUAL_TLS_CODE);
             n
         }
+        ExecArch::S390x => {
+            let n = S390X_ELF64_DUAL_TLS_CODE.len();
+            out[..n].copy_from_slice(S390X_ELF64_DUAL_TLS_CODE);
+            n
+        }
         ExecArch::Aarch64
         | ExecArch::M68k
         | ExecArch::Mips64
-        | ExecArch::S390x
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 | ExecArch::Riscv32 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
@@ -2676,10 +2734,14 @@ fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
             out[..n].copy_from_slice(X86_64_PE32_DUAL_TLS_CODE);
             n
         }
+        ExecArch::S390x => {
+            let n = S390X_PE32_DUAL_TLS_CODE.len();
+            out[..n].copy_from_slice(S390X_PE32_DUAL_TLS_CODE);
+            n
+        }
         ExecArch::Aarch64
         | ExecArch::M68k
         | ExecArch::Mips64
-        | ExecArch::S390x
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 => encode_u32_le_words(RISCV64_PE32_DUAL_TLS_WORDS, out),
@@ -3081,7 +3143,7 @@ fn run_step9c_mac68k_stage<H: ArchHal, A: FrameAllocator>(
 
         let d0 = (cpu.regs[0] & 0xFF) as u8;
         let d1 = (cpu.regs[1] & 0xFF) as u8;
-        let expected_fences = if policy.expected_host_arch == ExecArch::X86_64 {
+        let expected_fences = if matches!(policy.expected_host_arch, ExecArch::X86_64 | ExecArch::S390x) {
             0
         } else {
             3
