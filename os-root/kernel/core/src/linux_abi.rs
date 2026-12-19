@@ -112,8 +112,8 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             318 => LinuxSyscallOp::GetRandom,
             _ => LinuxSyscallOp::Unknown(nr),
         },
-        // AArch64 (2) & RISC-V 64 (3) 共用 Linux asm-generic/unistd.h
-        2 | 3 => match nr {
+        // AArch64 (2)、RISC-V 64 (3) 與 LoongArch64 (9) 共用 Linux asm-generic/unistd.h
+        2 | 3 | 6 | 9 => match nr {
             17 => LinuxSyscallOp::GetCwd,
             56 => LinuxSyscallOp::OpenAt,
             57 => LinuxSyscallOp::Close,
@@ -491,6 +491,8 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
                 1 => "x86_64",
                 2 => "aarch64",
                 3 => "riscv64",
+            9 => "loongarch64",
+            6 => "riscv32",
                 _ => "unknown",
             };
             let node = match state.distro {

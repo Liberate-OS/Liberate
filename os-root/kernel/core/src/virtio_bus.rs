@@ -1211,6 +1211,11 @@ pub fn discover_virtio_transports<H: ArchHal, A: FrameAllocator>(
     } else if pci_ecam_base() != 0 {
         discovered_ecam = Some(pci_ecam_base());
     }
+    if discovered_ecam.is_none() && arch_id == 9 {
+        // QEMU LoongArch64 `-M virt` UEFI/ACPI 標準 PCIe ECAM 實體基底 (VIRT_PCI_CFG_BASE)
+        register_pci_ecam_base(0x2000_0000);
+        discovered_ecam = Some(0x2000_0000);
+    }
 
     // 2. PCI Modern 掃描（x86_64 / x86_32 PIO、LoongArch64/RISC-V/ARM64 ECAM，或顯式 PciModern 提示）
     let allow_pci = matches!(handoff.io_bus_hint, BootIoBusHint::PciModern)

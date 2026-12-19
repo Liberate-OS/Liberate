@@ -58,6 +58,8 @@ pub enum JitTargetArch {
     X86_64,
     Aarch64,
     Riscv64,
+    Riscv32,
+    LoongArch64,
 }
 
 impl JitTargetArch {
@@ -66,6 +68,8 @@ impl JitTargetArch {
             1 => Some(Self::X86_64),
             2 => Some(Self::Aarch64),
             3 => Some(Self::Riscv64),
+            6 => Some(Self::Riscv32),
+            9 => Some(Self::LoongArch64),
             _ => None,
         }
     }
@@ -75,13 +79,15 @@ impl JitTargetArch {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
             Self::Riscv64 => "riscv64",
+            Self::Riscv32 => "riscv32",
+            Self::LoongArch64 => "loongarch64",
         }
     }
 
     pub const fn memory_model(self) -> HostMemoryModel {
         match self {
             Self::X86_64 => HostMemoryModel::StrongTso,
-            Self::Aarch64 | Self::Riscv64 => HostMemoryModel::WeaklyOrdered,
+            Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 => HostMemoryModel::WeaklyOrdered,
         }
     }
 }
@@ -146,10 +152,15 @@ pub fn prepare_jit_user_context(
             ctx.gpr[0] = state_vaddr;
             ctx.gpr[1] = guest_mem_vaddr;
         }
-        3 => {
-            // RISC-V LP64: a0/x10 (gpr[10]) = state_ptr, a1/x11 (gpr[11]) = guest_mem_base
+        3 | 6 => {
+            // RISC-V LP64/ILP32: a0/x10 (gpr[10]) = state_ptr, a1/x11 (gpr[11]) = guest_mem_base
             ctx.gpr[10] = state_vaddr;
             ctx.gpr[11] = guest_mem_vaddr;
+        }
+        9 => {
+            // LoongArch64 LP64: $a0/$r4 (gpr[4]) = state_ptr, $a1/$r5 (gpr[5]) = guest_mem_base
+            ctx.gpr[4] = state_vaddr;
+            ctx.gpr[5] = guest_mem_vaddr;
         }
         _ => {
             ctx.gpr[0] = state_vaddr;
@@ -178,10 +189,16 @@ pub fn fill_arch_trap_padding(arch: JitTargetArch, dst: &mut [u8]) {
                 chunk.copy_from_slice(&brk[..chunk.len()]);
             }
         }
-        JitTargetArch::Riscv64 => {
+        JitTargetArch::Riscv64 | JitTargetArch::Riscv32 => {
             let ebreak = 0x0010_0073u32.to_le_bytes(); // ebreak
             for chunk in dst.chunks_mut(4) {
                 chunk.copy_from_slice(&ebreak[..chunk.len()]);
+            }
+        }
+        JitTargetArch::LoongArch64 => {
+            let brk = 0x002A_0000u32.to_le_bytes(); // break 0
+            for chunk in dst.chunks_mut(4) {
+                chunk.copy_from_slice(&brk[..chunk.len()]);
             }
         }
     }
@@ -765,6 +782,7 @@ const RV_T1: u32 = 6;
 const RV_T2: u32 = 7;
 const RV_A0: u32 = 10;
 const RV_A1: u32 = 11;
+const RV_A2: u32 = 12;
 const RV_A7: u32 = 17;
 const RV_T3: u32 = 28;
 
@@ -1029,6 +1047,560 @@ fn emit_riscv64_block(
     Ok(())
 }
 
+
+// ============================================================================
+
+// 後端 5：RISC-V 32 (RV32I ILP32) 原生無分支機器碼生成器（a0 = state_ptr, a1 = guest_mem_base）
+// 寫入 GuestCpuState u64 欄位時同步清零高 32-bit；SyscallExit 採 a0=next_pc, a1=reason, a2="JIT3"
+#[inline]
+const fn rv32_u(imm20: u32, rd: u32) -> u32 {
+    ((imm20 & 0xF_FFFF) << 12) | ((rd & 0x1F) << 7) | 0x37
+}
+
+fn rv32_load_u32(em: &mut CodeEmitter<'_>, rd: u32, val: u32) -> Result<(), JitCodegenError> {
+    let hi = val.wrapping_add(0x800) >> 12;
+    let lo = (val as i32).wrapping_sub((hi << 12) as i32);
+    if hi == 0 {
+        em.emit_u32_le(rv_i(lo, 0, 0x0, rd, 0x13)) // addi rd, zero, lo
+    } else {
+        em.emit_u32_le(rv32_u(hi, rd))?; // lui rd, hi
+        if lo != 0 {
+            em.emit_u32_le(rv_i(lo, rd, 0x0, rd, 0x13))?; // addi rd, rd, lo
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn rv32_store_state_u32(
+    em: &mut CodeEmitter<'_>,
+    rs: u32,
+    off: i32,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(rv_s(off, rs, RV_A0, 0x2, 0x23))?;     // sw rs, off(a0)
+    em.emit_u32_le(rv_s(off + 4, 0, RV_A0, 0x2, 0x23))   // sw zero, off+4(a0)
+}
+
+fn rv32_update_zn_from_t0(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(rv_i(OFF_FLAGS as i32, RV_A0, 0x2, RV_T2, 0x03))?; // lw    t2, 72(a0)
+    em.emit_u32_le(rv_i(-4, RV_T2, 0x7, RV_T2, 0x13))?;               // andi  t2, t2, -4
+    em.emit_u32_le(rv_i(1, RV_T0, 0x3, RV_T1, 0x13))?;                // sltiu t1, t0, 1
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_i(6, RV_T0, 0x5, RV_T1, 0x13))?;                // srli  t1, t0, 6
+    em.emit_u32_le(rv_i(2, RV_T1, 0x7, RV_T1, 0x13))?;                // andi  t1, t1, 2
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    rv32_store_state_u32(em, RV_T2, OFF_FLAGS as i32)
+}
+
+fn rv32_update_zn_carry_from_raw_t0(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(rv_i(6, RV_T0, 0x5, RV_T1, 0x13))?;                // srli  t1, t0, 6
+    em.emit_u32_le(rv_i(6, RV_T1, 0x7, RV_T1, 0x13))?;                // andi  t1, t1, 6
+    if invert_carry {
+        em.emit_u32_le(rv_i(4, RV_T1, 0x4, RV_T1, 0x13))?;            // xori  t1, t1, 4
+    }
+    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;             // andi  t0, t0, 0xff
+    em.emit_u32_le(rv_i(OFF_FLAGS as i32, RV_A0, 0x2, RV_T2, 0x03))?; // lw    t2, 72(a0)
+    em.emit_u32_le(rv_i(-8, RV_T2, 0x7, RV_T2, 0x13))?;               // andi  t2, t2, -8
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    em.emit_u32_le(rv_i(1, RV_T0, 0x3, RV_T1, 0x13))?;                // sltiu t1, t0, 1
+    em.emit_u32_le(rv_r(0x00, RV_T1, RV_T2, 0x6, RV_T2, 0x33))?;      // or    t2, t2, t1
+    rv32_store_state_u32(em, RV_T2, OFF_FLAGS as i32)
+}
+
+fn emit_riscv32_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as i32;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_u32_le(0x0000_0013)?, // nop
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i(imm as i32, 0, 0x0, RV_T0, 0x13))?;
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+                if update_zn {
+                    rv32_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+                if update_zn {
+                    rv32_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((lhs.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i((rhs.idx() * 8) as i32, RV_A0, 0x2, RV_T1, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T1, 0x7, RV_T1, 0x13))?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_T0, 0x0, RV_T0, 0x33))?;
+                if update_flags {
+                    rv32_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i(imm as i32, RV_T0, 0x0, RV_T0, 0x13))?;
+                if update_flags {
+                    rv32_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i(imm as i32, 0, 0x0, RV_T1, 0x13))?;
+                em.emit_u32_le(rv_r(0x20, RV_T1, RV_T0, 0x0, RV_T0, 0x33))?;
+                if update_flags {
+                    rv32_update_zn_carry_from_raw_t0(em, true)?;
+                } else {
+                    em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                }
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                em.emit_u32_le(rv_i(imm as i32, RV_T0, 0x4, RV_T0, 0x13))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T0, 0x7, RV_T0, 0x13))?;
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+                if update_zn {
+                    rv32_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                rv32_load_u32(em, RV_T1, guest_addr as u32)?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_i(0, RV_T1, 0x4, RV_T0, 0x03))?; // lbu t0, 0(t1)
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+                if update_zn {
+                    rv32_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                em.emit_u32_le(rv_i((index.idx() * 8) as i32, RV_A0, 0x2, RV_T1, 0x03))?;
+                em.emit_u32_le(rv_i(0xFF, RV_T1, 0x7, RV_T1, 0x13))?;
+                rv32_load_u32(em, RV_T3, base_addr as u32)?;
+                em.emit_u32_le(rv_r(0x00, RV_T3, RV_T1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_i(0, RV_T1, 0x4, RV_T0, 0x03))?; // lbu t0, 0(t1)
+                rv32_store_state_u32(em, RV_T0, (dst.idx() * 8) as i32)?;
+                if update_zn {
+                    rv32_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                em.emit_u32_le(rv_i((src.idx() * 8) as i32, RV_A0, 0x2, RV_T0, 0x03))?;
+                rv32_load_u32(em, RV_T1, guest_addr as u32)?;
+                em.emit_u32_le(rv_r(0x00, RV_T1, RV_A1, 0x0, RV_T1, 0x33))?;
+                em.emit_u32_le(rv_s(0, RV_T0, RV_T1, 0x0, 0x23))?; // sb t0, 0(t1)
+            }
+            IrOp::Fence { kind } => {
+                let fence_word = match kind {
+                    FenceKind::LoadAcquire => 0x0230_000F,
+                    FenceKind::StoreRelease => 0x0310_000F,
+                    FenceKind::SeqCst => 0x0FF0_000F,
+                };
+                em.emit_u32_le(fence_word)?;
+                em.emit_u32_le(rv_i(OFF_FENCES as i32, RV_A0, 0x2, RV_T2, 0x03))?;
+                em.emit_u32_le(rv_i(1, RV_T2, 0x0, RV_T2, 0x13))?;
+                rv32_store_state_u32(em, RV_T2, OFF_FENCES as i32)?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_u32_le(rv_i(OFF_RETIRED as i32, RV_A0, 0x2, RV_T2, 0x03))?;
+                em.emit_u32_le(rv_i(total_ops, RV_T2, 0x0, RV_T2, 0x13))?;
+                rv32_store_state_u32(em, RV_T2, OFF_RETIRED as i32)?;
+
+                rv32_load_u32(em, RV_T0, next_pc as u32)?;
+                rv32_store_state_u32(em, RV_T0, OFF_PC as i32)?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        em.emit_u32_le(rv_i(reason_to_u32(reason) as i32, 0, 0x0, RV_A0, 0x13))?;
+                        em.emit_u32_le(0x0000_8067)?; // ret
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        // RV32 32-bit a0 無法容納 64-bit exit_tag：採 a0=next_pc, a1=reason, a2="JIT3"
+                        rv32_load_u32(em, RV_A0, next_pc as u32)?;
+                        em.emit_u32_le(rv_i(reason_to_u32(reason) as i32, 0, 0x0, RV_A1, 0x13))?;
+                        rv32_load_u32(em, RV_A2, 0x4A49_5433)?;
+                        em.emit_u32_le(rv_i(2, 0, 0x0, RV_A7, 0x13))?; // a7 = SyscallId::ThreadExit (2)
+                        em.emit_u32_le(0x0000_0073)?;                  // ecall
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// 後端 4：LoongArch64 (LA64) 原生無分支機器碼生成器（$a0 = state_ptr, $a1 = guest_mem_base）
+// ============================================================================
+
+const LA_A0: u32 = 4;
+const LA_A1: u32 = 5;
+const LA_A7: u32 = 11;
+const LA_T0: u32 = 12;
+const LA_T1: u32 = 13;
+const LA_T2: u32 = 14;
+const LA_T3: u32 = 15;
+const LA_T4: u32 = 16;
+
+#[inline]
+const fn la_2ri12(op10: u32, imm12: u32, rj: u32, rd: u32) -> u32 {
+    (op10 << 22) | ((imm12 & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn la_3r(op17: u32, rk: u32, rj: u32, rd: u32) -> u32 {
+    (op17 << 15) | ((rk & 0x1F) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn la_shift6(op16: u32, ui6: u32, rj: u32, rd: u32) -> u32 {
+    (op16 << 16) | ((ui6 & 0x3F) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn la_addi_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x00B, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_sltui(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x009, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_andi(rd: u32, rj: u32, ui12: u32) -> u32 {
+    la_2ri12(0x00D, ui12, rj, rd)
+}
+#[inline]
+const fn la_ori(rd: u32, rj: u32, ui12: u32) -> u32 {
+    la_2ri12(0x00E, ui12, rj, rd)
+}
+#[inline]
+const fn la_xori(rd: u32, rj: u32, ui12: u32) -> u32 {
+    la_2ri12(0x00F, ui12, rj, rd)
+}
+#[inline]
+const fn la_ld_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x0A3, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_st_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x0A7, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_ld_bu(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x0A8, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_st_b(rd: u32, rj: u32, si12: i32) -> u32 {
+    la_2ri12(0x0A4, (si12 as u32) & 0xFFF, rj, rd)
+}
+#[inline]
+const fn la_add_d(rd: u32, rj: u32, rk: u32) -> u32 {
+    la_3r(0x00021, rk, rj, rd) // 0x0010_8000
+}
+#[inline]
+const fn la_sub_d(rd: u32, rj: u32, rk: u32) -> u32 {
+    la_3r(0x00023, rk, rj, rd) // 0x0011_8000
+}
+#[inline]
+const fn la_and(rd: u32, rj: u32, rk: u32) -> u32 {
+    la_3r(0x00029, rk, rj, rd) // 0x0014_8000
+}
+#[inline]
+const fn la_or(rd: u32, rj: u32, rk: u32) -> u32 {
+    la_3r(0x0002A, rk, rj, rd) // 0x0015_0000
+}
+#[inline]
+const fn la_slli_d(rd: u32, rj: u32, ui6: u32) -> u32 {
+    la_shift6(0x0041, ui6, rj, rd)
+}
+#[inline]
+const fn la_srli_d(rd: u32, rj: u32, ui6: u32) -> u32 {
+    la_shift6(0x0045, ui6, rj, rd)
+}
+
+/// 免符號擴展陷阱之 LA64 64-bit 常數載入器（LoongArch ori 為零擴展 12-bit 無號立即數）
+fn la64_load_u64(em: &mut CodeEmitter<'_>, rd: u32, val: u64) -> Result<(), JitCodegenError> {
+    if val <= 0xFFF {
+        return em.emit_u32_le(la_ori(rd, 0, val as u32));
+    }
+    let bytes = val.to_le_bytes();
+    let mut top = 7usize;
+    while top > 0 && bytes[top] == 0 {
+        top -= 1;
+    }
+    em.emit_u32_le(la_ori(rd, 0, bytes[top] as u32))?;
+    let mut pending_shift = 0u32;
+    let mut idx = top;
+    while idx > 0 {
+        idx -= 1;
+        pending_shift += 8;
+        let b = bytes[idx];
+        if b != 0 {
+            em.emit_u32_le(la_slli_d(rd, rd, pending_shift))?;
+            em.emit_u32_le(la_ori(rd, rd, b as u32))?;
+            pending_shift = 0;
+        }
+    }
+    if pending_shift > 0 {
+        em.emit_u32_le(la_slli_d(rd, rd, pending_shift))?;
+    }
+    Ok(())
+}
+
+fn la64_update_zn_from_t0(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(la_ld_d(LA_T2, LA_A0, OFF_FLAGS as i32))?;
+    em.emit_u32_le(la_addi_d(LA_T4, 0, -4))?;
+    em.emit_u32_le(la_and(LA_T2, LA_T2, LA_T4))?;
+    em.emit_u32_le(la_sltui(LA_T1, LA_T0, 1))?;
+    em.emit_u32_le(la_or(LA_T2, LA_T2, LA_T1))?;
+    em.emit_u32_le(la_srli_d(LA_T1, LA_T0, 6))?;
+    em.emit_u32_le(la_andi(LA_T1, LA_T1, 2))?;
+    em.emit_u32_le(la_or(LA_T2, LA_T2, LA_T1))?;
+    em.emit_u32_le(la_st_d(LA_T2, LA_A0, OFF_FLAGS as i32))
+}
+
+fn la64_update_zn_carry_from_raw_t0(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(la_srli_d(LA_T1, LA_T0, 6))?;
+    em.emit_u32_le(la_andi(LA_T1, LA_T1, 6))?;
+    if invert_carry {
+        em.emit_u32_le(la_xori(LA_T1, LA_T1, 4))?;
+    }
+    em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+    em.emit_u32_le(la_ld_d(LA_T2, LA_A0, OFF_FLAGS as i32))?;
+    em.emit_u32_le(la_addi_d(LA_T4, 0, -8))?;
+    em.emit_u32_le(la_and(LA_T2, LA_T2, LA_T4))?;
+    em.emit_u32_le(la_or(LA_T2, LA_T2, LA_T1))?;
+    em.emit_u32_le(la_sltui(LA_T1, LA_T0, 1))?;
+    em.emit_u32_le(la_or(LA_T2, LA_T2, LA_T1))?;
+    em.emit_u32_le(la_st_d(LA_T2, LA_A0, OFF_FLAGS as i32))
+}
+
+fn emit_loongarch64_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as i32;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_u32_le(la_andi(0, 0, 0))?, // nop (andi $zero, $zero, 0)
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(la_ori(LA_T0, 0, imm as u32))?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+                if update_zn {
+                    la64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (src.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+                if update_zn {
+                    la64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (lhs.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                em.emit_u32_le(la_ld_d(LA_T1, LA_A0, (rhs.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T1, LA_T1, 0xFF))?;
+                em.emit_u32_le(la_add_d(LA_T0, LA_T0, LA_T1))?;
+                if update_flags {
+                    la64_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                }
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (src.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                em.emit_u32_le(la_addi_d(LA_T0, LA_T0, imm as i32))?;
+                if update_flags {
+                    la64_update_zn_carry_from_raw_t0(em, false)?;
+                } else {
+                    em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                }
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (src.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                em.emit_u32_le(la_ori(LA_T1, 0, imm as u32))?;
+                em.emit_u32_le(la_sub_d(LA_T0, LA_T0, LA_T1))?;
+                if update_flags {
+                    la64_update_zn_carry_from_raw_t0(em, true)?;
+                } else {
+                    em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                }
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (src.idx() * 8) as i32))?;
+                em.emit_u32_le(la_xori(LA_T0, LA_T0, imm as u32))?;
+                em.emit_u32_le(la_andi(LA_T0, LA_T0, 0xFF))?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+                if update_zn {
+                    la64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                la64_load_u64(em, LA_T1, guest_addr as u64)?;
+                em.emit_u32_le(la_add_d(LA_T1, LA_A1, LA_T1))?;
+                em.emit_u32_le(la_ld_bu(LA_T0, LA_T1, 0))?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+                if update_zn {
+                    la64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                em.emit_u32_le(la_ld_d(LA_T1, LA_A0, (index.idx() * 8) as i32))?;
+                em.emit_u32_le(la_andi(LA_T1, LA_T1, 0xFF))?;
+                la64_load_u64(em, LA_T3, base_addr as u64)?;
+                em.emit_u32_le(la_add_d(LA_T1, LA_T1, LA_T3))?;
+                em.emit_u32_le(la_add_d(LA_T1, LA_A1, LA_T1))?;
+                em.emit_u32_le(la_ld_bu(LA_T0, LA_T1, 0))?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, (dst.idx() * 8) as i32))?;
+                if update_zn {
+                    la64_update_zn_from_t0(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                em.emit_u32_le(la_ld_d(LA_T0, LA_A0, (src.idx() * 8) as i32))?;
+                la64_load_u64(em, LA_T1, guest_addr as u64)?;
+                em.emit_u32_le(la_add_d(LA_T1, LA_A1, LA_T1))?;
+                em.emit_u32_le(la_st_b(LA_T0, LA_T1, 0))?;
+            }
+            IrOp::Fence { kind } => {
+                let _ = kind;
+                em.emit_u32_le(0x3872_0000)?; // dbar 0 (LoongArch full completion memory barrier)
+                em.emit_u32_le(la_ld_d(LA_T2, LA_A0, OFF_FENCES as i32))?;
+                em.emit_u32_le(la_addi_d(LA_T2, LA_T2, 1))?;
+                em.emit_u32_le(la_st_d(LA_T2, LA_A0, OFF_FENCES as i32))?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_u32_le(la_ld_d(LA_T2, LA_A0, OFF_RETIRED as i32))?;
+                em.emit_u32_le(la_addi_d(LA_T2, LA_T2, total_ops))?;
+                em.emit_u32_le(la_st_d(LA_T2, LA_A0, OFF_RETIRED as i32))?;
+
+                la64_load_u64(em, LA_T0, next_pc)?;
+                em.emit_u32_le(la_st_d(LA_T0, LA_A0, OFF_PC as i32))?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        em.emit_u32_le(la_ori(LA_A0, 0, reason_to_u32(reason)))?;
+                        em.emit_u32_le(0x4C00_0020)?; // jirl $zero, $ra, 0 (ret)
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        let tag = pack_jit_exit_tag(reason, next_pc);
+                        la64_load_u64(em, LA_A0, tag)?;
+                        em.emit_u32_le(la_ori(LA_A7, 0, 2))?; // $a7 = SyscallId::ThreadExit (2)
+                        em.emit_u32_le(0x002B_0000)?;         // syscall 0
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 統一跨架構 IR 後端編譯入口：將 `IrBlock` 直接編譯為指定目標架構之原生機器碼
 pub fn compile_ir_block(
     arch: JitTargetArch,
@@ -1042,6 +1614,8 @@ pub fn compile_ir_block(
         JitTargetArch::X86_64 => emit_x86_64_block(ir, epilogue, &mut em)?,
         JitTargetArch::Aarch64 => emit_aarch64_block(ir, epilogue, &mut em)?,
         JitTargetArch::Riscv64 => emit_riscv64_block(ir, epilogue, &mut em)?,
+        JitTargetArch::Riscv32 => emit_riscv32_block(ir, epilogue, &mut em)?,
+        JitTargetArch::LoongArch64 => emit_loongarch64_block(ir, epilogue, &mut em)?,
     }
     Ok(CompiledNativeInfo {
         arch,
@@ -1585,4 +2159,29 @@ mod tests {
         code_cache.reset();
         smc_cache.reset();
     }
+
+    #[test]
+    fn verify_riscv32_jit_emits_pure_rv32i_without_ld_sd() {
+        assert_eq!(JitTargetArch::Riscv32.memory_model(), HostMemoryModel::WeaklyOrdered);
+        let mut ir = IrBlock::empty(GuestIsa::Mos6502, 0x0200);
+        ir.push(IrOp::LoadImm8 { dst: IrReg::R0, imm: 0x10, update_zn: true }).unwrap();
+        ir.push(IrOp::AddImm8 { dst: IrReg::R0, src: IrReg::R0, imm: 0x05, update_flags: true }).unwrap();
+        ir.push(IrOp::StoreGuest8 { src: IrReg::R0, guest_addr: 0x0080 }).unwrap();
+        ir.push(IrOp::Fence { kind: FenceKind::SeqCst }).unwrap();
+        ir.push(IrOp::ExitBlock { next_pc: 0x0205, reason: BlockExitReason::GuestReturn }).unwrap();
+        let mut out = [0u8; 512];
+        let info = compile_ir_block(JitTargetArch::Riscv32, &ir, JitEpilogueKind::SyscallExit, &mut out)
+            .expect("rv32 jit compile");
+        assert!(info.native_len >= 16 && info.native_len % 4 == 0);
+        assert_eq!(info.fences_emitted, 1);
+        for chunk in out[..info.native_len].chunks_exact(4) {
+            let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let opcode = w & 0x7F;
+            let funct3 = (w >> 12) & 0x7;
+            if opcode == 0x03 || opcode == 0x23 {
+                assert_ne!(funct3, 0x3, "RV32I JIT must never emit RV64 ld/sd (word=0x{:08x})", w);
+            }
+        }
+    }
+
 }

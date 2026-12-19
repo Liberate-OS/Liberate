@@ -228,6 +228,8 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
         1 => "x86_64",
         2 => "aarch64",
         3 => "riscv64",
+        9 => "loongarch64",
+            6 => "riscv32",
         _ => "generic",
     };
 
@@ -421,6 +423,30 @@ const fn compile_time_host_arch_id() -> u16 {
     {
         8
     }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        9
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        10
+    }
+    #[cfg(target_arch = "powerpc")]
+    {
+        11
+    }
+    #[cfg(target_arch = "powerpc64")]
+    {
+        12
+    }
+    #[cfg(target_arch = "sparc")]
+    {
+        13
+    }
+    #[cfg(target_arch = "sparc64")]
+    {
+        14
+    }
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
@@ -429,7 +455,13 @@ const fn compile_time_host_arch_id() -> u16 {
         target_arch = "arm",
         target_arch = "riscv32",
         target_arch = "mips",
-        target_arch = "mips64"
+        target_arch = "mips64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
     )))]
     {
         1
@@ -1381,19 +1413,37 @@ impl LiveDesktopSession {
         let (e_machine, interp) = match arch_id {
             2 => (183u16, "/lib/ld-linux-aarch64.so.1"),
             3 => (243u16, "/lib/ld-linux-riscv64-lp64d.so.1"),
+            6 => (243u16, "/lib/ld-linux-riscv32-ilp32.so.1"),
+            9 => (258u16, "/lib64/ld-linux-loongarch-lp64d.so.1"),
             _ => (62u16, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
         };
 
         let mut bin_buf = alloc::vec![0u8; 8192];
-        if self.lbfs.stat("/apps/bin/sandbox-canvas.elf").is_err() {
-            let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
-            if let Some(len) = crate::binfmt::write_minimal_elf64_image(
+        let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
+        let packed_len = if arch_id == 6 {
+            crate::binfmt::write_minimal_elf32_image(
+                &mut bin_buf,
+                e_machine,
+                crate::sandbox_win::SANDBOX_CODE_VADDR as u32,
+                &code,
+                Some(interp),
+            )
+        } else {
+            crate::binfmt::write_minimal_elf64_image(
                 &mut bin_buf,
                 e_machine,
                 crate::sandbox_win::SANDBOX_CODE_VADDR,
                 &code,
                 Some(interp),
-            ) {
+            )
+        };
+        if let Some(len) = packed_len {
+            let mut old_buf = alloc::vec![0u8; 8192];
+            let sandbox_need_sync = match self.lbfs.read_file(&mut adapter, "/apps/bin/sandbox-canvas.elf", &mut old_buf) {
+                Ok(n) => &old_buf[..n] != &bin_buf[..len],
+                Err(_) => true,
+            };
+            if sandbox_need_sync {
                 let _ = self.lbfs.write_file(
                     &mut adapter,
                     "/apps/bin/sandbox-canvas.elf",
@@ -2186,6 +2236,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         1 => "x86_64",
         2 => "aarch64",
         3 => "riscv64",
+        9 => "loongarch64",
+            6 => "riscv32",
         _ => "generic",
     };
 
@@ -3714,14 +3766,15 @@ mod tests {
             }
         }
 
-        // 逐一驗證三架構真實 rustc + rust-lld 編譯並由 pack-lbp.py 封裝之 calc-pad.lbp
+        // 逐一驗證四架構真實 rustc + rust-lld 編譯並由 pack-lbp.py 封裝之 calc-pad.lbp（含 RV32 ELF32）
         let arch_cases = [
-            ("x86_64", 1u8, abi::ipc_proto::TargetCpuArch::X86_64, false),
-            ("aarch64", 2u8, abi::ipc_proto::TargetCpuArch::Aarch64, true),
-            ("riscv64", 3u8, abi::ipc_proto::TargetCpuArch::Riscv64, true),
+            ("x86_64", 1u8, abi::ipc_proto::TargetCpuArch::X86_64, abi::ipc_proto::BinaryFormatKind::Elf64, false),
+            ("aarch64", 2u8, abi::ipc_proto::TargetCpuArch::Aarch64, abi::ipc_proto::BinaryFormatKind::Elf64, true),
+            ("riscv64", 3u8, abi::ipc_proto::TargetCpuArch::Riscv64, abi::ipc_proto::BinaryFormatKind::Elf64, true),
+            ("riscv32", 6u8, abi::ipc_proto::TargetCpuArch::Riscv32, abi::ipc_proto::BinaryFormatKind::Elf32, true),
         ];
 
-        for (arch_dir, expected_arch_id, target_arch, expect_emu_on_x86_mock) in arch_cases {
+        for (arch_dir, expected_arch_id, target_arch, expected_fmt, expect_emu_on_x86_mock) in arch_cases {
             let lbp_file = root_dir
                 .join("build")
                 .join("pkgs")
@@ -3745,7 +3798,8 @@ mod tests {
                     expected_arch_id,
                     abi::ipc_proto::LinuxDistroFlavor::Generic,
                 )
-                .expect("Elf64Probe parse real rust-lld calc-pad ELF64");
+                .expect("ElfProbe parse real rust-lld calc-pad ELF");
+            assert_eq!(plan.format, expected_fmt);
             assert!(!plan.requires_jit);
             assert!(plan.verify_entry_executable().is_ok());
             assert!(
@@ -3788,7 +3842,7 @@ mod tests {
             let wid = session.shell.launch_external_sandbox_full(
                 abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
                 "/apps/bin/calc-pad.elf",
-                Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+                Some(expected_fmt),
                 abi::ipc_proto::LinuxDistroFlavor::Generic,
                 target_arch,
                 &mut dirty,

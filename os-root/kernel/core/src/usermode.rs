@@ -1,7 +1,7 @@
 // kernel/core/src/usermode.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
-use crate::cspace::{CapObject, CapRights};
+use crate::cspace::{CapHandle, CapObject, CapRights};
 use crate::sched::{PersonalityKind, ThreadArchState, ThreadState};
 use crate::syscall::{KernelRuntime, SyscallFrame, SyscallId, BOOT_TEST_MUTEX, KERNEL_RUNTIME};
 use crate::vmm::{
@@ -110,6 +110,140 @@ const RISCV64_PROG_B_WORDS: &[u32] = &[
     0x0000_006F, // j    .
 ];
 
+
+// RISC-V 32 (RV32I) 精確指令編碼輔助（零 unsafe，無 RV64 sd/ld/slli-32）
+const fn rv32_i(imm12: i32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    (((imm12 as u32) & 0xFFF) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((rd & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+const fn rv32_s(imm12: i32, rs2: u32, rs1: u32, funct3: u32, opcode: u32) -> u32 {
+    let imm = (imm12 as u32) & 0xFFF;
+    ((imm >> 5) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((imm & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+const fn rv32_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opcode: u32) -> u32 {
+    ((funct7 & 0x7F) << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | ((rd & 0x1F) << 7)
+        | (opcode & 0x7F)
+}
+const fn rv32_u(imm20: u32, rd: u32) -> u32 {
+    ((imm20 & 0xF_FFFF) << 12) | ((rd & 0x1F) << 7) | 0x37
+}
+
+/// RISC-V 32 U-Mode Payload A：User Stack sw/lw + DebugPing(16) -> ThreadSetDualTls(3) -> ThreadExit(2)
+/// 32-bit wire CapHandle: (gen15 << 16) | (cs4 << 12) | slot12 -> console cap (gen=1, cs=0, slot=0) = 0x0001_0000
+const RISCV32_PROG_A_WORDS: &[u32] = &[
+    rv32_i(-16, 2, 0, 2, 0x13),        // addi sp, sp, -16
+    rv32_u(0x1, 11),                   // lui  a1, 0x1
+    rv32_i(0x337, 11, 0, 11, 0x13),    // addi a1, a1, 0x337    (a1 = 0x1337)
+    rv32_s(0, 11, 2, 2, 0x23),         // sw   a1, 0(sp)
+    rv32_i(0, 2, 2, 11, 0x03),         // lw   a1, 0(sp)        (a1 = 0x1337)
+    rv32_u(0x10, 10),                  // lui  a0, 0x10         (a0 = 0x0001_0000)
+    rv32_i(16, 0, 0, 17, 0x13),        // addi a7, zero, 16     (SyscallId::DebugPing)
+    0x0000_0073,                       // ecall                 (a0 = 0x496D)
+    rv32_s(0, 10, 2, 2, 0x23),         // sw   a0, 0(sp)
+    rv32_i(0, 10, 0, 11, 0x13),        // addi a1, a0, 0        (guest_tls = 0x496D)
+    rv32_u(0x7, 10),                   // lui  a0, 0x7
+    rv32_i(0x788, 10, 0, 10, 0x13),    // addi a0, a0, 0x788    (host_tls = 0x7788)
+    rv32_i(3, 0, 0, 17, 0x13),         // addi a7, zero, 3      (SyscallId::ThreadSetDualTls)
+    0x0000_0073,                       // ecall
+    rv32_i(0, 2, 2, 10, 0x03),         // lw   a0, 0(sp)        (a0 = 0x496D)
+    rv32_i(2, 0, 0, 17, 0x13),         // addi a7, zero, 2      (SyscallId::ThreadExit)
+    0x0000_0073,                       // ecall
+    0x0000_006F,                       // j    .
+];
+
+/// RISC-V 32 U-Mode Payload B：越權讀取無 PTE_U 之 Supervisor 頁 0x00C0_0042
+const RISCV32_PROG_B_WORDS: &[u32] = &[
+    rv32_u(0xC00, 11),                 // lui  a1, 0xc00
+    rv32_i(0x42, 11, 4, 10, 0x03),     // lbu  a0, 0x42(a1)     -> Load Page Fault (stval=0x00C0_0042)
+    0x0000_006F,                       // j    .
+];
+
+/// RISC-V 32 Step 6C Retro Client（CSpace 0 client_fault_ep wire32 = 0x0001_0000）
+const RISCV32_RETRO_CLIENT_WORDS: &[u32] = &[
+    rv32_u(0x10, 10),                  // lui  a0, 0x10         (client_fault_ep = 0x0001_0000)
+    rv32_i(0, 0, 0, 11, 0x13),         // addi a1, zero, 0      (self)
+    rv32_i(13, 0, 0, 17, 0x13),        // addi a7, zero, 13     (FaultHandlerBind)
+    0x0000_0073,                       // ecall
+    rv32_u(0x6, 8),                    // lui  s0, 0x6
+    rv32_i(0x502, 8, 0, 8, 0x13),      // addi s0, s0, 0x502    (s0 = 0x6502)
+    rv32_i(0x42, 0, 0, 9, 0x13),       // addi s1, zero, 0x42
+    rv32_i(0, 9, 4, 18, 0x03),         // lbu  s2, 0(s1)        -> fault, resume reads 0xA5
+    rv32_i(0x5B, 0, 0, 5, 0x13),       // addi t0, zero, 0x5b
+    rv32_s(0, 5, 0, 0, 0x23),          // sb   t0, 0(zero)      (write 0x5B to 0x0)
+    rv32_i(0, 0, 4, 19, 0x03),         // lbu  s3, 0(zero)      (read 0x5B from 0x0)
+    rv32_i(16, 8, 1, 8, 0x13),         // slli s0, s0, 16       (0x6502_0000)
+    rv32_i(8, 19, 1, 19, 0x13),        // slli s3, s3, 8        (0x0000_5B00)
+    rv32_r(0x00, 19, 8, 6, 10, 0x33),  // or   a0, s0, s3
+    rv32_r(0x00, 18, 10, 6, 10, 0x33), // or   a0, a0, s2       (0x6502_5BA5)
+    rv32_i(2, 0, 0, 17, 0x13),         // addi a7, zero, 2      (ThreadExit)
+    0x0000_0073,                       // ecall
+    0x0000_006F,                       // j    .
+];
+
+/// RISC-V 32 Step 6C User-Mode Pager（p_ep=0x0001_1000, p_vmar=0x0001_1001, c_vmar=0x0001_1002）
+const RISCV32_USER_PAGER_WORDS: &[u32] = &[
+    rv32_u(0x11, 8),                   // lui  s0, 0x11         (p_ep = 0x0001_1000)
+    rv32_i(0, 8, 0, 10, 0x13),         // addi a0, s0, 0
+    rv32_i(1, 0, 0, 11, 0x13),         // addi a1, zero, 1      (mode_sel=1)
+    rv32_i(8, 0, 0, 17, 0x13),         // addi a7, zero, 8      (IpcRecv)
+    0x0000_0073,                       // ecall                 (a0 = fault_vaddr = 0x42)
+    rv32_i(12, 10, 5, 9, 0x13),        // srli s1, a0, 12
+    rv32_i(12, 9, 1, 9, 0x13),         // slli s1, s1, 12       (s1 = 0x0)
+    rv32_r(0x20, 9, 10, 0, 18, 0x33),  // sub  s2, a0, s1       (s2 = 0x42)
+    rv32_i(1, 0, 0, 10, 0x13),         // addi a0, zero, 1
+    rv32_i(0, 0, 0, 11, 0x13),         // addi a1, zero, 0
+    rv32_i(10, 0, 0, 17, 0x13),        // addi a7, zero, 10     (VmoCreate)
+    0x0000_0073,                       // ecall                 (a0 = wire32(vmo_cap))
+    rv32_i(0, 10, 0, 19, 0x13),        // addi s3, a0, 0        (s3 = vmo_cap)
+    rv32_u(0x500, 20),                 // lui  s4, 0x500        (s4 = 0x0050_0000)
+    rv32_i(1, 8, 0, 10, 0x13),         // addi a0, s0, 1        (p_vmar)
+    rv32_i(0, 19, 0, 11, 0x13),        // addi a1, s3, 0        (vmo_cap)
+    rv32_i(0, 20, 0, 12, 0x13),        // addi a2, s4, 0        (0x0050_0000)
+    rv32_u(0x1, 13),                   // lui  a3, 0x1          (0x1000)
+    rv32_i(3, 0, 0, 14, 0x13),         // addi a4, zero, 3      (READ | WRITE)
+    rv32_i(0, 0, 0, 15, 0x13),         // addi a5, zero, 0      (offset = 0)
+    rv32_i(11, 0, 0, 17, 0x13),        // addi a7, zero, 11     (VmarMap)
+    0x0000_0073,                       // ecall
+    rv32_r(0x00, 18, 20, 0, 5, 0x33),  // add  t0, s4, s2       (0x0050_0042)
+    rv32_i(0xA5, 0, 0, 6, 0x13),       // addi t1, zero, 0xa5
+    rv32_s(0, 6, 5, 0, 0x23),          // sb   t1, 0(t0)        (write 0xA5)
+    rv32_i(2, 8, 0, 10, 0x13),         // addi a0, s0, 2        (c_vmar)
+    rv32_i(0, 19, 0, 11, 0x13),        // addi a1, s3, 0        (vmo_cap)
+    rv32_i(0, 9, 0, 12, 0x13),         // addi a2, s1, 0        (0x0)
+    rv32_u(0x1, 13),                   // lui  a3, 0x1          (0x1000)
+    rv32_i(3, 0, 0, 14, 0x13),         // addi a4, zero, 3
+    rv32_i(0, 0, 0, 15, 0x13),         // addi a5, zero, 0
+    rv32_i(11, 0, 0, 17, 0x13),        // addi a7, zero, 11     (VmarMap)
+    0x0000_0073,                       // ecall
+    rv32_i(1, 8, 0, 10, 0x13),         // addi a0, s0, 1        (p_vmar)
+    rv32_i(0, 20, 0, 11, 0x13),        // addi a1, s4, 0        (0x0050_0000)
+    rv32_i(12, 0, 0, 17, 0x13),        // addi a7, zero, 12     (VmarUnmap)
+    0x0000_0073,                       // ecall
+    rv32_i(0, 8, 0, 10, 0x13),         // addi a0, s0, 0        (p_ep)
+    rv32_i(0, 0, 0, 11, 0x13),         // addi a1, zero, 0
+    rv32_i(0, 0, 0, 12, 0x13),         // addi a2, zero, 0
+    rv32_i(0, 0, 0, 13, 0x13),         // addi a3, zero, 0
+    rv32_i(0, 0, 0, 14, 0x13),         // addi a4, zero, 0
+    rv32_i(0, 0, 0, 15, 0x13),         // addi a5, zero, 0
+    rv32_i(9, 0, 0, 17, 0x13),         // addi a7, zero, 9      (IpcCall / ReplyRecv)
+    0x0000_0073,                       // ecall
+    rv32_i(2, 0, 0, 17, 0x13),         // addi a7, zero, 2      (Fail-fast ThreadExit)
+    0x0000_0073,                       // ecall
+    0x0000_006F,                       // j    .
+];
+
 fn write_words_le(dst: &mut [u8], words: &[u32]) {
     dst.fill(0);
     for (i, &w) in words.iter().enumerate() {
@@ -119,6 +253,278 @@ fn write_words_le(dst: &mut [u8], words: &[u32]) {
         }
     }
 }
+
+
+// LoongArch64 精確指令編碼輔助（零 unsafe，對齊 LoongArch Vol 1 ISA）
+const fn la_ori(rd: u32, rj: u32, ui12: u32) -> u32 {
+    (0x00Eu32 << 22) | ((ui12 & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_addi_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    (0x00Bu32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_lu12i_w(rd: u32, si20: u32) -> u32 {
+    (0x0Au32 << 25) | ((si20 & 0xF_FFFF) << 5) | (rd & 0x1F)
+}
+const fn la_slli_d(rd: u32, rj: u32, ui6: u32) -> u32 {
+    (0x0041u32 << 16) | ((ui6 & 0x3F) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_st_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    (0x0A7u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_ld_d(rd: u32, rj: u32, si12: i32) -> u32 {
+    (0x0A3u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_ld_bu(rd: u32, rj: u32, si12: i32) -> u32 {
+    (0x0A8u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_st_b(rd: u32, rj: u32, si12: i32) -> u32 {
+    (0x0A4u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const fn la_and_imm_zero_lo12(rd: u32, rj: u32) -> u32 {
+    // srli.d rd, rj, 12 配合 slli.d rd, rd, 12 達成 4KB 頁對齊
+    (0x0045u32 << 16) | (12u32 << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F)
+}
+const LA_SYSCALL_0: u32 = 0x002B_0000;
+const LA_LOOP_SELF: u32 = 0x5000_0000;
+
+/// LoongArch64 PLV3 Payload A：User Stack 讀寫 + DebugPing(16) -> ThreadSetDualTls(3) -> ThreadExit(2)
+const LOONGARCH64_PROG_A_WORDS: &[u32] = &[
+    la_lu12i_w(12, 0x1),       // lu12i.w $t0, 1         -> 0x1000
+    la_ori(12, 12, 0x337),     // ori     $t0, $t0, 0x337 -> 0x1337
+    la_addi_d(3, 3, -16),      // addi.d  $sp, $sp, -16
+    la_st_d(12, 3, 0),         // st.d    $t0, $sp, 0
+    la_ld_d(5, 3, 0),          // ld.d    $a1, $sp, 0    (arg1 = 0x1337)
+    la_ori(4, 0, 1),           // ori     $a0, $zero, 1
+    la_slli_d(4, 4, 32),       // slli.d  $a0, $a0, 32   (arg0 = 0x1_0000_0000)
+    la_ori(11, 0, 16),         // ori     $a7, $zero, 16 (SyscallId::DebugPing)
+    LA_SYSCALL_0,              // syscall 0              ($a0 = 0x496d)
+    la_st_d(4, 3, 0),          // st.d    $a0, $sp, 0    (save 0x496d)
+    la_ori(5, 4, 0),           // ori     $a1, $a0, 0    (arg1 = guest_tls = 0x496d)
+    la_lu12i_w(4, 0x7),        // lu12i.w $a0, 7         -> 0x7000
+    la_ori(4, 4, 0x788),       // ori     $a0, $a0, 0x788 (arg0 = host_tls = 0x7788)
+    la_ori(11, 0, 3),          // ori     $a7, $zero, 3  (SyscallId::ThreadSetDualTls)
+    LA_SYSCALL_0,              // syscall 0
+    la_ld_d(4, 3, 0),          // ld.d    $a0, $sp, 0    (arg0 = 0x496d)
+    la_ori(11, 0, 2),          // ori     $a7, $zero, 2  (SyscallId::ThreadExit)
+    LA_SYSCALL_0,              // syscall 0
+    LA_LOOP_SELF,              // b .
+];
+
+/// LoongArch64 PLV3 Payload B：惡意越權讀取 Supervisor 頁 (0x00C0_0042) 驗證硬體 PPI/PIL 隔離
+const LOONGARCH64_PROG_B_WORDS: &[u32] = &[
+    la_lu12i_w(12, 0xC00),     // lu12i.w $t0, 0xC00     -> 0x00C0_0000
+    la_ori(12, 12, 0x42),      // ori     $t0, $t0, 0x42 -> 0x00C0_0042
+    la_ld_bu(4, 12, 0),        // ld.bu   $a0, $t0, 0    -> HARDWARE PPI/PIL FAULT!
+    la_ori(11, 0, 2),          // fallback ThreadExit
+    LA_SYSCALL_0,
+    LA_LOOP_SELF,
+];
+
+/// LoongArch64 Step 6C Retro Client：綁定 Pager -> 讀取 0x42 觸發斷頁讀出 0xA5 -> 寫入並讀回真實 0x0 = 0x5B -> 退出 0x6502_5BA5
+const LOONGARCH64_RETRO_CLIENT_WORDS: &[u32] = &[
+    la_ori(4, 0, 1),           // $a0 = 1
+    la_slli_d(4, 4, 32),       // $a0 = 0x1_0000_0000 (Pager Endpoint Cap)
+    la_ori(5, 0, 0),           // $a1 = 0
+    la_ori(11, 0, 13),         // $a7 = 13 (FaultHandlerBind)
+    LA_SYSCALL_0,
+    la_lu12i_w(23, 0x6),       // $s0 = 0x6000
+    la_ori(23, 23, 0x502),     // $s0 = 0x6502 (跨斷頁驗證暫存器保留)
+    la_ori(24, 0, 0x42),       // $s1 = 0x42
+    la_ld_bu(25, 24, 0),       // ld.bu $s2, $s1, 0 -> 觸發零頁斷頁，補頁重入讀出 0xA5
+    la_ori(12, 0, 0x5B),       // $t0 = 0x5B
+    la_st_b(12, 0, 0),         // st.b $t0, $zero, 0 (寫入真實 0x0 零位址)
+    la_ld_bu(26, 0, 0),        // ld.bu $s3, $zero, 0 (由 0x0 讀回 0x5B)
+    la_slli_d(23, 23, 16),     // $s0 <<= 16 (0x6502_0000)
+    la_slli_d(26, 26, 8),      // $s3 <<= 8  (0x0000_5B00)
+    0x0015_0000u32 | (26 << 10) | (23 << 5) | 4,  // or $a0, $s0, $s3
+    0x0015_0000u32 | (25 << 10) | (4 << 5) | 4,   // or $a0, $a0, $s2 -> 0x6502_5BA5
+    la_ori(11, 0, 2),          // $a7 = 2 (ThreadExit)
+    LA_SYSCALL_0,
+    LA_LOOP_SELF,
+];
+
+/// LoongArch64 Step 6C User-Mode Pager：IpcRecv(8) -> VmoCreate(10) -> VmarMap(11) Scratch -> 寫 0x5B/0xA5 -> VmarMap(11) Client -> Unmap(12) -> IpcCall(9)
+const LOONGARCH64_USER_PAGER_WORDS: &[u32] = &[
+    // 1. IpcRecv(cap=0x1_0001_0000, block=1)
+    la_lu12i_w(23, 0x10),      // $s0 = 0x0001_0000
+    la_ori(12, 0, 1),
+    la_slli_d(12, 12, 32),     // $t0 = 0x1_0000_0000
+    0x0015_0000u32 | (23 << 10) | (12 << 5) | 23, // $s0 = 0x1_0001_0000 (Endpoint Cap)
+    la_ori(4, 23, 0),          // $a0 = $s0
+    la_ori(5, 0, 1),           // $a1 = 1
+    la_ori(11, 0, 8),          // $a7 = 8 (IpcRecv)
+    LA_SYSCALL_0,
+    la_ori(24, 4, 0),          // $s1 = fault_vaddr (0x42)
+    // 2. VmoCreate(pages=1)
+    la_ori(4, 0, 1),
+    la_ori(5, 0, 0),
+    la_ori(11, 0, 10),         // $a7 = 10 (VmoCreate)
+    LA_SYSCALL_0,
+    la_ori(25, 4, 0),          // $s2 = vmo_cap
+    // 3. VmarMap(self_vmar=0x1_0001_0001, vmo_cap, 0x50_0000, 4096, RW=3)
+    la_ori(4, 23, 1),          // $a0 = 0x1_0001_0001
+    la_ori(5, 25, 0),          // $a1 = vmo_cap
+    la_lu12i_w(6, 0x500),      // $a2 = 0x0050_0000
+    la_lu12i_w(7, 0x1),        // $a3 = 4096
+    la_ori(8, 0, 3),           // $a4 = RW
+    la_ori(11, 0, 11),         // $a7 = 11 (VmarMap)
+    LA_SYSCALL_0,
+    // 4. 在 0x0050_0000 + (fault_vaddr & 0xFFF) 寫入 0xA5
+    la_lu12i_w(12, 0x500),     // $t0 = 0x0050_0000
+    (0x00Du32 << 22) | (0xFFFu32 << 10) | (24 << 5) | 13, // andi $t1, $s1, 0xFFF
+    0x0010_8000u32 | (13 << 10) | (12 << 5) | 12,     // add.d $t0, $t0, $t1
+    la_ori(14, 0, 0xA5),
+    la_st_b(14, 12, 0),
+    // 5. VmarMap(client_vmar=0x1_0001_0002, vmo_cap, page_align(fault_vaddr), 4096, RW=3)
+    la_ori(4, 23, 2),          // $a0 = 0x1_0001_0002
+    la_ori(5, 25, 0),          // $a1 = vmo_cap
+    la_and_imm_zero_lo12(6, 24), // srli.d $a2, $s1, 12
+    la_slli_d(6, 6, 12),         // slli.d $a2, $a2, 12
+    la_lu12i_w(7, 0x1),        // $a3 = 4096
+    la_ori(8, 0, 3),           // $a4 = RW
+    la_ori(11, 0, 11),
+    LA_SYSCALL_0,
+    // 6. VmarUnmap(self_vmar=0x1_0001_0001, 0x50_0000)
+    la_ori(4, 23, 1),
+    la_lu12i_w(5, 0x500),
+    la_ori(11, 0, 12),         // $a7 = 12 (VmarUnmap)
+    LA_SYSCALL_0,
+    // 7. IpcCall(ep=0x1_0001_0000) 喚醒 Client 並掛起等待下次斷頁
+    la_ori(4, 23, 0),
+    la_ori(5, 0, 0),
+    la_ori(6, 0, 0),
+    la_ori(7, 0, 0),
+    la_ori(8, 0, 0),
+    la_ori(9, 0, 0),
+    la_ori(11, 0, 9),          // $a7 = 9 (IpcCall)
+    LA_SYSCALL_0,
+    la_ori(11, 0, 2),
+    LA_SYSCALL_0,
+    LA_LOOP_SELF,
+];
+
+
+// ============================================================================
+// IBM z/Architecture (s390x) Big-Endian Problem-State Payloads
+// SVC 0 ABI: %r1=nr, %r2..%r7=arg0..arg5, %r2=ret, %r15=sp
+// ============================================================================
+
+/// s390x Problem-State Payload A: User Stack R/W + DebugPing(16) -> ThreadSetDualTls(3) -> ThreadExit(2)
+const S390X_PROG_A: &[u8] = &[
+    0xA7, 0x89, 0x13, 0x37,             // lghi  %r8, 0x1337
+    0xA7, 0xFB, 0xFF, 0xF0,             // aghi  %r15, -16
+    0xE3, 0x80, 0xF0, 0x00, 0x00, 0x24, // stg   %r8, 0(%r15)
+    0xE3, 0x30, 0xF0, 0x00, 0x00, 0x04, // lg    %r3, 0(%r15)   (arg1 = 0x1337)
+    0xC0, 0x2E, 0x00, 0x00, 0x00, 0x01, // llihf %r2, 1         (arg0 = 0x1_0000_0000)
+    0xA7, 0x19, 0x00, 0x10,             // lghi  %r1, 16        (DebugPing)
+    0x0A, 0x00,                         // svc   0              (%r2 = 0x496d)
+    0xE3, 0x20, 0xF0, 0x00, 0x00, 0x24, // stg   %r2, 0(%r15)   (save 0x496d)
+    0xB9, 0x04, 0x00, 0x32,             // lgr   %r3, %r2       (arg1 = guest_tls = 0x496d)
+    0xA7, 0x29, 0x77, 0x88,             // lghi  %r2, 0x7788    (arg0 = host_tls = 0x7788)
+    0xA7, 0x19, 0x00, 0x03,             // lghi  %r1, 3         (ThreadSetDualTls)
+    0x0A, 0x00,                         // svc   0
+    0xE3, 0x20, 0xF0, 0x00, 0x00, 0x04, // lg    %r2, 0(%r15)   (arg0 = 0x496d)
+    0xA7, 0x19, 0x00, 0x02,             // lghi  %r1, 2         (ThreadExit)
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0xF4, 0x00, 0x00,             // j     .
+];
+
+/// s390x Problem-State Payload B: 惡意偷讀 Supervisor Fetch-Protected 頁 (0x00C0_0042)
+const S390X_PROG_B: &[u8] = &[
+    0xC0, 0x8F, 0x00, 0xC0, 0x00, 0x42, // llilf %r8, 0x00C0_0042
+    0xE3, 0x20, 0x80, 0x00, 0x00, 0x90, // llgc  %r2, 0(%r8)    -> HARDWARE PROTECTION FAULT (0x04)!
+    0xA7, 0x19, 0x00, 0x02,             // fallback ThreadExit
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0xF4, 0x00, 0x00,             // j     .
+];
+
+/// s390x Step 6C Retro Client: FaultHandlerBind(13) -> 讀 0x42 斷頁 -> 補頁重入讀 0xA5 -> 寫讀 0x0=0x5B -> Exit(0x6502_5BA5)
+const S390X_RETRO_CLIENT: &[u8] = &[
+    0xC0, 0x2E, 0x00, 0x00, 0x00, 0x01, // llihf %r2, 1         (0x1_0000_0000)
+    0xA7, 0x39, 0x00, 0x00,             // lghi  %r3, 0
+    0xA7, 0x19, 0x00, 0x0D,             // lghi  %r1, 13        (FaultHandlerBind)
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0x99, 0x65, 0x02,             // lghi  %r9, 0x6502    (跨斷頁暫存器哨兵)
+    0xA7, 0xA9, 0x00, 0x42,             // lghi  %r10, 0x42
+    0xE3, 0xB0, 0xA0, 0x00, 0x00, 0x90, // llgc  %r11, 0(%r10)  -> DAT FAULT -> 重入讀出 0xA5
+    0xA7, 0xC9, 0x00, 0x00,             // lghi  %r12, 0
+    0xA7, 0x89, 0x00, 0x5B,             // lghi  %r8, 0x5B
+    0x42, 0x80, 0xC0, 0x00,             // stc   %r8, 0(%r12)   (寫入真實 VA 0x0 = 0x5B)
+    0xE3, 0xD0, 0xC0, 0x00, 0x00, 0x90, // llgc  %r13, 0(%r12)  (讀回 VA 0x0 = 0x5B)
+    0xEB, 0x99, 0x00, 0x10, 0x00, 0x0D, // sllg  %r9, %r9, 16   (0x6502_0000)
+    0xEB, 0xDD, 0x00, 0x08, 0x00, 0x0D, // sllg  %r13, %r13, 8  (0x0000_5B00)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xB9, 0x81, 0x00, 0x2D,             // ogr   %r2, %r13
+    0xB9, 0x81, 0x00, 0x2B,             // ogr   %r2, %r11      (0x6502_5BA5)
+    0xA7, 0x19, 0x00, 0x02,             // lghi  %r1, 2         (ThreadExit)
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0xF4, 0x00, 0x00,             // j     .
+];
+
+/// s390x Step 6C User-Mode Pager: IpcRecv(8) -> VmoCreate(10) -> VmarMap(11) -> 寫 0xA5 -> VmarMap(11) Client -> Unmap(12) -> IpcCall(9)
+const S390X_USER_PAGER: &[u8] = &[
+    // %r9 = 0x0000_0001_0001_0000
+    0xC0, 0x9E, 0x00, 0x00, 0x00, 0x01, // llihf %r9, 1
+    0xC0, 0x8F, 0x00, 0x01, 0x00, 0x00, // llilf %r8, 0x0001_0000
+    0xB9, 0x81, 0x00, 0x98,             // ogr   %r9, %r8
+    // 1. IpcRecv(ep=%r9, block=1)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xA7, 0x39, 0x00, 0x01,             // lghi  %r3, 1
+    0xA7, 0x19, 0x00, 0x08,             // lghi  %r1, 8
+    0x0A, 0x00,                         // svc   0
+    0xB9, 0x04, 0x00, 0xA2,             // lgr   %r10, %r2      (fault_vaddr = 0x42)
+    // 2. VmoCreate(pages=1, flags=0)
+    0xA7, 0x29, 0x00, 0x01,             // lghi  %r2, 1
+    0xA7, 0x39, 0x00, 0x00,             // lghi  %r3, 0
+    0xA7, 0x19, 0x00, 0x0A,             // lghi  %r1, 10
+    0x0A, 0x00,                         // svc   0
+    0xB9, 0x04, 0x00, 0xB2,             // lgr   %r11, %r2      (vmo_cap)
+    // 3. VmarMap(self_vmar=%r9+1, vmo_cap=%r11, 0x50_0000, 4096, RW=3)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xA7, 0x2B, 0x00, 0x01,             // aghi  %r2, 1
+    0xB9, 0x04, 0x00, 0x3B,             // lgr   %r3, %r11
+    0xC0, 0x4F, 0x00, 0x50, 0x00, 0x00, // llilf %r4, 0x0050_0000
+    0xA7, 0x59, 0x10, 0x00,             // lghi  %r5, 4096
+    0xA7, 0x69, 0x00, 0x03,             // lghi  %r6, 3
+    0xA7, 0x79, 0x00, 0x00,             // lghi  %r7, 0
+    0xA7, 0x19, 0x00, 0x0B,             // lghi  %r1, 11
+    0x0A, 0x00,                         // svc   0
+    // 4. *(u8*)(0x50_0000 + (fault_vaddr & 0xFFF)) = 0xA5
+    0xC0, 0x8F, 0x00, 0x50, 0x00, 0x00, // llilf %r8, 0x0050_0000
+    0xB9, 0x04, 0x00, 0xCA,             // lgr   %r12, %r10
+    0xC0, 0xCB, 0x00, 0x00, 0x0F, 0xFF, // nilf  %r12, 0xFFF
+    0xA7, 0xD9, 0x00, 0xA5,             // lghi  %r13, 0xA5
+    0x42, 0xDC, 0x80, 0x00,             // stc   %r13, 0(%r12,%r8)
+    // 5. VmarMap(client_vmar=%r9+2, vmo_cap=%r11, page_align(fault_vaddr), 4096, RW=3)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xA7, 0x2B, 0x00, 0x02,             // aghi  %r2, 2
+    0xB9, 0x04, 0x00, 0x3B,             // lgr   %r3, %r11
+    0xEB, 0x4A, 0x00, 0x0C, 0x00, 0x0C, // srlg  %r4, %r10, 12
+    0xEB, 0x44, 0x00, 0x0C, 0x00, 0x0D, // sllg  %r4, %r4, 12
+    0xA7, 0x59, 0x10, 0x00,             // lghi  %r5, 4096
+    0xA7, 0x69, 0x00, 0x03,             // lghi  %r6, 3
+    0xA7, 0x79, 0x00, 0x00,             // lghi  %r7, 0
+    0xA7, 0x19, 0x00, 0x0B,             // lghi  %r1, 11
+    0x0A, 0x00,                         // svc   0
+    // 6. VmarUnmap(self_vmar=%r9+1, 0x50_0000)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xA7, 0x2B, 0x00, 0x01,             // aghi  %r2, 1
+    0xC0, 0x3F, 0x00, 0x50, 0x00, 0x00, // llilf %r3, 0x0050_0000
+    0xA7, 0x19, 0x00, 0x0C,             // lghi  %r1, 12
+    0x0A, 0x00,                         // svc   0
+    // 7. IpcCall(ep=%r9, 0, 0, 0, 0, 0)
+    0xB9, 0x04, 0x00, 0x29,             // lgr   %r2, %r9
+    0xA7, 0x39, 0x00, 0x00,             // lghi  %r3, 0
+    0xA7, 0x49, 0x00, 0x00,             // lghi  %r4, 0
+    0xA7, 0x59, 0x00, 0x00,             // lghi  %r5, 0
+    0xA7, 0x69, 0x00, 0x00,             // lghi  %r6, 0
+    0xA7, 0x79, 0x00, 0x00,             // lghi  %r7, 0
+    0xA7, 0x19, 0x00, 0x09,             // lghi  %r1, 9
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0x19, 0x00, 0x02,             // fallback ThreadExit
+    0x0A, 0x00,                         // svc   0
+    0xA7, 0xF4, 0x00, 0x00,             // j     .
+];
 
 fn load_arch_payloads<H: ArchHal>(
     code_a_paddr: PhysAddr,
@@ -131,6 +537,9 @@ fn load_arch_payloads<H: ArchHal>(
             1 => buf[..X86_64_PROG_A.len()].copy_from_slice(X86_64_PROG_A),
             2 => write_words_le(buf, AARCH64_PROG_A_WORDS),
             3 => write_words_le(buf, RISCV64_PROG_A_WORDS),
+            6 => write_words_le(buf, RISCV32_PROG_A_WORDS),
+            9 => write_words_le(buf, LOONGARCH64_PROG_A_WORDS),
+            10 => buf[..S390X_PROG_A.len()].copy_from_slice(S390X_PROG_A),
             _ => {}
         }
     })?;
@@ -140,6 +549,9 @@ fn load_arch_payloads<H: ArchHal>(
             1 => buf[..X86_64_PROG_B.len()].copy_from_slice(X86_64_PROG_B),
             2 => write_words_le(buf, AARCH64_PROG_B_WORDS),
             3 => write_words_le(buf, RISCV64_PROG_B_WORDS),
+            6 => write_words_le(buf, RISCV32_PROG_B_WORDS),
+            9 => write_words_le(buf, LOONGARCH64_PROG_B_WORDS),
+            10 => buf[..S390X_PROG_B.len()].copy_from_slice(S390X_PROG_B),
             _ => {}
         }
     })?;
@@ -153,7 +565,9 @@ pub fn create_isolated_user_pt<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<PhysAddr, VmmError> {
     let user_root = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
-    H::with_phys_frame_mut(user_root, 12, |buf| buf.fill(0))?;
+    let mode = H::mmu_mode();
+    let levels = PageTableWalker::levels_of(mode)?;
+    PageTableWalker::init_empty_table_frame::<H>(mode, user_root, levels - 1)?;
 
     if H::clone_kernel_upper_half_needed() {
         let kernel_root = H::current_kernel_pt_root();
@@ -173,11 +587,71 @@ pub fn create_isolated_user_pt<H: ArchHal, A: FrameAllocator>(
 }
 
 /// 由 HAL 硬體系統呼叫入口直接觸發之純安全派發函式
-fn hardware_syscall_bridge<H: ArchHal>(nr: u64, args: [u64; 6]) -> UserSyscallAction {
+#[inline]
+fn encode_cap_wire32(raw_cap: u64) -> u64 {
+    let cap = CapHandle::from_raw(raw_cap);
+    let gen15 = cap.generation() & 0x7FFF;
+    let cs4 = (cap.cspace_id() as u32) & 0xF;
+    let slot12 = (cap.slot() as u32) & 0xFFF;
+    ((gen15 << 16) | (cs4 << 12) | slot12) as u64
+}
+
+#[inline]
+fn decode_cap_wire32(wire: u64) -> u64 {
+    if wire == 0 || (wire & 0xFFFF_FFFF_8000_0000) != 0 {
+        return 0;
+    }
+    let w = wire as u32;
+    let gen15 = (w >> 16) & 0x7FFF;
+    let cs4 = (w >> 12) & 0xF;
+    let slot12 = w & 0xFFF;
+    CapHandle::pack(cs4 as u16, slot12 as u16, gen15).raw()
+}
+
+fn hardware_syscall_bridge<H: ArchHal>(nr: u64, mut args: [u64; 6]) -> UserSyscallAction {
+    let is_cap_wire32 = H::user_code_arch_id() == 6;
+    let sid = SyscallId::from_raw(nr);
+    if is_cap_wire32 {
+        match sid {
+            Some(
+                SyscallId::CapDerive
+                | SyscallId::CapRevoke
+                | SyscallId::CapInspect
+                | SyscallId::VmarUnmap
+                | SyscallId::DebugPing,
+            ) => args[0] = decode_cap_wire32(args[0]),
+            Some(SyscallId::IpcSend | SyscallId::IpcCall) => {
+                args[0] = decode_cap_wire32(args[0]);
+                if args[4] != 0 {
+                    args[4] = decode_cap_wire32(args[4]);
+                }
+            }
+            Some(SyscallId::IpcRecv) => {
+                if !(2..=5).contains(&args[1]) {
+                    args[0] = decode_cap_wire32(args[0]);
+                }
+            }
+            Some(SyscallId::VmarMap) => {
+                args[0] = decode_cap_wire32(args[0]);
+                args[1] = decode_cap_wire32(args[1]);
+            }
+            Some(SyscallId::FaultHandlerBind) => {
+                args[0] = decode_cap_wire32(args[0]);
+                if args[1] != 0 {
+                    args[1] = decode_cap_wire32(args[1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut rt = KERNEL_RUNTIME.lock();
     let before_tid = rt.sched.current_tid();
-    let is_exit = matches!(SyscallId::from_raw(nr), Some(SyscallId::ThreadExit));
-    let ret = rt.dispatch_syscall::<H>(SyscallFrame { nr, args });
+    let is_exit = matches!(sid, Some(SyscallId::ThreadExit));
+    let mut ret = rt.dispatch_syscall::<H>(SyscallFrame { nr, args });
+    if is_cap_wire32 && ret > 0 && matches!(sid, Some(SyscallId::CapDerive | SyscallId::VmoCreate)) {
+        ret = encode_cap_wire32(ret as u64) as i64;
+    }
     let after_tid = rt.sched.current_tid();
     if is_exit {
         UserSyscallAction::Exit(args[0] as i64)
@@ -642,6 +1116,9 @@ fn load_step6c_payloads<H: ArchHal>(
             1 => buf[..X86_64_RETRO_CLIENT.len()].copy_from_slice(X86_64_RETRO_CLIENT),
             2 => write_words_le(buf, AARCH64_RETRO_CLIENT_WORDS),
             3 => write_words_le(buf, RISCV64_RETRO_CLIENT_WORDS),
+            6 => write_words_le(buf, RISCV32_RETRO_CLIENT_WORDS),
+            9 => write_words_le(buf, LOONGARCH64_RETRO_CLIENT_WORDS),
+            10 => buf[..S390X_RETRO_CLIENT.len()].copy_from_slice(S390X_RETRO_CLIENT),
             _ => {}
         }
     })?;
@@ -651,6 +1128,9 @@ fn load_step6c_payloads<H: ArchHal>(
             1 => buf[..X86_64_USER_PAGER.len()].copy_from_slice(X86_64_USER_PAGER),
             2 => write_words_le(buf, AARCH64_USER_PAGER_WORDS),
             3 => write_words_le(buf, RISCV64_USER_PAGER_WORDS),
+            6 => write_words_le(buf, RISCV32_USER_PAGER_WORDS),
+            9 => write_words_le(buf, LOONGARCH64_USER_PAGER_WORDS),
+            10 => buf[..S390X_USER_PAGER.len()].copy_from_slice(S390X_USER_PAGER),
             _ => {}
         }
     })?;

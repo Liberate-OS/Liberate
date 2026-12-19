@@ -262,7 +262,7 @@ impl IrBlock {
         &self.ops[..self.op_count]
     }
 
-    fn push(&mut self, op: IrOp) -> Result<(), JitError> {
+    pub(crate) fn push(&mut self, op: IrOp) -> Result<(), JitError> {
         if self.op_count >= MAX_IR_OPS {
             return Err(JitError::IrBufferFull);
         }

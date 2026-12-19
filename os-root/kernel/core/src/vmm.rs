@@ -568,7 +568,7 @@ impl PageTableWalker {
                         freed += Self::free_branch_subtree::<H, A>(
                             child_pa,
                             level - 1,
-                            mode.entries_per_table(),
+                            Self::entries_at_level(mode, level - 1),
                             mode,
                             alloc,
                         )?;
@@ -577,7 +577,7 @@ impl PageTableWalker {
                         alloc.free_frame_4k(child_pa);
                         freed += 1;
                     }
-                    Self::write_pte::<H>(mode, table_pa, idx, 0)?;
+                    Self::write_pte::<H>(mode, table_pa, idx, Self::empty_entry_value(mode, level))?;
                 }
             }
         }
@@ -597,9 +597,75 @@ impl PageTableWalker {
         Self::free_branch_subtree::<H, A>(user_pt_root, levels - 1, root_limit, mode, alloc)
     }
 
-    fn levels_of(mode: ArchMmuMode) -> Result<u8, VmmError> {
+    #[inline]
+    fn entries_at_level(mode: ArchMmuMode, level: u8) -> usize {
+        if matches!(mode, ArchMmuMode::S390xDat { .. }) {
+            if level == 0 { 256 } else { 512 }
+        } else {
+            mode.entries_per_table()
+        }
+    }
+
+    #[inline]
+    fn empty_entry_value(mode: ArchMmuMode, level: u8) -> u64 {
+        match mode {
+            ArchMmuMode::S390xDat { .. } => {
+                // IBM Z DAT 主動高位無效位：Page Table I=bit53 (0x400)，Segment/Region I=bit58 (0x20)
+                if level == 0 {
+                    0x0000_0000_0000_0400
+                } else if level == 1 {
+                    0x0000_0000_0000_0020
+                } else {
+                    // Region-3 Table Entry: I=1 (0x20) | TT=0b01 (0x04)
+                    0x0000_0000_0000_0024
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn zero_table_frame<H: ArchHal>(paddr: PhysAddr) -> Result<(), VmmError> {
+        H::with_phys_frame_mut(paddr, 12, |buf| {
+            buf.fill(0);
+        })?;
+        Ok(())
+    }
+
+    pub fn init_empty_table_frame<H: ArchHal>(
+        mode: ArchMmuMode,
+        paddr: PhysAddr,
+        level: u8,
+    ) -> Result<(), VmmError> {
+        let empty = Self::empty_entry_value(mode, level);
+        if empty == 0 {
+            H::with_phys_frame_mut(paddr, 12, |buf| {
+                buf.fill(0);
+            })?;
+            return Ok(());
+        }
+        let raw = if mode.is_big_endian_paging() {
+            empty.to_be_bytes()
+        } else {
+            empty.to_le_bytes()
+        };
+        H::with_phys_frame_mut(paddr, 12, |buf| {
+            for chunk in buf.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&raw);
+            }
+        })?;
+        Ok(())
+    }
+
+    pub fn levels_of(mode: ArchMmuMode) -> Result<u8, VmmError> {
         match mode {
             ArchMmuMode::Riscv32Sv32 | ArchMmuMode::X86_32 => Ok(2),
+            ArchMmuMode::S390xDat { levels } => {
+                if (2..=3).contains(&levels) {
+                    Ok(levels)
+                } else {
+                    Err(VmmError::UnsupportedMode)
+                }
+            }
             ArchMmuMode::X86_64 { levels, .. }
             | ArchMmuMode::Aarch64 { levels, .. }
             | ArchMmuMode::Riscv64 { levels }
@@ -615,7 +681,14 @@ impl PageTableWalker {
 
     #[inline]
     fn level_index(mode: ArchMmuMode, vaddr: u64, level: u8) -> usize {
-        if mode.is_32bit_paging() {
+        if matches!(mode, ArchMmuMode::S390xDat { .. }) {
+            // IBM Z DAT: L0 PX=[19:12] (8-bit, 256), L1 SX=[30:20] (TL=0 -> 9-bit, 512), L2 RTX=[41:31] (TL=0 -> 9-bit, 512)
+            match level {
+                0 => ((vaddr >> 12) & 0xFF) as usize,
+                1 => ((vaddr >> 20) & 0x1FF) as usize,
+                _ => ((vaddr >> 31) & 0x1FF) as usize,
+            }
+        } else if mode.is_32bit_paging() {
             ((vaddr >> (12 + (level as u32) * 10)) & 0x3FF) as usize
         } else {
             ((vaddr >> (12 + (level as u32) * 9)) & 0x1FF) as usize
@@ -631,8 +704,9 @@ impl PageTableWalker {
             Ok(val)
         } else {
             let off = idx * 8;
+            let is_be = mode.is_big_endian_paging();
             let val = H::with_phys_frame_mut(table_paddr, 12, |buf| {
-                u64::from_le_bytes([
+                let raw = [
                     buf[off],
                     buf[off + 1],
                     buf[off + 2],
@@ -641,7 +715,8 @@ impl PageTableWalker {
                     buf[off + 5],
                     buf[off + 6],
                     buf[off + 7],
-                ])
+                ];
+                if is_be { u64::from_be_bytes(raw) } else { u64::from_le_bytes(raw) }
             })?;
             Ok(val)
         }
@@ -657,19 +732,16 @@ impl PageTableWalker {
             Ok(())
         } else {
             let off = idx * 8;
-            let bytes = val.to_le_bytes();
+            let bytes = if mode.is_big_endian_paging() {
+                val.to_be_bytes()
+            } else {
+                val.to_le_bytes()
+            };
             H::with_phys_frame_mut(table_paddr, 12, |buf| {
                 buf[off..off + 8].copy_from_slice(&bytes);
             })?;
             Ok(())
         }
-    }
-
-    fn zero_table_frame<H: ArchHal>(paddr: PhysAddr) -> Result<(), VmmError> {
-        H::with_phys_frame_mut(paddr, 12, |buf| {
-            buf.fill(0);
-        })?;
-        Ok(())
     }
 
     fn decode_branch(mode: ArchMmuMode, pte: u64) -> Result<Option<PhysAddr>, VmmError> {
@@ -730,10 +802,28 @@ impl PageTableWalker {
                 }
                 Ok(Some(pte & 0xFFFF_F000))
             }
+            ArchMmuMode::S390xDat { .. } => {
+                // I (IBM bit 58 = 0x20): 1=Invalid, 0=Valid
+                if (pte & 0x20) != 0 {
+                    return Ok(None);
+                }
+                // FC (IBM bit 53 = 0x400): 1=Large 1MiB Segment/2GiB Region
+                if (pte & 0x400) != 0 {
+                    return Err(VmmError::HugePageConflict);
+                }
+                let tt = (pte >> 2) & 0b11;
+                if tt == 0b00 {
+                    // Segment Table Entry -> Page Table Origin (2KB aligned, we allocate 4KB aligned)
+                    Ok(Some(pte & 0xFFFF_FFFF_FFFF_F800))
+                } else {
+                    // Region-3 Table Entry -> Segment Table Origin (4KB aligned)
+                    Ok(Some(pte & 0xFFFF_FFFF_FFFF_F000))
+                }
+            }
         }
     }
 
-    fn encode_branch(mode: ArchMmuMode, child_paddr: PhysAddr, user: bool) -> u64 {
+    fn encode_branch(mode: ArchMmuMode, level: u8, child_paddr: PhysAddr, user: bool) -> u64 {
         match mode {
             ArchMmuMode::X86_64 { .. } => {
                 let mut f = (1u64 << 0) | (1u64 << 1); // P | W
@@ -752,6 +842,15 @@ impl PageTableWalker {
                     f |= 1u64 << 2; // U
                 }
                 (child_paddr & 0xFFFF_F000) | f
+            }
+            ArchMmuMode::S390xDat { .. } => {
+                if level >= 2 {
+                    // Region-3 Table Entry: Segment Table Origin | I=0 | TT=0b01 (0x04) | TL=0b00 (4KB, 512 entries)
+                    (child_paddr & 0xFFFF_FFFF_FFFF_F000) | 0x04
+                } else {
+                    // Segment Table Entry: Page Table Origin | FC=0 | P=0 | I=0 | TT=0b00
+                    child_paddr & 0xFFFF_FFFF_FFFF_F000
+                }
             }
         }
     }
@@ -899,6 +998,14 @@ impl PageTableWalker {
                 }
                 (paddr & 0xFFFF_F000) | f
             }
+            ArchMmuMode::S390xDat { .. } => {
+                // IBM Z Page Table Entry: PFRA[63:12] | I=0 (valid) | P=bit54 (0x200, read-only if !WRITE)
+                let mut f = 0u64;
+                if !perms.contains(MapPerms::WRITE) {
+                    f |= 0x200; // DAT-Protection bit P=1 (read-only)
+                }
+                (paddr & 0xFFFF_FFFF_FFFF_F000) | f
+            }
         }
     }
 
@@ -931,6 +1038,10 @@ impl PageTableWalker {
             }
             ArchMmuMode::X86_32 => {
                 if (pte & 1) == 0 { None } else { Some(pte & 0xFFFF_F000) }
+            }
+            ArchMmuMode::S390xDat { .. } => {
+                // IBM Z Page Table Entry: I (IBM bit 53 = 0x400) == 0 表示有效
+                if (pte & 0x400) != 0 { None } else { Some(pte & 0xFFFF_FFFF_FFFF_F000) }
             }
         }
     }
@@ -975,8 +1086,8 @@ impl PageTableWalker {
                 }
                 None => {
                     let fresh = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
-                    Self::zero_table_frame::<H>(fresh)?;
-                    let branch = Self::encode_branch(mode, fresh, perms.contains(MapPerms::USER));
+                    Self::init_empty_table_frame::<H>(mode, fresh, level - 1)?;
+                    let branch = Self::encode_branch(mode, level, fresh, perms.contains(MapPerms::USER));
                     Self::write_pte::<H>(mode, table, idx, branch)?;
                     fresh
                 }
@@ -987,6 +1098,11 @@ impl PageTableWalker {
         let leaf_idx = Self::level_index(mode, vaddr, 0);
         let leaf = Self::encode_leaf(mode, paddr, perms);
         Self::write_pte::<H>(mode, table, leaf_idx, leaf)?;
+        if matches!(mode, ArchMmuMode::S390xDat { .. }) {
+            // IBM Z: User 頁用 ACC=8 (0x80)，Supervisor 頁用 ACC=0 + Fetch-Protect F=1 (0x08)
+            let skey = if perms.contains(MapPerms::USER) { 0x80 } else { 0x08 };
+            H::set_page_storage_key(paddr, skey);
+        }
         H::tlb_flush_page(vaddr);
         Ok(())
     }
@@ -1012,7 +1128,7 @@ impl PageTableWalker {
         let leaf_idx = Self::level_index(mode, vaddr, 0);
         let old = Self::read_pte::<H>(mode, table, leaf_idx)?;
         let old_paddr = Self::decode_leaf(mode, old).ok_or(VmmError::NotMapped)?;
-        Self::write_pte::<H>(mode, table, leaf_idx, 0)?;
+        Self::write_pte::<H>(mode, table, leaf_idx, Self::empty_entry_value(mode, 0))?;
         H::tlb_flush_page(vaddr);
         Ok(old_paddr)
     }
@@ -1135,7 +1251,7 @@ pub fn apply_wc_leaf_pte_4k<H: ArchHal>(
         VmmMmuMode::Riscv64 { levels: 4, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[39, 30, 21, 12], 3)?,
         VmmMmuMode::Riscv64 { levels: 5, .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[48, 39, 30, 21, 12], 3)?,
         VmmMmuMode::Riscv64 { .. } => walk_and_patch_4k::<H>(pt_root, vaddr, &[30, 21, 12], 3)?,
-        VmmMmuMode::LoongArch64 { .. } | VmmMmuMode::Riscv32Sv32 | VmmMmuMode::X86_32 => {
+        VmmMmuMode::LoongArch64 { .. } | VmmMmuMode::Riscv32Sv32 | VmmMmuMode::X86_32 | VmmMmuMode::S390xDat { .. } => {
             // encode_leaf 已於 map_4k 直接寫入精準 WC / W^X 硬體位元（_CACHE_WUC / PWT / X=0）
             H::tlb_flush_page(vaddr);
         }
@@ -1259,6 +1375,11 @@ pub fn install_kernel_wc_aperture_cow<H: ArchHal, A: FrameAllocator>(
                         (entry & 0b11) == 0b01,
                         entry & 0x0000_FFFF_FFFF_F000,
                     ),
+                    9 => (
+                        (entry & 0x0000_FFFF_FFFF_F000) != 0,
+                        (entry & (1u64 << 6)) != 0,
+                        entry & 0x0000_FFFF_FFFF_F000,
+                    ),
                     _ => (
                         (entry & 1) != 0,
                         (entry & 1) != 0 && (entry & 0b1110) != 0,
@@ -1280,6 +1401,7 @@ pub fn install_kernel_wc_aperture_cow<H: ArchHal, A: FrameAllocator>(
                     let new_desc = match arch_id {
                         1 => (fresh & 0x000F_FFFF_FFFF_F000) | 0b11,
                         2 => (fresh & 0x0000_FFFF_FFFF_F000) | 0b11,
+                        9 => fresh & 0x0000_FFFF_FFFF_F000,
                         _ => (((fresh >> 12) & 0x0FFF_FFFF_FFFF) << 10) | 0b0001,
                     };
                     H::with_phys_frame_mut(table, 12, |buf| {
@@ -1299,6 +1421,7 @@ pub fn install_kernel_wc_aperture_cow<H: ArchHal, A: FrameAllocator>(
                     let new_desc = match arch_id {
                         1 => (cloned & 0x000F_FFFF_FFFF_F000) | 0b11,
                         2 => (cloned & 0x0000_FFFF_FFFF_F000) | 0b11,
+                        9 => cloned & 0x0000_FFFF_FFFF_F000,
                         _ => (((cloned >> 12) & 0x0FFF_FFFF_FFFF) << 10) | 0b0001,
                     };
                     H::with_phys_frame_mut(table, 12, |buf| {
@@ -1323,6 +1446,17 @@ pub fn install_kernel_wc_aperture_cow<H: ArchHal, A: FrameAllocator>(
                             | (1u64 << 10)
                             | (1u64 << 53)
                             | (1u64 << 54)
+                    }
+                    9 => {
+                        // LoongArch64: V(0)|D(1)|MAT=_CACHE_WUC(2<<4)|G(6)|P(7)|W(8)|NX(62)
+                        (pa & 0x0000_FFFF_FFFF_F000)
+                            | (1u64 << 0)
+                            | (1u64 << 1)
+                            | (2u64 << 4)
+                            | (1u64 << 6)
+                            | (1u64 << 7)
+                            | (1u64 << 8)
+                            | (1u64 << 62)
                     }
                     _ => {
                         // RISC-V: V(0)|R(1)|W(2), X(3)=0 (W^X), A(6)=1, D(7)=1, PBMT=0
@@ -1362,6 +1496,7 @@ pub fn translate_kernel_high_4k<H: ArchHal>(
             let valid = match arch_id {
                 1 => (entry & 1) != 0 && (entry & (1u64 << 7)) == 0,
                 2 => (entry & 0b11) == 0b11,
+                9 => (entry & 0x0000_FFFF_FFFF_F000) != 0 && (entry & (1u64 << 6)) == 0,
                 _ => (entry & 1) != 0 && (entry & 0b1110) == 0,
             };
             if !valid {
@@ -1369,13 +1504,13 @@ pub fn translate_kernel_high_4k<H: ArchHal>(
             }
             table = match arch_id {
                 1 => entry & 0x000F_FFFF_FFFF_F000,
-                2 => entry & 0x0000_FFFF_FFFF_F000,
+                2 | 9 => entry & 0x0000_FFFF_FFFF_F000,
                 _ => ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
             };
         } else {
             let paddr = match arch_id {
                 1 => entry & 0x000F_FFFF_FFFF_F000,
-                2 => entry & 0x0000_FFFF_FFFF_F000,
+                2 | 9 => entry & 0x0000_FFFF_FFFF_F000,
                 _ => ((entry >> 10) & 0x0FFF_FFFF_FFFF) << 12,
             };
             return Ok((paddr, entry));
@@ -1427,7 +1562,10 @@ pub fn run_vmm_boot_self_test<H: ArchHal, A: FrameAllocator>(
 
     // 2. 在獨立 User 根頁表中驗證：預設封鎖零頁 / ALLOW_ZERO_PAGE / 16KB 混合粒度 / VMO Aliasing / 單 Byte 斷頁查詢
     let user_root = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
-    PageTableWalker::zero_table_frame::<H>(user_root)?;
+    {
+        let m = H::mmu_mode();
+        PageTableWalker::init_empty_table_frame::<H>(m, user_root, PageTableWalker::levels_of(m)? - 1)?;
+    }
 
     let f0 = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
     let f1 = alloc.alloc_frame_4k().ok_or(VmmError::OutOfMemory)?;
@@ -1813,5 +1951,69 @@ mod tests {
         assert_eq!((tr_la.raw_pte >> 2) & 0b11, 0b11, "LoongArch64 USER must set PLV=3");
         assert_eq!((tr_la.raw_pte >> 4) & 0b11, 2, "LoongArch64 WC must set MAT=_CACHE_WUC (2)");
         assert_ne!(tr_la.raw_pte & (1u64 << 62), 0, "LoongArch64 WC must enforce NX=1");
+    }
+
+    #[test]
+    fn verify_s390x_big_endian_dat_map_translate_unmap_and_free() {
+        let _b = crate::syscall::BOOT_TEST_MUTEX.lock();
+        struct LocalAlloc {
+            next: PhysAddr,
+            allocs: usize,
+            frees: usize,
+        }
+        impl FrameAllocator for LocalAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.next;
+                self.next += PAGE_4K;
+                self.allocs += 1;
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.frees += 1;
+            }
+        }
+        let mut alloc = LocalAlloc {
+            next: 0x0500_0000,
+            allocs: 0,
+            frees: 0,
+        };
+        let mode = ArchMmuMode::S390xDat { levels: 3 };
+        let root = alloc.alloc_frame_4k().unwrap();
+        PageTableWalker::init_empty_table_frame::<MockHal>(mode, root, 2).unwrap();
+
+        // 驗證 Big-Endian 頁表寫入與解析：同時涵蓋 RTX=0 (User) 與 RTX=1 (2GiB Kernel Alias)
+        let va_user = 0x0000_0000_0040_0000u64;
+        let pa_user = 0x0520_0000u64;
+        let va_kern = 0x0000_0000_8001_0000u64;
+        let pa_kern = 0x0520_1000u64;
+
+        PageTableWalker::map_4k::<MockHal, _>(
+            root, mode, va_user, pa_user, MapPerms::READ.union(MapPerms::EXEC).union(MapPerms::USER), &mut alloc,
+        ).unwrap();
+        PageTableWalker::map_4k::<MockHal, _>(
+            root, mode, va_kern, pa_kern, MapPerms::READ.union(MapPerms::WRITE), &mut alloc,
+        ).unwrap();
+
+        let t_u = PageTableWalker::translate::<MockHal>(root, mode, va_user + 0x42).unwrap();
+        assert_eq!(t_u.paddr, pa_user + 0x42);
+        assert_eq!(t_u.raw_pte & 0x400, 0); // I=0 (valid)
+        assert_eq!(t_u.raw_pte & 0x200, 0x200); // P=1 (read-only since no WRITE)
+
+        let t_k = PageTableWalker::translate::<MockHal>(root, mode, va_kern + 0x18).unwrap();
+        assert_eq!(t_k.paddr, pa_kern + 0x18);
+        assert_eq!(t_k.raw_pte & 0x200, 0); // P=0 (writable)
+
+        // 確認底層記憶體確為 Big-Endian 位元組序 (RTX=0 位址高位在前)
+        let first_be = MockHal::with_phys_frame_mut(root, 12, |b| {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        }).unwrap();
+        assert_eq!(first_be & 0x24, 0x04); // I=0, TT=0b01
+
+        assert_eq!(PageTableWalker::unmap_4k::<MockHal>(root, mode, va_user).unwrap(), pa_user);
+        assert!(PageTableWalker::translate::<MockHal>(root, mode, va_user).is_err());
+
+        let freed = PageTableWalker::free_user_page_tables::<MockHal, _>(root, mode, false, &mut alloc).unwrap();
+        assert_eq!(freed, alloc.allocs);
+        assert_eq!(alloc.allocs, alloc.frees);
     }
 }

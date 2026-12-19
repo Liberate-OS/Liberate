@@ -794,6 +794,12 @@ pub fn verify_hw_wc_pte_bits<H: ArchHal>(raw_pte: u64) -> bool {
                 && (raw_pte & (1u64 << 3)) == 0
                 && (raw_pte & (0b11u64 << 61)) == 0
         }
+        9 => {
+            // LoongArch64: V(0)=1, D(1)=1, MAT[5:4]==2 (_CACHE_WUC), NX(62)=1
+            (raw_pte & 0b11) == 0b11
+                && ((raw_pte >> 4) & 0b11) == 2
+                && (raw_pte & (1u64 << 62)) != 0
+        }
         _ => raw_pte != 0,
     }
 }
@@ -885,6 +891,8 @@ pub fn run_boot_framebuffer_bringup<H: ArchHal, A: FrameAllocator>(
         1 => "x86_64",
         2 => "aarch64",
         3 => "riscv64",
+        9 => "loongarch64",
+            6 => "riscv32",
         _ => "mock",
     };
 

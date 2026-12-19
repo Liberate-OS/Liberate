@@ -175,7 +175,7 @@ fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
         let route_to_linux = match st.abi_mode {
             SyscallAbiMode::LiberateNative => false,
             SyscallAbiMode::StrictLinuxPosix => true,
-            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3) && nr >= 17,
+            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3 || st.arch_id == 6 || st.arch_id == 9) && nr >= 17,
         };
         if route_to_linux {
             st.pending_nr = nr;
@@ -831,6 +831,19 @@ impl Rv64Emitter {
             self.emit(Self::i_type(lo_signed, 0, 0, rd, 0x13)); // ADDI
         }
     }
+    /// 純 RV32I 32-bit 常數載入（以 ADDI 0x13 取代 RV64 專用 ADDIW 0x1B）
+    fn li32_rv32(&mut self, rd: u32, val: u32) {
+        let hi = val.wrapping_add(0x800) >> 12;
+        let lo = (val as i32).wrapping_sub((hi << 12) as i32);
+        if hi != 0 {
+            self.emit((hi << 12) | ((rd & 31) << 7) | 0x37); // LUI
+            if lo != 0 {
+                self.emit(Self::i_type(lo, rd, 0, rd, 0x13)); // ADDI (RV32I)
+            }
+        } else {
+            self.emit(Self::i_type(lo, 0, 0, rd, 0x13)); // ADDI
+        }
+    }
     fn b_placeholder(&mut self, rs1: u32, rs2: u32, f3: u32) -> usize {
         // f3: 0=BEQ, 1=BNE, 6=BLTU, 7=BGEU
         let p = self.pos();
@@ -1032,12 +1045,442 @@ pub fn emit_riscv64_sandbox_app() -> Vec<u8> {
     e.to_bytes()
 }
 
+/// 生成原生 RISC-V 32 (RV32I) U-Mode 沙盒畫布行程（零 ADDIW/LD/SD，與 RV64 語意一致）
+pub fn emit_riscv32_sandbox_app() -> Vec<u8> {
+    let mut e = Rv64Emitter::new();
+    let loop_start = e.pos();
+
+    // s0(x8)=MAILBOX, s1(x9)=CANVAS, s2(x18)=need_clear
+    e.li32_rv32(8, SANDBOX_MAILBOX_VADDR as u32);
+    e.li32_rv32(9, SANDBOX_CANVAS_VADDR as u32);
+    e.li32_rv32(18, 0);
+
+    // lw t0(x5), 0x30(s0)
+    e.emit(Rv64Emitter::i_type(MAILBOX_OFF_MENU_CMD_IN as i32, 8, 2, 5, 0x03));
+    let j_no_cmd = e.b_placeholder(5, 0, 0); // BEQ t0, x0
+    e.emit(Rv64Emitter::s_type(MAILBOX_OFF_MENU_CMD_IN as i32, 0, 8, 2, 0x23)); // sw x0, 0x30(s0)
+
+    // cmd == 903 -> 真實 U-Mode 無窮迴圈 (j .)，驗證硬體 SBI Timer IRQ 時間片強制搶佔！
+    e.li32_rv32(6, SANDBOX_CMD_TRIGGER_HANG as u32);
+    let j_nh = e.b_placeholder(5, 6, 1);
+    e.emit(0x0000_006F); // J .
+    let p_ch = e.pos();
+    e.patch_b(j_nh, p_ch);
+
+    // cmd == 901 -> lbu t1(x6), 0(0x00C00042) -> U-MODE LOAD PAGE FAULT!
+    e.li32_rv32(6, SANDBOX_CMD_TRIGGER_FAULT as u32);
+    let j_nf = e.b_placeholder(5, 6, 1); // BNE
+    e.li32_rv32(7, SANDBOX_FAULT_TARGET as u32);
+    e.emit(Rv64Emitter::i_type(0, 7, 4, 6, 0x03)); // LBU t1, 0(t2)
+    let p_ce = e.pos();
+    e.patch_b(j_nf, p_ce);
+
+    // cmd == 902 -> ThreadExit(0)
+    e.li32_rv32(6, SANDBOX_CMD_GRACEFUL_EXIT as u32);
+    let j_ne = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(10, 0); // a0 = 0
+    e.li32_rv32(17, SyscallId::ThreadExit as u32); // a7 = 2
+    e.emit(0x0000_0073); // ECALL
+    let p_ct0 = e.pos();
+    e.patch_b(j_ne, p_ct0);
+
+    // cmd == 101 / 102 / 103 / 201
+    e.li32_rv32(6, SANDBOX_CMD_THEME_VIOLET as u32);
+    let j_nt0 = e.b_placeholder(5, 6, 1);
+    e.emit(Rv64Emitter::s_type(MAILBOX_OFF_APP_THEME as i32, 0, 8, 2, 0x23));
+    e.li32_rv32(18, 1);
+    let j_d0 = e.j_placeholder();
+    let p_ct1 = e.pos();
+    e.patch_b(j_nt0, p_ct1);
+
+    e.li32_rv32(6, SANDBOX_CMD_THEME_EMERALD as u32);
+    let j_nt1 = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(7, 1);
+    e.emit(Rv64Emitter::s_type(MAILBOX_OFF_APP_THEME as i32, 7, 8, 2, 0x23));
+    e.li32_rv32(18, 1);
+    let j_d1 = e.j_placeholder();
+    let p_ct2 = e.pos();
+    e.patch_b(j_nt1, p_ct2);
+
+    e.li32_rv32(6, SANDBOX_CMD_THEME_AMBER as u32);
+    let j_nt2 = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(7, 2);
+    e.emit(Rv64Emitter::s_type(MAILBOX_OFF_APP_THEME as i32, 7, 8, 2, 0x23));
+    e.li32_rv32(18, 1);
+    let j_d2 = e.j_placeholder();
+    let p_cclr = e.pos();
+    e.patch_b(j_nt2, p_cclr);
+
+    e.li32_rv32(6, SANDBOX_CMD_CLEAR_CANVAS as u32);
+    let j_nclr = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(18, 1);
+
+    let after_cmd = e.pos();
+    e.patch_b(j_no_cmd, after_cmd);
+    e.patch_j(j_d0, after_cmd);
+    e.patch_j(j_d1, after_cmd);
+    e.patch_j(j_d2, after_cmd);
+    e.patch_b(j_nclr, after_cmd);
+
+    // 2. s3(x19)=bg, s4(x20)=accent, s5(x21)=brush
+    e.li32_rv32(19, BG_VIOLET);
+    e.li32_rv32(20, ACCENT_VIOLET);
+    e.li32_rv32(21, BRUSH_VIOLET);
+    e.emit(Rv64Emitter::i_type(MAILBOX_OFF_APP_THEME as i32, 8, 2, 5, 0x03));
+    e.li32_rv32(6, 1);
+    let j_ne1 = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(19, BG_EMERALD);
+    e.li32_rv32(20, ACCENT_EMERALD);
+    e.li32_rv32(21, BRUSH_EMERALD);
+    let j_td = e.j_placeholder();
+    let p_t2 = e.pos();
+    e.patch_b(j_ne1, p_t2);
+    e.li32_rv32(6, 2);
+    let j_ne2 = e.b_placeholder(5, 6, 1);
+    e.li32_rv32(19, BG_AMBER);
+    e.li32_rv32(20, ACCENT_AMBER);
+    e.li32_rv32(21, BRUSH_AMBER);
+    let after_theme = e.pos();
+    e.patch_j(j_td, after_theme);
+    e.patch_b(j_ne2, after_theme);
+
+    // 3. 首幀或 need_clear -> 清空 64000 px + 頂部色條
+    e.emit(Rv64Emitter::i_type(MAILBOX_OFF_USER_FRAME_SEQ as i32, 8, 2, 5, 0x03));
+    let j_clr_now = e.b_placeholder(5, 0, 0);
+    let j_skip_clr = e.b_placeholder(18, 0, 0);
+    let p_clr = e.pos();
+    e.patch_b(j_clr_now, p_clr);
+
+    e.emit(Rv64Emitter::i_type(0, 9, 0, 6, 0x13)); // mv t1, s1
+    e.li32_rv32(7, CANVAS_PIXELS_LEN as u32);
+    let cl = e.pos();
+    e.emit(Rv64Emitter::s_type(0, 19, 6, 2, 0x23)); // sw s3, 0(t1)
+    e.emit(Rv64Emitter::i_type(4, 6, 0, 6, 0x13));
+    e.emit(Rv64Emitter::i_type(-1, 7, 0, 7, 0x13));
+    let jb1 = e.b_placeholder(7, 0, 1);
+    e.patch_b(jb1, cl);
+
+    e.emit(Rv64Emitter::i_type(0, 9, 0, 6, 0x13));
+    e.li32_rv32(7, USER_WIN_CANVAS_WIDTH * 4);
+    let bl = e.pos();
+    e.emit(Rv64Emitter::s_type(0, 20, 6, 2, 0x23)); // sw s4, 0(t1)
+    e.emit(Rv64Emitter::i_type(4, 6, 0, 6, 0x13));
+    e.emit(Rv64Emitter::i_type(-1, 7, 0, 7, 0x13));
+    let jb2 = e.b_placeholder(7, 0, 1);
+    e.patch_b(jb2, bl);
+
+    let p_after_clr = e.pos();
+    e.patch_b(j_skip_clr, p_after_clr);
+
+    // 4. 動態心跳條（第 6 行）
+    let hb_base = (SANDBOX_CANVAS_VADDR as u32) + 6 * USER_WIN_CANVAS_WIDTH * 4;
+    e.li32_rv32(6, hb_base);
+    e.li32_rv32(7, USER_WIN_CANVAS_WIDTH * 4);
+    let hl = e.pos();
+    e.emit(Rv64Emitter::s_type(0, 19, 6, 2, 0x23));
+    e.emit(Rv64Emitter::i_type(4, 6, 0, 6, 0x13));
+    e.emit(Rv64Emitter::i_type(-1, 7, 0, 7, 0x13));
+    let jh1 = e.b_placeholder(7, 0, 1);
+    e.patch_b(jh1, hl);
+
+    e.emit(Rv64Emitter::i_type(MAILBOX_OFF_USER_FRAME_SEQ as i32, 8, 2, 5, 0x03));
+    e.emit(Rv64Emitter::i_type(2, 5, 1, 5, 0x13)); // slli t0, t0, 2
+    e.emit(Rv64Emitter::i_type(0xFF, 5, 7, 5, 0x13)); // andi t0, t0, 0xFF
+    e.emit(Rv64Emitter::i_type(24, 5, 0, 5, 0x13)); // addi t0, t0, 24
+    e.emit(Rv64Emitter::i_type(2, 5, 1, 5, 0x13)); // slli t0, t0, 2
+    e.li32_rv32(6, hb_base);
+    e.emit(Rv64Emitter::r_type(0, 5, 6, 0, 6, 0x33)); // add t1, t1, t0
+    e.li32_rv32(7, 20);
+    let hd = e.pos();
+    e.emit(Rv64Emitter::s_type(0, 21, 6, 2, 0x23)); // sw s5, 0(t1)
+    e.emit(Rv64Emitter::i_type(4, 6, 0, 6, 0x13));
+    e.emit(Rv64Emitter::i_type(-1, 7, 0, 7, 0x13));
+    let jh2 = e.b_placeholder(7, 0, 1);
+    e.patch_b(jh2, hd);
+
+    // 5. 遞增 user_frame_seq 並執行 SyscallId::Yield (0)
+    e.emit(Rv64Emitter::i_type(MAILBOX_OFF_USER_FRAME_SEQ as i32, 8, 2, 5, 0x03));
+    e.emit(Rv64Emitter::i_type(1, 5, 0, 5, 0x13));
+    e.emit(Rv64Emitter::s_type(MAILBOX_OFF_USER_FRAME_SEQ as i32, 5, 8, 2, 0x23));
+    e.li32_rv32(17, SyscallId::Yield as u32); // a7 = 0
+    e.emit(0x0000_0073); // ECALL
+    let j_lp = e.j_placeholder();
+    e.patch_j(j_lp, loop_start);
+    e.to_bytes()
+}
+
+
+struct La64Asm {
+    words: Vec<u32>,
+}
+
+impl La64Asm {
+    fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+    fn pos(&self) -> usize {
+        self.words.len()
+    }
+    fn emit(&mut self, w: u32) {
+        self.words.push(w);
+    }
+    fn lu12i_w(&mut self, rd: u32, si20: u32) {
+        self.emit((0x0Au32 << 25) | ((si20 & 0xF_FFFF) << 5) | (rd & 0x1F));
+    }
+    fn ori(&mut self, rd: u32, rj: u32, ui12: u32) {
+        self.emit((0x00Eu32 << 22) | ((ui12 & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn addi_d(&mut self, rd: u32, rj: u32, si12: i32) {
+        self.emit((0x00Bu32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn andi(&mut self, rd: u32, rj: u32, ui12: u32) {
+        self.emit((0x00Du32 << 22) | ((ui12 & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn slli_d(&mut self, rd: u32, rj: u32, ui6: u32) {
+        self.emit((0x0041u32 << 16) | ((ui6 & 0x3F) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn add_d(&mut self, rd: u32, rj: u32, rk: u32) {
+        self.emit(0x0010_8000u32 | ((rk & 0x1F) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn ld_w(&mut self, rd: u32, rj: u32, si12: i32) {
+        self.emit((0x0A2u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn ld_bu(&mut self, rd: u32, rj: u32, si12: i32) {
+        self.emit((0x0A8u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn st_w(&mut self, rd: u32, rj: u32, si12: i32) {
+        self.emit((0x0A6u32 << 22) | (((si12 as u32) & 0xFFF) << 10) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+    }
+    fn li32(&mut self, rd: u32, val: u32) {
+        self.lu12i_w(rd, (val >> 12) & 0xF_FFFF);
+        if (val & 0xFFF) != 0 {
+            self.ori(rd, rd, val & 0xFFF);
+        }
+    }
+    fn br_placeholder(&mut self, op6: u32, rj: u32, rd: u32) -> usize {
+        let idx = self.pos();
+        self.emit((op6 << 26) | ((rj & 0x1F) << 5) | (rd & 0x1F));
+        idx
+    }
+    fn patch_br(&mut self, idx: usize, target: usize) {
+        let diff = (target as isize - idx as isize) as i32;
+        self.words[idx] |= ((diff as u32) & 0xFFFF) << 10;
+    }
+    fn b_placeholder(&mut self) -> usize {
+        let idx = self.pos();
+        self.emit(0x14u32 << 26);
+        idx
+    }
+    fn patch_b(&mut self, idx: usize, target: usize) {
+        let diff = ((target as isize - idx as isize) as i32) as u32;
+        self.words[idx] = (0x14u32 << 26) | ((diff & 0xFFFF) << 10) | ((diff >> 16) & 0x3FF);
+    }
+    fn syscall0(&mut self) {
+        self.emit(0x002B_0000);
+    }
+    fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for w in self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// 生成原生 LoongArch64 PLV3 沙盒畫布行程（支援 3 主題、心跳條、6x6 滑鼠塗鴉、#HANG 與 #PF 硬體隔離）
+fn emit_loongarch64_sandbox_app() -> Vec<u8> {
+    let mut e = La64Asm::new();
+    // $s0(23) = MAILBOX (0xA0_0000), $s1(24) = CANVAS (0xB0_0000), $s2(25) = need_clear(1), $s3(26) = seq(0)
+    e.li32(23, SANDBOX_MAILBOX_VADDR as u32);
+    e.li32(24, SANDBOX_CANVAS_VADDR as u32);
+    e.ori(25, 0, 1);
+    e.ori(26, 0, 0);
+
+    let loop_start = e.pos();
+
+    // 1. 讀取並清零 MENU_CMD_IN ($t0=12)
+    e.ld_w(12, 23, MAILBOX_OFF_MENU_CMD_IN as i32);
+    let j_no_cmd = e.br_placeholder(0x16, 12, 0); // beq $t0, $zero
+    e.st_w(0, 23, MAILBOX_OFF_MENU_CMD_IN as i32);
+
+    // cmd == 900 (#HANG): 無限自旋迴圈驗證 4ms LoongArch TCFG 搶佔
+    e.ori(13, 0, SANDBOX_CMD_TRIGGER_HANG as u32);
+    let j_not_hang = e.br_placeholder(0x17, 12, 13); // bne
+    let hang_pc = e.pos();
+    let j_hang = e.b_placeholder();
+    e.patch_b(j_hang, hang_pc);
+    e.patch_br(j_not_hang, e.pos());
+
+    // cmd == 901 (#PF): 越權讀取 0x00C0_0042 觸發硬體 PIL/PPI 隔離
+    e.ori(13, 0, SANDBOX_CMD_TRIGGER_FAULT as u32);
+    let j_not_pf = e.br_placeholder(0x17, 12, 13);
+    e.li32(14, SANDBOX_FAULT_TARGET as u32);
+    e.ld_bu(4, 14, 0);
+    e.patch_br(j_not_pf, e.pos());
+
+    // cmd == 902 (Exit): ThreadExit(0)
+    e.ori(13, 0, SANDBOX_CMD_GRACEFUL_EXIT as u32);
+    let j_not_exit = e.br_placeholder(0x17, 12, 13);
+    e.ori(4, 0, 0);
+    e.ori(11, 0, SyscallId::ThreadExit as u32);
+    e.syscall0();
+    e.patch_br(j_not_exit, e.pos());
+
+    // cmd == 101/102/103 主題切換 + cmd == 201 清空畫布
+    for &(cmd, th) in &[
+        (SANDBOX_CMD_THEME_VIOLET, 0u32),
+        (SANDBOX_CMD_THEME_EMERALD, 1u32),
+        (SANDBOX_CMD_THEME_AMBER, 2u32),
+    ] {
+        e.ori(13, 0, cmd as u32);
+        let j_ne = e.br_placeholder(0x17, 12, 13);
+        e.ori(14, 0, th);
+        e.st_w(14, 23, MAILBOX_OFF_APP_THEME as i32);
+        e.ori(25, 0, 1);
+        e.patch_br(j_ne, e.pos());
+    }
+    e.ori(13, 0, SANDBOX_CMD_CLEAR_CANVAS as u32);
+    let j_not_clr = e.br_placeholder(0x17, 12, 13);
+    e.ori(25, 0, 1);
+    e.patch_br(j_not_clr, e.pos());
+    e.patch_br(j_no_cmd, e.pos());
+
+    // 2. 載入主題三色：$s4(27)=bg, $s5(28)=accent, $s6(29)=brush
+    e.li32(27, BG_VIOLET);
+    e.li32(28, ACCENT_VIOLET);
+    e.li32(29, BRUSH_VIOLET);
+    e.ld_w(12, 23, MAILBOX_OFF_APP_THEME as i32);
+    e.ori(13, 0, 1);
+    let j_not_em = e.br_placeholder(0x17, 12, 13);
+    e.li32(27, BG_EMERALD);
+    e.li32(28, ACCENT_EMERALD);
+    e.li32(29, BRUSH_EMERALD);
+    e.patch_br(j_not_em, e.pos());
+    e.ori(13, 0, 2);
+    let j_not_am = e.br_placeholder(0x17, 12, 13);
+    e.li32(27, BG_AMBER);
+    e.li32(28, ACCENT_AMBER);
+    e.li32(29, BRUSH_AMBER);
+    e.patch_br(j_not_am, e.pos());
+
+    // 3. 若 need_clear != 0：以 bg 填滿整張畫布並繪製 4px 頂部強調線
+    let j_skip_clr = e.br_placeholder(0x16, 25, 0);
+    e.ori(25, 0, 0);
+    e.ori(12, 24, 0); // ptr = CANVAS
+    e.li32(13, (USER_WIN_CANVAS_WIDTH * USER_WIN_CANVAS_HEIGHT * 4) as u32);
+    e.add_d(13, 24, 13); // end = CANVAS + total_bytes
+    let bg_loop = e.pos();
+    e.st_w(27, 12, 0);
+    e.addi_d(12, 12, 4);
+    let j_bg_more = e.br_placeholder(0x18, 12, 13); // blt ptr, end
+    e.patch_br(j_bg_more, bg_loop);
+
+    e.ori(12, 24, 0);
+    e.li32(13, (USER_WIN_CANVAS_WIDTH * 4 * 4) as u32);
+    e.add_d(13, 24, 13);
+    let ac_loop = e.pos();
+    e.st_w(28, 12, 0);
+    e.addi_d(12, 12, 4);
+    let j_ac_more = e.br_placeholder(0x18, 12, 13);
+    e.patch_br(j_ac_more, ac_loop);
+    e.patch_br(j_skip_clr, e.pos());
+
+    // 4. 繪製心跳條 (y = 6..10)：先以 bg 清除，再於 x = ((seq*4)&0xFF)+24 畫 20px brush
+    e.li32(12, (6 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.add_d(12, 24, 12);
+    e.li32(13, (10 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.add_d(13, 24, 13);
+    let hb_clr = e.pos();
+    e.st_w(27, 12, 0);
+    e.addi_d(12, 12, 4);
+    let j_hb_clr = e.br_placeholder(0x18, 12, 13);
+    e.patch_br(j_hb_clr, hb_clr);
+
+    e.slli_d(14, 26, 2); // seq * 4
+    e.andi(14, 14, 0xFF);
+    e.addi_d(14, 14, 24); // hx
+    e.slli_d(14, 14, 2);  // hx * 4
+    e.li32(15, (6 * USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.add_d(15, 24, 15);
+    e.add_d(15, 15, 14);  // row_ptr at y=6, x=hx
+    e.ori(16, 0, 4);      // 4 rows
+    let hb_row = e.pos();
+    e.ori(17, 15, 0);
+    e.addi_d(18, 15, 20 * 4);
+    let hb_px = e.pos();
+    e.st_w(29, 17, 0);
+    e.addi_d(17, 17, 4);
+    let j_hb_px = e.br_placeholder(0x18, 17, 18);
+    e.patch_br(j_hb_px, hb_px);
+    e.li32(19, (USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.add_d(15, 15, 19);
+    e.addi_d(16, 16, -1);
+    let j_hb_row = e.br_placeholder(0x17, 16, 0);
+    e.patch_br(j_hb_row, hb_row);
+
+    // 5. 滑鼠左鍵 6x6 筆刷繪圖
+    e.ld_w(12, 23, MAILBOX_OFF_POINTER_BTN as i32);
+    e.andi(12, 12, 1);
+    let j_no_btn = e.br_placeholder(0x16, 12, 0);
+    e.ld_w(13, 23, MAILBOX_OFF_POINTER_X as i32); // px
+    e.ld_w(14, 23, MAILBOX_OFF_POINTER_Y as i32); // py
+    let j_x_lt = e.br_placeholder(0x18, 13, 0); // blt px, 0
+    e.ori(15, 0, (USER_WIN_CANVAS_WIDTH - 6) as u32);
+    let j_x_ge = e.br_placeholder(0x19, 13, 15); // bge px, W-6
+    e.ori(15, 0, 12);
+    let j_y_lt = e.br_placeholder(0x18, 14, 15); // blt py, 12
+    e.ori(15, 0, (USER_WIN_CANVAS_HEIGHT - 6) as u32);
+    let j_y_ge = e.br_placeholder(0x19, 14, 15); // bge py, H-6
+
+    // row_off = py * 320 * 4 = (py << 10) + (py << 8)
+    e.slli_d(15, 14, 10);
+    e.slli_d(16, 14, 8);
+    e.add_d(15, 15, 16);
+    e.slli_d(16, 13, 2);
+    e.add_d(15, 15, 16);
+    e.add_d(15, 24, 15); // start ptr
+    e.ori(16, 0, 6);     // 6 rows
+    let br_row = e.pos();
+    e.ori(17, 15, 0);
+    e.addi_d(18, 15, 6 * 4);
+    let br_px = e.pos();
+    e.st_w(29, 17, 0);
+    e.addi_d(17, 17, 4);
+    let j_br_px = e.br_placeholder(0x18, 17, 18);
+    e.patch_br(j_br_px, br_px);
+    e.li32(19, (USER_WIN_CANVAS_WIDTH * 4) as u32);
+    e.add_d(15, 15, 19);
+    e.addi_d(16, 16, -1);
+    let j_br_row = e.br_placeholder(0x17, 16, 0);
+    e.patch_br(j_br_row, br_row);
+
+    let after_brush = e.pos();
+    e.patch_br(j_no_btn, after_brush);
+    e.patch_br(j_x_lt, after_brush);
+    e.patch_br(j_x_ge, after_brush);
+    e.patch_br(j_y_lt, after_brush);
+    e.patch_br(j_y_ge, after_brush);
+
+    // 6. 遞增 USER_FRAME_SEQ 並主動呼叫 SyscallId::Yield(0)
+    e.addi_d(26, 26, 1);
+    e.st_w(26, 23, MAILBOX_OFF_USER_FRAME_SEQ as i32);
+    e.ori(4, 0, 0);
+    e.ori(11, 0, SyscallId::Yield as u32);
+    e.syscall0();
+
+    let j_lp = e.b_placeholder();
+    e.patch_b(j_lp, loop_start);
+    e.to_bytes()
+}
+
 /// 取得對應目標硬體架構的原生 User-Space 沙盒視窗機器碼（用於打包 LBFS `/apps/bin/sandbox-canvas.elf`）
 pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
     match arch_id {
         1 => emit_x86_64_sandbox_app(),
         2 => emit_aarch64_sandbox_app(),
         3 => emit_riscv64_sandbox_app(),
+        6 => emit_riscv32_sandbox_app(),
+        9 => emit_loongarch64_sandbox_app(),
         _ => emit_x86_64_sandbox_app(),
     }
 }
@@ -2731,14 +3174,16 @@ impl UserWindowProcessManager {
                         match p.invoke_linux_syscall::<H, V>(host_arch, nr, args, host_tick, vfs) {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 match host_arch {
-                                    3 => p.ctx.gpr[10] = ret as u64,
+                                    3 | 6 => p.ctx.gpr[10] = ret as u64,
+                                    9 => p.ctx.gpr[4] = ret as u64,
                                     _ => p.ctx.gpr[0] = ret as u64,
                                 }
                                 continue;
                             }
                             LinuxSyscallOutcome::Yielded(ret) => {
                                 match host_arch {
-                                    3 => p.ctx.gpr[10] = ret as u64,
+                                    3 | 6 => p.ctx.gpr[10] = ret as u64,
+                                    9 => p.ctx.gpr[4] = ret as u64,
                                     _ => p.ctx.gpr[0] = ret as u64,
                                 }
                                 final_out = UserRunOutcome::Yielded;
@@ -3984,4 +4429,21 @@ mod tests {
         assert!(mgr.terminate_and_reclaim::<kernel_hal::MockHal, _>(96, &mut alloc) > 0);
         assert_eq!(alloc.allocated, alloc.freed, "zero frame leak after cross-arch Win32 x86 & x64 exit");
     }
+
+    #[test]
+    fn verify_riscv32_sandbox_app_pure_rv32i() {
+        let code = emit_riscv32_sandbox_app();
+        assert!(code.len() >= 64 && code.len() % 4 == 0 && code.len() <= 4096);
+        for chunk in code.chunks_exact(4) {
+            let w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let op = w & 0x7F;
+            let f3 = (w >> 12) & 0x7;
+            assert_ne!(op, 0x1B, "RV32 sandbox must not emit OP-IMM-32 (ADDIW): 0x{:08x}", w);
+            assert_ne!(op, 0x3B, "RV32 sandbox must not emit OP-32: 0x{:08x}", w);
+            if op == 0x03 || op == 0x23 {
+                assert_ne!(f3, 0x3, "RV32 sandbox must not emit LD/SD: 0x{:08x}", w);
+            }
+        }
+    }
+
 }

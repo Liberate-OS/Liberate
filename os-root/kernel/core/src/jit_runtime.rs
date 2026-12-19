@@ -29,7 +29,12 @@ pub const JIT_GUEST_RAM_VADDR: u64 = 0x0000_0000_00A0_0000;
 /// User-Mode JIT 區塊結束專用系統呼叫橋接器（零鎖競爭，直接帶回打包之 `(reason << 32) | next_pc`）
 fn jit_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
     if nr == SyscallId::ThreadExit as u64 {
-        UserSyscallAction::Exit(args[0] as i64)
+        let code = if args[2] == 0x4A49_5433 && args[1] <= 2 {
+            ((args[1] << 32) | (args[0] & 0xFFFF_FFFF)) as i64
+        } else {
+            args[0] as i64
+        };
+        UserSyscallAction::Exit(code)
     } else {
         UserSyscallAction::Resume(E_NOSYS)
     }
@@ -48,12 +53,19 @@ fn hw_pte_is_user_rx_wx_safe<H: ArchHal>(raw_pte: u64) -> bool {
                 && (raw_pte & (1u64 << 7)) != 0
                 && (raw_pte & (1u64 << 54)) == 0
         }
-        3 => {
-            // RISC-V Sv39/Sv48: V(0)=1, W(2)=0, X(3)=1, U(4)=1
+        3 | 6 => {
+            // RISC-V Sv32/Sv39/Sv48: V(0)=1, W(2)=0, X(3)=1, U(4)=1
             (raw_pte & 1) != 0
                 && (raw_pte & (1u64 << 2)) == 0
                 && (raw_pte & (1u64 << 3)) != 0
                 && (raw_pte & (1u64 << 4)) != 0
+        }
+        9 => {
+            // LoongArch64: V(0)=1, W(8)=0, NX(62)=0, PLV[3:2]==3
+            (raw_pte & 1) != 0
+                && (raw_pte & (1u64 << 8)) == 0
+                && (raw_pte & (1u64 << 62)) == 0
+                && ((raw_pte >> 2) & 0b11) == 3
         }
         _ => raw_pte != 0,
     }
@@ -484,6 +496,9 @@ pub fn run_step8c_jit_smc_boot_test<H: ArchHal, A: FrameAllocator>(
     let _boot_guard = BOOT_TEST_MUTEX.lock();
     let _jit_guard = JIT_TEST_MUTEX.lock();
 
+    if H::user_code_arch_id() != 0 && JitTargetArch::from_hal::<H>().is_none() {
+        return Err("native JIT codegen backend pending for this arch");
+    }
     let target_arch = JitTargetArch::from_hal::<H>().unwrap_or(JitTargetArch::Aarch64);
     let user_pt_root =
         create_isolated_user_pt::<H, A>(alloc).map_err(|_| "alloc jit user_pt_root failed")?;

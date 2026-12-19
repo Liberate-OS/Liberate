@@ -25,6 +25,7 @@ pub enum ExecArch {
     X86_64,
     Aarch64,
     Riscv64,
+    Riscv32,
     Mips64,
     LoongArch64,
     S390x,
@@ -39,6 +40,7 @@ impl ExecArch {
             1 => Self::X86_64,
             2 => Self::Aarch64,
             3 => Self::Riscv64,
+            6 => Self::Riscv32,
             8 => Self::Mips64,
             9 => Self::LoongArch64,
             10 => Self::S390x,
@@ -50,7 +52,7 @@ impl ExecArch {
 
     pub const fn accepts_elf_endian(self, endian: abi::endian::DataEndian) -> bool {
         match self {
-            Self::X86_64 | Self::Riscv64 | Self::LoongArch64 => {
+            Self::X86_64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 => {
                 matches!(endian, abi::endian::DataEndian::Little)
             }
             Self::S390x | Self::Sparc64 | Self::M68k => {
@@ -63,7 +65,7 @@ impl ExecArch {
     pub const fn default_elf_endian(self) -> abi::endian::DataEndian {
         match self {
             Self::S390x | Self::Ppc64 | Self::Sparc64 | Self::M68k => abi::endian::DataEndian::Big,
-            Self::X86_64 | Self::Aarch64 | Self::Riscv64 | Self::Mips64 | Self::LoongArch64 => {
+            Self::X86_64 | Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::Mips64 | Self::LoongArch64 => {
                 abi::endian::DataEndian::Little
             }
         }
@@ -454,7 +456,12 @@ fn parse_elf64_open_stream<H: ArchHal>(
     let arch = match e_machine {
         62 => ExecArch::X86_64,
         183 => ExecArch::Aarch64,
-        243 => ExecArch::Riscv64,
+        // 註：Step 9C 暫沿用 ELF64 容器承載 RV32I 雙 TLS；完整 ELF32 (EI_CLASS=1) 容器分流於階段 18 獨立拆分
+        243 => if policy.expected_host_arch == ExecArch::Riscv32 {
+            ExecArch::Riscv32
+        } else {
+            ExecArch::Riscv64
+        },
         8 | 10 => ExecArch::Mips64,
         258 => ExecArch::LoongArch64,
         22 => ExecArch::S390x,
@@ -667,6 +674,7 @@ fn parse_pe32plus_open_stream<H: ArchHal>(
         0x8664 => ExecArch::X86_64,
         0xAA64 => ExecArch::Aarch64,
         0x5064 => ExecArch::Riscv64,
+        0x5032 => ExecArch::Riscv32,
         0x6264 => ExecArch::LoongArch64,
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
@@ -1178,7 +1186,7 @@ pub fn write_elf64_image_to_vfs<H: ArchHal, A: FrameAllocator>(
     let e_machine: u16 = match arch {
         ExecArch::X86_64 => 62,
         ExecArch::Aarch64 => 183,
-        ExecArch::Riscv64 => 243,
+        ExecArch::Riscv64 | ExecArch::Riscv32 => 243,
         ExecArch::Mips64 => 8,
         ExecArch::LoongArch64 => 258,
         ExecArch::S390x => 22,
@@ -1322,6 +1330,7 @@ pub fn write_pe32plus_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::X86_64 => 0x8664,
         ExecArch::Aarch64 => 0xAA64,
         ExecArch::Riscv64 => 0x5064,
+        ExecArch::Riscv32 => 0x5032,
         ExecArch::LoongArch64 => 0x6264,
         ExecArch::M68k
         | ExecArch::Mips64
@@ -1769,11 +1778,18 @@ fn hw_pte_respects_wx<H: ArchHal>(raw_pte: u64) -> bool {
             let executable = (raw_pte & (1u64 << 54)) == 0;
             valid && !(writable && executable)
         }
-        3 => {
-            // RISC-V Sv39/Sv48: V(bit 0)=1，不可同時具備 W(bit 2)=1 與 X(bit 3)=1
+        3 | 6 => {
+            // RISC-V Sv32/Sv39/Sv48: V(bit 0)=1，不可同時具備 W(bit 2)=1 與 X(bit 3)=1
             let valid = (raw_pte & 1) != 0;
             let writable = (raw_pte & (1u64 << 2)) != 0;
             let executable = (raw_pte & (1u64 << 3)) != 0;
+            valid && !(writable && executable)
+        }
+        9 => {
+            // LoongArch64: V(0)=1，不可同時具備 W(8)=1 與 NX(62)=0
+            let valid = (raw_pte & 1) != 0;
+            let writable = (raw_pte & (1u64 << 8)) != 0;
+            let executable = (raw_pte & (1u64 << 62)) == 0;
             valid && !(writable && executable)
         }
         _ => raw_pte != 0,
@@ -2095,6 +2111,7 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
                         (tp_va, data_off)
                     }
                     ExecArch::Riscv64
+                    | ExecArch::Riscv32
                     | ExecArch::LoongArch64
                     | ExecArch::Ppc64
                     | ExecArch::Mips64 => {
@@ -2497,6 +2514,34 @@ const AARCH64_PE32_DUAL_TLS_WORDS: &[u32] = &[
     0xD400_0001, // svc  #0
 ];
 
+
+/// RISC-V 32 U-Mode Windows PE32+（小端低 32-bit 指標讀取：以 lw 取代 ld/lwu，其餘全數 RV32I）
+const RISCV32_PE32_DUAL_TLS_WORDS: &[u32] = &[
+    0x0301_A283, // lw   t0, 48(gp)            (TEB->Self)
+    0x0602_A303, // lw   t1, 96(t0)            (TEB->PEB)
+    0x0103_2303, // lw   t1, 16(t1)            (PEB->ImageBaseAddress = 0x0040_0000)
+    0x0103_5313, // srli t1, t1, 16            (t1 = 0x40)
+    0x0040_23B7, // lui  t2, 0x402             (t2 = 0x0040_2000)
+    0x0403_AE03, // lw   t3, 64(t2)            (_tls_index = 0)
+    0x003E_1E13, // slli t3, t3, 3
+    0x0582_AE83, // lw   t4, 88(t0)            (TEB->ThreadLocalStoragePointer)
+    0x01CE_8EB3, // add  t4, t4, t3
+    0x000E_AE83, // lw   t4, 0(t4)             (Module0 .tls = 0x00B0_1400)
+    0x000E_CE03, // lbu  t3, 0(t4)             (.tls[0] = 0x50)
+    0x01C3_0333, // add  t1, t1, t3
+    0x008E_CE03, // lbu  t3, 8(t4)             (.tls zero-fill = 0x00)
+    0x01C3_0333, // add  t1, t1, t3
+    0x0003_CE03, // lbu  t3, 0(t2)             (.data[0] = 0x05)
+    0x01C3_0333, // add  t1, t1, t3
+    0x0082_4E03, // lbu  t3, 8(tp)             (SystemTcb.personality = 0x02)
+    0x01C3_0333, // add  t1, t1, t3            (t1 = 0x97)
+    0x0063_8423, // sb   t1, 8(t2)             (寫回 .data[8] = 0x97)
+    0x5045_0537, // lui  a0, 0x50450
+    0x0065_6533, // or   a0, a0, t1            (a0 = 0x5045_0097)
+    0x0020_0893, // addi a7, zero, 2           (SyscallId::ThreadExit)
+    0x0000_0073, // ecall
+];
+
 /// RISC-V 64 U-Mode Windows PE32+：循 48(gp) TEB -> PEB -> TlsArray[_tls_index] 與 8(tp) SystemTcb
 const RISCV64_PE32_DUAL_TLS_WORDS: &[u32] = &[
     0x0301_B283, // ld   t0, 48(gp)            (TEB->Self)
@@ -2522,6 +2567,54 @@ const RISCV64_PE32_DUAL_TLS_WORDS: &[u32] = &[
     0x0065_6533, // or   a0, a0, t1            (a0 = 0x5045_0097)
     0x0020_0893, // addi a7, zero, 2           (SyscallId::ThreadExit)
     0x0000_0073, // ecall
+];
+
+
+/// LoongArch64 PLV3 Linux ELF64：同時讀取 $tp ($r2, Variant-I .tdata) 與 $r21 (48($r21) SystemTcb) 及 .data/.bss
+const LOONGARCH64_ELF64_DUAL_TLS_WORDS: &[u32] = &[
+    (0x0A8u32 << 22) | (0 << 10)  | (2 << 5)  | 12, // ld.bu   $t0, $tp, 0   (.tdata[0] = 0x22)
+    (0x0A8u32 << 22) | (8 << 10)  | (2 << 5)  | 13, // ld.bu   $t1, $tp, 8   (.tbss[0]  = 0x00)
+    0x0010_8000u32   | (13 << 10) | (12 << 5) | 12, // add.d   $t0, $t0, $t1
+    (0x0A8u32 << 22) | (48 << 10) | (21 << 5) | 13, // ld.bu   $t1, $r21, 48 (SystemTcb.magic[0] = 0x43)
+    0x0010_8000u32   | (13 << 10) | (12 << 5) | 12, // add.d   $t0, $t0, $t1
+    (0x0Au32 << 25)  | (0x404 << 5) | 14,           // lu12i.w $t2, 0x404    ($t2 = 0x0040_4000)
+    (0x0A8u32 << 22) | (0 << 10)  | (14 << 5) | 13, // ld.bu   $t1, $t2, 0   (.data[0] = 0x11)
+    0x0010_8000u32   | (13 << 10) | (12 << 5) | 12, // add.d   $t0, $t0, $t1
+    (0x0A8u32 << 22) | (8 << 10)  | (14 << 5) | 13, // ld.bu   $t1, $t2, 8   (.bss[0]  = 0x00)
+    0x0010_8000u32   | (13 << 10) | (12 << 5) | 12, // add.d   $t0, $t0, $t1 ($t0 = 0x76)
+    (0x0A4u32 << 22) | (8 << 10)  | (14 << 5) | 12, // st.b    $t0, $t2, 8   (寫回 .bss[0] = 0x76)
+    (0x0Au32 << 25)  | (0x454C4 << 5) | 4,          // lu12i.w $a0, 0x454c4
+    (0x00Eu32 << 22) | (0x600 << 10) | (4 << 5) | 4,// ori     $a0, $a0, 0x600 ($a0 = 0x454C_4600)
+    0x0015_0000u32   | (12 << 10) | (4 << 5)  | 4,  // or      $a0, $a0, $t0 ($a0 = 0x454C_4676)
+    (0x00Eu32 << 22) | (2 << 10)  | (0 << 5)  | 11, // ori     $a7, $zero, 2 (SyscallId::ThreadExit)
+    0x002B_0000,                                    // syscall 0
+];
+
+/// LoongArch64 PLV3 Windows PE32+：循 48($r21) TEB -> PEB -> TlsArray[_tls_index] 與 8($tp) SystemTcb
+const LOONGARCH64_PE32_DUAL_TLS_WORDS: &[u32] = &[
+    (0x0A3u32 << 22) | (48 << 10) | (21 << 5) | 12, // ld.d    $t0, $r21, 48 (TEB->Self)
+    (0x0A3u32 << 22) | (96 << 10) | (12 << 5) | 13, // ld.d    $t1, $t0, 96  (TEB->PEB)
+    (0x0A3u32 << 22) | (16 << 10) | (13 << 5) | 13, // ld.d    $t1, $t1, 16  (PEB->ImageBase = 0x0040_0000)
+    (0x0045u32 << 16)| (16 << 10) | (13 << 5) | 13, // srli.d  $t1, $t1, 16  ($t1 = 0x40)
+    (0x0Au32 << 25)  | (0x402 << 5) | 14,           // lu12i.w $t2, 0x402    ($t2 = 0x0040_2000)
+    (0x0AAu32 << 22) | (64 << 10) | (14 << 5) | 15, // ld.wu   $t3, $t2, 64  (_tls_index = 0)
+    (0x0041u32 << 16)| (3 << 10)  | (15 << 5) | 15, // slli.d  $t3, $t3, 3
+    (0x0A3u32 << 22) | (88 << 10) | (12 << 5) | 16, // ld.d    $t4, $t0, 88  (TEB->ThreadLocalStoragePointer)
+    0x0010_8000u32   | (15 << 10) | (16 << 5) | 16, // add.d   $t4, $t4, $t3
+    (0x0A3u32 << 22) | (0 << 10)  | (16 << 5) | 16, // ld.d    $t4, $t4, 0   (Module0 .tls = 0x00B0_1400)
+    (0x0A8u32 << 22) | (0 << 10)  | (16 << 5) | 15, // ld.bu   $t3, $t4, 0   (.tls[0] = 0x50)
+    0x0010_8000u32   | (15 << 10) | (13 << 5) | 13, // add.d   $t1, $t1, $t3
+    (0x0A8u32 << 22) | (8 << 10)  | (16 << 5) | 15, // ld.bu   $t3, $t4, 8   (.tls zero-fill = 0x00)
+    0x0010_8000u32   | (15 << 10) | (13 << 5) | 13, // add.d   $t1, $t1, $t3
+    (0x0A8u32 << 22) | (0 << 10)  | (14 << 5) | 15, // ld.bu   $t3, $t2, 0   (.data[0] = 0x05)
+    0x0010_8000u32   | (15 << 10) | (13 << 5) | 13, // add.d   $t1, $t1, $t3
+    (0x0A8u32 << 22) | (8 << 10)  | (2 << 5)  | 15, // ld.bu   $t3, $tp, 8   (SystemTcb.personality = 0x02)
+    0x0010_8000u32   | (15 << 10) | (13 << 5) | 13, // add.d   $t1, $t1, $t3 ($t1 = 0x97)
+    (0x0A4u32 << 22) | (8 << 10)  | (14 << 5) | 13, // st.b    $t1, $t2, 8   (寫回 .data[8] = 0x97)
+    (0x0Au32 << 25)  | (0x50450 << 5) | 4,          // lu12i.w $a0, 0x50450  ($a0 = 0x5045_0000)
+    0x0015_0000u32   | (13 << 10) | (4 << 5)  | 4,  // or      $a0, $a0, $t1 ($a0 = 0x5045_0097)
+    (0x00Eu32 << 22) | (2 << 10)  | (0 << 5)  | 11, // ori     $a7, $zero, 2 (SyscallId::ThreadExit)
+    0x002B_0000,                                    // syscall 0
 ];
 
 /// Classic Mac Big-Endian Motorola 68000 `CODE#1`（讀取 -(A5) DATA#128 與 A5+0x20 跳躍表並寫回 A5+8）
@@ -2550,6 +2643,7 @@ fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         X86_64_ELF64_DUAL_TLS_CODE.len(),
         AARCH64_ELF64_DUAL_TLS_WORDS.len(),
         RISCV64_ELF64_DUAL_TLS_WORDS.len(),
+        LOONGARCH64_ELF64_DUAL_TLS_WORDS.len(),
     );
     match arch {
         ExecArch::X86_64 => {
@@ -2560,11 +2654,11 @@ fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         ExecArch::Aarch64
         | ExecArch::M68k
         | ExecArch::Mips64
-        | ExecArch::LoongArch64
         | ExecArch::S390x
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
-        ExecArch::Riscv64 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
+        ExecArch::Riscv64 | ExecArch::Riscv32 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
+        ExecArch::LoongArch64 => encode_u32_le_words(LOONGARCH64_ELF64_DUAL_TLS_WORDS, out),
     }
 }
 
@@ -2574,6 +2668,7 @@ fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         X86_64_PE32_DUAL_TLS_CODE.len(),
         AARCH64_PE32_DUAL_TLS_WORDS.len(),
         RISCV64_PE32_DUAL_TLS_WORDS.len(),
+        LOONGARCH64_PE32_DUAL_TLS_WORDS.len(),
     );
     match arch {
         ExecArch::X86_64 => {
@@ -2584,17 +2679,23 @@ fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         ExecArch::Aarch64
         | ExecArch::M68k
         | ExecArch::Mips64
-        | ExecArch::LoongArch64
         | ExecArch::S390x
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 => encode_u32_le_words(RISCV64_PE32_DUAL_TLS_WORDS, out),
+        ExecArch::Riscv32 => encode_u32_le_words(RISCV32_PE32_DUAL_TLS_WORDS, out),
+        ExecArch::LoongArch64 => encode_u32_le_words(LOONGARCH64_PE32_DUAL_TLS_WORDS, out),
     }
 }
 
 fn loader_syscall_bridge(nr: u64, args: [u64; 6]) -> kernel_hal::UserSyscallAction {
     if nr == crate::syscall::SyscallId::ThreadExit as u64 {
-        kernel_hal::UserSyscallAction::Exit(args[0] as i64)
+        let code = if args[2] == 0x4A49_5433 && args[1] <= 2 {
+            ((args[1] << 32) | (args[0] & 0xFFFF_FFFF)) as i64
+        } else {
+            args[0] as i64
+        };
+        kernel_hal::UserSyscallAction::Exit(code)
     } else {
         kernel_hal::UserSyscallAction::Resume(crate::syscall::E_NOSYS)
     }
@@ -3000,6 +3101,9 @@ fn run_step9c_mac68k_stage<H: ArchHal, A: FrameAllocator>(
 pub fn run_step9c_loader_boot_test<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<Step9LoaderReport, &'static str> {
+    if H::user_code_arch_id() != 0 && JitTargetArch::from_hal::<H>().is_none() {
+        return Err("native Step 9C loader self-test pending JIT backend");
+    }
     use crate::cowfs::{COW_STORE, COW_TEST_MUTEX};
     use crate::cspace::CapRights;
     use crate::jit_ir::JIT_TEST_MUTEX;
