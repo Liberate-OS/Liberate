@@ -12,160 +12,6 @@ use kernel_hal::{
     FramebufferInfo,
     PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
 };
-use limine::memmap;
-use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest};
-use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
-
-#[used]
-#[unsafe(link_section = ".requests_start_marker")]
-static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-#[allow(dead_code)]
-static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new(0x80000);
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static BASE_REVISION: BaseRevision = BaseRevision::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static MEMORY_MAP_REQUEST: MemmapRequest = MemmapRequest::new();
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
-
-
-const LIMINE_COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
-
-#[repr(C)]
-#[allow(dead_code)]
-struct RawFirmwareTypeResponse {
-    revision: u64,
-    firmware_type: u64,
-}
-
-#[repr(C)]
-struct RawFirmwareTypeRequest {
-    id: [u64; 4],
-    revision: u64,
-    response: core::cell::UnsafeCell<*const RawFirmwareTypeResponse>,
-}
-
-// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
-unsafe impl Sync for RawFirmwareTypeRequest {}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct RawEfiSystemTableResponse {
-    revision: u64,
-    address: *const core::ffi::c_void,
-}
-
-#[repr(C)]
-struct RawEfiSystemTableRequest {
-    id: [u64; 4],
-    revision: u64,
-    response: core::cell::UnsafeCell<*const RawEfiSystemTableResponse>,
-}
-
-unsafe impl Sync for RawEfiSystemTableRequest {}
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static RAW_FIRMWARE_TYPE_REQ: RawFirmwareTypeRequest = RawFirmwareTypeRequest {
-    id: [
-        LIMINE_COMMON_MAGIC[0],
-        LIMINE_COMMON_MAGIC[1],
-        0x8c2f_75d9_0bef_28a8,
-        0x7045_a468_8eac_00c3,
-    ],
-    revision: 0,
-    response: core::cell::UnsafeCell::new(core::ptr::null()),
-};
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static RAW_EFI_SYSTBL_REQ: RawEfiSystemTableRequest = RawEfiSystemTableRequest {
-    id: [
-        LIMINE_COMMON_MAGIC[0],
-        LIMINE_COMMON_MAGIC[1],
-        0x5ceb_a516_3eaa_f6d6,
-        0x0a69_8161_0cf6_5fcc,
-    ],
-    revision: 0,
-    response: core::cell::UnsafeCell::new(core::ptr::null()),
-};
-
-
-#[repr(C)]
-#[allow(dead_code)]
-struct RawRsdpResponse {
-    revision: u64,
-    address: *const core::ffi::c_void,
-}
-
-#[repr(C)]
-struct RawRsdpRequest {
-    id: [u64; 4],
-    revision: u64,
-    response: core::cell::UnsafeCell<*const RawRsdpResponse>,
-}
-
-// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
-unsafe impl Sync for RawRsdpRequest {}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct RawDtbResponse {
-    revision: u64,
-    dtb_ptr: *const core::ffi::c_void,
-}
-
-#[repr(C)]
-struct RawDtbRequest {
-    id: [u64; 4],
-    revision: u64,
-    response: core::cell::UnsafeCell<*const RawDtbResponse>,
-}
-
-unsafe impl Sync for RawDtbRequest {}
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static RAW_RSDP_REQ: RawRsdpRequest = RawRsdpRequest {
-    id: [
-        LIMINE_COMMON_MAGIC[0],
-        LIMINE_COMMON_MAGIC[1],
-        0xc5e7_7b6b_397e_7b43,
-        0x2763_7845_accd_cf3c,
-    ],
-    revision: 0,
-    response: core::cell::UnsafeCell::new(core::ptr::null()),
-};
-
-#[used]
-#[unsafe(link_section = ".requests")]
-static RAW_DTB_REQ: RawDtbRequest = RawDtbRequest {
-    id: [
-        LIMINE_COMMON_MAGIC[0],
-        LIMINE_COMMON_MAGIC[1],
-        0xb40d_db48_fb54_bac7,
-        0x5450_8149_3f81_ffb7,
-    ],
-    revision: 0,
-    response: core::cell::UnsafeCell::new(core::ptr::null()),
-};
-
-#[used]
-#[unsafe(link_section = ".requests_end_marker")]
-static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
 #[cfg(target_arch = "x86_64")]
 type SelectedHal = kernel_hal::X86_64Hal;
@@ -173,6 +19,12 @@ type SelectedHal = kernel_hal::X86_64Hal;
 type SelectedHal = kernel_hal::Aarch64Hal;
 #[cfg(target_arch = "riscv64")]
 type SelectedHal = kernel_hal::Riscv64Hal;
+#[cfg(target_arch = "loongarch64")]
+type SelectedHal = kernel_hal::LoongArch64Hal;
+#[cfg(target_arch = "riscv32")]
+type SelectedHal = kernel_hal::Riscv32Hal;
+#[cfg(target_arch = "s390x")]
+type SelectedHal = kernel_hal::S390xHal;
 
 const MAX_BOOT_MEM_REGIONS: usize = 128;
 const EARLY_FALLBACK_HEAP_BYTES: usize = 64 * 1024;
@@ -380,6 +232,166 @@ impl Write for HalDebugWriter {
         Ok(())
     }
 }
+
+
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
+mod limine_entry {
+    use super::*;
+use limine::memmap;
+use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest};
+use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
+
+#[used]
+#[unsafe(link_section = ".requests_start_marker")]
+static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+#[allow(dead_code)]
+static STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest::new(0x80000);
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static BASE_REVISION: BaseRevision = BaseRevision::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static MEMORY_MAP_REQUEST: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
+
+
+const LIMINE_COMMON_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawFirmwareTypeResponse {
+    revision: u64,
+    firmware_type: u64,
+}
+
+#[repr(C)]
+struct RawFirmwareTypeRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawFirmwareTypeResponse>,
+}
+
+// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
+unsafe impl Sync for RawFirmwareTypeRequest {}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawEfiSystemTableResponse {
+    revision: u64,
+    address: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawEfiSystemTableRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawEfiSystemTableResponse>,
+}
+
+unsafe impl Sync for RawEfiSystemTableRequest {}
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_FIRMWARE_TYPE_REQ: RawFirmwareTypeRequest = RawFirmwareTypeRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0x8c2f_75d9_0bef_28a8,
+        0x7045_a468_8eac_00c3,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_EFI_SYSTBL_REQ: RawEfiSystemTableRequest = RawEfiSystemTableRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0x5ceb_a516_3eaa_f6d6,
+        0x0a69_8161_0cf6_5fcc,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawRsdpResponse {
+    revision: u64,
+    address: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawRsdpRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawRsdpResponse>,
+}
+
+// SAFETY: Limine 於進入 _start() 前單執行緒填妥 response，核心啟動後僅作唯讀查詢
+unsafe impl Sync for RawRsdpRequest {}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct RawDtbResponse {
+    revision: u64,
+    dtb_ptr: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+struct RawDtbRequest {
+    id: [u64; 4],
+    revision: u64,
+    response: core::cell::UnsafeCell<*const RawDtbResponse>,
+}
+
+unsafe impl Sync for RawDtbRequest {}
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_RSDP_REQ: RawRsdpRequest = RawRsdpRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0xc5e7_7b6b_397e_7b43,
+        0x2763_7845_accd_cf3c,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+#[used]
+#[unsafe(link_section = ".requests")]
+static RAW_DTB_REQ: RawDtbRequest = RawDtbRequest {
+    id: [
+        LIMINE_COMMON_MAGIC[0],
+        LIMINE_COMMON_MAGIC[1],
+        0xb40d_db48_fb54_bac7,
+        0x5450_8149_3f81_ffb7,
+    ],
+    revision: 0,
+    response: core::cell::UnsafeCell::new(core::ptr::null()),
+};
+
+#[used]
+#[unsafe(link_section = ".requests_end_marker")]
+static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
+
 
 fn detect_boot_firmware() -> abi::BootFirmwareKind {
     // SAFETY: 透過 volatile 讀取 UnsafeCell 內由 Limine 填寫之回應指標，防止 LTO 將靜態空指標常數摺疊
@@ -832,6 +844,8 @@ pub extern "C" fn _start() -> ! {
     kernel_core::kernel_main::<SelectedHal>(&handoff)
 }
 
+}
+
 #[panic_handler]
 fn rust_panic(info: &PanicInfo) -> ! {
     let mut w = HalDebugWriter;
@@ -843,5 +857,402 @@ fn rust_panic(info: &PanicInfo) -> ! {
     SelectedHal::debug_write_str("[PANIC] Microkernel halted safely.\n");
     loop {
         SelectedHal::wait_for_interrupt();
+    }
+}
+
+
+#[cfg(all(target_arch = "riscv32", target_os = "none"))]
+mod rv32_boot {
+    use super::GLOBAL_HEAP_ALLOCATOR;
+    use core::arch::global_asm;
+    use kernel_hal::arch::riscv32::Riscv32Hal;
+    use kernel_hal::{
+        ArchHal, BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint,
+        BootPackageModule, BootProtocolKind, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+    };
+
+    const RV32_HEAP_VADDR: usize = 0xC140_0000;
+    const RV32_HEAP_BYTES: usize = 8 * 1024 * 1024; // 8 MiB (0x8140_0000..0x81C0_0000)
+
+    unsafe extern "C" {
+        static _kernel_virt_end: u8;
+    }
+
+    global_asm!(
+        ".section .text.boot, \"ax\"",
+        ".global _start",
+        "_start:",
+        "    .option push",
+        "    .option norelax",
+        "    mv   s0, a0",                    // 保存 hart_id
+        "    mv   s1, a1",                    // 保存 dtb_phys
+        "    csrw sie, zero",
+        "    csrw sip, zero",
+        "    lui  t0, 0x10000",               // 早期 NS16550a 實體 UART0 標記 'R'
+        "    li   t1, 0x52",
+        "    sb   t1, 0(t0)",
+        // 清零 .bss (換算 VMA 0xC04x -> PA 0x804x)
+        "    lui  t2, 0x40000",
+        "    lui  t0, %hi(__bss_start)",
+        "    addi t0, t0, %lo(__bss_start)",
+        "    sub  t0, t0, t2",
+        "    lui  t1, %hi(__bss_end)",
+        "    addi t1, t1, %lo(__bss_end)",
+        "    sub  t1, t1, t2",
+        "    bgeu t0, t1, 2f",
+        "1:  sw   zero, 0(t0)",
+        "    addi t0, t0, 4",
+        "    bltu t0, t1, 1b",
+        "2:",
+        // 建立臨時 Sv32 啟動根頁表 (_rv32_boot_root_pt)
+        "    lui  t0, %hi(_rv32_boot_root_pt)",
+        "    addi t0, t0, %lo(_rv32_boot_root_pt)",
+        "    sub  t0, t0, t2",                // t0 = PA(_rv32_boot_root_pt)
+        // 臨時映射 UART0 4MiB megapage (VA=PA=0x1000_0000, PDE[64], offset=256)
+        "    lui  t3, 0x04000",
+        "    ori  t3, t3, 0xCF",
+        "    sw   t3, 256(t0)",
+        // 映射 6 x 4MiB (0x8040_0000..0x81C0_0000)：Identity PDE[513..=518] 與高半核 PDE[769..=774]
+        "    li   t4, 2052",                  // 513 * 4
+        "    add  t4, t0, t4",
+        "    li   t5, 3076",                  // 769 * 4
+        "    add  t5, t0, t5",
+        "    lui  t3, 0x20100",
+        "    ori  t3, t3, 0xCF",              // ((0x8040_0000 >> 22) << 20) | V|R|W|X|A|D
+        "    lui  t6, 0x00100",               // 每 4MiB PPN[1] 增量
+        "    li   t1, 6",
+        "3:  sw   t3, 0(t4)",
+        "    sw   t3, 0(t5)",
+        "    addi t4, t4, 4",
+        "    addi t5, t5, 4",
+        "    add  t3, t3, t6",
+        "    addi t1, t1, -1",
+        "    bnez t1, 3b",
+        // 開啟 Sv32 分頁 (MODE=1 << 31)
+        "    srli t2, t0, 12",
+        "    lui  t3, 0x80000",
+        "    or   t2, t2, t3",
+        "    csrw satp, t2",
+        "    sfence.vma zero, zero",
+        // Sv32 已啟用標記 'S'
+        "    lui  t0, 0x10000",
+        "    li   t1, 0x53",
+        "    sb   t1, 0(t0)",
+        // 跳躍進入高半核 0xC040_xxxx
+        "    lui  t0, %hi(_rv32_high_half_entry)",
+        "    addi t0, t0, %lo(_rv32_high_half_entry)",
+        "    jr   t0",
+        "    .option pop",
+
+        ".section .text",
+        ".global _rv32_high_half_entry",
+        "_rv32_high_half_entry:",
+        "    lui  sp, %hi(_rv32_boot_stack_top)",
+        "    addi sp, sp, %lo(_rv32_boot_stack_top)",
+        "    mv   a0, s0",
+        "    mv   a1, s1",
+        "    call rv32_rust_entry",
+        "4:  wfi",
+        "    j    4b",
+
+        ".section .bss.boot, \"aw\", @nobits",
+        ".balign 4096",
+        "_rv32_boot_root_pt:",
+        "    .space 4096",
+        ".balign 16",
+        "_rv32_boot_stack:",
+        "    .space 524288",
+        "_rv32_boot_stack_top:",
+    );
+
+
+    fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn write_dec_u32(mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        if v == 0 {
+            Riscv32Hal::debug_write_str("0");
+            return;
+        }
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        let mut out = [0u8; 10];
+        for i in 0..n {
+            out[i] = tmp[n - 1 - i];
+        }
+        if let Ok(s) = core::str::from_utf8(&out[..n]) {
+            Riscv32Hal::debug_write_str(s);
+        }
+    }
+
+    fn load_rv32_bootpack(
+        font_out: &mut [BootFontModule; 4],
+        pkg_out: &mut [BootPackageModule<'static>; 8],
+    ) -> (usize, usize, u32) {
+        // SAFETY: VA 0xCC00_0000..0xCE00_0000 已於 RV32_KERNEL_ROOT_PT 映射為唯讀 32 MiB 視窗，
+        // 對應 PA 0x8C00_0000..0x8E00_0000 且自 Usable RAM 切離，整個核心生命週期唯讀不變。
+        let window: &'static [u8] = unsafe {
+            let ptr: *const u8 = core::ptr::with_exposed_provenance(
+                kernel_hal::arch::riscv32::BOOTPACK_VADDR,
+            );
+            core::slice::from_raw_parts(ptr, kernel_hal::arch::riscv32::BOOTPACK_MAX_BYTES)
+        };
+        if &window[0..4] != b"LBPK" || rd_u32_le(window, 4) != 1 {
+            return (0, 0, 0);
+        }
+        let count = rd_u32_le(window, 8) as usize;
+        let total = rd_u32_le(window, 12) as usize;
+        if count > 16 || total < 16 || total > window.len() {
+            return (0, 0, 0);
+        }
+        let table_end = 16 + count * 80;
+        if table_end > total {
+            return (0, 0, 0);
+        }
+        let mut fcnt = 0usize;
+        let mut pcnt = 0usize;
+        for i in 0..count {
+            let base = 16 + i * 80;
+            let kind = rd_u32_le(window, base);
+            let off = rd_u32_le(window, base + 4) as usize;
+            let sz = rd_u32_le(window, base + 8) as usize;
+            let nlen = (rd_u32_le(window, base + 12) as usize).min(64);
+            let Some(end) = off.checked_add(sz) else {
+                continue;
+            };
+            if off < table_end || end > total {
+                continue;
+            }
+            let payload: &'static [u8] = &window[off..end];
+            match kind {
+                1 | 2 | 3 | 4 if fcnt < font_out.len() => {
+                    let role = match kind {
+                        1 => BootFontRoleHint::UiSansRegular,
+                        2 => BootFontRoleHint::UiSansBold,
+                        3 => BootFontRoleHint::MonoRegular,
+                        _ => BootFontRoleHint::CjkSuperOtc,
+                    };
+                    font_out[fcnt] = BootFontModule { role, bytes: payload };
+                    fcnt += 1;
+                }
+                10 if pcnt < pkg_out.len() => {
+                    if let Ok(name) = core::str::from_utf8(&window[base + 16..base + 16 + nlen]) {
+                        pkg_out[pcnt] = BootPackageModule { name, bytes: payload };
+                        pcnt += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fcnt, pcnt, total as u32)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rv32_rust_entry(hart_id: u32, dtb_phys: u32) -> ! {
+        Riscv32Hal::set_boot_info(hart_id, dtb_phys as u64);
+        // 切換至正式高半核 RV32_KERNEL_ROOT_PT（自動卸載臨時 Identity Map 與 PDE[64]）
+        Riscv32Hal::early_init();
+        Riscv32Hal::init_trap_handling();
+
+        let kend = core::ptr::addr_of!(_kernel_virt_end) as usize;
+        Riscv32Hal::debug_write_str("\n[KERNEL] Microkernel v0.1 booting on arch: riscv32 (proto=OpenSBI-FDT, bus=AutoProbe)\n");
+        if kend > RV32_HEAP_VADDR {
+            Riscv32Hal::debug_write_str("[PANIC] RV32 kernel image exceeds 0xC140_0000 heap base!\n");
+            loop {
+                Riscv32Hal::wait_for_interrupt();
+            }
+        }
+
+        // SAFETY: 0xC140_0000..0xC1C0_0000 (PA 0x8140_0000..0x81C0_0000) 已於 Sv32 映射並自 Usable 切離
+        unsafe {
+            GLOBAL_HEAP_ALLOCATOR.init_primary(RV32_HEAP_VADDR as *mut u8, RV32_HEAP_BYTES);
+        }
+
+        let mut font_mods = [BootFontModule {
+            role: BootFontRoleHint::UiSansRegular,
+            bytes: &[],
+        }; 4];
+        let mut pkg_mods = [BootPackageModule {
+            name: "",
+            bytes: &[],
+        }; 8];
+        let (font_cnt, pkg_cnt, bp_bytes) = load_rv32_bootpack(&mut font_mods, &mut pkg_mods);
+        if font_cnt > 0 || pkg_cnt > 0 {
+            Riscv32Hal::debug_write_str("[BOOTPACK] LBPK mounted @ 0xCC00_0000 (PA 0x8C00_0000) | bytes=");
+            write_dec_u32(bp_bytes);
+            Riscv32Hal::debug_write_str(" | fonts=");
+            write_dec_u32(font_cnt as u32);
+            Riscv32Hal::debug_write_str(" | pkgs=");
+            write_dec_u32(pkg_cnt as u32);
+            Riscv32Hal::debug_write_str("\n");
+        }
+
+        let regions = [
+            PhysMemRegion {
+                base: 0x8000_0000,
+                len: 0x01C0_0000, // OpenSBI + Kernel + 8MiB Heap (0x8000_0000..0x81C0_0000)
+                kind: PhysRegionKind::KernelAndModules,
+            },
+            PhysMemRegion {
+                base: 0x81C0_0000,
+                len: 0x0A40_0000, // 164 MiB 可用實體 RAM (0x81C0_0000..0x8C00_0000)
+                kind: PhysRegionKind::Usable,
+            },
+            PhysMemRegion {
+                base: 0x8C00_0000,
+                len: 0x0200_0000, // 32 MiB 唯讀啟動包視窗 (0x8C00_0000..0x8E00_0000)
+                kind: PhysRegionKind::KernelAndModules,
+            },
+            PhysMemRegion {
+                base: 0x8E00_0000,
+                len: 0x0200_0000, // 32 MiB 頂部保留保護 OpenSBI DTB (0x8E00_0000..0x9000_0000)
+                kind: PhysRegionKind::Reserved,
+            },
+        ];
+        let handoff = BootHandOff {
+            protocol: BootProtocolKind::FdtDirect,
+            io_bus_hint: BootIoBusHint::AutoProbe,
+            phys_strategy: PhysAccessStrategy::ScopedFixmap { slots_per_cpu: 4 },
+            memory_map: &regions,
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: Some(dtb_phys as u64),
+            font_modules: &font_mods[..font_cnt],
+            package_modules: &pkg_mods[..pkg_cnt],
+        };
+        kernel_core::kernel_main::<Riscv32Hal>(&handoff)
+    }
+}
+
+#[cfg(all(target_arch = "s390x", target_os = "none"))]
+mod s390x_boot {
+    use super::GLOBAL_HEAP_ALLOCATOR;
+    use core::arch::global_asm;
+    use kernel_hal::arch::s390x::{
+        init_and_enable_kernel_dat, sclp_detect_ram_bytes, sclp_init_console, S390xHal,
+    };
+    use kernel_hal::{
+        carve_lowcore_reserved, ArchHal, BootHandOff, BootIoBusHint, BootProtocolKind,
+        PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+    };
+
+    const S390X_HEAP_SIZE: usize = 8 * 1024 * 1024; // 8 MiB 核心動態堆積
+
+    global_asm!(
+        ".section .text.boot, \"ax\"",
+        ".balign 8",
+        ".global _start",
+        "_start:",
+        // 設定 512 KiB 啟動堆疊（s390x ABI 預留 160-byte register save area）
+        "larl %r15, _s390x_boot_stack_top",
+        "aghi %r15, -160",
+        "xgr  %r0, %r0",
+        "stg  %r0, 0(%r15)",
+        // 清零 .bss 段（4KB 對齊，8-byte 步進）
+        "larl %r2, __bss_start",
+        "larl %r3, __bss_end",
+        "1:",
+        "clgr %r2, %r3",
+        "jhe  2f",
+        "stg  %r0, 0(%r2)",
+        "aghi %r2, 8",
+        "j    1b",
+        "2:",
+        "brasl %r14, s390x_rust_entry",
+        "3:",
+        "j    3b",
+
+        ".section .bss.boot, \"aw\", @nobits",
+        ".balign 4096",
+        "_s390x_boot_stack:",
+        ".space 524288",
+        "_s390x_boot_stack_top:",
+    );
+
+    unsafe extern "C" {
+        static _kernel_phys_start: u8;
+        static _kernel_phys_end: u8;
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn s390x_rust_entry() -> ! {
+        sclp_init_console();
+        S390xHal::debug_write_str("\n[S390X-IPL] Liberate Microkernel z/Architecture ignition OK.\n");
+
+        let ram_bytes = sclp_detect_ram_bytes().min(512 * 1024 * 1024);
+        S390xHal::init_trap_handling();
+        init_and_enable_kernel_dat(ram_bytes);
+        S390xHal::debug_write_str("[S390X-DAT] Format-0 3-level 4 KiB DAT enabled.\n");
+
+        let kern_start = core::ptr::addr_of!(_kernel_phys_start) as u64;
+        let kern_end = ((core::ptr::addr_of!(_kernel_phys_end) as u64) + 0xFFF) & !0xFFF;
+        let heap_base = (kern_end + 0xFFFFF) & !0xFFFFF; // 1 MiB 對齊
+        let heap_end = heap_base + (S390X_HEAP_SIZE as u64);
+
+        // SAFETY: heap_base..heap_end 位於 1:1 映射之可用實體 RAM，且早於核心分配前獨佔初始化
+        unsafe {
+            GLOBAL_HEAP_ALLOCATOR.init_primary(core::ptr::with_exposed_provenance_mut::<u8>(heap_base as usize), S390X_HEAP_SIZE);
+        }
+
+        // 切離 LowCore (0x0000..0x2000)、核心映像與堆積，保留其餘可用實體頁給 PMM
+        let mut raw_regions = [PhysMemRegion {
+            base: 0,
+            len: 0,
+            kind: PhysRegionKind::Reserved,
+        }; 8];
+        let mut raw_cnt = 0usize;
+
+        // 0x0000 .. kern_start（含 LowCore 0x0000..0x2000，稍後由 carve_lowcore_reserved 精確切離）
+        raw_regions[raw_cnt] = PhysMemRegion {
+            base: 0,
+            len: kern_start,
+            kind: PhysRegionKind::Usable,
+        };
+        raw_cnt += 1;
+
+        // 核心映像 + 8 MiB Heap 區間
+        raw_regions[raw_cnt] = PhysMemRegion {
+            base: kern_start,
+            len: heap_end.saturating_sub(kern_start),
+            kind: PhysRegionKind::KernelAndModules,
+        };
+        raw_cnt += 1;
+
+        // Heap 之後至 RAM 尾端
+        if ram_bytes > heap_end {
+            raw_regions[raw_cnt] = PhysMemRegion {
+                base: heap_end,
+                len: ram_bytes - heap_end,
+                kind: PhysRegionKind::Usable,
+            };
+            raw_cnt += 1;
+        }
+
+        let mut carved = [PhysMemRegion {
+            base: 0,
+            len: 0,
+            kind: PhysRegionKind::Reserved,
+        }; 16];
+        let carved_cnt = carve_lowcore_reserved(&raw_regions[..raw_cnt], 0x2000, &mut carved);
+
+        let handoff = BootHandOff {
+            protocol: BootProtocolKind::S390Ipl,
+            io_bus_hint: BootIoBusHint::S390ChannelCcw,
+            phys_strategy: PhysAccessStrategy::LinearHhdm { base_offset: 0 },
+            memory_map: &carved[..carved_cnt],
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+            font_modules: Default::default(),
+            package_modules: Default::default(),
+        };
+
+        kernel_core::kernel_main::<S390xHal>(&handoff)
     }
 }
