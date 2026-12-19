@@ -363,7 +363,9 @@ where
     not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "loongarch64"
     ))
 ))]
 fn arch_map_mmio_4k<H, F>(_vaddr: u64, _phys_page: PhysAddr, _alloc_pt: &mut F) -> Result<(), MmioBusError>
@@ -372,6 +374,68 @@ where
     F: FnMut() -> Option<PhysAddr>,
 {
     Err(MmioBusError::UnsupportedPagingMode)
+}
+
+
+#[cfg(all(target_arch = "riscv32", target_os = "none"))]
+fn arch_map_mmio_4k<H, F>(vaddr: u64, phys_page: PhysAddr, alloc_pt: &mut F) -> Result<(), MmioBusError>
+where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    if (phys_page >> 34) != 0 || (vaddr >> 32) != 0 {
+        return Err(MmioBusError::UnsupportedPagingMode);
+    }
+    let satp: u32;
+    // SAFETY: 唯讀查詢當前 S-Mode Sv32 satp 根頁表位址
+    unsafe {
+        core::arch::asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack, preserves_flags));
+    }
+    let root_pa = ((satp & 0x003F_FFFF) as u64) << 12;
+    let pde_idx = ((vaddr >> 22) & 0x3FF) as usize;
+    let pte_idx = ((vaddr >> 12) & 0x3FF) as usize;
+
+    let pde = H::with_phys_frame_mut(root_pa, 12, |f| {
+        let off = pde_idx * 4;
+        u32::from_le_bytes([f[off], f[off + 1], f[off + 2], f[off + 3]])
+    })?;
+
+    let l0_pa = if (pde & 1) != 0 {
+        if (pde & 0x0E) != 0 {
+            return Err(MmioBusError::HugePageConflict);
+        }
+        (((pde >> 10) & 0x003F_FFFF) as u64) << 12
+    } else {
+        let new_pt = alloc_pt().ok_or(MmioBusError::OutOfPageTableFrames)?;
+        if (new_pt >> 34) != 0 {
+            return Err(MmioBusError::UnsupportedPagingMode);
+        }
+        H::with_phys_frame_mut(new_pt, 12, |f| f.fill(0))?;
+        let new_pde = (((new_pt >> 12) as u32) << 10) | 0x01; // V=1 (pointer to L0)
+        H::with_phys_frame_mut(root_pa, 12, |f| {
+            let off = pde_idx * 4;
+            f[off..off + 4].copy_from_slice(&new_pde.to_le_bytes());
+        })?;
+        new_pt
+    };
+
+    let leaf_pte = (((phys_page >> 12) as u32) << 10) | 0xC7; // V|R|W|A|D
+    H::with_phys_frame_mut(l0_pa, 12, |f| {
+        let off = pte_idx * 4;
+        f[off..off + 4].copy_from_slice(&leaf_pte.to_le_bytes());
+    })?;
+
+    let va32 = vaddr as u32;
+    // SAFETY: 刷新剛更新之單一 MMIO 頁 Sv32 TLB 並同步記憶體視圖
+    unsafe {
+        core::arch::asm!(
+            "sfence.vma {v}, zero",
+            "fence iorw, iorw",
+            v = in(reg) va32,
+            options(nostack)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -560,6 +624,69 @@ where
     Ok(())
 }
 
+
+#[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+fn arch_map_mmio_4k<H, F>(vaddr: u64, phys_page: PhysAddr, alloc_pt: &mut F) -> Result<(), MmioBusError>
+where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    let (pgdh, pwch): (u64, u64);
+    // SAFETY: 唯讀查詢 LoongArch64 高半核頁表根 PGDH 與層數設定 PWCH
+    unsafe {
+        core::arch::asm!("csrrd {}, 0x1a", out(reg) pgdh, options(nomem, nostack));
+        core::arch::asm!("csrrd {}, 0x1d", out(reg) pwch, options(nomem, nostack));
+    }
+    let levels = if ((pwch >> 6) & 0x3F) != 0 { 4 } else { 3 };
+    let shifts: &[u32] = if levels == 4 { &[39, 30, 21] } else { &[30, 21] };
+    let mut table_pa = pgdh & 0x0000_FFFF_FFFF_F000;
+    if table_pa == 0 {
+        return Err(MmioBusError::UnsupportedPagingMode);
+    }
+
+    for &sh in shifts {
+        let idx = ((vaddr >> sh) & 0x1FF) as usize;
+        let entry = H::with_phys_frame_mut(table_pa, 12, |f| {
+            u64::from_le_bytes([
+                f[idx * 8], f[idx * 8 + 1], f[idx * 8 + 2], f[idx * 8 + 3],
+                f[idx * 8 + 4], f[idx * 8 + 5], f[idx * 8 + 6], f[idx * 8 + 7],
+            ])
+        })?;
+        if (entry & (1u64 << 6)) != 0 {
+            return Err(MmioBusError::HugePageConflict);
+        }
+        let child = entry & 0x0000_FFFF_FFFF_F000;
+        if child != 0 {
+            table_pa = child;
+        } else {
+            let new_pt = alloc_pt().ok_or(MmioBusError::OutOfPageTableFrames)?;
+            H::with_phys_frame_mut(new_pt, 12, |f| f.fill(0))?;
+            let new_entry = new_pt & 0x0000_FFFF_FFFF_F000;
+            H::with_phys_frame_mut(table_pa, 12, |f| {
+                f[idx * 8..idx * 8 + 8].copy_from_slice(&new_entry.to_le_bytes());
+            })?;
+            table_pa = new_pt;
+        }
+    }
+
+    let l0_idx = ((vaddr >> 12) & 0x1FF) as usize;
+    // V(0) | D(1) | MAT=0 (SUC Strong-ordered UnCached) | G(6) | P(7) | W(8) | NX(62)
+    let leaf = (phys_page & 0x0000_FFFF_FFFF_F000)
+        | (1u64 << 0)
+        | (1u64 << 1)
+        | (1u64 << 6)
+        | (1u64 << 7)
+        | (1u64 << 8)
+        | (1u64 << 62);
+    H::with_phys_frame_mut(table_pa, 12, |f| {
+        f[l0_idx * 8..l0_idx * 8 + 8].copy_from_slice(&leaf.to_le_bytes());
+    })?;
+    unsafe {
+        core::arch::asm!("invtlb 0x6, $zero, {}", "dbar 0", in(reg) vaddr, options(nostack));
+    }
+    Ok(())
+}
+
 #[inline]
 fn validate_slot_off(slot: usize, offset: usize, size: usize) -> Option<u64> {
     if slot >= MAX_MMIO_SLOTS || offset.checked_add(size)? > 4096 || (offset & (size - 1)) != 0 {
@@ -732,6 +859,12 @@ pub fn monotonic_micros() -> u64 {
         core::arch::asm!("csrr {}, time", out(reg) t, options(nomem, nostack, preserves_flags));
         t / 10 // QEMU RISC-V virt timebase = 10 MHz
     }
+    #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+    {
+        let ticks = crate::LoongArch64Hal::monotonic_ticks();
+        let div = (crate::LoongArch64Hal::monotonic_freq_hz() / 1_000_000).max(1);
+        ticks / div
+    }
     #[cfg(all(target_arch = "riscv32", target_os = "none"))]
     unsafe {
         let (mut hi1, mut lo, mut hi2): (u32, u32, u32);
@@ -745,13 +878,19 @@ pub fn monotonic_micros() -> u64 {
         }
         (((hi1 as u64) << 32) | (lo as u64)) / 10
     }
+    #[cfg(all(target_arch = "s390x", target_os = "none"))]
+    {
+        crate::arch::s390x::tod_micros()
+    }
     #[cfg(all(
         target_os = "none",
         not(any(
             target_arch = "x86_64",
             target_arch = "aarch64",
             target_arch = "riscv64",
-            target_arch = "riscv32"
+            target_arch = "riscv32",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
         ))
     ))]
     {

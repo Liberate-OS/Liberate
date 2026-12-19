@@ -250,6 +250,9 @@ pub trait ArchHal {
     fn clone_kernel_upper_half_needed() -> bool { false }
     /// 針對剛寫入機器碼之實體頁執行 D-Cache Clean 至 PoU 並刷新 I-Cache（關鍵支援 Apple Silicon HVF）
     fn sync_user_code_frame(_paddr: PhysAddr) {}
+    /// IBM z/Architecture (s390x) 原生硬體 Storage Key 設定（預設 no-op）
+    /// 0x80 = User (ACC=8, F=0), 0x08 = Supervisor Fetch-Protected (ACC=0, F=1)
+    fn set_page_storage_key(_paddr: PhysAddr, _key: u8) {}
     /// 註冊由硬體系統呼叫入口 (int 0x80 / svc #0 / ecall) 觸發之純安全核心派發回呼
     fn register_syscall_hook(_hook: fn(u64, [u64; 6]) -> UserSyscallAction) {}
     /// 切換至獨立使用者頁表並降權進入 Ring-3 / EL0 / U-Mode，直至 ThreadExit 或硬體保護異常返回核心
@@ -334,9 +337,13 @@ pub trait ArchHal {
         unsafe {
             core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         }
-        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        #[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
         unsafe {
             core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("dbar 0", options(nostack, preserves_flags));
         }
     }
 
@@ -370,6 +377,16 @@ pub trait ArchHal {
                 9 => 4,
                 _ => 3,
             };
+        }
+        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        {
+            return 2;
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        unsafe {
+            let pwch: u64;
+            core::arch::asm!("csrrd {p}, 0x1d", p = out(reg) pwch, options(nomem, nostack));
+            return if ((pwch >> 6) & 0x3F) != 0 { 4 } else { 3 };
         }
         4
     }
@@ -413,6 +430,27 @@ pub trait ArchHal {
                 options(nostack, preserves_flags)
             );
         }
+        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        unsafe {
+            let val: u32 = (1u32 << 31) | (((new_root >> 12) as u32) & 0x003F_FFFF);
+            core::arch::asm!(
+                "csrw satp, {s}",
+                "sfence.vma zero, zero",
+                s = in(reg) val,
+                options(nostack, preserves_flags)
+            );
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        unsafe {
+            let val = new_root & 0x0000_FFFF_FFFF_F000;
+            core::arch::asm!(
+                "csrwr {p}, 0x1a",
+                "invtlb 0x0, $zero, $zero",
+                "dbar 0",
+                p = inout(reg) val => _,
+                options(nostack)
+            );
+        }
     }
 
     #[allow(unreachable_code)]
@@ -437,6 +475,18 @@ pub trait ArchHal {
             let satp: u64;
             core::arch::asm!("csrr {s}, satp", s = out(reg) satp, options(nomem, nostack, preserves_flags));
             return Some((satp & 0x0FFF_FFFF_FFFF) << 12);
+        }
+        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        unsafe {
+            let satp: u32;
+            core::arch::asm!("csrr {s}, satp", s = out(reg) satp, options(nomem, nostack, preserves_flags));
+            return Some(((satp & 0x003F_FFFF) as u64) << 12);
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        unsafe {
+            let pgdh: u64;
+            core::arch::asm!("csrrd {p}, 0x1a", p = out(reg) pgdh, options(nomem, nostack));
+            return Some(pgdh & 0x0000_FFFF_FFFF_F000);
         }
         None
     }
@@ -466,6 +516,15 @@ pub trait ArchHal {
         #[cfg(all(target_arch = "riscv64", target_os = "none"))]
         unsafe {
             core::arch::asm!("sfence.vma {v}, zero", v = in(reg) vaddr, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        unsafe {
+            let va32 = vaddr as u32;
+            core::arch::asm!("sfence.vma {v}, zero", v = in(reg) va32, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("invtlb 0x6, $zero, {v}", "dbar 0", v = in(reg) vaddr, options(nostack));
         }
     }
 
@@ -567,10 +626,15 @@ pub trait ArchHal {
                 );
             }
         }
-        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        #[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
         {
             ctx.gpr[4] = native_tls;
             ctx.gpr[3] = personality_tls;
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        {
+            ctx.gpr[2] = native_tls;
+            ctx.gpr[21] = personality_tls;
         }
     }
 
@@ -604,9 +668,13 @@ pub trait ArchHal {
             }
             return (nat, per);
         }
-        #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+        #[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
         {
             return (ctx.gpr[4], ctx.gpr[3]);
+        }
+        #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+        {
+            return (ctx.gpr[2], ctx.gpr[21]);
         }
         (0, 0)
     }
@@ -705,12 +773,19 @@ pub enum ArchMmuMode {
     Riscv32Sv32,
     /// x86 (IA-32) 32-bit 2 級 4KB 分頁（4-byte PDE/PTE，每頁 1024 項）
     X86_32,
+    /// IBM Z (s390x) 64-bit Big-Endian DAT 分頁（3 級 Region-3/Segment/Page，4KB 表、8-byte BE PTE，主動高位無效位 I=1）
+    S390xDat { levels: u8 },
 }
 
 impl ArchMmuMode {
     #[inline]
     pub const fn is_32bit_paging(self) -> bool {
         matches!(self, Self::Riscv32Sv32 | Self::X86_32)
+    }
+
+    #[inline]
+    pub const fn is_big_endian_paging(self) -> bool {
+        matches!(self, Self::S390xDat { .. })
     }
 
     #[inline]
@@ -760,6 +835,22 @@ pub struct ArchVmarProfile {
 
 impl ArchVmarProfile {
     pub const fn for_mmu_mode(mode: ArchMmuMode) -> Self {
+        if matches!(mode, ArchMmuMode::S390xDat { .. }) {
+            // IBM Z 3 級 DAT (TL=0, 每級 4KB 表)：RTX=0 (0..512MiB) 供使用者／直映 RAM，RTX=1 (2GiB+) 供核心別名與視窗
+            return Self {
+                is_32bit: false,
+                user_vmar_base: 0x0000_0000_0000_0000,
+                user_vmar_max_limit: 0x0000_0000_1FFF_F000,
+                kernel_space_base: 0x0000_0000_8000_0000,
+                kernel_fb_wc_base: 0x0000_0000_8400_0000,
+                kernel_timer_mmio_base: 0x0000_0000_8000_2000,
+                kernel_vmm_alias_a: 0x0000_0000_8001_0000,
+                kernel_vmm_alias_b: 0x0000_0000_8002_0000,
+                kernel_virtio_mmio_base: 0x0000_0000_8040_0000,
+                kernel_fixmap_base: 0,
+                kernel_fixmap_slots: 0,
+            };
+        }
         if mode.is_32bit_paging() {
             Self {
                 is_32bit: true,

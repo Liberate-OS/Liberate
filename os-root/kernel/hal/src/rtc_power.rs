@@ -4,7 +4,7 @@
 // - aarch64: 經 KERNEL_VIRTIO_MMIO_WINDOW_BASE 映射 QEMU virt PL031 RTC (0x0901_0000) + PSCI HVC
 // - riscv64: 經 KERNEL_VIRTIO_MMIO_WINDOW_BASE 映射 Goldfish RTC (0x0010_1000) + OpenSBI SRST / SiFive Test
 
-#[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), target_os = "none"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -13,10 +13,10 @@ pub const DEFAULT_TZ_OFFSET_MINUTES: i16 = 480;
 
 static MOCK_POWER_ACTION: AtomicU8 = AtomicU8::new(0);
 
-#[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), target_os = "none"))]
+#[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
 static RTC_MMIO_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+#[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
 static POWER_MMIO_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ where
         return false;
     }
 
-    #[cfg(all(target_arch = "riscv64", target_os = "none"))]
+    #[cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), target_os = "none"))]
     {
         let mut alloc = _alloc_pt_frame;
         let rtc_ok = if let Ok(slot) =
@@ -82,7 +82,7 @@ where
     }
 
     #[cfg(not(all(
-        any(target_arch = "aarch64", target_arch = "riscv64"),
+        any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"),
         target_os = "none"
     )))]
     {
@@ -390,12 +390,203 @@ mod arch_rtc_power {
     }
 }
 
+#[cfg(all(target_arch = "riscv32", target_os = "none"))]
+mod arch_rtc_power {
+    use super::{SystemPowerAction, POWER_MMIO_SLOT, RTC_MMIO_SLOT};
+    use core::arch::asm;
+    use core::sync::atomic::Ordering;
+
+    const SBI_EXT_SRST: usize = 0x5352_5354;
+
+    pub fn read_rtc_unix_secs() -> Option<u64> {
+        let slot = RTC_MMIO_SLOT.load(Ordering::Acquire);
+        let (lo, hi) = if slot != usize::MAX {
+            (
+                crate::virtio_mmio_pio::mmio_read_u32(slot, 0x00) as u64,
+                crate::virtio_mmio_pio::mmio_read_u32(slot, 0x04) as u64,
+            )
+        } else {
+            // SAFETY: RV32_MMIO_PDE_PT[769] 已固定映射 Goldfish RTC (0x0010_1000) 至 EARLY_RTC_VADDR
+            unsafe {
+                let lo_p = core::ptr::with_exposed_provenance::<u32>(
+                    crate::arch::riscv32::EARLY_RTC_VADDR,
+                );
+                let hi_p = core::ptr::with_exposed_provenance::<u32>(
+                    crate::arch::riscv32::EARLY_RTC_VADDR + 4,
+                );
+                (
+                    core::ptr::read_volatile(lo_p) as u64,
+                    core::ptr::read_volatile(hi_p) as u64,
+                )
+            }
+        };
+        let secs = ((hi << 32) | lo) / 1_000_000_000;
+        if secs >= 946_684_800 {
+            Some(secs)
+        } else {
+            None
+        }
+    }
+
+    pub fn execute_power_action(action: SystemPowerAction) {
+        let (sbi_reset_type, sifive_code) = match action {
+            SystemPowerAction::Shutdown => (0usize, 0x5555u32),
+            SystemPowerAction::Reboot => (1usize, 0x7777u32),
+            SystemPowerAction::None => return,
+        };
+        unsafe {
+            asm!(
+                "ecall",
+                inout("a0") sbi_reset_type => _,
+                in("a1") 0usize,
+                in("a6") 0usize,
+                in("a7") SBI_EXT_SRST,
+                options(nomem, nostack)
+            );
+        }
+        let pslot = POWER_MMIO_SLOT.load(Ordering::Acquire);
+        if pslot != usize::MAX {
+            crate::virtio_mmio_pio::mmio_write_u32(pslot, 0x00, sifive_code);
+        } else {
+            // SAFETY: RV32_MMIO_PDE_PT[770] 已固定映射 SiFive Test (0x0010_0000) 至 EARLY_SIFIVE_TEST_VADDR
+            unsafe {
+                let p = core::ptr::with_exposed_provenance_mut::<u32>(
+                    crate::arch::riscv32::EARLY_SIFIVE_TEST_VADDR,
+                );
+                core::ptr::write_volatile(p, sifive_code);
+            }
+        }
+        unsafe {
+            loop {
+                asm!("wfi", options(nomem, nostack));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "loongarch64", target_os = "none"))]
+mod arch_rtc_power {
+    use super::SystemPowerAction;
+    use core::arch::asm;
+
+    // QEMU LoongArch64 `-M virt` Loongson 7A RTC (0x100D_0100) & ACPI GED (0x100E_001C)
+    const QEMU_LA64_LS7A_RTC_BASE: u64 = 0x100D_0100;
+    const LS7A_RTC_TOY_READ0: u64 = 0x2C;
+    const LS7A_RTC_TOY_READ1: u64 = 0x30;
+    const LS7A_RTC_CTRL: u64 = 0x40;
+    const QEMU_LA64_GED_SLEEP_CTRL: u64 = 0x100E_001C;
+    const QEMU_LA64_GED_RESET_REG: u64 = 0x100E_001E;
+
+    #[inline]
+    unsafe fn ls7a_rtc_read32(dmw_base: u64, off: u64) -> u32 {
+        let ptr = core::ptr::with_exposed_provenance::<u32>(
+            (dmw_base | (QEMU_LA64_LS7A_RTC_BASE + off)) as usize,
+        );
+        unsafe { core::ptr::read_volatile(ptr) }
+    }
+
+    pub fn read_rtc_unix_secs() -> Option<u64> {
+        let base = crate::LoongArch64Hal::suc_dmw_base();
+        // SAFETY: 透過已初始化之 PLV0 Strong-ordered UnCached (MAT=0) DMW 視窗唯讀存取 ls7a_rtc 暫存器
+        let (ctrl, mut toy0, mut toy1) = unsafe {
+            let c = ls7a_rtc_read32(base, LS7A_RTC_CTRL);
+            let t0_a = ls7a_rtc_read32(base, LS7A_RTC_TOY_READ0);
+            let mut t1 = ls7a_rtc_read32(base, LS7A_RTC_TOY_READ1);
+            let t0_b = ls7a_rtc_read32(base, LS7A_RTC_TOY_READ0);
+            // 防止跨秒/跨年邊界撕裂：若秒數欄位變動則以新 TOY_READ0 為準並重讀年份 TOY_READ1
+            let t0 = if (t0_a >> 4) != (t0_b >> 4) {
+                t1 = ls7a_rtc_read32(base, LS7A_RTC_TOY_READ1);
+                t0_b
+            } else {
+                t0_a
+            };
+            (c, t0, t1)
+        };
+        if ctrl == 0xFFFF_FFFF || (ctrl & 0x0900) == 0 || (toy0 == 0 && toy1 == 0) {
+            return None;
+        }
+        let sec = ((toy0 >> 4) & 0x3F) as u8;
+        let min = ((toy0 >> 10) & 0x3F) as u8;
+        let hour = ((toy0 >> 16) & 0x1F) as u8;
+        let day = ((toy0 >> 21) & 0x1F) as u8;
+        let month = ((toy0 >> 26) & 0x3F) as u8;
+        let year_raw = toy1 & 0xFFFF;
+        let full_year: u16 = if year_raw >= 1970 {
+            year_raw as u16
+        } else {
+            (1900 + year_raw) as u16
+        };
+        if full_year < 1970
+            || !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
+            || hour >= 24
+            || min >= 60
+            || sec >= 60
+        {
+            return None;
+        }
+        let _ = (&mut toy0, &mut toy1);
+        Some(super::datetime_to_unix_secs(full_year, month, day, hour, min, sec))
+    }
+
+    pub fn execute_power_action(action: SystemPowerAction) {
+        let base = crate::LoongArch64Hal::suc_dmw_base();
+        match action {
+            SystemPowerAction::Shutdown => unsafe {
+                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
+                    (base | QEMU_LA64_GED_SLEEP_CTRL) as usize,
+                );
+                core::ptr::write_volatile(ptr, 0x34); // SLP_EN | SLP_TYP=5 (S5)
+                asm!("dbar 0", options(nostack));
+                loop {
+                    asm!("idle 0", options(nomem, nostack));
+                }
+            },
+            SystemPowerAction::Reboot => unsafe {
+                let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
+                    (base | QEMU_LA64_GED_RESET_REG) as usize,
+                );
+                core::ptr::write_volatile(ptr, 0x42); // ACPI GED Cold Reset
+                asm!("dbar 0", options(nostack));
+                loop {
+                    asm!("idle 0", options(nomem, nostack));
+                }
+            },
+            SystemPowerAction::None => {}
+        }
+    }
+}
+
+#[cfg(all(target_arch = "s390x", target_os = "none"))]
+mod arch_rtc_power {
+    use super::SystemPowerAction;
+
+    // 1900-01-01 至 1970-01-01 之精確秒數差（70 年含 17 個閏年）
+    const IBM_TOD_EPOCH_TO_UNIX_SECS: u64 = 2_208_988_800;
+
+    pub fn read_rtc_unix_secs() -> Option<u64> {
+        let secs_since_1900 = crate::arch::s390x::tod_micros() / 1_000_000;
+        secs_since_1900.checked_sub(IBM_TOD_EPOCH_TO_UNIX_SECS)
+    }
+
+    pub fn execute_power_action(action: SystemPowerAction) {
+        match action {
+            SystemPowerAction::Shutdown => crate::arch::s390x::s390x_disabled_wait_shutdown(),
+            SystemPowerAction::Reboot => crate::arch::s390x::s390x_diag308_reboot(),
+            SystemPowerAction::None => {}
+        }
+    }
+}
+
 #[cfg(all(
     target_os = "none",
     not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
-        target_arch = "riscv64"
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "riscv32",
+        target_arch = "s390x"
     ))
 ))]
 mod arch_rtc_power {
