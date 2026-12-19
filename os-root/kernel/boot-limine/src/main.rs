@@ -5,12 +5,14 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
 use core::hint::black_box;
 use core::panic::PanicInfo;
+use kernel_hal::ArchHal;
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
 use kernel_hal::{
-    ArchHal, BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint, BootProtocolKind,
-    FramebufferInfo,
-    PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+    BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint, BootProtocolKind,
+    FramebufferInfo, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -26,6 +28,7 @@ type SelectedHal = kernel_hal::Riscv32Hal;
 #[cfg(target_arch = "s390x")]
 type SelectedHal = kernel_hal::S390xHal;
 
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
 const MAX_BOOT_MEM_REGIONS: usize = 128;
 const EARLY_FALLBACK_HEAP_BYTES: usize = 64 * 1024;
 
@@ -1138,11 +1141,104 @@ mod s390x_boot {
         init_and_enable_kernel_dat, sclp_detect_ram_bytes, sclp_init_console, S390xHal,
     };
     use kernel_hal::{
-        carve_lowcore_reserved, ArchHal, BootHandOff, BootIoBusHint, BootProtocolKind,
-        PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+        carve_lowcore_reserved, ArchHal, BootFontModule, BootFontRoleHint, BootHandOff,
+        BootIoBusHint, BootPackageModule, BootProtocolKind, PhysAccessStrategy, PhysMemRegion,
+        PhysRegionKind,
     };
 
-    const S390X_HEAP_SIZE: usize = 8 * 1024 * 1024; // 8 MiB 核心動態堆積
+    const S390X_HEAP_SIZE: usize = 32 * 1024 * 1024; // 32 MiB 核心動態堆積（支援思源黑體 CJK 與多視窗快取）
+    const S390X_BOOTPACK_PADDR: usize = 0x0C00_0000; // 192 MiB 處唯讀 LBPK 啟動包視窗
+    const S390X_BOOTPACK_MAX_BYTES: usize = 0x0200_0000; // 32 MiB 上限 (0x0C00_0000..0x0E00_0000)
+
+    #[inline]
+    fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn write_dec_u32(mut v: u32) {
+        if v == 0 {
+            S390xHal::debug_write_str("0");
+            return;
+        }
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        let mut out = [0u8; 10];
+        for i in 0..n {
+            out[i] = tmp[n - 1 - i];
+        }
+        if let Ok(s) = core::str::from_utf8(&out[..n]) {
+            S390xHal::debug_write_str(s);
+        }
+    }
+
+    fn load_s390x_bootpack(
+        ram_bytes: u64,
+        font_out: &mut [BootFontModule; 4],
+        pkg_out: &mut [BootPackageModule<'static>; 8],
+    ) -> (usize, usize, u32) {
+        let bp_end = (S390X_BOOTPACK_PADDR + S390X_BOOTPACK_MAX_BYTES) as u64;
+        if ram_bytes < bp_end {
+            return (0, 0, 0);
+        }
+        // SAFETY: 0..ram_bytes 已於 s390x DAT 建立 1:1 映射；若存在 LBPK 將於下方自 PMM Usable 區切離
+        let window: &'static [u8] = unsafe {
+            let ptr: *const u8 = core::ptr::with_exposed_provenance(S390X_BOOTPACK_PADDR);
+            core::slice::from_raw_parts(ptr, S390X_BOOTPACK_MAX_BYTES)
+        };
+        if &window[0..4] != b"LBPK" || rd_u32_le(window, 4) != 1 {
+            return (0, 0, 0);
+        }
+        let count = rd_u32_le(window, 8) as usize;
+        let total = rd_u32_le(window, 12) as usize;
+        if count > 16 || total < 16 || total > window.len() {
+            return (0, 0, 0);
+        }
+        let table_end = 16 + count * 80;
+        if table_end > total {
+            return (0, 0, 0);
+        }
+        let mut fcnt = 0usize;
+        let mut pcnt = 0usize;
+        for i in 0..count {
+            let base = 16 + i * 80;
+            let kind = rd_u32_le(window, base);
+            let off = rd_u32_le(window, base + 4) as usize;
+            let sz = rd_u32_le(window, base + 8) as usize;
+            let nlen = (rd_u32_le(window, base + 12) as usize).min(64);
+            let Some(end) = off.checked_add(sz) else {
+                continue;
+            };
+            if off < table_end || end > total {
+                continue;
+            }
+            let payload: &'static [u8] = &window[off..end];
+            match kind {
+                1 | 2 | 3 | 4 if fcnt < font_out.len() => {
+                    let role = match kind {
+                        1 => BootFontRoleHint::UiSansRegular,
+                        2 => BootFontRoleHint::UiSansBold,
+                        3 => BootFontRoleHint::MonoRegular,
+                        _ => BootFontRoleHint::CjkSuperOtc,
+                    };
+                    font_out[fcnt] = BootFontModule { role, bytes: payload };
+                    fcnt += 1;
+                }
+                10 if pcnt < pkg_out.len() => {
+                    if let Ok(name) = core::str::from_utf8(&window[base + 16..base + 16 + nlen]) {
+                        pkg_out[pcnt] = BootPackageModule { name, bytes: payload };
+                        pcnt += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fcnt, pcnt, total as u32)
+    }
 
     global_asm!(
         ".section .text.boot, \"ax\"",
@@ -1224,8 +1320,51 @@ mod s390x_boot {
         };
         raw_cnt += 1;
 
-        // Heap 之後至 RAM 尾端
-        if ram_bytes > heap_end {
+        let mut font_mods = [BootFontModule {
+            role: BootFontRoleHint::UiSansRegular,
+            bytes: &[],
+        }; 4];
+        let mut pkg_mods = [BootPackageModule {
+            name: "",
+            bytes: &[],
+        }; 8];
+        let (font_cnt, pkg_cnt, bp_bytes) =
+            load_s390x_bootpack(ram_bytes, &mut font_mods, &mut pkg_mods);
+        if font_cnt > 0 || pkg_cnt > 0 {
+            S390xHal::debug_write_str("[BOOTPACK] LBPK mounted @ 0x0C00_0000 | bytes=");
+            write_dec_u32(bp_bytes);
+            S390xHal::debug_write_str(" | fonts=");
+            write_dec_u32(font_cnt as u32);
+            S390xHal::debug_write_str(" | pkgs=");
+            write_dec_u32(pkg_cnt as u32);
+            S390xHal::debug_write_str("\n");
+        }
+
+        // Heap 之後至 RAM 尾端（若 0x0C00_0000 掛載了 LBPK 啟動包則切離 32 MiB 唯讀視窗）
+        let bp_base = S390X_BOOTPACK_PADDR as u64;
+        let bp_win_end = (S390X_BOOTPACK_PADDR + S390X_BOOTPACK_MAX_BYTES) as u64;
+        if bp_bytes > 0 && ram_bytes >= bp_win_end && bp_base > heap_end {
+            raw_regions[raw_cnt] = PhysMemRegion {
+                base: heap_end,
+                len: bp_base - heap_end,
+                kind: PhysRegionKind::Usable,
+            };
+            raw_cnt += 1;
+            raw_regions[raw_cnt] = PhysMemRegion {
+                base: bp_base,
+                len: S390X_BOOTPACK_MAX_BYTES as u64,
+                kind: PhysRegionKind::KernelAndModules,
+            };
+            raw_cnt += 1;
+            if ram_bytes > bp_win_end {
+                raw_regions[raw_cnt] = PhysMemRegion {
+                    base: bp_win_end,
+                    len: ram_bytes - bp_win_end,
+                    kind: PhysRegionKind::Usable,
+                };
+                raw_cnt += 1;
+            }
+        } else if ram_bytes > heap_end {
             raw_regions[raw_cnt] = PhysMemRegion {
                 base: heap_end,
                 len: ram_bytes - heap_end,
@@ -1249,8 +1388,8 @@ mod s390x_boot {
             framebuffer: None,
             acpi_rsdp_phys: None,
             dtb_phys: None,
-            font_modules: Default::default(),
-            package_modules: Default::default(),
+            font_modules: &font_mods[..font_cnt],
+            package_modules: &pkg_mods[..pkg_cnt],
         };
 
         kernel_core::kernel_main::<S390xHal>(&handoff)
