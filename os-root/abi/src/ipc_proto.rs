@@ -1428,6 +1428,457 @@ pub const fn assess_hardware_visual_tier(
     }
 }
 
+
+// =============================================================================
+// 階段 18A-1：User-Space VFS 系統服務 (`vfsd`) 與受控 Block I/O 跨端序共享 VMO 協定
+// =============================================================================
+
+/// 無頭系統服務專用共享 VMO 虛擬位址（低於 16 MiB，相容 32-bit Sv32 與 Big-Endian s390x Segment 0）
+pub const USER_VFS_RPC_SHM_VADDR: u64 = 0x0000_0000_00E0_0000;
+pub const USER_VFS_RPC_SHM_PAGES: usize = 16; // 64 KiB = 256B Header + 65,280B Data Window
+pub const USER_VFS_RPC_SHM_SIZE: usize = USER_VFS_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_VFS_RPC_HEADER_BYTES: usize = 256;
+pub const USER_VFS_RPC_MAX_DATA: usize = USER_VFS_RPC_SHM_SIZE - USER_VFS_RPC_HEADER_BYTES;
+pub const USER_VFS_RPC_MAX_PATH: usize = 128;
+
+pub const USER_VFS_BLK_SHM_VADDR: u64 = 0x0000_0000_00E1_0000;
+pub const USER_VFS_BLK_SHM_PAGES: usize = 3; // 12 KiB = 64B Header + 8,192B (16 sectors) Data Window
+pub const USER_VFS_BLK_SHM_SIZE: usize = USER_VFS_BLK_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_VFS_BLK_HEADER_BYTES: usize = 64;
+pub const USER_VFS_BLK_MAX_SECTORS: usize = 16; // 單次可完整讀寫 14-sector LBFS v2 Inode Table
+pub const USER_VFS_BLK_MAX_BYTES: usize = USER_VFS_BLK_MAX_SECTORS * 512;
+
+/// 故意觸發硬體 MMU Page Fault 之哨兵位址（位於 Supervisor-only 0x00C0_0000 防護頁）
+pub const USER_VFS_FAULT_INJECT_VADDR: u64 = USER_ABI_GUARD_VADDR + 0x42;
+
+/// `vfsd` CSpace 內預先佈署之 32-bit 相容端點句柄（免除 riscv32 暫存器截斷）
+pub const VFS_SVC_CAP_RPC_EP: u64 = 0x0001_0001;
+pub const VFS_SVC_CAP_BLK_EP: u64 = 0x0001_0002;
+
+/// `SYS_IPC_RECV` 於無頭服務事件迴圈之模式選擇碼
+pub const VFS_IPC_MODE_READY_WAIT: u64 = 0; // 服務啟動完成，掛起等待首筆 RPC
+pub const VFS_IPC_MODE_REPLY_WAIT: u64 = 1; // 提交當前 RPC 回覆並原子掛起等待下一筆
+
+pub const VFS_RPC_SHM_MAGIC: u32 = 0x4C42_5652; // "LBVR"
+pub const VFS_RPC_SHM_VERSION: u16 = 1;
+
+pub const VFS_BLK_SHM_MAGIC: u32 = 0x4C42_424B; // "LBBK"
+pub const VFS_BLK_SHM_VERSION: u16 = 1;
+
+// VFS RPC 狀態與錯誤碼（0 為成功，負數與 LbfsError / LbpError 一對一無損映射）
+pub const VFS_RPC_OK: i32 = 0;
+pub const VFS_RPC_ERR_IO: i32 = -1;
+pub const VFS_RPC_ERR_DISK_TOO_SMALL: i32 = -2;
+pub const VFS_RPC_ERR_NOT_MOUNTED: i32 = -3;
+pub const VFS_RPC_ERR_CORRUPT_METADATA: i32 = -4;
+pub const VFS_RPC_ERR_INVALID_PATH: i32 = -5;
+pub const VFS_RPC_ERR_NAME_TOO_LONG: i32 = -6;
+pub const VFS_RPC_ERR_NOT_FOUND: i32 = -7;
+pub const VFS_RPC_ERR_ALREADY_EXISTS: i32 = -8;
+pub const VFS_RPC_ERR_NOT_A_DIR: i32 = -9;
+pub const VFS_RPC_ERR_IS_A_DIR: i32 = -10;
+pub const VFS_RPC_ERR_DIR_NOT_EMPTY: i32 = -11;
+pub const VFS_RPC_ERR_INODE_TABLE_FULL: i32 = -12;
+pub const VFS_RPC_ERR_NO_SPACE: i32 = -13;
+pub const VFS_RPC_ERR_FILE_TOO_LARGE: i32 = -14;
+pub const VFS_RPC_ERR_CANNOT_REMOVE_ROOT: i32 = -15;
+
+pub const VFS_RPC_ERR_LBP_TRUNCATED: i32 = -101;
+pub const VFS_RPC_ERR_LBP_INVALID_MAGIC: i32 = -102;
+pub const VFS_RPC_ERR_LBP_UNSUPPORTED_VER: i32 = -103;
+pub const VFS_RPC_ERR_LBP_INTEGRITY: i32 = -104;
+pub const VFS_RPC_ERR_LBP_INVALID_ID: i32 = -105;
+pub const VFS_RPC_ERR_LBP_INVALID_VER: i32 = -106;
+pub const VFS_RPC_ERR_LBP_INVALID_BIN: i32 = -107;
+pub const VFS_RPC_ERR_LBP_INVALID_MANIFEST: i32 = -108;
+pub const VFS_RPC_ERR_LBP_ID_MISMATCH: i32 = -109;
+pub const VFS_RPC_ERR_LBP_EXEC_VIOLATION: i32 = -110;
+pub const VFS_RPC_ERR_LBP_PROTECTED_SYS: i32 = -111;
+pub const VFS_RPC_ERR_LBP_BUF_TOO_SMALL: i32 = -112;
+pub const VFS_RPC_ERR_LBP_PAYLOAD_TOO_LARGE: i32 = -113;
+pub const VFS_RPC_ERR_LBP_NOT_FOUND: i32 = -114;
+
+pub const VFS_RPC_ERR_BAD_PROTOCOL: i32 = -200;
+pub const VFS_RPC_ERR_SERVICE_RESTARTED: i32 = -201;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfsRpcOp {
+    MountOrFormat = 1,
+    Stats = 2,
+    Stat = 3,
+    ListDir = 4,
+    ReadFileRange = 5,
+    WriteFile = 6,
+    Mkdir = 7,
+    Remove = 8,
+    EnsureDefaultManifests = 9,
+    ListInstalledPackages = 10,
+    InstallLbpFromPath = 11,
+    RemoveLbpPackage = 12,
+    Ping = 13,
+    InstallLbpBytes = 14,
+    /// 故障注入：令 User-Space `vfsd` 故意讀取 `0x00C0_0042` 觸發硬體 MMU `#PF` 以驗證崩潰重啟
+    DebugCrash = 0x00FE,
+}
+
+impl VfsRpcOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::MountOrFormat),
+            2 => Some(Self::Stats),
+            3 => Some(Self::Stat),
+            4 => Some(Self::ListDir),
+            5 => Some(Self::ReadFileRange),
+            6 => Some(Self::WriteFile),
+            7 => Some(Self::Mkdir),
+            8 => Some(Self::Remove),
+            9 => Some(Self::EnsureDefaultManifests),
+            10 => Some(Self::ListInstalledPackages),
+            11 => Some(Self::InstallLbpFromPath),
+            12 => Some(Self::RemoveLbpPackage),
+            13 => Some(Self::Ping),
+            14 => Some(Self::InstallLbpBytes),
+            0x00FE => Some(Self::DebugCrash),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsRpcHeader {
+    pub op: u16,
+    pub status: i32,
+    pub req_seq: u32,
+    pub now_secs: u64,
+    pub generation: u64,
+    pub offset: u32,
+    pub data_len: u32,
+    pub max_out_len: u32,
+    pub flags: u16,
+    pub host_arch_id: u16,
+    pub result_u32: u32,
+    pub total_blocks: u32,
+    pub used_blocks: u32,
+    pub used_inodes: u16,
+    pub max_inodes: u16,
+    pub mounted: bool,
+    pub active_slot: u8,
+    pub path_len: u16,
+    pub path: [u8; USER_VFS_RPC_MAX_PATH],
+}
+
+impl VfsRpcHeader {
+    pub const fn new_request(op: VfsRpcOp, req_seq: u32, now_secs: u64) -> Self {
+        Self {
+            op: op as u16,
+            status: 0,
+            req_seq,
+            now_secs,
+            generation: 0,
+            offset: 0,
+            data_len: 0,
+            max_out_len: 0,
+            flags: 0,
+            host_arch_id: 0,
+            result_u32: 0,
+            total_blocks: 0,
+            used_blocks: 0,
+            used_inodes: 0,
+            max_inodes: 0,
+            mounted: false,
+            active_slot: 0,
+            path_len: 0,
+            path: [0u8; USER_VFS_RPC_MAX_PATH],
+        }
+    }
+
+    pub fn set_path(&mut self, s: &str) -> bool {
+        let b = s.as_bytes();
+        if b.len() > USER_VFS_RPC_MAX_PATH {
+            return false;
+        }
+        self.path.fill(0);
+        self.path[..b.len()].copy_from_slice(b);
+        self.path_len = b.len() as u16;
+        true
+    }
+
+    pub fn path_str(&self) -> Option<&str> {
+        let n = (self.path_len as usize).min(USER_VFS_RPC_MAX_PATH);
+        core::str::from_utf8(&self.path[..n]).ok()
+    }
+
+    /// 以明確 Little-Endian 線路格式寫入共享 VMO 前 256 bytes（跨 LE 與 Big-Endian s390x 通用）
+    pub fn write_to_shm(&self, shm: &mut [u8]) -> bool {
+        if shm.len() < USER_VFS_RPC_HEADER_BYTES {
+            return false;
+        }
+        shm[..USER_VFS_RPC_HEADER_BYTES].fill(0);
+        shm[0x00..0x04].copy_from_slice(&VFS_RPC_SHM_MAGIC.to_le_bytes());
+        shm[0x04..0x06].copy_from_slice(&VFS_RPC_SHM_VERSION.to_le_bytes());
+        shm[0x06..0x08].copy_from_slice(&self.op.to_le_bytes());
+        shm[0x08..0x0C].copy_from_slice(&self.status.to_le_bytes());
+        shm[0x0C..0x10].copy_from_slice(&self.req_seq.to_le_bytes());
+        shm[0x10..0x18].copy_from_slice(&self.now_secs.to_le_bytes());
+        shm[0x18..0x20].copy_from_slice(&self.generation.to_le_bytes());
+        shm[0x20..0x24].copy_from_slice(&self.offset.to_le_bytes());
+        shm[0x24..0x28].copy_from_slice(&self.data_len.to_le_bytes());
+        shm[0x28..0x2C].copy_from_slice(&self.max_out_len.to_le_bytes());
+        shm[0x2C..0x2E].copy_from_slice(&self.flags.to_le_bytes());
+        shm[0x2E..0x30].copy_from_slice(&self.host_arch_id.to_le_bytes());
+        shm[0x30..0x34].copy_from_slice(&self.result_u32.to_le_bytes());
+        shm[0x34..0x38].copy_from_slice(&self.total_blocks.to_le_bytes());
+        shm[0x38..0x3C].copy_from_slice(&self.used_blocks.to_le_bytes());
+        shm[0x3C..0x3E].copy_from_slice(&self.used_inodes.to_le_bytes());
+        shm[0x3E..0x40].copy_from_slice(&self.max_inodes.to_le_bytes());
+        shm[0x40] = u8::from(self.mounted);
+        shm[0x41] = self.active_slot;
+        let plen = self.path_len.min(USER_VFS_RPC_MAX_PATH as u16);
+        shm[0x42..0x44].copy_from_slice(&plen.to_le_bytes());
+        shm[0x80..0x80 + USER_VFS_RPC_MAX_PATH].copy_from_slice(&self.path);
+        true
+    }
+
+    pub fn read_from_shm(shm: &[u8]) -> Option<Self> {
+        if shm.len() < USER_VFS_RPC_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes([shm[0], shm[1], shm[2], shm[3]]);
+        let ver = u16::from_le_bytes([shm[4], shm[5]]);
+        if magic != VFS_RPC_SHM_MAGIC || ver != VFS_RPC_SHM_VERSION {
+            return None;
+        }
+        let mut path = [0u8; USER_VFS_RPC_MAX_PATH];
+        path.copy_from_slice(&shm[0x80..0x80 + USER_VFS_RPC_MAX_PATH]);
+        let path_len = u16::from_le_bytes([shm[0x42], shm[0x43]]).min(USER_VFS_RPC_MAX_PATH as u16);
+        Some(Self {
+            op: u16::from_le_bytes([shm[0x06], shm[0x07]]),
+            status: i32::from_le_bytes([shm[0x08], shm[0x09], shm[0x0A], shm[0x0B]]),
+            req_seq: u32::from_le_bytes([shm[0x0C], shm[0x0D], shm[0x0E], shm[0x0F]]),
+            now_secs: u64::from_le_bytes([
+                shm[0x10], shm[0x11], shm[0x12], shm[0x13], shm[0x14], shm[0x15], shm[0x16], shm[0x17],
+            ]),
+            generation: u64::from_le_bytes([
+                shm[0x18], shm[0x19], shm[0x1A], shm[0x1B], shm[0x1C], shm[0x1D], shm[0x1E], shm[0x1F],
+            ]),
+            offset: u32::from_le_bytes([shm[0x20], shm[0x21], shm[0x22], shm[0x23]]),
+            data_len: u32::from_le_bytes([shm[0x24], shm[0x25], shm[0x26], shm[0x27]]),
+            max_out_len: u32::from_le_bytes([shm[0x28], shm[0x29], shm[0x2A], shm[0x2B]]),
+            flags: u16::from_le_bytes([shm[0x2C], shm[0x2D]]),
+            host_arch_id: u16::from_le_bytes([shm[0x2E], shm[0x2F]]),
+            result_u32: u32::from_le_bytes([shm[0x30], shm[0x31], shm[0x32], shm[0x33]]),
+            total_blocks: u32::from_le_bytes([shm[0x34], shm[0x35], shm[0x36], shm[0x37]]),
+            used_blocks: u32::from_le_bytes([shm[0x38], shm[0x39], shm[0x3A], shm[0x3B]]),
+            used_inodes: u16::from_le_bytes([shm[0x3C], shm[0x3D]]),
+            max_inodes: u16::from_le_bytes([shm[0x3E], shm[0x3F]]),
+            mounted: shm[0x40] != 0,
+            active_slot: shm[0x41],
+            path_len,
+            path,
+        })
+    }
+}
+
+pub const VFS_WIRE_DIR_ENTRY_BYTES: usize = 64;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsWireDirEntry {
+    pub id: u16,
+    pub parent_id: u16,
+    pub kind: u8,
+    pub flags: u8,
+    pub name_len: u8,
+    pub size_bytes: u32,
+    pub mtime_secs: u64,
+    pub name: [u8; 39],
+}
+
+impl VfsWireDirEntry {
+    pub fn encode(&self, out: &mut [u8]) -> bool {
+        if out.len() < VFS_WIRE_DIR_ENTRY_BYTES {
+            return false;
+        }
+        out[..VFS_WIRE_DIR_ENTRY_BYTES].fill(0);
+        out[0..2].copy_from_slice(&self.id.to_le_bytes());
+        out[2..4].copy_from_slice(&self.parent_id.to_le_bytes());
+        out[4] = self.kind;
+        out[5] = self.flags;
+        out[6] = self.name_len.min(39);
+        out[8..12].copy_from_slice(&self.size_bytes.to_le_bytes());
+        out[12..20].copy_from_slice(&self.mtime_secs.to_le_bytes());
+        out[20..59].copy_from_slice(&self.name);
+        true
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < VFS_WIRE_DIR_ENTRY_BYTES {
+            return None;
+        }
+        let mut name = [0u8; 39];
+        name.copy_from_slice(&raw[20..59]);
+        Some(Self {
+            id: u16::from_le_bytes([raw[0], raw[1]]),
+            parent_id: u16::from_le_bytes([raw[2], raw[3]]),
+            kind: raw[4],
+            flags: raw[5],
+            name_len: raw[6].min(39),
+            size_bytes: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            mtime_secs: u64::from_le_bytes([
+                raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+            ]),
+            name,
+        })
+    }
+}
+
+pub const VFS_WIRE_INSTALLED_PKG_BYTES: usize = 256;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsWireInstalledPkg {
+    pub pkg_id_len: u8,
+    pub pkg_ver_len: u8,
+    pub manifest_path_len: u8,
+    pub bin_path_len: u8,
+    pub arch_id: u16,
+    pub requires_emulation: bool,
+    pub binary_size: u32,
+    pub digest: [u8; 32],
+    pub pkg_id: [u8; 32],
+    pub pkg_ver: [u8; 16],
+    pub manifest_path: [u8; 64],
+    pub bin_path: [u8; 64],
+}
+
+impl VfsWireInstalledPkg {
+    pub fn encode(&self, out: &mut [u8]) -> bool {
+        if out.len() < VFS_WIRE_INSTALLED_PKG_BYTES {
+            return false;
+        }
+        out[..VFS_WIRE_INSTALLED_PKG_BYTES].fill(0);
+        out[0] = self.pkg_id_len.min(32);
+        out[1] = self.pkg_ver_len.min(16);
+        out[2] = self.manifest_path_len.min(64);
+        out[3] = self.bin_path_len.min(64);
+        out[4..6].copy_from_slice(&self.arch_id.to_le_bytes());
+        out[6] = u8::from(self.requires_emulation);
+        out[8..12].copy_from_slice(&self.binary_size.to_le_bytes());
+        out[12..44].copy_from_slice(&self.digest);
+        out[44..76].copy_from_slice(&self.pkg_id);
+        out[76..92].copy_from_slice(&self.pkg_ver);
+        out[92..156].copy_from_slice(&self.manifest_path);
+        out[156..220].copy_from_slice(&self.bin_path);
+        true
+    }
+
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < VFS_WIRE_INSTALLED_PKG_BYTES {
+            return None;
+        }
+        let mut digest = [0u8; 32];
+        let mut pkg_id = [0u8; 32];
+        let mut pkg_ver = [0u8; 16];
+        let mut manifest_path = [0u8; 64];
+        let mut bin_path = [0u8; 64];
+        digest.copy_from_slice(&raw[12..44]);
+        pkg_id.copy_from_slice(&raw[44..76]);
+        pkg_ver.copy_from_slice(&raw[76..92]);
+        manifest_path.copy_from_slice(&raw[92..156]);
+        bin_path.copy_from_slice(&raw[156..220]);
+        Some(Self {
+            pkg_id_len: raw[0].min(32),
+            pkg_ver_len: raw[1].min(16),
+            manifest_path_len: raw[2].min(64),
+            bin_path_len: raw[3].min(64),
+            arch_id: u16::from_le_bytes([raw[4], raw[5]]),
+            requires_emulation: raw[6] != 0,
+            binary_size: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            digest,
+            pkg_id,
+            pkg_ver,
+            manifest_path,
+            bin_path,
+        })
+    }
+}
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum VfsBlkOp {
+    QueryCapacity = 1,
+    ReadSectors = 2,
+    WriteSectorsFlush = 3,
+}
+
+impl VfsBlkOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::QueryCapacity),
+            2 => Some(Self::ReadSectors),
+            3 => Some(Self::WriteSectorsFlush),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsBlkShmHeader {
+    pub op: u16,
+    pub status: i32,
+    pub sector_count: u32,
+    pub start_lba: u64,
+    pub capacity_sectors: u64,
+}
+
+impl VfsBlkShmHeader {
+    pub const fn new_request(op: VfsBlkOp, start_lba: u64, sector_count: u32) -> Self {
+        Self {
+            op: op as u16,
+            status: 0,
+            sector_count,
+            start_lba,
+            capacity_sectors: 0,
+        }
+    }
+
+    pub fn write_to_shm(&self, shm: &mut [u8]) -> bool {
+        if shm.len() < USER_VFS_BLK_HEADER_BYTES {
+            return false;
+        }
+        shm[..USER_VFS_BLK_HEADER_BYTES].fill(0);
+        shm[0x00..0x04].copy_from_slice(&VFS_BLK_SHM_MAGIC.to_le_bytes());
+        shm[0x04..0x06].copy_from_slice(&VFS_BLK_SHM_VERSION.to_le_bytes());
+        shm[0x06..0x08].copy_from_slice(&self.op.to_le_bytes());
+        shm[0x08..0x0C].copy_from_slice(&self.status.to_le_bytes());
+        shm[0x0C..0x10].copy_from_slice(&self.sector_count.to_le_bytes());
+        shm[0x10..0x18].copy_from_slice(&self.start_lba.to_le_bytes());
+        shm[0x18..0x20].copy_from_slice(&self.capacity_sectors.to_le_bytes());
+        true
+    }
+
+    pub fn read_from_shm(shm: &[u8]) -> Option<Self> {
+        if shm.len() < USER_VFS_BLK_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes([shm[0], shm[1], shm[2], shm[3]]);
+        let ver = u16::from_le_bytes([shm[4], shm[5]]);
+        if magic != VFS_BLK_SHM_MAGIC || ver != VFS_BLK_SHM_VERSION {
+            return None;
+        }
+        Some(Self {
+            op: u16::from_le_bytes([shm[0x06], shm[0x07]]),
+            status: i32::from_le_bytes([shm[0x08], shm[0x09], shm[0x0A], shm[0x0B]]),
+            sector_count: u32::from_le_bytes([shm[0x0C], shm[0x0D], shm[0x0E], shm[0x0F]]),
+            start_lba: u64::from_le_bytes([
+                shm[0x10], shm[0x11], shm[0x12], shm[0x13], shm[0x14], shm[0x15], shm[0x16], shm[0x17],
+            ]),
+            capacity_sectors: u64::from_le_bytes([
+                shm[0x18], shm[0x19], shm[0x1A], shm[0x1B], shm[0x1C], shm[0x1D], shm[0x1E], shm[0x1F],
+            ]),
+        })
+    }
+}
+
 #[cfg(test)]
 mod step15b_mailbox_tests {
     use super::*;
@@ -1532,5 +1983,74 @@ mod step15b_mailbox_tests {
         assert!(TargetCpuArch::Mips64.requires_emulation_on(1));
         assert!(TargetCpuArch::Riscv32.requires_emulation_on(3));
         assert!(!TargetCpuArch::Any.requires_emulation_on(2));
+    }
+
+    #[test]
+    fn verify_step18a1_vfs_rpc_and_blk_shm_little_endian_wire_roundtrip() {
+        let mut rpc_shm = [0u8; USER_VFS_RPC_HEADER_BYTES + 320];
+        let mut req = VfsRpcHeader::new_request(VfsRpcOp::WriteFile, 42, 1_797_700_000);
+        assert!(req.set_path("/home/筆記.txt"));
+        req.generation = 19;
+        req.data_len = 128;
+        req.flags = 0x08;
+        req.host_arch_id = 10;
+        req.mounted = true;
+        req.active_slot = 1;
+        req.total_blocks = 3072;
+        req.used_blocks = 24;
+        req.used_inodes = 11;
+        req.max_inodes = 112;
+        assert!(req.write_to_shm(&mut rpc_shm));
+
+        let dec = VfsRpcHeader::read_from_shm(&rpc_shm).expect("valid VfsRpcHeader");
+        assert_eq!(dec, req);
+        assert_eq!(VfsRpcOp::from_u16(dec.op), Some(VfsRpcOp::WriteFile));
+        assert_eq!(dec.path_str(), Some("/home/筆記.txt"));
+
+        let mut name = [0u8; 39];
+        name[..9].copy_from_slice(b"hello.txt");
+        let de = VfsWireDirEntry {
+            id: 7,
+            parent_id: 3,
+            kind: 2,
+            flags: 1,
+            name_len: 9,
+            size_bytes: 4096,
+            mtime_secs: 1_797_700_123,
+            name,
+        };
+        assert!(de.encode(&mut rpc_shm[USER_VFS_RPC_HEADER_BYTES..]));
+        assert_eq!(
+            VfsWireDirEntry::decode(&rpc_shm[USER_VFS_RPC_HEADER_BYTES..]),
+            Some(de)
+        );
+
+        let pkg = VfsWireInstalledPkg {
+            pkg_id_len: 8,
+            pkg_ver_len: 5,
+            manifest_path_len: 18,
+            bin_path_len: 18,
+            arch_id: 10,
+            requires_emulation: false,
+            binary_size: 30_736,
+            digest: [0xA5; 32],
+            pkg_id: [0x11; 32],
+            pkg_ver: [0x22; 16],
+            manifest_path: [0x33; 64],
+            bin_path: [0x44; 64],
+        };
+        assert!(pkg.encode(&mut rpc_shm[USER_VFS_RPC_HEADER_BYTES..]));
+        assert_eq!(
+            VfsWireInstalledPkg::decode(&rpc_shm[USER_VFS_RPC_HEADER_BYTES..]),
+            Some(pkg)
+        );
+
+        let mut blk_shm = [0u8; USER_VFS_BLK_HEADER_BYTES + 512];
+        let mut bh = VfsBlkShmHeader::new_request(VfsBlkOp::ReadSectors, 0x0001_0080, 14);
+        bh.capacity_sectors = 32_768;
+        assert!(bh.write_to_shm(&mut blk_shm));
+        let dec_b = VfsBlkShmHeader::read_from_shm(&blk_shm).expect("valid VfsBlkShmHeader");
+        assert_eq!(dec_b, bh);
+        assert_eq!(VfsBlkOp::from_u16(dec_b.op), Some(VfsBlkOp::ReadSectors));
     }
 }
