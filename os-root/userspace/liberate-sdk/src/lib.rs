@@ -5,11 +5,13 @@
 extern crate alloc;
 
 pub mod heap;
+pub mod net_service;
 pub mod service;
 pub mod syscall;
 pub mod window;
 
 pub use heap::{heap_capacity_bytes, heap_used_bytes, UserArenaAllocator};
+pub use net_service::*;
 pub use service::*;
 pub use syscall::*;
 pub use window::*;

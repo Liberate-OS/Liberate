@@ -4,6 +4,7 @@ members = [
     "liberate-sdk",
     "apps/calc-pad",
     "services/vfsd",
+    "services/netd",
 ]
 
 [profile.release]

@@ -1,0 +1,9 @@
+[package]
+name = "netd"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+abi = { path = "../../../abi" }
+liberate-sdk = { path = "../../liberate-sdk" }
+services-net-stack = { path = "../../../services/net-stack" }
