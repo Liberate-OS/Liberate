@@ -875,17 +875,14 @@ mod mock_ram {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    #[cfg(not(target_os = "none"))]
-
     const MOCK_SLOTS: usize = 8192;
-
-    #[cfg(target_os = "none")]
-
-    const MOCK_SLOTS: usize = 256;
+    const HASH_SIZE: usize = 16384; // 負載因子 <= 0.5，確保 O(1) 探測
+    const HASH_MASK: usize = HASH_SIZE - 1;
 
     struct MockRamPool {
+        next_slot: usize,
+        buckets: [u16; HASH_SIZE], // 0 = 空桶；非零 = slot_idx + 1
         tags: [u64; MOCK_SLOTS],
-        used: [bool; MOCK_SLOTS],
         frames: [[u8; 4096]; MOCK_SLOTS],
     }
 
@@ -899,8 +896,9 @@ mod mock_ram {
     static POOL: SyncPool = SyncPool {
         lock: AtomicBool::new(false),
         data: UnsafeCell::new(MockRamPool {
+            next_slot: 0,
+            buckets: [0; HASH_SIZE],
             tags: [0; MOCK_SLOTS],
-            used: [false; MOCK_SLOTS],
             frames: [[0xAA; 4096]; MOCK_SLOTS],
         }),
     };
@@ -910,6 +908,11 @@ mod mock_ram {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
         }
+    }
+
+    #[inline]
+    const fn hash_paddr(paddr: PhysAddr) -> usize {
+        (((paddr >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 50) as usize & HASH_MASK
     }
 
     pub fn with_frame<R, F>(paddr: PhysAddr, f: F) -> Result<R, HalError>
@@ -926,28 +929,32 @@ mod mock_ram {
         let _guard = LockGuard(&POOL.lock);
 
         let pool = unsafe { &mut *POOL.data.get() };
-
-        let mut slot = None;
-        for i in 0..MOCK_SLOTS {
-            if pool.used[i] && pool.tags[i] == paddr {
-                slot = Some(i);
-                break;
-            }
-        }
-        if slot.is_none() {
-            for i in 0..MOCK_SLOTS {
-                if !pool.used[i] {
-                    pool.used[i] = true;
-                    pool.tags[i] = paddr;
-                    pool.frames[i] = if paddr == 0x0010_0000 { [0x00; 4096] } else { [0xAA; 4096] };
-                    slot = Some(i);
-                    break;
+        let mut h = hash_paddr(paddr);
+        let slot_idx = loop {
+            let entry = pool.buckets[h];
+            if entry == 0 {
+                if pool.next_slot >= MOCK_SLOTS {
+                    return Err(HalError::HardwareFault);
                 }
+                let idx = pool.next_slot;
+                pool.next_slot += 1;
+                pool.tags[idx] = paddr;
+                pool.frames[idx] = if paddr == 0x0010_0000 {
+                    [0x00; 4096]
+                } else {
+                    [0xAA; 4096]
+                };
+                pool.buckets[h] = (idx + 1) as u16;
+                break idx;
             }
-        }
+            let idx = (entry - 1) as usize;
+            if pool.tags[idx] == paddr {
+                break idx;
+            }
+            h = (h + 1) & HASH_MASK;
+        };
 
-        let idx = slot.ok_or(HalError::HardwareFault)?;
-        Ok(f(&mut pool.frames[idx]))
+        Ok(f(&mut pool.frames[slot_idx]))
     }
 }
 
