@@ -12,6 +12,7 @@ services-virtio-core = { path = "../../services/virtio-core" }
 services-drv-virtio-input = { path = "../../services/drv-virtio-input" }
 services-drv-virtio-blk = { path = "../../services/drv-virtio-blk" }
 services-drv-virtio-gpu = { path = "../../services/drv-virtio-gpu" }
+services-drv-virtio-net = { path = "../../services/drv-virtio-net" }
 abi = { workspace = true }
 kernel-hal = { workspace = true }
 services-vfs-server = { path = "../../services/vfs-server" }

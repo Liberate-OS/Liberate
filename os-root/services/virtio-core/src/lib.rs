@@ -6,6 +6,7 @@ use core::hint::black_box;
 use core::sync::atomic::{fence, Ordering};
 
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt"
+pub const VIRTIO_DEV_NET: u32 = 1;
 pub const VIRTIO_DEV_BLK: u32 = 2;
 pub const VIRTIO_DEV_GPU: u32 = 16;
 pub const VIRTIO_DEV_INPUT: u32 = 18;

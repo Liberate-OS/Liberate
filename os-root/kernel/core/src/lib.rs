@@ -30,6 +30,7 @@ pub mod rv64_exec;
 pub mod x86_exec;
 pub mod win32_abi;
 pub mod service_sup;
+pub mod net_sup;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};
@@ -495,7 +496,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                     Ok(vrep) => {
                         let _ = writeln!(
                             out,
-                            "[VIRTIO-BUS] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | GpuBound={} ({}) | IommuDmaOk={} | OobBlk={}",
+                            "[VIRTIO-BUS] PASS | PciFuncs={} | MmioSlots={} | VirtioDevs={} | InputBound={} | BlkBound={} ({}sec) | GpuBound={} ({}) | NetBound={} ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}) | IommuDmaOk={} | OobBlk={}",
                             vrep.pci_functions_seen,
                             vrep.mmio_magic_slots,
                             vrep.active_virtio_devs,
@@ -504,6 +505,13 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                             vrep.blk_capacity_sectors,
                             vrep.bound_gpu_devs,
                             vrep.gpu_bind_err,
+                            vrep.bound_net_devs,
+                            vrep.net_mac[0],
+                            vrep.net_mac[1],
+                            vrep.net_mac[2],
+                            vrep.net_mac[3],
+                            vrep.net_mac[4],
+                            vrep.net_mac[5],
                             vrep.iommu_dma_authorized,
                             vrep.out_of_bounds_dma_blocked
                         );
@@ -705,6 +713,8 @@ mod tests {
 
     #[test]
     fn verify_step17a1_multi_protocol_boot_handoff_lowcore_carve_and_pkg_staging() {
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
         let raw_s390_map = [PhysMemRegion {
             base: 0x0000_0000,
             len: 64 * 1024 * 1024,

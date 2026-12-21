@@ -1879,6 +1879,326 @@ impl VfsBlkShmHeader {
     }
 }
 
+
+// =============================================================================
+// 階段 18B-1：User-Space 網路系統服務 (`sys-netd`) 共享 VMO 與受控 NIC IPC 協議
+// =============================================================================
+
+/// `netd` RPC 請求／回傳共享 VMO（16 KiB：256B Header + 16,128B Payload 視窗）
+pub const USER_NET_RPC_SHM_VADDR: u64 = 0x0000_0000_00E2_0000;
+pub const USER_NET_RPC_SHM_PAGES: usize = 4;
+pub const USER_NET_RPC_SHM_SIZE: usize = USER_NET_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_NET_RPC_HEADER_BYTES: usize = 256;
+pub const USER_NET_RPC_MAX_DATA: usize = USER_NET_RPC_SHM_SIZE - USER_NET_RPC_HEADER_BYTES;
+pub const USER_NET_RPC_MAX_NAME: usize = 96;
+
+/// `netd` 受控底層網卡訊框收發共享 VMO（4 KiB：64B Header + 單一乙太網路訊框緩衝）
+pub const USER_NET_NIC_SHM_VADDR: u64 = 0x0000_0000_00E3_0000;
+pub const USER_NET_NIC_SHM_PAGES: usize = 1;
+pub const USER_NET_NIC_SHM_SIZE: usize = USER_NET_NIC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_NET_NIC_HEADER_BYTES: usize = 64;
+pub const USER_NET_NIC_MAX_FRAME: usize = 1518;
+
+/// `netd` 故障注入防護哨兵頁目標位址（共用 Supervisor-only Guard Page，跨 6 大架構觸發硬體異常）
+pub const USER_NET_FAULT_INJECT_VADDR: u64 = USER_ABI_GUARD_VADDR + 0x42;
+
+/// `netd` 預設鑄造之專屬 Capability 端點句柄
+pub const NET_SVC_CAP_RPC_EP: u64 = 0x0002_0001;
+pub const NET_SVC_CAP_NIC_EP: u64 = 0x0002_0002;
+
+pub const NET_IPC_MODE_READY_WAIT: u64 = 1;
+pub const NET_IPC_MODE_REPLY_WAIT: u64 = 2;
+
+pub const NET_RPC_MAGIC: u32 = 0x4E52_5043; // "NRPC"
+pub const NET_NIC_SHM_MAGIC: u32 = 0x4E4E_4943; // "NNIC"
+pub const NET_IPC_VERSION: u16 = 1;
+
+pub const NET_RPC_OK: i32 = 0;
+pub const NET_RPC_ERR_BAD_PROTOCOL: i32 = -1;
+pub const NET_RPC_ERR_NO_NIC: i32 = -2;
+pub const NET_RPC_ERR_LINK_DOWN: i32 = -3;
+pub const NET_RPC_ERR_TIMEOUT: i32 = -4;
+pub const NET_RPC_ERR_INVALID_ARG: i32 = -5;
+pub const NET_RPC_ERR_TX_FAILED: i32 = -6;
+pub const NET_RPC_ERR_BUF_TOO_SMALL: i32 = -7;
+pub const NET_RPC_ERR_ARP_UNRESOLVED: i32 = -8;
+pub const NET_RPC_ERR_DNS_FAILED: i32 = -9;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NetRpcOp {
+    Ping = 1,
+    GetStatus = 2,
+    ConfigureIpv4 = 3,
+    PollNic = 4,
+    IcmpPing = 5,
+    UdpSendRecv = 6,
+    DnsQueryA = 7,
+    DebugCrash = 0x00FF,
+}
+
+impl NetRpcOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::Ping),
+            2 => Some(Self::GetStatus),
+            3 => Some(Self::ConfigureIpv4),
+            4 => Some(Self::PollNic),
+            5 => Some(Self::IcmpPing),
+            6 => Some(Self::UdpSendRecv),
+            7 => Some(Self::DnsQueryA),
+            0x00FF => Some(Self::DebugCrash),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NetNicOp {
+    QueryInfo = 1,
+    TxFrame = 2,
+    RxPollFrame = 3,
+}
+
+impl NetNicOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::QueryInfo),
+            2 => Some(Self::TxFrame),
+            3 => Some(Self::RxPollFrame),
+            _ => None,
+        }
+    }
+}
+
+/// 跨架構固定 Little-Endian `NetRpcHeader`（佔用 `USER_NET_RPC_SHM` 首 256 B）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetRpcHeader {
+    pub op: u16,
+    pub flags: u16,
+    pub req_seq: u32,
+    pub status: i32,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub arp_entries: u16,
+    pub timeout_ms: u32,
+    pub rtt_ms: u32,
+    pub data_len: u32,
+    pub max_out_len: u32,
+    pub result_u32: u32,
+    pub ipv4: [u8; 4],
+    pub netmask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns_server: [u8; 4],
+    pub dst_ipv4: [u8; 4],
+    pub mac: [u8; 6],
+    pub link_up: bool,
+    pub nic_online: bool,
+    pub now_ms: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub name_len: u16,
+    pub name: [u8; USER_NET_RPC_MAX_NAME],
+}
+
+impl NetRpcHeader {
+    pub const fn new_request(op: NetRpcOp, req_seq: u32, now_ms: u64) -> Self {
+        Self {
+            op: op as u16,
+            flags: 0,
+            req_seq,
+            status: NET_RPC_OK,
+            src_port: 0,
+            dst_port: 0,
+            arp_entries: 0,
+            timeout_ms: 0,
+            rtt_ms: 0,
+            data_len: 0,
+            max_out_len: 0,
+            result_u32: 0,
+            ipv4: [0; 4],
+            netmask: [0; 4],
+            gateway: [0; 4],
+            dns_server: [0; 4],
+            dst_ipv4: [0; 4],
+            mac: [0; 6],
+            link_up: false,
+            nic_online: false,
+            now_ms,
+            tx_packets: 0,
+            rx_packets: 0,
+            name_len: 0,
+            name: [0; USER_NET_RPC_MAX_NAME],
+        }
+    }
+
+    pub fn set_name(&mut self, s: &str) -> bool {
+        let b = s.as_bytes();
+        if b.len() > USER_NET_RPC_MAX_NAME {
+            return false;
+        }
+        self.name.fill(0);
+        self.name[..b.len()].copy_from_slice(b);
+        self.name_len = b.len() as u16;
+        true
+    }
+
+    pub fn name_str(&self) -> &str {
+        let n = (self.name_len as usize).min(USER_NET_RPC_MAX_NAME);
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
+
+    pub fn write_to_shm(&self, shm: &mut [u8]) -> bool {
+        if shm.len() < USER_NET_RPC_HEADER_BYTES {
+            return false;
+        }
+        shm[..USER_NET_RPC_HEADER_BYTES].fill(0);
+        shm[0x00..0x04].copy_from_slice(&NET_RPC_MAGIC.to_le_bytes());
+        shm[0x04..0x06].copy_from_slice(&NET_IPC_VERSION.to_le_bytes());
+        shm[0x06..0x08].copy_from_slice(&self.op.to_le_bytes());
+        shm[0x08..0x0C].copy_from_slice(&self.req_seq.to_le_bytes());
+        shm[0x0C..0x10].copy_from_slice(&self.status.to_le_bytes());
+        shm[0x10..0x12].copy_from_slice(&self.flags.to_le_bytes());
+        shm[0x12..0x14].copy_from_slice(&self.src_port.to_le_bytes());
+        shm[0x14..0x16].copy_from_slice(&self.dst_port.to_le_bytes());
+        shm[0x16..0x18].copy_from_slice(&self.arp_entries.to_le_bytes());
+        shm[0x18..0x1C].copy_from_slice(&self.timeout_ms.to_le_bytes());
+        shm[0x1C..0x20].copy_from_slice(&self.rtt_ms.to_le_bytes());
+        shm[0x20..0x24].copy_from_slice(&self.data_len.to_le_bytes());
+        shm[0x24..0x28].copy_from_slice(&self.max_out_len.to_le_bytes());
+        shm[0x28..0x2C].copy_from_slice(&self.result_u32.to_le_bytes());
+        shm[0x2C..0x30].copy_from_slice(&self.ipv4);
+        shm[0x30..0x34].copy_from_slice(&self.netmask);
+        shm[0x34..0x38].copy_from_slice(&self.gateway);
+        shm[0x38..0x3C].copy_from_slice(&self.dns_server);
+        shm[0x3C..0x40].copy_from_slice(&self.dst_ipv4);
+        shm[0x40..0x46].copy_from_slice(&self.mac);
+        shm[0x46] = if self.link_up { 1 } else { 0 };
+        shm[0x47] = if self.nic_online { 1 } else { 0 };
+        shm[0x48..0x50].copy_from_slice(&self.now_ms.to_le_bytes());
+        shm[0x50..0x58].copy_from_slice(&self.tx_packets.to_le_bytes());
+        shm[0x58..0x60].copy_from_slice(&self.rx_packets.to_le_bytes());
+        let nlen = self.name_len.min(USER_NET_RPC_MAX_NAME as u16);
+        shm[0x60..0x62].copy_from_slice(&nlen.to_le_bytes());
+        shm[0x64..0x64 + USER_NET_RPC_MAX_NAME].copy_from_slice(&self.name);
+        true
+    }
+
+    pub fn read_from_shm(shm: &[u8]) -> Option<Self> {
+        if shm.len() < USER_NET_RPC_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(shm[0x00..0x04].try_into().ok()?);
+        let ver = u16::from_le_bytes(shm[0x04..0x06].try_into().ok()?);
+        if magic != NET_RPC_MAGIC || ver != NET_IPC_VERSION {
+            return None;
+        }
+        let mut name = [0u8; USER_NET_RPC_MAX_NAME];
+        name.copy_from_slice(&shm[0x64..0x64 + USER_NET_RPC_MAX_NAME]);
+        let name_len = u16::from_le_bytes(shm[0x60..0x62].try_into().ok()?)
+            .min(USER_NET_RPC_MAX_NAME as u16);
+        Some(Self {
+            op: u16::from_le_bytes(shm[0x06..0x08].try_into().ok()?),
+            req_seq: u32::from_le_bytes(shm[0x08..0x0C].try_into().ok()?),
+            status: i32::from_le_bytes(shm[0x0C..0x10].try_into().ok()?),
+            flags: u16::from_le_bytes(shm[0x10..0x12].try_into().ok()?),
+            src_port: u16::from_le_bytes(shm[0x12..0x14].try_into().ok()?),
+            dst_port: u16::from_le_bytes(shm[0x14..0x16].try_into().ok()?),
+            arp_entries: u16::from_le_bytes(shm[0x16..0x18].try_into().ok()?),
+            timeout_ms: u32::from_le_bytes(shm[0x18..0x1C].try_into().ok()?),
+            rtt_ms: u32::from_le_bytes(shm[0x1C..0x20].try_into().ok()?),
+            data_len: u32::from_le_bytes(shm[0x20..0x24].try_into().ok()?),
+            max_out_len: u32::from_le_bytes(shm[0x24..0x28].try_into().ok()?),
+            result_u32: u32::from_le_bytes(shm[0x28..0x2C].try_into().ok()?),
+            ipv4: shm[0x2C..0x30].try_into().ok()?,
+            netmask: shm[0x30..0x34].try_into().ok()?,
+            gateway: shm[0x34..0x38].try_into().ok()?,
+            dns_server: shm[0x38..0x3C].try_into().ok()?,
+            dst_ipv4: shm[0x3C..0x40].try_into().ok()?,
+            mac: shm[0x40..0x46].try_into().ok()?,
+            link_up: shm[0x46] != 0,
+            nic_online: shm[0x47] != 0,
+            now_ms: u64::from_le_bytes(shm[0x48..0x50].try_into().ok()?),
+            tx_packets: u64::from_le_bytes(shm[0x50..0x58].try_into().ok()?),
+            rx_packets: u64::from_le_bytes(shm[0x58..0x60].try_into().ok()?),
+            name_len,
+            name,
+        })
+    }
+}
+
+/// 跨架構固定 Little-Endian `NetNicShmHeader`（佔用 `USER_NET_NIC_SHM` 首 64 B）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetNicShmHeader {
+    pub op: u16,
+    pub status: i32,
+    pub frame_len: u32,
+    pub mac: [u8; 6],
+    pub link_up: bool,
+    pub has_more: bool,
+    pub now_ms: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}
+
+impl NetNicShmHeader {
+    pub const fn new_request(op: NetNicOp, frame_len: u32) -> Self {
+        Self {
+            op: op as u16,
+            status: NET_RPC_OK,
+            frame_len,
+            mac: [0; 6],
+            link_up: false,
+            has_more: false,
+            now_ms: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+        }
+    }
+
+    pub fn write_to_shm(&self, shm: &mut [u8]) -> bool {
+        if shm.len() < USER_NET_NIC_HEADER_BYTES {
+            return false;
+        }
+        shm[..USER_NET_NIC_HEADER_BYTES].fill(0);
+        shm[0x00..0x04].copy_from_slice(&NET_NIC_SHM_MAGIC.to_le_bytes());
+        shm[0x04..0x06].copy_from_slice(&NET_IPC_VERSION.to_le_bytes());
+        shm[0x06..0x08].copy_from_slice(&self.op.to_le_bytes());
+        shm[0x08..0x0C].copy_from_slice(&self.status.to_le_bytes());
+        shm[0x0C..0x10].copy_from_slice(&self.frame_len.to_le_bytes());
+        shm[0x10..0x16].copy_from_slice(&self.mac);
+        shm[0x16] = if self.link_up { 1 } else { 0 };
+        shm[0x17] = if self.has_more { 1 } else { 0 };
+        shm[0x18..0x20].copy_from_slice(&self.now_ms.to_le_bytes());
+        shm[0x20..0x28].copy_from_slice(&self.tx_packets.to_le_bytes());
+        shm[0x28..0x30].copy_from_slice(&self.rx_packets.to_le_bytes());
+        true
+    }
+
+    pub fn read_from_shm(shm: &[u8]) -> Option<Self> {
+        if shm.len() < USER_NET_NIC_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(shm[0x00..0x04].try_into().ok()?);
+        let ver = u16::from_le_bytes(shm[0x04..0x06].try_into().ok()?);
+        if magic != NET_NIC_SHM_MAGIC || ver != NET_IPC_VERSION {
+            return None;
+        }
+        Some(Self {
+            op: u16::from_le_bytes(shm[0x06..0x08].try_into().ok()?),
+            status: i32::from_le_bytes(shm[0x08..0x0C].try_into().ok()?),
+            frame_len: u32::from_le_bytes(shm[0x0C..0x10].try_into().ok()?),
+            mac: shm[0x10..0x16].try_into().ok()?,
+            link_up: shm[0x16] != 0,
+            has_more: shm[0x17] != 0,
+            now_ms: u64::from_le_bytes(shm[0x18..0x20].try_into().ok()?),
+            tx_packets: u64::from_le_bytes(shm[0x20..0x28].try_into().ok()?),
+            rx_packets: u64::from_le_bytes(shm[0x28..0x30].try_into().ok()?),
+        })
+    }
+}
+
 #[cfg(test)]
 mod step15b_mailbox_tests {
     use super::*;
@@ -2052,5 +2372,45 @@ mod step15b_mailbox_tests {
         let dec_b = VfsBlkShmHeader::read_from_shm(&blk_shm).expect("valid VfsBlkShmHeader");
         assert_eq!(dec_b, bh);
         assert_eq!(VfsBlkOp::from_u16(dec_b.op), Some(VfsBlkOp::ReadSectors));
+    }
+
+    #[test]
+    fn verify_step18b1_net_ipc_shm_headers_roundtrip_and_non_overlapping_vmar() {
+        assert!(USER_VFS_BLK_SHM_VADDR + (USER_VFS_BLK_SHM_SIZE as u64) <= USER_NET_RPC_SHM_VADDR);
+        assert!(USER_NET_RPC_SHM_VADDR + (USER_NET_RPC_SHM_SIZE as u64) <= USER_NET_NIC_SHM_VADDR);
+
+        let mut rpc_shm = [0u8; USER_NET_RPC_HEADER_BYTES + 64];
+        let mut h = NetRpcHeader::new_request(NetRpcOp::IcmpPing, 42, 123_456);
+        h.ipv4 = [10, 0, 2, 15];
+        h.netmask = [255, 255, 255, 0];
+        h.gateway = [10, 0, 2, 2];
+        h.dns_server = [10, 0, 2, 3];
+        h.dst_ipv4 = [10, 0, 2, 2];
+        h.mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        h.link_up = true;
+        h.nic_online = true;
+        h.timeout_ms = 1000;
+        h.rtt_ms = 3;
+        h.tx_packets = 17;
+        h.rx_packets = 16;
+        assert!(h.set_name("gateway.qemu.local"));
+        assert!(h.write_to_shm(&mut rpc_shm));
+        let dec = NetRpcHeader::read_from_shm(&rpc_shm).expect("valid NetRpcHeader");
+        assert_eq!(dec, h);
+        assert_eq!(dec.name_str(), "gateway.qemu.local");
+        assert_eq!(NetRpcOp::from_u16(dec.op), Some(NetRpcOp::IcmpPing));
+
+        let mut nic_shm = [0u8; USER_NET_NIC_HEADER_BYTES + 64];
+        let mut nh = NetNicShmHeader::new_request(NetNicOp::TxFrame, 98);
+        nh.mac = [0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC];
+        nh.link_up = true;
+        nh.has_more = true;
+        nh.now_ms = 987_654;
+        nh.tx_packets = 5;
+        nh.rx_packets = 4;
+        assert!(nh.write_to_shm(&mut nic_shm));
+        let dec_n = NetNicShmHeader::read_from_shm(&nic_shm).expect("valid NetNicShmHeader");
+        assert_eq!(dec_n, nh);
+        assert_eq!(NetNicOp::from_u16(dec_n.op), Some(NetNicOp::TxFrame));
     }
 }

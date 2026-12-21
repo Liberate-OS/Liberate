@@ -2046,7 +2046,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }

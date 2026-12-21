@@ -1,0 +1,8 @@
+[package]
+name = "services-drv-virtio-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+services-virtio-core = { path = "../virtio-core" }

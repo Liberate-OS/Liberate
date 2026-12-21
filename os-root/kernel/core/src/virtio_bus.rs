@@ -20,14 +20,17 @@ use kernel_hal::virtio_mmio_pio::{
 };
 use kernel_hal::{ArchHal, BootHandOff, BootIoBusHint, PhysAddr};
 use abi::ipc_proto::InputEventMsg;
+use services_drv_virtio_net::{
+    NetDriverStats, NetError, VirtioNetDriver, NET_RX_BUF_PAGES,
+};
 use services_drv_virtio_blk::{BlkError, VirtioBlkDriver};
 use services_drv_virtio_input::VirtioInputDriver;
 use services_virtio_core::{
     VirtioError, VirtioTransport, AVAIL_OFFSET, DESC_OFFSET, QUEUE_ALIGN_V1, USED_OFFSET,
-    VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_MMIO_MAGIC,
+    VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET, VIRTIO_MMIO_MAGIC,
 };
 
-pub const MAX_DISCOVERED_VIRTIO: usize = 8;
+pub const MAX_DISCOVERED_VIRTIO: usize = 12;
 
 const PCI_VENDOR_VIRTIO: u16 = 0x1AF4;
 const PCI_CAP_ID_VNDR: u8 = 0x09;
@@ -1542,6 +1545,210 @@ impl LiveInputPool {
     }
 }
 
+
+pub const NET_SYNC_POLL_LIMIT: u32 = 2_000_000;
+
+/// 綁定至 IOMMU 6 頁白名單（RX Ring + TX Ring + 4 頁雙槽 RX 緩衝）之 VirtIO-Net 裝置
+pub struct BoundVirtioNet {
+    pub transport: KernelVirtioTransport,
+    pub driver: VirtioNetDriver,
+    pub rx_ring_phys: PhysAddr,
+    pub tx_ring_phys: PhysAddr,
+    pub rx_buf_phys: [PhysAddr; NET_RX_BUF_PAGES],
+    pub iommu_domain_id: u16,
+    pub iommu_domain_cap: CapHandle,
+}
+
+/// 為單一 `VIRTIO_DEV_NET` 傳輸層配置 6 頁 IOMMU 受控 DMA 並初始化雙佇列 `VirtioNetDriver`
+pub fn bind_virtio_net_device<H: ArchHal, A: FrameAllocator>(
+    cspace: &mut CSpace,
+    mut transport: KernelVirtioTransport,
+    alloc: &mut A,
+) -> Result<BoundVirtioNet, &'static str> {
+    if transport.device_id() != VIRTIO_DEV_NET {
+        return Err("transport is not VIRTIO_DEV_NET");
+    }
+    let (dom_id, dom_cap, rx_ring_phys) =
+        authorize_virtio_dma_page::<H, A>(cspace, transport.hw_device_tag(), alloc)
+            .map_err(|_| "authorize_virtio_dma_page for net rx_ring failed")?;
+
+    let mut rx_buf_phys = [0 as PhysAddr; NET_RX_BUF_PAGES];
+
+    let cleanup = |cs: &mut CSpace,
+                   al: &mut A,
+                   tx_pa: PhysAddr,
+                   bufs: &[PhysAddr; NET_RX_BUF_PAGES]| {
+        let _ = IOMMU_GATE.lock().revoke_domain(cs, dom_cap, dom_id);
+        al.free_frame_4k(rx_ring_phys);
+        if tx_pa != 0 {
+            al.free_frame_4k(tx_pa);
+        }
+        for &pa in bufs {
+            if pa != 0 {
+                al.free_frame_4k(pa);
+            }
+        }
+    };
+
+    let Some(tx_ring_phys) = alloc.alloc_frame_4k() else {
+        cleanup(cspace, alloc, 0, &rx_buf_phys);
+        return Err("out of frames for net tx_ring");
+    };
+    if H::with_phys_frame_mut(tx_ring_phys, 12, |b| b.fill(0)).is_err()
+        || authorize_virtio_dma_range_in_domain(cspace, dom_id, dom_cap, tx_ring_phys, PAGE_4K)
+            .is_err()
+    {
+        cleanup(cspace, alloc, tx_ring_phys, &rx_buf_phys);
+        return Err("authorize net tx_ring DMA failed");
+    }
+
+    for slot in &mut rx_buf_phys {
+        let Some(pa) = alloc.alloc_frame_4k() else {
+            cleanup(cspace, alloc, tx_ring_phys, &rx_buf_phys);
+            return Err("out of frames for net rx_buf");
+        };
+        *slot = pa;
+        if H::with_phys_frame_mut(pa, 12, |b| b.fill(0)).is_err()
+            || authorize_virtio_dma_range_in_domain(cspace, dom_id, dom_cap, pa, PAGE_4K).is_err()
+        {
+            cleanup(cspace, alloc, tx_ring_phys, &rx_buf_phys);
+            return Err("authorize net rx_buf DMA failed");
+        }
+    }
+
+    let mut driver = VirtioNetDriver::new();
+    if driver
+        .begin_init(&mut transport, rx_ring_phys, tx_ring_phys, rx_buf_phys)
+        .is_err()
+    {
+        transport.write_status(0);
+        cleanup(cspace, alloc, tx_ring_phys, &rx_buf_phys);
+        return Err("VirtioNetDriver::begin_init failed");
+    }
+
+    let rx_ok = H::with_phys_frame_mut(rx_ring_phys, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err("invalid 4K rx_ring slice");
+        };
+        driver
+            .init_rx_ring(page_arr)
+            .map_err(|_| "VirtioNetDriver::init_rx_ring failed")
+    });
+    let tx_ok = H::with_phys_frame_mut(tx_ring_phys, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err("invalid 4K tx_ring slice");
+        };
+        driver.init_tx_ring(page_arr);
+        Ok(())
+    });
+
+    if !matches!(rx_ok, Ok(Ok(()))) || !matches!(tx_ok, Ok(Ok(()))) {
+        transport.write_status(0);
+        cleanup(cspace, alloc, tx_ring_phys, &rx_buf_phys);
+        return Err("failed to initialize VirtioNetDriver rings");
+    }
+
+    driver.finish_init(&mut transport);
+
+    Ok(BoundVirtioNet {
+        transport,
+        driver,
+        rx_ring_phys,
+        tx_ring_phys,
+        rx_buf_phys,
+        iommu_domain_id: dom_id,
+        iommu_domain_cap: dom_cap,
+    })
+}
+
+pub fn release_bound_virtio_net<A: FrameAllocator>(
+    cspace: &mut CSpace,
+    mut bound: BoundVirtioNet,
+    alloc: &mut A,
+) {
+    bound.transport.write_status(0);
+    let _ = IOMMU_GATE
+        .lock()
+        .revoke_domain(cspace, bound.iommu_domain_cap, bound.iommu_domain_id);
+    alloc.free_frame_4k(bound.rx_ring_phys);
+    alloc.free_frame_4k(bound.tx_ring_phys);
+    for pa in bound.rx_buf_phys {
+        alloc.free_frame_4k(pa);
+    }
+}
+
+static LIVE_VIRTIO_NET: SpinLock<Option<BoundVirtioNet>> = SpinLock::new(None);
+
+pub fn live_net_is_online() -> bool {
+    LIVE_VIRTIO_NET.lock().is_some()
+}
+
+pub fn live_net_info() -> Option<([u8; 6], bool, NetDriverStats)> {
+    let mut guard = LIVE_VIRTIO_NET.lock();
+    let bound = guard.as_mut()?;
+    let link_up = bound.driver.refresh_link_status(&bound.transport);
+    Some((bound.driver.mac_addr(), link_up, bound.driver.stats()))
+}
+
+#[inline(never)]
+pub fn live_net_send_frame<H: ArchHal>(frame: &[u8]) -> Result<(), NetError> {
+    let mut guard = LIVE_VIRTIO_NET.lock();
+    let Some(bound) = guard.as_mut() else {
+        return Err(NetError::NotInitialized);
+    };
+    let tx_pa = bound.tx_ring_phys;
+    let driver = &mut bound.driver;
+    let transport = &mut bound.transport;
+    H::with_phys_frame_mut(tx_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(NetError::CorruptHeader);
+        };
+        driver.send_frame_sync(transport, page_arr, frame, NET_SYNC_POLL_LIMIT)
+    })
+    .map_err(|_| NetError::CorruptHeader)?
+}
+
+/// 單頁非巢狀非阻塞接收一筆乙太網路訊框，並保證自動重掛 RX 槽位
+#[inline(never)]
+pub fn live_net_poll_rx_frame<H: ArchHal>(dst: &mut [u8]) -> Result<Option<usize>, NetError> {
+    let mut guard = LIVE_VIRTIO_NET.lock();
+    let Some(bound) = guard.as_mut() else {
+        return Err(NetError::NotInitialized);
+    };
+    let rx_ring_pa = bound.rx_ring_phys;
+    let ready = H::with_phys_frame_mut(rx_ring_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return None;
+        };
+        bound.driver.poll_rx_used(page_arr)
+    })
+    .map_err(|_| NetError::CorruptHeader)?;
+
+    let Some(slot) = ready else {
+        return Ok(None);
+    };
+
+    let buf_pa = bound.rx_buf_phys[slot.buf_page_idx];
+    let extract_res = H::with_phys_frame_mut(buf_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return Err(NetError::CorruptHeader);
+        };
+        bound.driver.extract_rx_payload(page_arr, slot, dst)
+    })
+    .map_err(|_| NetError::CorruptHeader)?;
+
+    // 無論解碼成功或異常皆重掛 RX 槽位，防止 RX 描述符耗盡
+    let driver = &mut bound.driver;
+    let transport = &mut bound.transport;
+    let _ = H::with_phys_frame_mut(rx_ring_pa, 12, |slice| {
+        if let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) {
+            let _ = driver.repost_rx_slot(transport, page_arr, slot.slot_idx);
+        }
+    });
+
+    extract_res.map(Some)
+}
+
 static LIVE_VIRTIO_INPUTS: SpinLock<LiveInputPool> = SpinLock::new(LiveInputPool::new());
 
 pub fn live_bound_input_count() -> usize {
@@ -1580,6 +1787,8 @@ pub struct Step13b2VirtioBusReport {
     pub bound_input_devs: usize,
     pub bound_blk_devs: usize,
     pub blk_capacity_sectors: u64,
+    pub bound_net_devs: usize,
+    pub net_mac: [u8; 6],
     pub bound_gpu_devs: usize,
     pub gpu_dimensions: (u32, u32),
     pub gpu_bind_err: &'static str,
@@ -1635,6 +1844,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
 
     let mut bound_input_devs = 0usize;
     let mut bound_blk_devs = 0usize;
+    let mut bound_net_devs = 0usize;
+    let mut net_mac = [0u8; 6];
     let mut blk_capacity_sectors = 0u64;
     let mut bound_gpu_devs = 0usize;
     let mut gpu_dimensions = (0u32, 0u32);
@@ -1683,6 +1894,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
         pool.count = 0;
         pool.devices = [None, None, None, None];
         *blk_slot = None;
+        let mut net_slot = LIVE_VIRTIO_NET.lock();
+        *net_slot = None;
 
         for slot in &mut disc.transports[..disc.active_count] {
             if let Some(tr) = slot.take() {
@@ -1705,6 +1918,12 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                         *blk_slot = Some(b);
                         bound_blk_devs = 1;
                     }
+                } else if tr.device_id() == VIRTIO_DEV_NET && net_slot.is_none() {
+                    if let Ok(b) = bind_virtio_net_device::<H, A>(&mut rt.cspaces[0], tr, alloc) {
+                        net_mac = b.driver.mac_addr();
+                        *net_slot = Some(b);
+                        bound_net_devs = 1;
+                    }
                 }
             }
         }
@@ -1714,6 +1933,8 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
         bound_input_devs,
         bound_blk_devs,
         blk_capacity_sectors,
+        bound_net_devs,
+        net_mac,
         bound_gpu_devs,
         gpu_dimensions,
         gpu_bind_err,
@@ -1941,5 +2162,90 @@ mod tests {
         let mmio_n = scan_fdt_bus_nodes::<MockHal>(dtb_pa, &mut mmio_addrs, &mut ecam_found);
         assert_eq!(mmio_n, 0);
         assert_eq!(ecam_found, Some(0x2000_0000), "must extract LoongArch64 PCIe ECAM base from FDT");
+    }
+
+    #[test]
+    fn verify_step18b1_virtio_net_mmio_bind_iommu_6pages_and_release_zero_leak() {
+        struct TrackNetAlloc {
+            next_pa: PhysAddr,
+            allocated: usize,
+            freed: usize,
+        }
+        impl FrameAllocator for TrackNetAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.next_pa;
+                self.next_pa += PAGE_4K;
+                self.allocated += 1;
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {
+                self.freed += 1;
+            }
+        }
+
+        let _b = crate::syscall::BOOT_TEST_MUTEX.lock();
+        let mmio_base: PhysAddr = 0x0A00_3E00;
+        // 模擬 VirtIO-MMIO v2 VIRTIO_DEV_NET (device_id = 1)
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x000, VIRTIO_MMIO_MAGIC);
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x004, 2);
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x008, VIRTIO_DEV_NET);
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x00C, 0x554D_4551);
+        // Feature word 含 bit 0 (VERSION_1 high word) + bit 5 (MAC) + bit 16 (STATUS)
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x010, (1 << 0) | (1 << 5) | (1 << 16));
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x034, 16);
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x070, 0);
+        // MAC = 52:54:00:18:B1:01 + link status = 1 (LE)
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x100, u32::from_le_bytes([0x52, 0x54, 0x00, 0x18]));
+        host_mock_write_mmio_u32_at_phys(mmio_base + 0x104, u32::from_le_bytes([0xB1, 0x01, 0x01, 0x00]));
+
+        let mut alloc = TrackNetAlloc {
+            next_pa: 0x1500_0000,
+            allocated: 0,
+            freed: 0,
+        };
+        let mut discovered: [Option<KernelVirtioTransport>; MAX_DISCOVERED_VIRTIO] =
+            core::array::from_fn(|_| None);
+        let mut found_len = 0usize;
+        let mut magic_slots = 0usize;
+        probe_mmio_slot::<MockHal, _>(
+            mmio_base,
+            &mut discovered,
+            &mut found_len,
+            &mut magic_slots,
+            &mut alloc,
+        );
+        assert_eq!(found_len, 1);
+        let tr = discovered[0]
+            .take()
+            .expect("probe_mmio_slot must discover VIRTIO_DEV_NET");
+        assert_eq!(tr.device_id(), VIRTIO_DEV_NET);
+
+        let mut cspace = CSpace::new(18);
+        let bound = bind_virtio_net_device::<MockHal, _>(&mut cspace, tr, &mut alloc)
+            .expect("bind_virtio_net_device");
+
+        assert!(bound.driver.is_initialized());
+        assert_eq!(bound.driver.mac_addr(), [0x52, 0x54, 0x00, 0x18, 0xB1, 0x01]);
+        assert!(bound.driver.link_up());
+        assert_ne!(bound.transport.read_status() & STATUS_DRIVER_OK, 0);
+        assert_eq!(alloc.allocated, 6, "1 rx_ring + 1 tx_ring + 4 rx_buf pages");
+
+        // 確認 IOMMU 授權涵蓋全部 6 張頁框，並阻擋越界位址
+        let dev_tag = bound.transport.hw_device_tag();
+        let _ = dev_tag;
+        {
+            let gate = IOMMU_GATE.lock();
+            assert!(gate.check_dma_access(dev_tag, bound.rx_ring_phys, 4096, true).is_ok());
+            assert!(gate.check_dma_access(dev_tag, bound.tx_ring_phys, 4096, true).is_ok());
+            for &pa in &bound.rx_buf_phys {
+                assert!(gate.check_dma_access(dev_tag, pa, 4096, true).is_ok());
+            }
+            assert!(gate.check_dma_access(dev_tag, 0x1600_0000, 4096, false).is_err());
+        }
+
+        let rx_pa = bound.rx_ring_phys;
+        release_bound_virtio_net(&mut cspace, bound, &mut alloc);
+        assert_eq!(alloc.freed, alloc.allocated, "zero DMA frame leak after release");
+        assert!(IOMMU_GATE.lock().check_dma_access(dev_tag, rx_pa, 4096, false).is_err());
     }
 }

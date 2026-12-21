@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["userspace"]
 members = [
     "abi",
     "kernel/hal",
@@ -15,6 +16,8 @@ members = [
     "services/drv-virtio-input",
     "services/drv-virtio-blk",
     "services/drv-virtio-gpu",
+    "services/drv-virtio-net",
+    "services/net-stack",
 ]
 
 [workspace.package]

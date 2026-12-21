@@ -321,6 +321,9 @@ pub struct LiveDesktopSession {
     vfs_sup: crate::service_sup::VfsServiceSupervisor,
     vfs_sup_boot_attempted: bool,
     last_reported_vfs_restarts: u32,
+    net_sup: crate::net_sup::NetServiceSupervisor,
+    net_sup_boot_attempted: bool,
+    last_reported_net_restarts: u32,
 }
 
 pub const MAX_BOOT_LBP_MODULES: usize = 8;
@@ -1073,6 +1076,402 @@ impl LiveDesktopSession {
         }
     }
 
+
+    /// 手動自指定 `sys-netd.lbp` 位元組啟動 User-Space `netd`（供宿主機與整合測試使用）
+    pub fn boot_user_netd_from_lbp<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        raw_lbp: &[u8],
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
+        self.net_sup_boot_attempted = true;
+        self.net_sup.boot_from_lbp_bytes::<H, A>(raw_lbp, alloc)
+    }
+
+    pub fn user_netd_active_pid(&self) -> Option<u32> {
+        self.net_sup.active_pid()
+    }
+
+    pub fn user_netd_restart_count(&self) -> u32 {
+        self.net_sup.restart_count()
+    }
+
+    pub fn shutdown_user_netd<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
+        self.net_sup.shutdown_and_free_all::<H, A>(alloc)
+    }
+
+    fn ensure_user_netd_ready<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+    ) {
+        if self.net_sup.is_online() || self.net_sup_boot_attempted {
+            return;
+        }
+        if explicit_alloc.is_none() && !has_global_pmm() {
+            return;
+        }
+        if find_boot_lbp_module("sys-netd.lbp").is_none() {
+            self.net_sup_boot_attempted = true;
+            return;
+        }
+        self.net_sup_boot_attempted = true;
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.net_sup.boot_from_staged_module::<H, _>(&mut rt_alloc) {
+            Ok(pid) => {
+                H::debug_write_str(
+                    "[NETD] User-Space Net service online (isolated VMAR + SHM IPC) | pid=",
+                );
+                vfsd_debug_write_u64::<H>(pid as u64);
+                H::debug_write_str("\n");
+            }
+            Err(e) => {
+                H::debug_write_str("[NETD] WARN: failed to boot sys-netd.lbp: ");
+                H::debug_write_str(e);
+                H::debug_write_str("\n");
+            }
+        }
+    }
+
+    fn check_and_announce_netd_recovery<H: ArchHal>(&mut self) {
+        let cur = self.net_sup.restart_count();
+        if cur <= self.last_reported_net_restarts {
+            return;
+        }
+        self.last_reported_net_restarts = cur;
+        if let Some(rep) = self.net_sup.last_crash_report() {
+            H::debug_write_str("[NETD-SELF-HEAL] Crash isolated & auto-restarted | old_pid=");
+            vfsd_debug_write_u64::<H>(rep.crashed_pid as u64);
+            H::debug_write_str(" new_pid=");
+            vfsd_debug_write_u64::<H>(rep.restarted_pid as u64);
+            H::debug_write_str(" fault_va=");
+            vfsd_debug_write_hex::<H>(rep.fault_vaddr);
+            H::debug_write_str(" reclaimed_pages=");
+            vfsd_debug_write_u64::<H>(rep.reclaimed_frames as u64);
+            H::debug_write_str("\n");
+
+            let mut raw = [0u8; 180];
+            let msg_len = {
+                let mut f = VfsDiagBuf {
+                    buf: &mut raw,
+                    len: 0,
+                };
+                let _ = core::fmt::Write::write_fmt(
+                    &mut f,
+                    format_args!(
+                        "netd PID #{} #PF @ 0x{:X} isolated — auto-restarted PID #{} ({} pages freed)",
+                        rep.crashed_pid,
+                        rep.fault_vaddr,
+                        rep.restarted_pid,
+                        rep.reclaimed_frames
+                    ),
+                );
+                f.len
+            };
+            let note =
+                core::str::from_utf8(&raw[..msg_len]).unwrap_or("netd #PF isolated & restarted");
+            self.shell.notify_sandbox_toast(note, &mut self.dirty);
+            self.animating = true;
+        }
+    }
+
+    fn parse_term_ipv4(s: &str) -> Option<[u8; 4]> {
+        let bytes = s.trim().as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut out = [0u8; 4];
+        let mut part = 0usize;
+        let mut val: u16 = 0;
+        let mut digits = 0usize;
+        for &b in bytes {
+            if b == b'.' {
+                if digits == 0 || part >= 3 {
+                    return None;
+                }
+                out[part] = val as u8;
+                part += 1;
+                val = 0;
+                digits = 0;
+            } else if b.is_ascii_digit() {
+                val = val * 10 + (b - b'0') as u16;
+                if val > 255 {
+                    return None;
+                }
+                digits += 1;
+            } else {
+                return None;
+            }
+        }
+        if digits == 0 || part != 3 {
+            return None;
+        }
+        out[3] = val as u8;
+        Some(out)
+    }
+
+    fn format_net_err(e: crate::net_sup::NetServiceError) -> &'static str {
+        use crate::net_sup::NetServiceError;
+        match e {
+            NetServiceError::NotRunning => "netd not running",
+            NetServiceError::BadProtocol => "bad net IPC protocol",
+            NetServiceError::NoNic => "no VirtIO-Net NIC online",
+            NetServiceError::LinkDown => "NIC link down",
+            NetServiceError::Timeout => "request timed out",
+            NetServiceError::InvalidArg => "invalid argument",
+            NetServiceError::TxFailed => "NIC TX failed",
+            NetServiceError::BufferTooSmall => "buffer too small",
+            NetServiceError::ArpUnresolved => "ARP resolution failed",
+            NetServiceError::DnsFailed => "DNS lookup failed",
+            NetServiceError::ServiceFault(m) => m,
+        }
+    }
+
+    fn handle_terminal_net_stat<H: ArchHal, A: FrameAllocator, B: crate::net_sup::NetNicBackend>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Muted);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "[netd] mode=offline (stage sys-netd.lbp to enable user-space networking)",
+            );
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        let res = self.net_sup.get_status::<H, _, _>(net_backend, &mut rt_alloc);
+        match res {
+            Ok(st) => {
+                let pid = self.net_sup.active_pid().unwrap_or(0);
+                let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "[netd] mode=user-space IPC | pid=#{} | nic={} | link={}",
+                        pid,
+                        if st.nic_online { "virtio-net" } else { "none" },
+                        if st.link_up { "UP" } else { "DOWN" }
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Normal);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "       mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} | ip={}.{}.{}.{} | gw={}.{}.{}.{} | dns={}.{}.{}.{}",
+                        st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
+                        st.ipv4[0], st.ipv4[1], st.ipv4[2], st.ipv4[3],
+                        st.gateway[0], st.gateway[1], st.gateway[2], st.gateway[3],
+                        st.dns_server[0], st.dns_server[1], st.dns_server[2], st.dns_server[3]
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l2);
+
+                let mut l3 = TermLine::with_tone(TermLineTone::Muted);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l3,
+                    format_args!(
+                        "       arp={} | tx={} | rx={} | crashes={} | restarts={} | freed_pages={}",
+                        st.arp_entries,
+                        st.tx_packets,
+                        st.rx_packets,
+                        self.net_sup.crash_count(),
+                        self.net_sup.restart_count(),
+                        self.net_sup.total_reclaimed_frames()
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l3);
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("net-stat: {}", Self::format_net_err(e)),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_ping<H: ArchHal, A: FrameAllocator, B: crate::net_sup::NetNicBackend>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        target: &str,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        let Some(dst_ip) = Self::parse_term_ipv4(target) else {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l,
+                format_args!("ping: invalid IPv4 address '{}'", target),
+            );
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        };
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "ping: user-space netd not active");
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let start_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.net_sup.icmp_ping::<H, _, _>(
+            dst_ip,
+            b"liberate-ping",
+            start_ms,
+            2048,
+            net_backend,
+            &mut rt_alloc,
+        ) {
+            Ok(rep) => {
+                let mut l = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!(
+                        "REPLY from {}.{}.{}.{}: bytes={} icmp_seq={} ttl={} time={}ms",
+                        rep.dst_ipv4[0], rep.dst_ipv4[1], rep.dst_ipv4[2], rep.dst_ipv4[3],
+                        rep.payload_len, rep.seq, rep.ttl, rep.rtt_ms
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("ping {}: {}", target, Self::format_net_err(e)),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_dns<H: ArchHal, A: FrameAllocator, B: crate::net_sup::NetNicBackend>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        domain: &str,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "dns: user-space netd not active");
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let start_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self
+            .net_sup
+            .dns_query_a::<H, _, _>(domain, start_ms, 2048, net_backend, &mut rt_alloc)
+        {
+            Ok(rep) => {
+                let mut l = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!(
+                        "DNS A {} -> {}.{}.{}.{} ({}ms)",
+                        domain,
+                        rep.resolved_ipv4[0], rep.resolved_ipv4[1],
+                        rep.resolved_ipv4[2], rep.resolved_ipv4[3],
+                        rep.rtt_ms
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("dns {}: {}", domain, Self::format_net_err(e)),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_crash<H: ArchHal, A: FrameAllocator, B: crate::net_sup::NetNicBackend>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "net-crash: user-space netd not active (stage sys-netd.lbp)",
+            );
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self
+            .net_sup
+            .inject_debug_crash::<H, _, _>(net_backend, &mut rt_alloc)
+        {
+            Ok(rep) => {
+                let mut l1 = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "[FAULT] netd pid=#{} #PF @ 0x{:x} isolated (kernel safe)",
+                        rep.crashed_pid, rep.fault_vaddr
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "[HEAL ] freed {} pages -> restarted netd pid=#{} [READY]",
+                        rep.reclaimed_frames, rep.restarted_pid
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l2);
+                self.check_and_announce_netd_recovery::<H>();
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("net-crash: {}", e),
+                );
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
     fn handle_terminal_vfs_stat<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
         &mut self,
         explicit_alloc: Option<&mut A>,
@@ -1593,12 +1992,42 @@ impl LiveDesktopSession {
         self.process_vfs_requests_inner::<H, A, D>(Some(alloc), dev);
     }
 
+    pub fn process_vfs_requests_with_net_backend<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+        net_backend: &mut B,
+    ) {
+        self.process_vfs_requests_inner_with_net::<H, A, D, B>(Some(alloc), dev, net_backend);
+    }
+
     fn process_vfs_requests_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(monotonic_micros() / 1000);
+        self.process_vfs_requests_inner_with_net::<H, A, D, _>(alloc, dev, &mut live_net);
+    }
+
+    fn process_vfs_requests_inner_with_net<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+        B: crate::net_sup::NetNicBackend,
+    >(
         &mut self,
         mut alloc: Option<&mut A>,
         dev: &mut D,
+        net_backend: &mut B,
     ) {
         self.ensure_user_vfsd_ready::<H, A>(alloc.as_deref_mut());
+        self.ensure_user_netd_ready::<H, A>(alloc.as_deref_mut());
         if self.lbfs_mounted && !self.boot_pkgs_synced {
             self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
         }
@@ -2074,9 +2503,30 @@ impl LiveDesktopSession {
                 VfsShellOp::VfsCrashTerm => {
                     self.handle_terminal_vfs_crash::<H, A, D>(alloc.as_deref_mut(), dev, now_s);
                 }
+                VfsShellOp::NetStatTerm => {
+                    self.handle_terminal_net_stat::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
+                VfsShellOp::NetPingTerm => {
+                    self.handle_terminal_net_ping::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetDnsTerm => {
+                    self.handle_terminal_net_dns::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetCrashTerm => {
+                    self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
                 VfsShellOp::None => {}
             }
             self.check_and_announce_vfsd_recovery::<H>();
+            self.check_and_announce_netd_recovery::<H>();
         }
     }
 
@@ -2958,6 +3408,7 @@ impl LiveDesktopSession {
             self.apply_input_batch(&msgs[..n]);
         }
         self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+        self.ensure_user_netd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         if !self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
@@ -3268,6 +3719,9 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             vfs_sup: crate::service_sup::VfsServiceSupervisor::new(),
             vfs_sup_boot_attempted: false,
             last_reported_vfs_restarts: 0,
+            net_sup: crate::net_sup::NetServiceSupervisor::new(),
+            net_sup_boot_attempted: false,
+            last_reported_net_restarts: 0,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -3356,6 +3810,9 @@ pub fn start_custom_virtio_gpu_desktop(
             vfs_sup: crate::service_sup::VfsServiceSupervisor::new(),
             vfs_sup_boot_attempted: false,
             last_reported_vfs_restarts: 0,
+            net_sup: crate::net_sup::NetServiceSupervisor::new(),
+            net_sup_boot_attempted: false,
+            last_reported_net_restarts: 0,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -3382,6 +3839,9 @@ pub fn tick_live_liberate_desktop_in_bss<H: ArchHal>() {
         let _ = sess.tick::<H>();
     }
 }
+
+#[cfg(test)]
+pub(crate) static BOOT_LBP_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -4662,6 +5122,8 @@ mod tests {
 
     #[test]
     fn verify_step16b3_real_rustc_compiled_multiseg_calcpad_lbp_install_and_vmar_load() {
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
         let _guard = crate::syscall::BOOT_TEST_MUTEX.lock();
         clear_boot_lbp_modules();
 
@@ -5067,5 +5529,267 @@ mod tests {
 
         let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live, 0);
+    }
+
+    #[test]
+    fn verify_step18b4_desktop_terminal_net_ping_dns_and_crash_self_heal_toast_end_to_end() {
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use services_desktop_shell::terminal::VfsShellRequest;
+        use std::collections::VecDeque;
+
+        struct Step18b4Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step18b4Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+        struct Step18b4Disk {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step18b4Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_mut(512).enumerate() {
+                    chunk.copy_from_slice(&self.sectors[(lba as usize) + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks(512).enumerate() {
+                    self.sectors[(lba as usize) + i].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+        fn csum(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        struct Step18b4SlirpNic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+        }
+        impl Step18b4SlirpNic {
+            fn push_ipv4(&mut self, dst_mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) {
+                let total = 20 + l4.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dst_mac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = proto;
+                ip[12..16].copy_from_slice(&src);
+                ip[16..20].copy_from_slice(&dst);
+                let c = csum(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(l4);
+                self.rx_q.push_back(f);
+            }
+        }
+        impl NetNicBackend for Step18b4SlirpNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x18, 0xB4, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 3;
+                let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let spa: [u8; 4] = a[14..18].try_into().unwrap();
+                        let tpa: [u8; 4] = a[24..28].try_into().unwrap();
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&src_mac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6;
+                        r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&tpa);
+                        r[18..24].copy_from_slice(&src_mac);
+                        r[24..28].copy_from_slice(&spa);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 34 {
+                    let ip = &frame[14..];
+                    let proto = ip[9];
+                    let sip: [u8; 4] = ip[12..16].try_into().unwrap();
+                    let dip: [u8; 4] = ip[16..20].try_into().unwrap();
+                    let l4 = &ip[20..];
+                    if proto == 1 && l4.len() >= 8 && l4[0] == 8 {
+                        let mut rep = l4.to_vec();
+                        rep[0] = 0;
+                        rep[2..4].fill(0);
+                        let c = csum(&rep);
+                        rep[2..4].copy_from_slice(&c.to_be_bytes());
+                        self.push_ipv4(src_mac, dip, sip, 1, &rep);
+                    } else if proto == 17 && l4.len() >= 20 {
+                        let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                        if dport == 53 {
+                            let mut dns = l4[8..].to_vec();
+                            dns[2] = 0x81;
+                            dns[3] = 0x80;
+                            dns[6..8].copy_from_slice(&1u16.to_be_bytes());
+                            dns.extend_from_slice(&[
+                                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 10, 0, 2, 2,
+                            ]);
+                            let ulen = (8 + dns.len()) as u16;
+                            let mut udp = alloc::vec![0u8; ulen as usize];
+                            udp[0..2].copy_from_slice(&53u16.to_be_bytes());
+                            udp[2..4].copy_from_slice(&cport.to_be_bytes());
+                            udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+                            udp[8..].copy_from_slice(&dns);
+                            self.push_ipv4(src_mac, dip, sip, 17, &udp);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+        let raw_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("build/pkgs/riscv64/sys-netd.lbp must exist from build-userspace.sh");
+
+        let mut alloc = Step18b4Alloc {
+            next_pa: 0x2100_0000,
+            free: Vec::new(),
+            live: 0,
+        };
+        let mut disk = Step18b4Disk {
+            sectors: alloc::vec![[0u8; 512]; 4096],
+        };
+        let mut nic = Step18b4SlirpNic {
+            now_ms: 1000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        let pid1 = session
+            .boot_user_netd_from_lbp::<MockHal, _>(&raw_lbp, &mut alloc)
+            .expect("boot user-space netd");
+        assert_eq!(pid1, 1);
+        let steady_frames = alloc.live;
+
+        // 首次呼叫先完成 LBFS 掛載（對齊 verify_step18a4）
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
+            &mut alloc, &mut disk, &mut nic,
+        );
+        assert!(session.lbfs_mounted);
+
+        // 1) net-stat + ping 10.0.2.2 + dns liberate.os
+        for (op, arg) in [
+            (VfsShellOp::NetStatTerm, "/"),
+            (VfsShellOp::NetPingTerm, "10.0.2.2"),
+            (VfsShellOp::NetDnsTerm, "liberate.os"),
+        ] {
+            session.shell.submit_vfs_request(
+                VfsShellRequest::from_terminal(op, arg, &[]),
+                &mut session.dirty,
+            );
+            session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
+                &mut alloc, &mut disk, &mut nic,
+            );
+        }
+
+        let mut dump = alloc::string::String::new();
+        for i in 0..session.shell.terminal().line_count() {
+            if let Some(l) = session.shell.terminal().line(i) {
+                dump.push_str(l.as_str());
+                dump.push('\n');
+            }
+        }
+        assert!(dump.contains("mode=user-space IPC") && dump.contains("pid=#1"), "net-stat dump:\n{}", dump);
+        assert!(dump.contains("REPLY from 10.0.2.2"), "ping dump:\n{}", dump);
+        assert!(dump.contains("DNS A liberate.os -> 10.0.2.2"), "dns dump:\n{}", dump);
+
+        // 2) net-crash 觸發 #PF 自癒並驗證 Toast 與零洩漏
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::NetCrashTerm, "/", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
+            &mut alloc, &mut disk, &mut nic,
+        );
+        assert_eq!(session.user_netd_active_pid(), Some(2));
+        assert_eq!(session.user_netd_restart_count(), 1);
+        assert_eq!(alloc.live, steady_frames, "zero physical frame leak after net-crash");
+        let toast = session.shell.sandbox_toast_str();
+        assert!(
+            toast.contains("netd") && toast.contains("PID #1") && toast.contains("PID #2"),
+            "expected netd self-heal toast, got: '{}'",
+            toast
+        );
+
+        // 3) 自癒後立即再次 Ping 成功
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::NetPingTerm, "10.0.2.2", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
+            &mut alloc, &mut disk, &mut nic,
+        );
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero total frame leak after netd shutdown");
     }
 }

@@ -102,6 +102,10 @@ pub enum VfsShellOp {
     PkgRemoveTerm,
     VfsStatTerm,
     VfsCrashTerm,
+    NetStatTerm,
+    NetPingTerm,
+    NetDnsTerm,
+    NetCrashTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -365,8 +369,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 24] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs",
+const BUILTIN_CMDS: [&str; 29] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "ping", "dns", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -706,6 +710,10 @@ impl TerminalState {
                     TermLineTone::Normal,
                     "VFSd  : vfs-stat | vfs-crash (user-space vfsd IPC & #PF self-heal)",
                 );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "Net   : net-stat | ping <ip> | dns <domain> | net-crash (user-space netd)",
+                );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
             }
@@ -980,6 +988,98 @@ impl TerminalState {
                     }
                     _ => {
                         self.push_text(TermLineTone::Error, "usage: vfs-stat | vfs-crash");
+                    }
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            "net-stat" | "netd" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::NetStatTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "ping" => {
+                let (target, _) = split_first_word(rest.trim());
+                if target.is_empty() {
+                    self.push_text(
+                        TermLineTone::Error,
+                        "usage: ping <ipv4> (e.g. ping 10.0.2.2)",
+                    );
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::NetPingTerm,
+                        target,
+                        &[],
+                    ));
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            "dns" | "nslookup" => {
+                let (domain, _) = split_first_word(rest.trim());
+                if domain.is_empty() {
+                    self.push_text(
+                        TermLineTone::Error,
+                        "usage: dns <domain> (e.g. dns liberate.os)",
+                    );
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::NetDnsTerm,
+                        domain,
+                        &[],
+                    ));
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            "net-crash" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::NetCrashTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "net" => {
+                let (sub, sub_rest) = split_first_word(rest.trim());
+                match sub {
+                    "" | "stat" | "status" | "info" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::NetStatTerm,
+                            "/",
+                            &[],
+                        ));
+                    }
+                    "ping" => {
+                        let (target, _) = split_first_word(sub_rest.trim());
+                        if target.is_empty() {
+                            self.push_text(TermLineTone::Error, "usage: net ping <ipv4>");
+                        } else {
+                            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                                VfsShellOp::NetPingTerm,
+                                target,
+                                &[],
+                            ));
+                        }
+                    }
+                    "dns" | "nslookup" => {
+                        let (domain, _) = split_first_word(sub_rest.trim());
+                        if domain.is_empty() {
+                            self.push_text(TermLineTone::Error, "usage: net dns <domain>");
+                        } else {
+                            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                                VfsShellOp::NetDnsTerm,
+                                domain,
+                                &[],
+                            ));
+                        }
+                    }
+                    "crash" | "fault" | "kill" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::NetCrashTerm,
+                            "/",
+                            &[],
+                        ));
+                    }
+                    _ => {
+                        self.push_text(
+                            TermLineTone::Error,
+                            "usage: net-stat | ping <ip> | dns <domain> | net-crash",
+                        );
                     }
                 }
                 TerminalKeyOutcome::Redraw
@@ -1634,5 +1734,45 @@ mod tests {
         let _ = term.execute_current_input(&ctx);
         let req3 = term.take_pending_vfs_request().expect("vfs crash subcommand");
         assert_eq!(req3.op, VfsShellOp::VfsCrashTerm);
+    }
+
+    #[test]
+    fn verify_step18b4_terminal_net_commands_queue_ops() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+
+        let _ = term.paste_str("net-stat");
+        let _ = term.execute_current_input(&ctx);
+        let r1 = term.take_pending_vfs_request().expect("net-stat request");
+        assert_eq!(r1.op, VfsShellOp::NetStatTerm);
+        assert!(r1.from_terminal);
+
+        let _ = term.paste_str("ping 10.0.2.2");
+        let _ = term.execute_current_input(&ctx);
+        let r2 = term.take_pending_vfs_request().expect("ping request");
+        assert_eq!(r2.op, VfsShellOp::NetPingTerm);
+        assert_eq!(r2.path_str(), "10.0.2.2");
+
+        let _ = term.paste_str("dns liberate.os");
+        let _ = term.execute_current_input(&ctx);
+        let r3 = term.take_pending_vfs_request().expect("dns request");
+        assert_eq!(r3.op, VfsShellOp::NetDnsTerm);
+        assert_eq!(r3.path_str(), "liberate.os");
+
+        let _ = term.paste_str("net-crash");
+        let _ = term.execute_current_input(&ctx);
+        let r4 = term.take_pending_vfs_request().expect("net-crash request");
+        assert_eq!(r4.op, VfsShellOp::NetCrashTerm);
+
+        let _ = term.paste_str("net ping 8.8.8.8");
+        let _ = term.execute_current_input(&ctx);
+        let r5 = term.take_pending_vfs_request().expect("net ping subcmd");
+        assert_eq!(r5.op, VfsShellOp::NetPingTerm);
+        assert_eq!(r5.path_str(), "8.8.8.8");
+
+        let _ = term.paste_str("net crash");
+        let _ = term.execute_current_input(&ctx);
+        let r6 = term.take_pending_vfs_request().expect("net crash subcmd");
+        assert_eq!(r6.op, VfsShellOp::NetCrashTerm);
     }
 }

@@ -25,7 +25,9 @@ use abi::ipc_proto::{
     VFS_RPC_ERR_LBP_NOT_FOUND, VFS_RPC_ERR_LBP_PAYLOAD_TOO_LARGE, VFS_RPC_ERR_LBP_PROTECTED_SYS,
     VFS_RPC_ERR_LBP_TRUNCATED, VFS_RPC_ERR_LBP_UNSUPPORTED_VER, VFS_RPC_ERR_NAME_TOO_LONG,
     VFS_RPC_ERR_NOT_A_DIR, VFS_RPC_ERR_NOT_FOUND, VFS_RPC_ERR_NOT_MOUNTED, VFS_RPC_ERR_NO_SPACE,
-    VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP, VFS_WIRE_DIR_ENTRY_BYTES,
+    NET_IPC_MODE_READY_WAIT, NET_IPC_MODE_REPLY_WAIT, NET_SVC_CAP_NIC_EP,
+    NET_SVC_CAP_RPC_EP, VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP,
+    VFS_WIRE_DIR_ENTRY_BYTES,
     VFS_WIRE_INSTALLED_PKG_BYTES,
 };
 use abi::TrapReason;
@@ -67,6 +69,11 @@ pub enum ServiceTrapEvent {
         op: u16,
         start_lba: u64,
         sector_count: u32,
+    },
+    /// `netd` 透過 `NET_SVC_CAP_NIC_EP` 請求受控底層網卡訊框收發
+    NicIpcCall {
+        op: u16,
+        frame_len: u32,
     },
 }
 
@@ -123,12 +130,18 @@ pub fn eval_service_syscall(
             UserSyscallAction::Resume(val as i64)
         }
         Some(SyscallId::IpcRecv) => {
-            if args[0] != VFS_SVC_CAP_RPC_EP {
+            let is_vfs_ep = args[0] == VFS_SVC_CAP_RPC_EP;
+            let is_net_ep = args[0] == NET_SVC_CAP_RPC_EP;
+            if !is_vfs_ep && !is_net_ep {
                 UserSyscallAction::Resume(E_BADCAP)
-            } else if args[1] == VFS_IPC_MODE_READY_WAIT {
+            } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_READY_WAIT)
+                || (is_net_ep && args[1] == NET_IPC_MODE_READY_WAIT)
+            {
                 *event_out = ServiceTrapEvent::ReadyWait;
                 UserSyscallAction::Yielded(0)
-            } else if args[1] == VFS_IPC_MODE_REPLY_WAIT {
+            } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_REPLY_WAIT)
+                || (is_net_ep && args[1] == NET_IPC_MODE_REPLY_WAIT)
+            {
                 *event_out = ServiceTrapEvent::ReplyWait {
                     status: (args[2] as u32) as i32,
                     req_seq: args[3] as u32,
@@ -139,9 +152,7 @@ pub fn eval_service_syscall(
             }
         }
         Some(SyscallId::IpcCall) => {
-            if args[0] != VFS_SVC_CAP_BLK_EP {
-                UserSyscallAction::Resume(E_BADCAP)
-            } else {
+            if args[0] == VFS_SVC_CAP_BLK_EP {
                 let start_lba = (args[2] & 0xFFFF_FFFF) | (args[3] << 32);
                 *event_out = ServiceTrapEvent::BlockIpcCall {
                     op: args[1] as u16,
@@ -149,6 +160,14 @@ pub fn eval_service_syscall(
                     sector_count: args[4] as u32,
                 };
                 UserSyscallAction::Yielded(0)
+            } else if args[0] == NET_SVC_CAP_NIC_EP {
+                *event_out = ServiceTrapEvent::NicIpcCall {
+                    op: args[1] as u16,
+                    frame_len: args[2] as u32,
+                };
+                UserSyscallAction::Yielded(0)
+            } else {
+                UserSyscallAction::Resume(E_BADCAP)
             }
         }
         Some(SyscallId::DebugPing) => {
@@ -242,7 +261,7 @@ fn wire_to_installed_pkg(w: &VfsWireInstalledPkg) -> InstalledPackageInfo {
     }
 }
 
-fn alloc_zeroed_frame<H: ArchHal, A: FrameAllocator>(
+pub(crate) fn alloc_zeroed_frame<H: ArchHal, A: FrameAllocator>(
     alloc: &mut A,
 ) -> Result<PhysAddr, &'static str> {
     let pa = alloc
@@ -255,7 +274,7 @@ fn alloc_zeroed_frame<H: ArchHal, A: FrameAllocator>(
     Ok(pa)
 }
 
-fn write_shm_bytes<H: ArchHal>(
+pub(crate) fn write_shm_bytes<H: ArchHal>(
     frames: &[PhysAddr],
     offset: usize,
     src: &[u8],
@@ -280,7 +299,7 @@ fn write_shm_bytes<H: ArchHal>(
     Ok(())
 }
 
-fn read_shm_bytes<H: ArchHal>(
+pub(crate) fn read_shm_bytes<H: ArchHal>(
     frames: &[PhysAddr],
     offset: usize,
     dst: &mut [u8],
@@ -318,31 +337,57 @@ pub struct ServiceCrashRecoveryReport {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct ServiceFaultInfo {
-    reason: TrapReason,
-    fault_vaddr: u64,
-    fault_ip: u64,
+pub(crate) struct HeadlessShmLayout {
+    pub rpc_vaddr: u64,
+    pub rpc_size: usize,
+    pub io_vaddr: u64,
+    pub io_size: usize,
+    pub rpc_ep_id: u16,
+    pub io_ep_id: u16,
+    pub vmo_id_base: u32,
+}
+
+impl HeadlessShmLayout {
+    pub const fn vfsd() -> Self {
+        Self {
+            rpc_vaddr: USER_VFS_RPC_SHM_VADDR,
+            rpc_size: USER_VFS_RPC_SHM_SIZE,
+            io_vaddr: USER_VFS_BLK_SHM_VADDR,
+            io_size: USER_VFS_BLK_SHM_SIZE,
+            rpc_ep_id: 1,
+            io_ep_id: 2,
+            vmo_id_base: 0x8000,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ServiceFaultInfo {
+    pub reason: TrapReason,
+    pub fault_vaddr: u64,
+    pub fault_ip: u64,
 }
 
 /// 單一無頭服務行程實例（僅持有行程私有資源；端點與共享 VMO 由 Supervisor 持有）
-struct ServiceProcessInstance {
-    pid: u32,
-    guest_arch: TargetCpuArch,
-    pt_root: PhysAddr,
-    vmar: Vmar,
-    cspace: CSpace,
-    ctx: UserContext,
-    rv64_cpu: Option<Rv64CpuState>,
-    image_frames: Vec<PhysAddr>,
-    mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
-    mapped_run_count: usize,
-    stack_frames: [PhysAddr; SERVICE_STACK_PAGES],
-    heap_frames: [PhysAddr; USER_ABI_HEAP_PAGES],
-    guard_frame: PhysAddr,
+pub(crate) struct ServiceProcessInstance {
+    pub pid: u32,
+    pub guest_arch: TargetCpuArch,
+    pub pt_root: PhysAddr,
+    pub vmar: Vmar,
+    pub cspace: CSpace,
+    pub ctx: UserContext,
+    pub rv64_cpu: Option<Rv64CpuState>,
+    pub image_frames: Vec<PhysAddr>,
+    pub mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+    pub mapped_run_count: usize,
+    pub stack_frames: [PhysAddr; SERVICE_STACK_PAGES],
+    pub heap_frames: [PhysAddr; USER_ABI_HEAP_PAGES],
+    pub guard_frame: PhysAddr,
+    pub shm_layout: HeadlessShmLayout,
 }
 
 impl ServiceProcessInstance {
-    fn set_syscall_return(&mut self, host_arch_id: u8, ret: i64) {
+    pub(crate) fn set_syscall_return(&mut self, host_arch_id: u8, ret: i64) {
         if let Some(ref mut rv) = self.rv64_cpu {
             rv.x[10] = ret as u64;
         } else {
@@ -375,13 +420,13 @@ impl Rv64AddrSpace for ServiceProcessInstance {
         if vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE {
             return Some(user_rw);
         }
-        if vaddr >= USER_VFS_RPC_SHM_VADDR
-            && vaddr < USER_VFS_RPC_SHM_VADDR + (USER_VFS_RPC_SHM_SIZE as u64)
+        if vaddr >= self.shm_layout.rpc_vaddr
+            && vaddr < self.shm_layout.rpc_vaddr + (self.shm_layout.rpc_size as u64)
         {
             return Some(user_rw);
         }
-        if vaddr >= USER_VFS_BLK_SHM_VADDR
-            && vaddr < USER_VFS_BLK_SHM_VADDR + (USER_VFS_BLK_SHM_SIZE as u64)
+        if vaddr >= self.shm_layout.io_vaddr
+            && vaddr < self.shm_layout.io_vaddr + (self.shm_layout.io_size as u64)
         {
             return Some(user_rw);
         }
@@ -392,6 +437,453 @@ impl Rv64AddrSpace for ServiceProcessInstance {
         self.pt_root
     }
 }
+
+pub(crate) fn reclaim_headless_service_process<H: ArchHal, A: FrameAllocator>(
+    mut p: ServiceProcessInstance,
+    alloc: &mut A,
+) -> usize {
+    let mode = H::mmu_mode();
+    p.vmar.unmap_all::<H>(p.pt_root, mode);
+    let pt_freed = PageTableWalker::free_user_page_tables::<H, A>(
+        p.pt_root,
+        mode,
+        H::clone_kernel_upper_half_needed(),
+        alloc,
+    )
+    .unwrap_or(0);
+
+    let mut data_freed = 0usize;
+    for pa in p.image_frames.drain(..) {
+        if pa != 0 {
+            alloc.free_frame_4k(pa);
+            data_freed += 1;
+        }
+    }
+    for pa in p.stack_frames {
+        if pa != 0 {
+            alloc.free_frame_4k(pa);
+            data_freed += 1;
+        }
+    }
+    for pa in p.heap_frames {
+        if pa != 0 {
+            alloc.free_frame_4k(pa);
+            data_freed += 1;
+        }
+    }
+    if p.guard_frame != 0 {
+        alloc.free_frame_4k(p.guard_frame);
+        data_freed += 1;
+    }
+    p.cspace.reset(0);
+    pt_freed + data_freed
+}
+
+pub(crate) fn step_headless_service_once<H: ArchHal>(
+    p: &mut ServiceProcessInstance,
+) -> Result<(UserRunOutcome, ServiceTrapEvent), &'static str> {
+    if let Some(mut rv_cpu) = p.rv64_cpu.take() {
+        let mut ev = ServiceTrapEvent::None;
+        let out = step_rv64_service_slice::<H, ServiceProcessInstance>(
+            &mut rv_cpu,
+            p,
+            RV64_SLICE_INSN_BUDGET,
+            &mut ev,
+        );
+        p.ctx.pc = rv_cpu.pc;
+        p.ctx.sp = rv_cpu.x[2];
+        p.rv64_cpu = Some(rv_cpu);
+        Ok((out, ev))
+    } else {
+        let _hw_guard = SERVICE_HW_RUN_LOCK.lock();
+        begin_service_trap_scope();
+        H::register_syscall_hook(crate::sandbox_win::sandbox_syscall_bridge);
+        let out_res = H::run_user_context(&mut p.ctx, p.pt_root)
+            .map_err(|_| "HAL run_user_context failed for headless service");
+        let ev = end_service_trap_scope();
+        out_res.map(|o| (o, ev))
+    }
+}
+
+pub(crate) fn spawn_headless_service_and_drive_to_ready<H: ArchHal, A: FrameAllocator>(
+    elf_image: &[u8],
+    rpc_shm_frames: &[PhysAddr],
+    io_shm_frames: &[PhysAddr],
+    shm_layout: HeadlessShmLayout,
+    pid: u32,
+    alloc: &mut A,
+) -> Result<ServiceProcessInstance, &'static str> {
+        if elf_image.is_empty() || rpc_shm_frames.is_empty() || io_shm_frames.is_empty() {
+            return Err("service image or shared VMOs missing");
+        }
+        let host_arch_u8 = H::user_code_arch_id();
+        let host_arch_u16 = host_arch_u8 as u16;
+        let reg = BinaryFormatRegistry::with_defaults();
+        let plan = reg
+            .parse_auto(elf_image, host_arch_u8, LinuxDistroFlavor::Generic)
+            .map_err(|_| "binfmt rejected vfsd ELF")?;
+        plan.verify_entry_executable()
+            .map_err(|_| "vfsd entry not in executable PT_LOAD")?;
+
+        let guest_arch = plan.guest_arch.to_target_arch();
+        let emulated = plan.requires_jit || guest_arch.requires_emulation_on(host_arch_u16);
+        let allow_native_elf = !emulated
+            && !plan.requires_jit
+            && matches!(plan.format, BinaryFormatKind::Elf64 | BinaryFormatKind::Elf32);
+        let allow_rv64_engine = !allow_native_elf
+            && plan.format == BinaryFormatKind::Elf64
+            && guest_arch == TargetCpuArch::Riscv64;
+        if !allow_native_elf && !allow_rv64_engine {
+            return Err("unsupported vfsd architecture for current host");
+        }
+
+        let mut seg_page_map: BTreeMap<u64, (PhysAddr, MapPerms)> = BTreeMap::new();
+        let mut stack_frames = [0 as PhysAddr; SERVICE_STACK_PAGES];
+        let mut heap_frames = [0 as PhysAddr; USER_ABI_HEAP_PAGES];
+        let mut guard_frame: PhysAddr = 0;
+        let mut pt_root: PhysAddr = 0;
+        let mode = H::mmu_mode();
+
+        let cleanup_partial = |seg_map: &BTreeMap<u64, (PhysAddr, MapPerms)>,
+                               st_f: &[PhysAddr; SERVICE_STACK_PAGES],
+                               hp_f: &[PhysAddr; USER_ABI_HEAP_PAGES],
+                               gd_f: PhysAddr,
+                               pt_r: PhysAddr,
+                               vmar_opt: Option<&mut Vmar>,
+                               al: &mut A| {
+            if pt_r != 0 {
+                if let Some(vm) = vmar_opt {
+                    vm.unmap_all::<H>(pt_r, mode);
+                }
+                let _ = PageTableWalker::free_user_page_tables::<H, A>(
+                    pt_r,
+                    mode,
+                    H::clone_kernel_upper_half_needed(),
+                    al,
+                );
+            }
+            for &(pa, _) in seg_map.values() {
+                if pa != 0 {
+                    al.free_frame_4k(pa);
+                }
+            }
+            for &pa in st_f {
+                if pa != 0 {
+                    al.free_frame_4k(pa);
+                }
+            }
+            for &pa in hp_f {
+                if pa != 0 {
+                    al.free_frame_4k(pa);
+                }
+            }
+            if gd_f != 0 {
+                al.free_frame_4k(gd_f);
+            }
+        };
+
+        let vmar_ceiling = (USER_SPACE_BASE + USER_SPACE_SIZE)
+            .min(ArchVmarProfile::for_mmu_mode(mode).user_vmar_max_limit);
+        if USER_VFS_BLK_SHM_VADDR + (USER_VFS_BLK_SHM_SIZE as u64) > vmar_ceiling {
+            return Err("service SHM exceeds architecture VMAR ceiling");
+        }
+
+        for seg in plan.active_segments() {
+            if !seg.active || seg.mem_size == 0 {
+                continue;
+            }
+            let file_end = seg
+                .file_offset
+                .checked_add(seg.file_size)
+                .ok_or("vfsd segment file_offset overflow")?;
+            if file_end > elf_image.len() {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                return Err("vfsd segment file truncated");
+            }
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.mem_size)
+                .ok_or("vfsd segment vaddr overflow")?;
+            let page_base = seg.vaddr & !(PAGE_4K - 1);
+            let page_end = seg_end
+                .checked_add(PAGE_4K - 1)
+                .ok_or("vfsd segment page_end overflow")?
+                & !(PAGE_4K - 1);
+            if page_base < USER_ABI_ELF_MIN_VADDR || page_end > USER_ABI_ELF_MAX_VADDR {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                return Err("vfsd PT_LOAD outside service ELF VMAR zone");
+            }
+            let seg_pages = ((page_end - page_base) / PAGE_4K) as usize;
+            if seg_pages == 0
+                || seg_page_map.len().saturating_add(seg_pages) > MAX_SANDBOX_IMAGE_PAGES
+            {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                return Err("vfsd PT_LOAD exceeds page budget");
+            }
+            let user_perms = seg.perms.union(MapPerms::USER);
+            if user_perms.contains(MapPerms::WRITE) && user_perms.contains(MapPerms::EXEC) {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                return Err("vfsd PT_LOAD violates W^X");
+            }
+
+            for pi in 0..seg_pages {
+                let page_va = page_base + (pi as u64) * PAGE_4K;
+                if let Some((_, existing_perms)) = seg_page_map.get_mut(&page_va) {
+                    let merged = existing_perms.union(user_perms);
+                    if merged.contains(MapPerms::WRITE) && merged.contains(MapPerms::EXEC) {
+                        cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                        return Err("vfsd shared boundary page violates W^X");
+                    }
+                    *existing_perms = merged;
+                } else {
+                    match alloc_zeroed_frame::<H, A>(alloc) {
+                        Ok(pa) => {
+                            seg_page_map.insert(page_va, (pa, user_perms));
+                        }
+                        Err(e) => {
+                            cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            let mut copied = 0usize;
+            while copied < seg.file_size {
+                let cur_va = seg.vaddr + (copied as u64);
+                let page_va = cur_va & !(PAGE_4K - 1);
+                let page_off = (cur_va - page_va) as usize;
+                let take = (seg.file_size - copied).min((PAGE_4K as usize) - page_off);
+                let &(pa, _) = seg_page_map
+                    .get(&page_va)
+                    .ok_or("internal: missing segment page")?;
+                let src = &elf_image[seg.file_offset + copied..seg.file_offset + copied + take];
+                if H::with_phys_frame_mut(pa, 12, |dst| {
+                    dst[page_off..page_off + take].copy_from_slice(src);
+                })
+                .is_err()
+                {
+                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                    return Err("write vfsd segment frame failed");
+                }
+                copied += take;
+            }
+        }
+
+        for slot in &mut stack_frames {
+            match alloc_zeroed_frame::<H, A>(alloc) {
+                Ok(pa) => *slot = pa,
+                Err(e) => {
+                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                    return Err(e);
+                }
+            }
+        }
+        for slot in &mut heap_frames {
+            match alloc_zeroed_frame::<H, A>(alloc) {
+                Ok(pa) => *slot = pa,
+                Err(e) => {
+                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                    return Err(e);
+                }
+            }
+        }
+        match alloc_zeroed_frame::<H, A>(alloc) {
+            Ok(pa) => {
+                let _ = H::with_phys_frame_mut(pa, 12, |b| b.fill(0x42));
+                guard_frame = pa;
+            }
+            Err(e) => {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
+                return Err(e);
+            }
+        }
+
+        pt_root = match create_isolated_user_pt::<H, A>(alloc) {
+            Ok(r) => r,
+            Err(_) => {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, 0, None, alloc);
+                return Err("create_isolated_user_pt for vfsd failed");
+            }
+        };
+
+        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
+        let sup_ro = MapPerms::READ; // Supervisor-only 防護哨兵頁
+
+        let mut image_frames: Vec<PhysAddr> = Vec::with_capacity(seg_page_map.len());
+        let mut mapped_runs = [SandboxMappedRun::empty(); MAX_SANDBOX_MAPPED_RUNS];
+        let mut mapped_run_count = 0usize;
+        let mut cur_run_base = 0u64;
+        let mut cur_run_perms = MapPerms::READ;
+        let mut cur_run_frames: Vec<PhysAddr> = Vec::new();
+
+        for (&va, &(pa, perms)) in &seg_page_map {
+            image_frames.push(pa);
+            if !cur_run_frames.is_empty()
+                && va == cur_run_base + (cur_run_frames.len() as u64) * PAGE_4K
+                && perms == cur_run_perms
+            {
+                cur_run_frames.push(pa);
+            } else {
+                if !cur_run_frames.is_empty() {
+                    if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
+                        || vmar
+                            .map_frame_slice::<H, A>(
+                                &cur_run_frames,
+                                cur_run_base,
+                                cur_run_perms,
+                                pt_root,
+                                mode,
+                                alloc,
+                            )
+                            .is_err()
+                    {
+                        cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
+                        return Err("map vfsd PT_LOAD run failed");
+                    }
+                    mapped_runs[mapped_run_count] = SandboxMappedRun {
+                        base_vaddr: cur_run_base,
+                        page_count: cur_run_frames.len(),
+                        perms: cur_run_perms,
+                    };
+                    mapped_run_count += 1;
+                    cur_run_frames.clear();
+                }
+                cur_run_base = va;
+                cur_run_perms = perms;
+                cur_run_frames.push(pa);
+            }
+        }
+        if !cur_run_frames.is_empty() {
+            if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
+                || vmar
+                    .map_frame_slice::<H, A>(
+                        &cur_run_frames,
+                        cur_run_base,
+                        cur_run_perms,
+                        pt_root,
+                        mode,
+                        alloc,
+                    )
+                    .is_err()
+            {
+                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
+                return Err("map vfsd final PT_LOAD run failed");
+            }
+            mapped_runs[mapped_run_count] = SandboxMappedRun {
+                base_vaddr: cur_run_base,
+                page_count: cur_run_frames.len(),
+                perms: cur_run_perms,
+            };
+            mapped_run_count += 1;
+        }
+
+        let map_ok = vmar
+            .map_frame_slice::<H, A>(&stack_frames, USER_ABI_STACK_VADDR, user_rw, pt_root, mode, alloc)
+            .is_ok()
+            && vmar
+                .map_frame_slice::<H, A>(&[guard_frame], USER_ABI_GUARD_VADDR, sup_ro, pt_root, mode, alloc)
+                .is_ok()
+            && vmar
+                .map_frame_slice::<H, A>(&heap_frames, USER_ABI_HEAP_VADDR, user_rw, pt_root, mode, alloc)
+                .is_ok()
+            && vmar
+                .map_frame_slice::<H, A>(rpc_shm_frames, shm_layout.rpc_vaddr, user_rw, pt_root, mode, alloc)
+                .is_ok()
+            && vmar
+                .map_frame_slice::<H, A>(io_shm_frames, shm_layout.io_vaddr, user_rw, pt_root, mode, alloc)
+                .is_ok();
+        if !map_ok {
+            cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
+            return Err("map vfsd service VMAR regions failed");
+        }
+
+        
+        let mut cspace = CSpace::new((pid & 0xFFFF) as u16);
+        let _ = cspace.mint(
+            CapObject::Endpoint { ep_id: shm_layout.rpc_ep_id },
+            CapRights::RECV.union(CapRights::SEND),
+        );
+        let _ = cspace.mint(
+            CapObject::Endpoint { ep_id: shm_layout.io_ep_id },
+            CapRights::SEND.union(CapRights::RECV),
+        );
+        let _ = cspace.mint(
+            CapObject::Vmo {
+                vmo_id: shm_layout.vmo_id_base | (pid * 2),
+                page_count: rpc_shm_frames.len() as u32,
+            },
+            CapRights::READ.union(CapRights::WRITE),
+        );
+        let _ = cspace.mint(
+            CapObject::Vmo {
+                vmo_id: shm_layout.vmo_id_base | (pid * 2 + 1),
+                page_count: io_shm_frames.len() as u32,
+            },
+            CapRights::READ.union(CapRights::WRITE),
+        );
+
+        let entry_pc = plan.entry_pc;
+        let rv64_cpu = if allow_rv64_engine {
+            Some(Rv64CpuState::new(
+                entry_pc,
+                SERVICE_STACK_INIT_SP,
+                SERVICE_STACK_TOP,
+            ))
+        } else {
+            None
+        };
+
+        let mut proc_inst = ServiceProcessInstance {
+            pid,
+            guest_arch,
+            pt_root,
+            vmar,
+            cspace,
+            ctx: UserContext::new_entry(entry_pc, SERVICE_STACK_INIT_SP),
+            rv64_cpu,
+            image_frames,
+            mapped_runs,
+            mapped_run_count,
+            stack_frames,
+            heap_frames,
+            guard_frame,
+            shm_layout,
+        };
+
+        // 推進新啟動之 `vfsd` 執行 `_start` 直至呼叫 `sys_service_ready_wait()` 掛起於 RPC 端點
+        let mut init_preempts = 0u32;
+        loop {
+            let (outcome, ev) = step_headless_service_once::<H>(&mut proc_inst)?;
+            match outcome {
+                UserRunOutcome::Yielded => {
+                    if ev == ServiceTrapEvent::ReadyWait {
+                        return Ok(proc_inst);
+                    }
+                    let _ = reclaim_headless_service_process::<H, A>(proc_inst, alloc);
+                    return Err("vfsd yielded without ReadyWait during startup");
+                }
+                UserRunOutcome::Preempted => {
+                    init_preempts += 1;
+                    if init_preempts >= MAX_PREEMPTS_WITHOUT_PROGRESS {
+                        let _ = reclaim_headless_service_process::<H, A>(proc_inst, alloc);
+                        return Err("vfsd hung before reaching ReadyWait");
+                    }
+                }
+                UserRunOutcome::Exited(_) | UserRunOutcome::Faulted { .. } => {
+                    let _ = reclaim_headless_service_process::<H, A>(proc_inst, alloc);
+                    return Err("vfsd faulted or exited during startup");
+                }
+            }
+        }
+    }
+
+
+pub use crate::net_sup::{
+    LiveVirtioNetBackend, NetDnsOutcome, NetNicBackend, NetPingOutcome, NetServiceError,
+    NetServiceStatus, NetServiceSupervisor, NetUdpOutcome,
+};
 
 /// User-Space `vfsd` 系統服務監督器與高階 RPC 代理
 pub struct VfsServiceSupervisor {
@@ -629,368 +1121,18 @@ impl VfsServiceSupervisor {
         if self.elf_image.is_empty() || !self.shm_allocated {
             return Err("service image or shared VMOs missing");
         }
-        let host_arch_u8 = H::user_code_arch_id();
-        let host_arch_u16 = host_arch_u8 as u16;
-        let reg = BinaryFormatRegistry::with_defaults();
-        let plan = reg
-            .parse_auto(&self.elf_image, host_arch_u8, LinuxDistroFlavor::Generic)
-            .map_err(|_| "binfmt rejected vfsd ELF")?;
-        plan.verify_entry_executable()
-            .map_err(|_| "vfsd entry not in executable PT_LOAD")?;
-
-        let guest_arch = plan.guest_arch.to_target_arch();
-        let emulated = plan.requires_jit || guest_arch.requires_emulation_on(host_arch_u16);
-        let allow_native_elf = !emulated
-            && !plan.requires_jit
-            && matches!(plan.format, BinaryFormatKind::Elf64 | BinaryFormatKind::Elf32);
-        let allow_rv64_engine = !allow_native_elf
-            && plan.format == BinaryFormatKind::Elf64
-            && guest_arch == TargetCpuArch::Riscv64;
-        if !allow_native_elf && !allow_rv64_engine {
-            return Err("unsupported vfsd architecture for current host");
-        }
-
-        let mut seg_page_map: BTreeMap<u64, (PhysAddr, MapPerms)> = BTreeMap::new();
-        let mut stack_frames = [0 as PhysAddr; SERVICE_STACK_PAGES];
-        let mut heap_frames = [0 as PhysAddr; USER_ABI_HEAP_PAGES];
-        let mut guard_frame: PhysAddr = 0;
-        let mut pt_root: PhysAddr = 0;
-        let mode = H::mmu_mode();
-
-        let cleanup_partial = |seg_map: &BTreeMap<u64, (PhysAddr, MapPerms)>,
-                               st_f: &[PhysAddr; SERVICE_STACK_PAGES],
-                               hp_f: &[PhysAddr; USER_ABI_HEAP_PAGES],
-                               gd_f: PhysAddr,
-                               pt_r: PhysAddr,
-                               vmar_opt: Option<&mut Vmar>,
-                               al: &mut A| {
-            if pt_r != 0 {
-                if let Some(vm) = vmar_opt {
-                    vm.unmap_all::<H>(pt_r, mode);
-                }
-                let _ = PageTableWalker::free_user_page_tables::<H, A>(
-                    pt_r,
-                    mode,
-                    H::clone_kernel_upper_half_needed(),
-                    al,
-                );
-            }
-            for &(pa, _) in seg_map.values() {
-                if pa != 0 {
-                    al.free_frame_4k(pa);
-                }
-            }
-            for &pa in st_f {
-                if pa != 0 {
-                    al.free_frame_4k(pa);
-                }
-            }
-            for &pa in hp_f {
-                if pa != 0 {
-                    al.free_frame_4k(pa);
-                }
-            }
-            if gd_f != 0 {
-                al.free_frame_4k(gd_f);
-            }
-        };
-
-        let vmar_ceiling = (USER_SPACE_BASE + USER_SPACE_SIZE)
-            .min(ArchVmarProfile::for_mmu_mode(mode).user_vmar_max_limit);
-        if USER_VFS_BLK_SHM_VADDR + (USER_VFS_BLK_SHM_SIZE as u64) > vmar_ceiling {
-            return Err("service SHM exceeds architecture VMAR ceiling");
-        }
-
-        for seg in plan.active_segments() {
-            if !seg.active || seg.mem_size == 0 {
-                continue;
-            }
-            let file_end = seg
-                .file_offset
-                .checked_add(seg.file_size)
-                .ok_or("vfsd segment file_offset overflow")?;
-            if file_end > self.elf_image.len() {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                return Err("vfsd segment file truncated");
-            }
-            let seg_end = seg
-                .vaddr
-                .checked_add(seg.mem_size)
-                .ok_or("vfsd segment vaddr overflow")?;
-            let page_base = seg.vaddr & !(PAGE_4K - 1);
-            let page_end = seg_end
-                .checked_add(PAGE_4K - 1)
-                .ok_or("vfsd segment page_end overflow")?
-                & !(PAGE_4K - 1);
-            if page_base < USER_ABI_ELF_MIN_VADDR || page_end > USER_ABI_ELF_MAX_VADDR {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                return Err("vfsd PT_LOAD outside service ELF VMAR zone");
-            }
-            let seg_pages = ((page_end - page_base) / PAGE_4K) as usize;
-            if seg_pages == 0
-                || seg_page_map.len().saturating_add(seg_pages) > MAX_SANDBOX_IMAGE_PAGES
-            {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                return Err("vfsd PT_LOAD exceeds page budget");
-            }
-            let user_perms = seg.perms.union(MapPerms::USER);
-            if user_perms.contains(MapPerms::WRITE) && user_perms.contains(MapPerms::EXEC) {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                return Err("vfsd PT_LOAD violates W^X");
-            }
-
-            for pi in 0..seg_pages {
-                let page_va = page_base + (pi as u64) * PAGE_4K;
-                if let Some((_, existing_perms)) = seg_page_map.get_mut(&page_va) {
-                    let merged = existing_perms.union(user_perms);
-                    if merged.contains(MapPerms::WRITE) && merged.contains(MapPerms::EXEC) {
-                        cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                        return Err("vfsd shared boundary page violates W^X");
-                    }
-                    *existing_perms = merged;
-                } else {
-                    match alloc_zeroed_frame::<H, A>(alloc) {
-                        Ok(pa) => {
-                            seg_page_map.insert(page_va, (pa, user_perms));
-                        }
-                        Err(e) => {
-                            cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-
-            let mut copied = 0usize;
-            while copied < seg.file_size {
-                let cur_va = seg.vaddr + (copied as u64);
-                let page_va = cur_va & !(PAGE_4K - 1);
-                let page_off = (cur_va - page_va) as usize;
-                let take = (seg.file_size - copied).min((PAGE_4K as usize) - page_off);
-                let &(pa, _) = seg_page_map
-                    .get(&page_va)
-                    .ok_or("internal: missing segment page")?;
-                let src = &self.elf_image[seg.file_offset + copied..seg.file_offset + copied + take];
-                if H::with_phys_frame_mut(pa, 12, |dst| {
-                    dst[page_off..page_off + take].copy_from_slice(src);
-                })
-                .is_err()
-                {
-                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                    return Err("write vfsd segment frame failed");
-                }
-                copied += take;
-            }
-        }
-
-        for slot in &mut stack_frames {
-            match alloc_zeroed_frame::<H, A>(alloc) {
-                Ok(pa) => *slot = pa,
-                Err(e) => {
-                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                    return Err(e);
-                }
-            }
-        }
-        for slot in &mut heap_frames {
-            match alloc_zeroed_frame::<H, A>(alloc) {
-                Ok(pa) => *slot = pa,
-                Err(e) => {
-                    cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                    return Err(e);
-                }
-            }
-        }
-        match alloc_zeroed_frame::<H, A>(alloc) {
-            Ok(pa) => {
-                let _ = H::with_phys_frame_mut(pa, 12, |b| b.fill(0x42));
-                guard_frame = pa;
-            }
-            Err(e) => {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, None, alloc);
-                return Err(e);
-            }
-        }
-
-        pt_root = match create_isolated_user_pt::<H, A>(alloc) {
-            Ok(r) => r,
-            Err(_) => {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, 0, None, alloc);
-                return Err("create_isolated_user_pt for vfsd failed");
-            }
-        };
-
-        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
-        let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
-        let sup_ro = MapPerms::READ; // Supervisor-only 防護哨兵頁
-
-        let mut image_frames: Vec<PhysAddr> = Vec::with_capacity(seg_page_map.len());
-        let mut mapped_runs = [SandboxMappedRun::empty(); MAX_SANDBOX_MAPPED_RUNS];
-        let mut mapped_run_count = 0usize;
-        let mut cur_run_base = 0u64;
-        let mut cur_run_perms = MapPerms::READ;
-        let mut cur_run_frames: Vec<PhysAddr> = Vec::new();
-
-        for (&va, &(pa, perms)) in &seg_page_map {
-            image_frames.push(pa);
-            if !cur_run_frames.is_empty()
-                && va == cur_run_base + (cur_run_frames.len() as u64) * PAGE_4K
-                && perms == cur_run_perms
-            {
-                cur_run_frames.push(pa);
-            } else {
-                if !cur_run_frames.is_empty() {
-                    if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
-                        || vmar
-                            .map_frame_slice::<H, A>(
-                                &cur_run_frames,
-                                cur_run_base,
-                                cur_run_perms,
-                                pt_root,
-                                mode,
-                                alloc,
-                            )
-                            .is_err()
-                    {
-                        cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
-                        return Err("map vfsd PT_LOAD run failed");
-                    }
-                    mapped_runs[mapped_run_count] = SandboxMappedRun {
-                        base_vaddr: cur_run_base,
-                        page_count: cur_run_frames.len(),
-                        perms: cur_run_perms,
-                    };
-                    mapped_run_count += 1;
-                    cur_run_frames.clear();
-                }
-                cur_run_base = va;
-                cur_run_perms = perms;
-                cur_run_frames.push(pa);
-            }
-        }
-        if !cur_run_frames.is_empty() {
-            if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
-                || vmar
-                    .map_frame_slice::<H, A>(
-                        &cur_run_frames,
-                        cur_run_base,
-                        cur_run_perms,
-                        pt_root,
-                        mode,
-                        alloc,
-                    )
-                    .is_err()
-            {
-                cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
-                return Err("map vfsd final PT_LOAD run failed");
-            }
-            mapped_runs[mapped_run_count] = SandboxMappedRun {
-                base_vaddr: cur_run_base,
-                page_count: cur_run_frames.len(),
-                perms: cur_run_perms,
-            };
-            mapped_run_count += 1;
-        }
-
-        let map_ok = vmar
-            .map_frame_slice::<H, A>(&stack_frames, USER_ABI_STACK_VADDR, user_rw, pt_root, mode, alloc)
-            .is_ok()
-            && vmar
-                .map_frame_slice::<H, A>(&[guard_frame], USER_ABI_GUARD_VADDR, sup_ro, pt_root, mode, alloc)
-                .is_ok()
-            && vmar
-                .map_frame_slice::<H, A>(&heap_frames, USER_ABI_HEAP_VADDR, user_rw, pt_root, mode, alloc)
-                .is_ok()
-            && vmar
-                .map_frame_slice::<H, A>(&self.rpc_shm_frames, USER_VFS_RPC_SHM_VADDR, user_rw, pt_root, mode, alloc)
-                .is_ok()
-            && vmar
-                .map_frame_slice::<H, A>(&self.blk_shm_frames, USER_VFS_BLK_SHM_VADDR, user_rw, pt_root, mode, alloc)
-                .is_ok();
-        if !map_ok {
-            cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
-            return Err("map vfsd service VMAR regions failed");
-        }
-
         let pid = self.next_pid;
         self.next_pid = self.next_pid.wrapping_add(1).max(1);
-
-        let mut cspace = CSpace::new((pid & 0xFFFF) as u16);
-        let _ = cspace.mint(
-            CapObject::Endpoint { ep_id: 1 },
-            CapRights::RECV.union(CapRights::SEND),
-        );
-        let _ = cspace.mint(
-            CapObject::Endpoint { ep_id: 2 },
-            CapRights::SEND.union(CapRights::RECV),
-        );
-        let _ = cspace.mint(
-            CapObject::Vmo {
-                vmo_id: 0x8000 | (pid * 2),
-                page_count: USER_VFS_RPC_SHM_PAGES as u32,
-            },
-            CapRights::READ.union(CapRights::WRITE),
-        );
-        let _ = cspace.mint(
-            CapObject::Vmo {
-                vmo_id: 0x8000 | (pid * 2 + 1),
-                page_count: USER_VFS_BLK_SHM_PAGES as u32,
-            },
-            CapRights::READ.union(CapRights::WRITE),
-        );
-
-        let entry_pc = plan.entry_pc;
-        let rv64_cpu = if allow_rv64_engine {
-            Some(Rv64CpuState::new(
-                entry_pc,
-                SERVICE_STACK_INIT_SP,
-                SERVICE_STACK_TOP,
-            ))
-        } else {
-            None
-        };
-
-        self.proc = Some(ServiceProcessInstance {
+        let proc_inst = spawn_headless_service_and_drive_to_ready::<H, A>(
+            &self.elf_image,
+            &self.rpc_shm_frames,
+            &self.blk_shm_frames,
+            HeadlessShmLayout::vfsd(),
             pid,
-            guest_arch,
-            pt_root,
-            vmar,
-            cspace,
-            ctx: UserContext::new_entry(entry_pc, SERVICE_STACK_INIT_SP),
-            rv64_cpu,
-            image_frames,
-            mapped_runs,
-            mapped_run_count,
-            stack_frames,
-            heap_frames,
-            guard_frame,
-        });
-
-        // 推進新啟動之 `vfsd` 執行 `_start` 直至呼叫 `sys_service_ready_wait()` 掛起於 RPC 端點
-        let mut init_preempts = 0u32;
-        loop {
-            let (outcome, ev) = self.step_process_once::<H>()?;
-            match outcome {
-                UserRunOutcome::Yielded => {
-                    if ev == ServiceTrapEvent::ReadyWait {
-                        return Ok(pid);
-                    }
-                    let _ = self.reclaim_active_process::<H, A>(alloc);
-                    return Err("vfsd yielded without ReadyWait during startup");
-                }
-                UserRunOutcome::Preempted => {
-                    init_preempts += 1;
-                    if init_preempts >= MAX_PREEMPTS_WITHOUT_PROGRESS {
-                        let _ = self.reclaim_active_process::<H, A>(alloc);
-                        return Err("vfsd hung before reaching ReadyWait");
-                    }
-                }
-                UserRunOutcome::Exited(_) | UserRunOutcome::Faulted { .. } => {
-                    let _ = self.reclaim_active_process::<H, A>(alloc);
-                    return Err("vfsd faulted or exited during startup");
-                }
-            }
-        }
+            alloc,
+        )?;
+        self.proc = Some(proc_inst);
+        Ok(pid)
     }
 
     fn step_process_once<H: ArchHal>(
@@ -999,27 +1141,7 @@ impl VfsServiceSupervisor {
         let Some(ref mut p) = self.proc else {
             return Err("vfsd process not running");
         };
-        if let Some(mut rv_cpu) = p.rv64_cpu.take() {
-            let mut ev = ServiceTrapEvent::None;
-            let out = step_rv64_service_slice::<H, ServiceProcessInstance>(
-                &mut rv_cpu,
-                p,
-                RV64_SLICE_INSN_BUDGET,
-                &mut ev,
-            );
-            p.ctx.pc = rv_cpu.pc;
-            p.ctx.sp = rv_cpu.x[2];
-            p.rv64_cpu = Some(rv_cpu);
-            Ok((out, ev))
-        } else {
-            let _hw_guard = SERVICE_HW_RUN_LOCK.lock();
-            begin_service_trap_scope();
-            H::register_syscall_hook(crate::sandbox_win::sandbox_syscall_bridge);
-            let out_res = H::run_user_context(&mut p.ctx, p.pt_root)
-                .map_err(|_| "HAL run_user_context failed for vfsd");
-            let ev = end_service_trap_scope();
-            out_res.map(|o| (o, ev))
-        }
+        step_headless_service_once::<H>(p)
     }
 
     fn handle_controlled_block_ipc<H: ArchHal, D: LbfsBlockDevice>(
@@ -1190,6 +1312,11 @@ impl VfsServiceSupervisor {
                         );
                         if let Some(ref mut p) = self.proc {
                             p.set_syscall_return(host_arch_id, rc);
+                        }
+                    }
+                    ServiceTrapEvent::NicIpcCall { .. } => {
+                        if let Some(ref mut p) = self.proc {
+                            p.set_syscall_return(H::user_code_arch_id(), E_BADCAP);
                         }
                     }
                     ServiceTrapEvent::ReplyWait { .. } => {
