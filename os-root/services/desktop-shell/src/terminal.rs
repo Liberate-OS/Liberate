@@ -96,6 +96,12 @@ pub enum VfsShellOp {
     MakeDir,
     WriteFile,
     Remove,
+    PkgListTerm,
+    PkgAvailTerm,
+    PkgInstallTerm,
+    PkgRemoveTerm,
+    VfsStatTerm,
+    VfsCrashTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -359,8 +365,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 21] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync",
+const BUILTIN_CMDS: [&str; 24] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -692,6 +698,14 @@ impl TerminalState {
                     TermLineTone::Normal,
                     "LBFS  : ls [dir] | cd <dir> | pwd | cat <path> | mkdir <dir> | write <path> <text> | rm <path> | df",
                 );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "Pkg   : pkg list | pkg avail | pkg install <file.lbp> | pkg remove <pkg_id>",
+                );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "VFSd  : vfs-stat | vfs-crash (user-space vfsd IPC & #PF self-heal)",
+                );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
             }
@@ -939,6 +953,37 @@ impl TerminalState {
                     TerminalKeyOutcome::Redraw
                 }
             }
+            "pkg" | "lbp" => {
+                let mutating = self.cmd_pkg(rest, ctx);
+                if mutating && ctx.live_vfs_active {
+                    TerminalKeyOutcome::RedrawAndSyncDisk
+                } else {
+                    TerminalKeyOutcome::Redraw
+                }
+            }
+            "vfs-stat" | "vfsd" => {
+                self.queue_vfsd_diag_op(VfsShellOp::VfsStatTerm, ctx);
+                TerminalKeyOutcome::Redraw
+            }
+            "vfs-crash" => {
+                self.queue_vfsd_diag_op(VfsShellOp::VfsCrashTerm, ctx);
+                TerminalKeyOutcome::Redraw
+            }
+            "vfs" => {
+                let (sub, _) = split_first_word(rest.trim());
+                match sub {
+                    "" | "stat" | "status" | "info" => {
+                        self.queue_vfsd_diag_op(VfsShellOp::VfsStatTerm, ctx);
+                    }
+                    "crash" | "fault" | "kill" => {
+                        self.queue_vfsd_diag_op(VfsShellOp::VfsCrashTerm, ctx);
+                    }
+                    _ => {
+                        self.push_text(TermLineTone::Error, "usage: vfs-stat | vfs-crash");
+                    }
+                }
+                TerminalKeyOutcome::Redraw
+            }
             _ => {
                 let mut err = TermLine::with_tone(TermLineTone::Error);
                 let _ = write!(err, "unknown command: '{}' (try 'help')", cmd);
@@ -948,6 +993,105 @@ impl TerminalState {
         }
     }
 
+
+    fn queue_vfsd_diag_op(&mut self, op: VfsShellOp, ctx: &TerminalRuntimeView) {
+        if ctx.live_vfs_active {
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(op, "/", &[]));
+        } else {
+            self.push_text(
+                TermLineTone::Muted,
+                "(offline VFS: mount block disk to query or fault-inject user-space vfsd)",
+            );
+        }
+    }
+
+    fn cmd_pkg(&mut self, args: &str, ctx: &TerminalRuntimeView) -> bool {
+        let (sub, sub_rest) = split_first_word(args.trim());
+        match sub {
+            "list" | "ls" => {
+                if ctx.live_vfs_active {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::PkgListTerm,
+                        "/apps/pkgs",
+                        &[],
+                    ));
+                } else {
+                    self.push_text(
+                        TermLineTone::Muted,
+                        "(offline VFS: mount LBFS disk to list installed .lbp packages)",
+                    );
+                }
+                false
+            }
+            "avail" | "repo" => {
+                if ctx.live_vfs_active {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::PkgAvailTerm,
+                        "/apps/pkgs",
+                        &[],
+                    ));
+                } else {
+                    self.push_text(
+                        TermLineTone::Muted,
+                        "(offline VFS: mount LBFS disk to browse /apps/pkgs/*.lbp)",
+                    );
+                }
+                false
+            }
+            "install" | "add" => {
+                let target = sub_rest.trim();
+                if target.is_empty() {
+                    self.push_text(TermLineTone::Error, "usage: pkg install <path_or_name.lbp>");
+                    return false;
+                }
+                if !ctx.live_vfs_active {
+                    self.push_text(TermLineTone::Error, "pkg install: live LBFS disk not mounted");
+                    return false;
+                }
+                if target.contains('/') {
+                    let mut norm = [0u8; MAX_TERM_VFS_PATH];
+                    let n = self.resolve_cmd_path(target, &mut norm);
+                    let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::PkgInstallTerm,
+                        pstr,
+                        &[],
+                    ));
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::PkgInstallTerm,
+                        target,
+                        &[],
+                    ));
+                }
+                true
+            }
+            "remove" | "rm" | "uninstall" => {
+                let pkg_id = sub_rest.trim();
+                if pkg_id.is_empty() {
+                    self.push_text(TermLineTone::Error, "usage: pkg remove <pkg_id>");
+                    return false;
+                }
+                if !ctx.live_vfs_active {
+                    self.push_text(TermLineTone::Error, "pkg remove: live LBFS disk not mounted");
+                    return false;
+                }
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::PkgRemoveTerm,
+                    pkg_id,
+                    &[],
+                ));
+                true
+            }
+            _ => {
+                self.push_text(
+                    TermLineTone::Accent,
+                    "Usage: pkg list | pkg avail | pkg install <file.lbp> | pkg remove <pkg_id>",
+                );
+                false
+            }
+        }
+    }
 
     fn cmd_cd(&mut self, args: &str, ctx: &TerminalRuntimeView) {
         let target = if args.trim().is_empty() { "/home" } else { args.trim() };
@@ -1466,5 +1610,29 @@ mod tests {
             term.handle_key_input(KEY_ENTER, 0, true, &ctx),
             TerminalKeyOutcome::RedrawAndSyncDisk
         );
+    }
+
+    #[test]
+    fn verify_step18a4_terminal_vfs_stat_and_crash_commands_queue_ops() {
+        let mut term = TerminalState::new();
+        let mut ctx = TerminalRuntimeView::default();
+        ctx.live_vfs_active = true;
+
+        let _ = term.paste_str("vfs-stat");
+        let _ = term.execute_current_input(&ctx);
+        let req1 = term.take_pending_vfs_request().expect("vfs-stat request");
+        assert_eq!(req1.op, VfsShellOp::VfsStatTerm);
+        assert!(req1.from_terminal);
+
+        let _ = term.paste_str("vfs-crash");
+        let _ = term.execute_current_input(&ctx);
+        let req2 = term.take_pending_vfs_request().expect("vfs-crash request");
+        assert_eq!(req2.op, VfsShellOp::VfsCrashTerm);
+        assert!(req2.from_terminal);
+
+        let _ = term.paste_str("vfs crash");
+        let _ = term.execute_current_input(&ctx);
+        let req3 = term.take_pending_vfs_request().expect("vfs crash subcommand");
+        assert_eq!(req3.op, VfsShellOp::VfsCrashTerm);
     }
 }

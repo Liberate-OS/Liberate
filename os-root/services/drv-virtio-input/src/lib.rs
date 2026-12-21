@@ -27,6 +27,10 @@ pub const KEY_ESC: u16 = 1;
 pub const KEY_ENTER: u16 = 28;
 pub const KEY_LEFTSHIFT: u16 = 42;
 pub const KEY_RIGHTSHIFT: u16 = 54;
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_LEFTALT: u16 = 56;
+pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_UP: u16 = 103;
 pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
@@ -75,6 +79,7 @@ pub struct VirtioInputDriver {
     cursor_x: i32,
     cursor_y: i32,
     modifiers: u8,
+    mod_key_bits: u8,
     pending_move: bool,
 }
 
@@ -92,6 +97,7 @@ impl VirtioInputDriver {
             cursor_x: (w / 2) as i32,
             cursor_y: (h / 2) as i32,
             modifiers: 0,
+            mod_key_bits: 0,
             pending_move: false,
         }
     }
@@ -252,12 +258,24 @@ impl VirtioInputDriver {
                     return;
                 }
 
-                if ev.code == KEY_LEFTSHIFT || ev.code == KEY_RIGHTSHIFT {
+                let mod_bit: u8 = match ev.code {
+                    KEY_LEFTSHIFT => 1 << 0,
+                    KEY_RIGHTSHIFT => 1 << 1,
+                    KEY_LEFTCTRL => 1 << 2,
+                    KEY_RIGHTCTRL => 1 << 3,
+                    KEY_LEFTALT => 1 << 4,
+                    KEY_RIGHTALT => 1 << 5,
+                    _ => 0,
+                };
+                if mod_bit != 0 {
                     if pressed {
-                        self.modifiers |= 1;
+                        self.mod_key_bits |= mod_bit;
                     } else {
-                        self.modifiers &= !1;
+                        self.mod_key_bits &= !mod_bit;
                     }
+                    self.modifiers = (if (self.mod_key_bits & 0x03) != 0 { 0x01 } else { 0 })
+                        | (if (self.mod_key_bits & 0x0C) != 0 { 0x02 } else { 0 })
+                        | (if (self.mod_key_bits & 0x30) != 0 { 0x04 } else { 0 });
                 }
 
                 // 忽略長按重複碼 (value == 2) 以免切換頁連跳，僅對單次按下/放開產生事件
@@ -399,5 +417,24 @@ mod tests {
         assert_eq!(msgs[2], InputEventMsg::KeyInput { keycode: KEY_LEFTMETA, modifiers: 0, pressed: true });
         assert_eq!(msgs[3], InputEventMsg::SemanticNav { action: NavAction::ToggleAllApps });
         assert_eq!(tr.notifies, 2);
+    }
+
+    #[test]
+    fn verify_ctrl_c_and_dual_ctrl_modifier_tracking() {
+        let mut drv = VirtioInputDriver::new(1024, 768);
+        let mut out = [InputEventMsg::PointerMove { x: 0, y: 0 }; 8];
+        let mut len = 0usize;
+
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: KEY_LEFTCTRL, value: 1 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: 46, value: 1 }, &mut out, &mut len); // C
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: KEY_RIGHTCTRL, value: 1 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: KEY_LEFTCTRL, value: 0 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: 46, value: 1 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: KEY_RIGHTCTRL, value: 0 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_KEY, code: 46, value: 1 }, &mut out, &mut len);
+
+        assert_eq!(out[1], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x02, pressed: true });
+        assert_eq!(out[4], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x02, pressed: true });
+        assert_eq!(out[6], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x00, pressed: true });
     }
 }

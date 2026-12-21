@@ -92,6 +92,7 @@ pub struct AppRegistryEntry {
     pub exec_path_len: u8,
     pub format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
     pub distro: abi::ipc_proto::LinuxDistroFlavor,
+    pub target_arch: abi::ipc_proto::TargetCpuArch,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -102,6 +103,7 @@ pub struct SandboxSpawnRequest {
     pub exec_path_len: u8,
     pub format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
     pub distro: abi::ipc_proto::LinuxDistroFlavor,
+    pub target_arch: abi::ipc_proto::TargetCpuArch,
 }
 
 impl SandboxSpawnRequest {
@@ -120,7 +122,13 @@ impl SandboxSpawnRequest {
             exec_path_len: len,
             format_hint,
             distro,
+            target_arch: abi::ipc_proto::TargetCpuArch::Any,
         }
+    }
+
+    pub const fn with_target_arch(mut self, target_arch: abi::ipc_proto::TargetCpuArch) -> Self {
+        self.target_arch = target_arch;
+        self
     }
 
     pub fn exec_path_str(&self) -> &str {
@@ -181,6 +189,7 @@ impl AppRegistryEntry {
         let mut exec_val: Option<&str> = None;
         let mut format_val: Option<&str> = None;
         let mut distro_val: Option<&str> = None;
+        let mut arch_val: Option<&str> = None;
 
         for raw_line in raw.lines() {
             let line = raw_line.trim();
@@ -205,6 +214,7 @@ impl AppRegistryEntry {
                 "exec" | "binary" => exec_val = Some(v),
                 "format" | "binfmt" => format_val = Some(v),
                 "distro" | "linux_distro" => distro_val = Some(v),
+                "arch" | "cpu" | "target_arch" => arch_val = Some(v),
                 _ => {}
             }
         }
@@ -283,6 +293,9 @@ impl AppRegistryEntry {
         let distro = distro_val
             .map(abi::ipc_proto::LinuxDistroFlavor::from_manifest_tag)
             .unwrap_or(abi::ipc_proto::LinuxDistroFlavor::Generic);
+        let target_arch = arch_val
+            .map(abi::ipc_proto::TargetCpuArch::from_manifest_tag)
+            .unwrap_or(abi::ipc_proto::TargetCpuArch::Any);
 
         Some(Self {
             id,
@@ -302,6 +315,7 @@ impl AppRegistryEntry {
             exec_path_len,
             format_hint,
             distro,
+            target_arch,
         })
     }
 }
@@ -653,6 +667,8 @@ struct SandboxSurfaceSlot {
     exec_format: abi::ipc_proto::BinaryFormatKind,
     distro: abi::ipc_proto::LinuxDistroFlavor,
     loaded_from_disk: bool,
+    guest_arch: abi::ipc_proto::TargetCpuArch,
+    emulated: bool,
     preempt_streak: u32,
     unresponsive: bool,
     pixels: alloc::boxed::Box<[u32; SANDBOX_CANVAS_PIXELS]>,
@@ -678,6 +694,8 @@ impl SandboxSurfaceSlot {
             exec_format: abi::ipc_proto::BinaryFormatKind::Elf64,
             distro: abi::ipc_proto::LinuxDistroFlavor::Generic,
             loaded_from_disk: false,
+            guest_arch: abi::ipc_proto::TargetCpuArch::Any,
+            emulated: false,
             preempt_streak: 0,
             unresponsive: false,
             pixels,
@@ -701,17 +719,44 @@ impl SandboxSurfaceSlot {
         } else {
             let fmt_badge = self.exec_format.badge_str();
             let src_tag = if self.loaded_from_disk { "Disk" } else { "Mem" };
-            if self.exec_format == abi::ipc_proto::BinaryFormatKind::Elf64
+            if (self.exec_format == abi::ipc_proto::BinaryFormatKind::Elf64
+                || self.exec_format == abi::ipc_proto::BinaryFormatKind::Elf32)
                 && self.distro != abi::ipc_proto::LinuxDistroFlavor::Generic
             {
+                if self.emulated {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!(
+                            "PID #{} · {}·{} · EMU({}) · F{}",
+                            self.pid,
+                            fmt_badge,
+                            self.distro.label(),
+                            self.guest_arch.short_badge(),
+                            self.frame_seq
+                        ),
+                    );
+                } else {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!(
+                            "PID #{} · {}·{} · {} · F{}",
+                            self.pid,
+                            fmt_badge,
+                            self.distro.label(),
+                            src_tag,
+                            self.frame_seq
+                        ),
+                    );
+                }
+            } else if self.emulated {
                 let _ = core::fmt::Write::write_fmt(
                     &mut s,
                     format_args!(
-                        "PID #{} · {}·{} · {} · F{}",
+                        "PID #{} · {} · {} · EMU({}) · F{}",
                         self.pid,
                         fmt_badge,
-                        self.distro.label(),
                         src_tag,
+                        self.guest_arch.short_badge(),
                         self.frame_seq
                     ),
                 );
@@ -1163,8 +1208,9 @@ pub struct LiberateDesktopShell {
     pending_sandbox_kills: Vec<u32>,
     pending_sandbox_pointers: Vec<(u32, i32, i32, u32)>,
     pending_sandbox_keys: Vec<(u32, u16, u8, bool)>,
+    kbd_mod_bits: u8,
     sandbox_painting_wid: Option<u32>,
-    sandbox_toast_buf: [u8; 96],
+    sandbox_toast_buf: [u8; 192],
     sandbox_toast_len: usize,
     sandbox_toast_ms: u32,
     windows: Vec<ManagedWindow>,
@@ -1310,8 +1356,9 @@ impl LiberateDesktopShell {
             pending_sandbox_kills: Vec::new(),
             pending_sandbox_pointers: Vec::new(),
             pending_sandbox_keys: Vec::new(),
+            kbd_mod_bits: 0,
             sandbox_painting_wid: None,
-            sandbox_toast_buf: [0u8; 96],
+            sandbox_toast_buf: [0u8; 192],
             sandbox_toast_len: 0,
             sandbox_toast_ms: 0,
             windows: Vec::new(),
@@ -1891,7 +1938,7 @@ impl LiberateDesktopShell {
         self.files_slots[self.active_files_slot].preview_len = p.len();
     }
 
-    fn submit_vfs_request(&mut self, req: VfsShellRequest, dirty: &mut DirtyRegionSet) {
+    pub fn submit_vfs_request(&mut self, req: VfsShellRequest, dirty: &mut DirtyRegionSet) {
         if self.live_vfs_active {
             self.pending_vfs_req = Some(req);
             dirty.mark_full();
@@ -1999,7 +2046,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }
@@ -5998,6 +6045,25 @@ impl LiberateDesktopShell {
         distro: abi::ipc_proto::LinuxDistroFlavor,
         dirty: &mut DirtyRegionSet,
     ) -> u32 {
+        self.launch_external_sandbox_full(
+            origin,
+            exec_path,
+            format_hint,
+            distro,
+            abi::ipc_proto::TargetCpuArch::Any,
+            dirty,
+        )
+    }
+
+    pub fn launch_external_sandbox_full(
+        &mut self,
+        origin: AppPersonalityOrigin,
+        exec_path: &str,
+        format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+        target_arch: abi::ipc_proto::TargetCpuArch,
+        dirty: &mut DirtyRegionSet,
+    ) -> u32 {
         let wid = self.launch_new_window(SystemAppId::Sandbox, dirty);
         if let Some(w) = self.windows.iter().find(|w| w.open && w.window_id == wid) {
             if let Some(s) = self.sandbox_slots.get_mut(w.instance_slot) {
@@ -6006,12 +6072,14 @@ impl LiberateDesktopShell {
                     s.exec_format = fmt;
                 }
                 s.distro = distro;
+                s.guest_arch = target_arch;
                 s.refresh_status_label();
             }
         }
         if let Some(last) = self.pending_sandbox_spawns.last_mut() {
             if last.window_id == wid {
-                *last = SandboxSpawnRequest::new(wid, origin, exec_path, format_hint, distro);
+                *last = SandboxSpawnRequest::new(wid, origin, exec_path, format_hint, distro)
+                    .with_target_arch(target_arch);
             }
         }
         wid
@@ -6157,6 +6225,28 @@ impl LiberateDesktopShell {
         loaded_from_disk: bool,
         dirty: &mut DirtyRegionSet,
     ) {
+        self.attach_sandbox_exec_meta_ext(
+            window_id,
+            exec_format,
+            distro,
+            loaded_from_disk,
+            abi::ipc_proto::TargetCpuArch::Any,
+            false,
+            dirty,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_sandbox_exec_meta_ext(
+        &mut self,
+        window_id: u32,
+        exec_format: abi::ipc_proto::BinaryFormatKind,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+        loaded_from_disk: bool,
+        guest_arch: abi::ipc_proto::TargetCpuArch,
+        emulated: bool,
+        dirty: &mut DirtyRegionSet,
+    ) {
         let Some(w) = self
             .windows
             .iter()
@@ -6169,6 +6259,8 @@ impl LiberateDesktopShell {
             s.exec_format = exec_format;
             s.distro = distro;
             s.loaded_from_disk = loaded_from_disk;
+            s.guest_arch = guest_arch;
+            s.emulated = emulated;
             s.refresh_status_label();
         }
         dirty.mark_dirty(w.current_display_rect());
@@ -6716,6 +6808,7 @@ impl LiberateDesktopShell {
                             u8,
                             Option<abi::ipc_proto::BinaryFormatKind>,
                             abi::ipc_proto::LinuxDistroFlavor,
+                            abi::ipc_proto::TargetCpuArch,
                         )> = None;
                         for card in self.compute_start_menu_cards_default() {
                             for (kind, r) in card.items {
@@ -6729,6 +6822,7 @@ impl LiberateDesktopShell {
                                                     ent.exec_path_len,
                                                     ent.format_hint,
                                                     ent.distro,
+                                                    ent.target_arch,
                                                 ));
                                             }
                                         }
@@ -6743,6 +6837,7 @@ impl LiberateDesktopShell {
                                                     el,
                                                     None,
                                                     abi::ipc_proto::LinuxDistroFlavor::Generic,
+                                                    abi::ipc_proto::TargetCpuArch::Any,
                                                 ));
                                             }
                                         }
@@ -6751,11 +6846,11 @@ impl LiberateDesktopShell {
                                 }
                             }
                         }
-                        if let Some((orig, eb, el, fmt, distro)) = hit_ext_req {
+                        if let Some((orig, eb, el, fmt, distro, t_arch)) = hit_ext_req {
                             let path_s = core::str::from_utf8(&eb[..(el as usize).min(eb.len())])
                                 .unwrap_or("");
-                            let _ = self.launch_external_sandbox_with_manifest(
-                                orig, path_s, fmt, distro, dirty,
+                            let _ = self.launch_external_sandbox_full(
+                                orig, path_s, fmt, distro, t_arch, dirty,
                             );
                             return true;
                         }
@@ -7031,6 +7126,26 @@ impl LiberateDesktopShell {
                 modifiers,
                 pressed,
             } => {
+                let mb: u8 = match keycode {
+                    42 => 1 << 0,  // KEY_LEFTSHIFT
+                    54 => 1 << 1,  // KEY_RIGHTSHIFT
+                    29 => 1 << 2,  // KEY_LEFTCTRL
+                    97 => 1 << 3,  // KEY_RIGHTCTRL
+                    56 => 1 << 4,  // KEY_LEFTALT
+                    100 => 1 << 5, // KEY_RIGHTALT
+                    _ => 0,
+                };
+                if mb != 0 {
+                    if pressed {
+                        self.kbd_mod_bits |= mb;
+                    } else {
+                        self.kbd_mod_bits &= !mb;
+                    }
+                }
+                let modifiers = modifiers
+                    | (if (self.kbd_mod_bits & 0x03) != 0 { 0x01 } else { 0 })
+                    | (if (self.kbd_mod_bits & 0x0C) != 0 { 0x02 } else { 0 })
+                    | (if (self.kbd_mod_bits & 0x30) != 0 { 0x04 } else { 0 });
                 if pressed && keycode == terminal::KEY_ESC {
                     if self.about_dialog_open {
                         self.close_about_dialog(dirty);

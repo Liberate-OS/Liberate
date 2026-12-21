@@ -11,6 +11,16 @@
 //!   任何斷電或半途損毀皆自動無損回滾至前一世代。
 //! - 預置標準目錄樹：`/sys`、`/apps`（含 `.lba` Manifest 鋪路多 OS Personality 啟動器，預留 `.lbp` 作安裝封包 鋪路多 OS Personality 啟動器）、`/home`、`/tmp`。
 
+pub mod pkg;
+pub use pkg::{
+    lbp_arch_label, lbp_arch_requires_emulation, InstalledPackageInfo, LbpError, LbpHeader,
+    LbpPackageView, LBP_ARCH_AARCH64, LBP_ARCH_ANY, LBP_ARCH_ARM32, LBP_ARCH_LOONGARCH64,
+    LBP_ARCH_MIPS32, LBP_ARCH_MIPS64, LBP_ARCH_PPC32, LBP_ARCH_PPC64, LBP_ARCH_RISCV32,
+    LBP_ARCH_RISCV64, LBP_ARCH_S390X, LBP_ARCH_SPARC32, LBP_ARCH_SPARC64, LBP_ARCH_X86_32,
+    LBP_ARCH_X86_64,
+    LBP_HEADER_BYTES, LBP_MAGIC, LBP_TRAILER_BYTES, LBP_VERSION,
+};
+
 pub const SECTOR_SIZE: usize = 512;
 pub const BLOCK_SECTORS: usize = 8;
 pub const BLOCK_SIZE: usize = SECTOR_SIZE * BLOCK_SECTORS; // 4,096 bytes
@@ -21,21 +31,28 @@ pub const LBFS_META_SLOT_B_LBA: u64 = 80; // 9 sectors: [80] superblock + [81..8
 pub const LBFS_DATA_START_LBA: u64 = 128; // 4 KiB CoW data blocks start here
 
 pub const LBFS_MAGIC: [u8; 8] = *b"LBFSv001";
-pub const LBFS_VERSION: u32 = 1;
+pub const LBFS_VERSION_V1: u32 = 1;
+pub const LBFS_VERSION: u32 = 2;
 
-pub const MAX_INODES: usize = 64;
+pub const MAX_INODES_V1: usize = 64;
+pub const MAX_INODES: usize = 112; // 14 sectors = 7,168 bytes，嚴格落在 Slot A (65..78) 與 Slot B (81..94)
 pub const INODE_WIRE_BYTES: usize = 64;
-pub const INODE_TABLE_BYTES: usize = MAX_INODES * INODE_WIRE_BYTES; // 4,096 bytes = 8 sectors
+pub const INODE_TABLE_BYTES_V1: usize = MAX_INODES_V1 * INODE_WIRE_BYTES; // 4,096 bytes = 8 sectors
+pub const INODE_TABLE_BYTES: usize = MAX_INODES * INODE_WIRE_BYTES; // 7,168 bytes = 14 sectors
 pub const MAX_NAME_BYTES: usize = 39;
-pub const MAX_BLOCKS_PER_FILE: usize = 4; // 單檔 16 KiB（v1 緊湊無堆疊溢位上限，後續可擴充間接區塊）
+pub const MAX_DIRECT_CONTIGUOUS_BLOCKS: usize = 4; // <= 16 KiB 優先使用零開銷連續直接區塊
+pub const MAX_BLOCKS_PER_FILE: usize = 1024; // 單間接區塊可索引 1,024 個 4 KiB 區塊 = 4 MiB 單檔上限
 pub const MAX_FILE_BYTES: usize = BLOCK_SIZE * MAX_BLOCKS_PER_FILE;
-pub const MAX_BITMAP_BYTES: usize = 128; // 最多追蹤 1,024 個 4 KiB 區塊 = 4 MiB 資料區
+pub const MAX_BITMAP_BYTES_V1: usize = 128;
+pub const MAX_BITMAP_BYTES: usize = 384; // 完整利用 Superblock [64..448]，追蹤 3,072 區塊 = 12 MiB 資料區
 pub const MAX_DATA_BLOCKS: usize = MAX_BITMAP_BYTES * 8;
 pub const ROOT_INODE_ID: u16 = 1;
 pub const INVALID_BLOCK: u16 = 0xFFFF;
 
 pub const INODE_FLAG_SYSTEM: u8 = 1 << 0;
 pub const INODE_FLAG_APP_MANIFEST: u8 = 1 << 1;
+pub const INODE_FLAG_INDIRECT: u8 = 1 << 2;
+pub const INODE_FLAG_PACKAGE: u8 = 1 << 3;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LbfsError {
@@ -223,6 +240,7 @@ struct Superblock {
     generation: u64,
     data_start_lba: u64,
     total_data_blocks: u32,
+    inode_count: u16,
     free_bitmap: [u8; MAX_BITMAP_BYTES],
     inode_table_hash: [u8; 32],
 }
@@ -233,6 +251,7 @@ impl Superblock {
             generation: 0,
             data_start_lba: LBFS_DATA_START_LBA,
             total_data_blocks: 0,
+            inode_count: MAX_INODES as u16,
             free_bitmap: [0u8; MAX_BITMAP_BYTES],
             inode_table_hash: [0u8; 32],
         }
@@ -258,7 +277,7 @@ impl Superblock {
             return Err(LbfsError::CorruptMetadata);
         }
         let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        if ver != LBFS_VERSION {
+        if ver != LBFS_VERSION_V1 && ver != LBFS_VERSION {
             return Err(LbfsError::CorruptMetadata);
         }
         let expected_hash = blake2s_256(&raw[..480]);
@@ -273,22 +292,30 @@ impl Superblock {
         ]);
         let total_data_blocks = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
         let max_inodes = u16::from_le_bytes([raw[32], raw[33]]);
+        let valid_inodes = (ver == LBFS_VERSION_V1 && max_inodes as usize == MAX_INODES_V1)
+            || (ver == LBFS_VERSION && max_inodes as usize == MAX_INODES);
         if generation == 0
             || data_start_lba < LBFS_DATA_START_LBA
             || total_data_blocks == 0
             || (total_data_blocks as usize) > MAX_DATA_BLOCKS
-            || max_inodes as usize != MAX_INODES
+            || !valid_inodes
         {
             return Err(LbfsError::CorruptMetadata);
         }
         let mut free_bitmap = [0u8; MAX_BITMAP_BYTES];
-        free_bitmap.copy_from_slice(&raw[64..64 + MAX_BITMAP_BYTES]);
+        let bm_len = if ver == LBFS_VERSION_V1 {
+            MAX_BITMAP_BYTES_V1
+        } else {
+            MAX_BITMAP_BYTES
+        };
+        free_bitmap[..bm_len].copy_from_slice(&raw[64..64 + bm_len]);
         let mut inode_table_hash = [0u8; 32];
         inode_table_hash.copy_from_slice(&raw[448..480]);
         Ok(Self {
             generation,
             data_start_lba,
             total_data_blocks,
+            inode_count: max_inodes,
             free_bitmap,
             inode_table_hash,
         })
@@ -412,6 +439,7 @@ impl LbfsVolume {
             generation: 0,
             data_start_lba: LBFS_DATA_START_LBA,
             total_data_blocks: avail_blocks,
+            inode_count: MAX_INODES as u16,
             free_bitmap: [0u8; MAX_BITMAP_BYTES],
             inode_table_hash: [0u8; 32],
         };
@@ -637,14 +665,32 @@ impl LbfsVolume {
             }
         }
 
+        let target_idx = match existing_idx {
+            Some(idx) => idx,
+            None => self.alloc_inode_slot()?,
+        };
+        let old_node = if existing_idx.is_some() {
+            Some(self.inodes[target_idx])
+        } else {
+            None
+        };
+
         let needed_blocks = if data.is_empty() {
             0usize
         } else {
             data.len().div_ceil(BLOCK_SIZE)
         };
 
-        // CoW 策略：先配置「全新的」連續空閒區塊並將資料寫入磁碟，絕不覆蓋舊資料區塊
-        let new_block_start = if needed_blocks > 0 {
+        // CoW 策略：先配置全新空閒區塊並落盤，絕不覆蓋舊資料；<=16KiB 優先連續直接區塊，大檔或碎裂自動啟用單間接索引區塊
+        let mut alloc_blks = [INVALID_BLOCK; MAX_BLOCKS_PER_FILE + 1];
+        let mut alloc_count = 0usize;
+        let mut final_flags = flags & !INODE_FLAG_INDIRECT;
+
+        let new_block_start = if needed_blocks == 0 {
+            INVALID_BLOCK
+        } else if needed_blocks <= MAX_DIRECT_CONTIGUOUS_BLOCKS
+            && self.find_free_contiguous_blocks(needed_blocks).is_ok()
+        {
             let start = self.find_free_contiguous_blocks(needed_blocks)?;
             let mut blk_buf = [0u8; BLOCK_SIZE];
             for bi in 0..needed_blocks {
@@ -654,30 +700,53 @@ impl LbfsVolume {
                 blk_buf[..copy_len].copy_from_slice(&data[off..off + copy_len]);
                 let lba = self.block_to_lba(start + bi);
                 dev.write_sectors_and_flush(lba, &blk_buf)?;
+                alloc_blks[bi] = (start + bi) as u16;
             }
+            alloc_count = needed_blocks;
             start as u16
         } else {
-            INVALID_BLOCK
-        };
+            // 單間接模式：1 個 4 KiB 間接索引區塊 + needed_blocks 個離散資料區塊
+            let total_need = needed_blocks + 1;
+            self.find_free_scattered_blocks(&mut alloc_blks[..total_need])?;
+            let indirect_blk = alloc_blks[0];
+            let mut blk_buf = [0u8; BLOCK_SIZE];
 
-        // 標記新區塊已用，準備更新 inode 與回收舊區塊（舊區塊直到新 Superblock 提交成功後才正式失效）
-        let mut old_start = INVALID_BLOCK;
-        let mut old_count = 0u16;
-
-        let target_idx = match existing_idx {
-            Some(idx) => {
-                old_start = self.inodes[idx].block_start;
-                old_count = self.inodes[idx].block_count;
-                idx
+            for bi in 0..needed_blocks {
+                blk_buf.fill(0);
+                let off = bi * BLOCK_SIZE;
+                let copy_len = (data.len() - off).min(BLOCK_SIZE);
+                blk_buf[..copy_len].copy_from_slice(&data[off..off + copy_len]);
+                let phys_blk = alloc_blks[1 + bi] as usize;
+                let lba = self.block_to_lba(phys_blk);
+                dev.write_sectors_and_flush(lba, &blk_buf)?;
             }
-            None => self.alloc_inode_slot()?,
+
+            blk_buf.fill(0);
+            for bi in 0..needed_blocks {
+                let b_idx = alloc_blks[1 + bi] as u32;
+                blk_buf[bi * 4..bi * 4 + 4].copy_from_slice(&b_idx.to_le_bytes());
+            }
+            let ind_lba = self.block_to_lba(indirect_blk as usize);
+            dev.write_sectors_and_flush(ind_lba, &blk_buf)?;
+
+            alloc_count = total_need;
+            final_flags |= INODE_FLAG_INDIRECT;
+            indirect_blk
         };
 
-        if needed_blocks > 0 {
-            self.mark_blocks(new_block_start as usize, needed_blocks, true);
+        let prev_bitmap = self.sb.free_bitmap;
+        let prev_inode = self.inodes[target_idx];
+
+        for &blk in &alloc_blks[..alloc_count] {
+            if blk != INVALID_BLOCK {
+                self.mark_blocks(blk as usize, 1, true);
+            }
         }
-        if old_start != INVALID_BLOCK && old_count > 0 {
-            self.mark_blocks(old_start as usize, old_count as usize, false);
+        if let Some(prev) = old_node {
+            if let Err(e) = self.free_inode_blocks(dev, &prev) {
+                self.sb.free_bitmap = prev_bitmap;
+                return Err(e);
+            }
         }
 
         let id = (target_idx as u16) + 1;
@@ -685,16 +754,84 @@ impl LbfsVolume {
         node.id = id;
         node.parent_id = parent_id;
         node.kind = NodeKind::File;
-        node.flags = flags;
+        node.flags = final_flags;
         node.block_start = new_block_start;
         node.block_count = needed_blocks as u16;
         node.size_bytes = data.len() as u32;
         node.mtime_secs = now_secs;
-        Self::set_inode_name(&mut node, leaf)?;
+        if let Err(e) = Self::set_inode_name(&mut node, leaf) {
+            self.sb.free_bitmap = prev_bitmap;
+            return Err(e);
+        }
         self.inodes[target_idx] = node;
 
-        self.commit(dev)?;
+        if let Err(e) = self.commit(dev) {
+            self.sb.free_bitmap = prev_bitmap;
+            self.inodes[target_idx] = prev_inode;
+            return Err(e);
+        }
         Ok(id)
+    }
+
+    /// 由指定位元組偏移分段讀取檔案（同時透明支援直接連續區塊與單間接大檔）
+    pub fn read_file_range<D: LbfsBlockDevice>(
+        &self,
+        dev: &mut D,
+        path: &str,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<usize, LbfsError> {
+        self.ensure_mounted()?;
+        let idx = self.resolve_path_idx(path)?;
+        let node = &self.inodes[idx];
+        if node.kind == NodeKind::Dir {
+            return Err(LbfsError::IsADirectory);
+        }
+        let file_size = node.size_bytes as usize;
+        if offset >= file_size || out.is_empty() || node.block_start == INVALID_BLOCK || node.block_count == 0 {
+            return Ok(0);
+        }
+        let total = (file_size - offset).min(out.len());
+        let is_indirect = (node.flags & INODE_FLAG_INDIRECT) != 0;
+        let mut ind_buf = [0u8; BLOCK_SIZE];
+        if is_indirect {
+            let ind_lba = self.block_to_lba(node.block_start as usize);
+            dev.read_sectors(ind_lba, &mut ind_buf)?;
+        }
+
+        let mut blk_buf = [0u8; BLOCK_SIZE];
+        let mut written = 0usize;
+        let blocks = node.block_count as usize;
+        let mut bi = offset / BLOCK_SIZE;
+        let mut in_blk_off = offset % BLOCK_SIZE;
+
+        while written < total && bi < blocks {
+            let phys_blk = if is_indirect {
+                let off = bi * 4;
+                if off + 4 > BLOCK_SIZE {
+                    return Err(LbfsError::CorruptMetadata);
+                }
+                u32::from_le_bytes([
+                    ind_buf[off],
+                    ind_buf[off + 1],
+                    ind_buf[off + 2],
+                    ind_buf[off + 3],
+                ]) as usize
+            } else {
+                (node.block_start as usize) + bi
+            };
+            if phys_blk >= (self.sb.total_data_blocks as usize) {
+                return Err(LbfsError::CorruptMetadata);
+            }
+            let lba = self.block_to_lba(phys_blk);
+            dev.read_sectors(lba, &mut blk_buf)?;
+            let take = (total - written).min(BLOCK_SIZE - in_blk_off);
+            out[written..written + take].copy_from_slice(&blk_buf[in_blk_off..in_blk_off + take]);
+            written += take;
+            bi += 1;
+            in_blk_off = 0;
+        }
+        Ok(written)
     }
 
     /// 讀取檔案完整內容至呼叫端緩衝區，回傳實際讀入位元組數
@@ -704,33 +841,10 @@ impl LbfsVolume {
         path: &str,
         out: &mut [u8],
     ) -> Result<usize, LbfsError> {
-        self.ensure_mounted()?;
-        let idx = self.resolve_path_idx(path)?;
-        let node = &self.inodes[idx];
-        if node.kind == NodeKind::Dir {
-            return Err(LbfsError::IsADirectory);
-        }
-        let total = (node.size_bytes as usize).min(out.len());
-        if total == 0 || node.block_start == INVALID_BLOCK || node.block_count == 0 {
-            return Ok(0);
-        }
-        let mut blk_buf = [0u8; BLOCK_SIZE];
-        let mut written = 0usize;
-        let blocks = node.block_count as usize;
-        for bi in 0..blocks {
-            if written >= total {
-                break;
-            }
-            let lba = self.block_to_lba((node.block_start as usize) + bi);
-            dev.read_sectors(lba, &mut blk_buf)?;
-            let take = (total - written).min(BLOCK_SIZE);
-            out[written..written + take].copy_from_slice(&blk_buf[..take]);
-            written += take;
-        }
-        Ok(written)
+        self.read_file_range(dev, path, 0, out)
     }
 
-    /// 刪除檔案或空目錄，並回收其磁碟區塊後原子提交
+    /// 刪除檔案或空目錄，並完整回收資料區塊與間接索引區塊後原子提交
     pub fn remove<D: LbfsBlockDevice>(&mut self, dev: &mut D, path: &str) -> Result<(), LbfsError> {
         self.ensure_mounted()?;
         let idx = self.resolve_path_idx(path)?;
@@ -745,19 +859,29 @@ impl LbfsVolume {
                 }
             }
         }
-        if node.block_start != INVALID_BLOCK && node.block_count > 0 {
-            self.mark_blocks(node.block_start as usize, node.block_count as usize, false);
-        }
+        let prev_bitmap = self.sb.free_bitmap;
+        self.free_inode_blocks(dev, &node)?;
         self.inodes[idx] = LbfsInode::free();
-        self.commit(dev)?;
+        if let Err(e) = self.commit(dev) {
+            self.sb.free_bitmap = prev_bitmap;
+            self.inodes[idx] = node;
+            return Err(e);
+        }
         Ok(())
     }
 
-    /// 回傳指定檔案目前佔用的起始資料區塊編號（供測試驗證 CoW 行為）
+    /// 回傳指定檔案目前佔用的起始資料區塊（或間接索引區塊）編號（供測試驗證 CoW 行為）
     pub fn file_block_start(&self, path: &str) -> Result<u16, LbfsError> {
         self.ensure_mounted()?;
         let idx = self.resolve_path_idx(path)?;
         Ok(self.inodes[idx].block_start)
+    }
+
+    /// 查詢指定檔案是否採用 LBFS v2 單間接區塊索引儲存
+    pub fn is_file_indirect(&self, path: &str) -> Result<bool, LbfsError> {
+        self.ensure_mounted()?;
+        let idx = self.resolve_path_idx(path)?;
+        Ok((self.inodes[idx].flags & INODE_FLAG_INDIRECT) != 0)
     }
 
     // -------------------------------------------------------------------------
@@ -817,6 +941,56 @@ impl LbfsVolume {
             }
         }
         Err(LbfsError::NoSpace)
+    }
+
+    fn find_free_scattered_blocks(&self, out: &mut [u16]) -> Result<(), LbfsError> {
+        let limit = (self.sb.total_data_blocks as usize).min(MAX_DATA_BLOCKS);
+        let mut found = 0usize;
+        for b in 0..limit {
+            if found >= out.len() {
+                break;
+            }
+            if !self.is_block_used(b) {
+                out[found] = b as u16;
+                found += 1;
+            }
+        }
+        if found < out.len() {
+            return Err(LbfsError::NoSpace);
+        }
+        Ok(())
+    }
+
+    fn free_inode_blocks<D: LbfsBlockDevice>(
+        &mut self,
+        dev: &mut D,
+        node: &LbfsInode,
+    ) -> Result<(), LbfsError> {
+        if node.block_start == INVALID_BLOCK || node.block_count == 0 {
+            return Ok(());
+        }
+        if (node.flags & INODE_FLAG_INDIRECT) == 0 {
+            self.mark_blocks(node.block_start as usize, node.block_count as usize, false);
+            return Ok(());
+        }
+        let mut ind_buf = [0u8; BLOCK_SIZE];
+        let ind_lba = self.block_to_lba(node.block_start as usize);
+        dev.read_sectors(ind_lba, &mut ind_buf)?;
+        let count = (node.block_count as usize).min(MAX_BLOCKS_PER_FILE);
+        for bi in 0..count {
+            let off = bi * 4;
+            let b_idx = u32::from_le_bytes([
+                ind_buf[off],
+                ind_buf[off + 1],
+                ind_buf[off + 2],
+                ind_buf[off + 3],
+            ]) as usize;
+            if b_idx < (self.sb.total_data_blocks as usize) {
+                self.mark_blocks(b_idx, 1, false);
+            }
+        }
+        self.mark_blocks(node.block_start as usize, 1, false);
+        Ok(())
     }
 
     fn alloc_inode_slot(&self) -> Result<usize, LbfsError> {
@@ -933,15 +1107,17 @@ impl LbfsVolume {
         dev.read_sectors(base_lba, &mut sb_raw)?;
         let sb = Superblock::decode(&sb_raw)?;
 
+        let inode_cnt = (sb.inode_count as usize).min(MAX_INODES);
+        let it_bytes = inode_cnt * INODE_WIRE_BYTES;
         let mut it_raw = [0u8; INODE_TABLE_BYTES];
-        dev.read_sectors(base_lba + 1, &mut it_raw)?;
-        let actual_it_hash = blake2s_256(&it_raw);
+        dev.read_sectors(base_lba + 1, &mut it_raw[..it_bytes])?;
+        let actual_it_hash = blake2s_256(&it_raw[..it_bytes]);
         if !ct_eq_32(&actual_it_hash, &sb.inode_table_hash) {
             return Err(LbfsError::CorruptMetadata);
         }
 
         let mut inodes = [LbfsInode::free(); MAX_INODES];
-        for i in 0..MAX_INODES {
+        for i in 0..inode_cnt {
             let mut entry = [0u8; INODE_WIRE_BYTES];
             entry.copy_from_slice(&it_raw[i * INODE_WIRE_BYTES..(i + 1) * INODE_WIRE_BYTES]);
             inodes[i] = LbfsInode::decode(&entry)?;
@@ -962,6 +1138,7 @@ impl LbfsVolume {
         };
 
         let it_raw = self.encode_inode_table();
+        self.sb.inode_count = MAX_INODES as u16;
         self.sb.inode_table_hash = blake2s_256(&it_raw);
         self.sb.generation = self.sb.generation.saturating_add(1);
         let sb_raw = self.sb.encode();
@@ -1341,5 +1518,186 @@ mod tests {
 
         let n3 = normalize_path("/home", "..", &mut buf).unwrap();
         assert_eq!(core::str::from_utf8(&buf[..n3]).unwrap(), "/");
+    }
+
+
+    extern crate std;
+
+    struct V2TestRamDisk {
+        sectors: std::vec::Vec<[u8; SECTOR_SIZE]>,
+    }
+
+    impl V2TestRamDisk {
+        fn new(sector_count: usize) -> Self {
+            Self {
+                sectors: std::vec![[0u8; SECTOR_SIZE]; sector_count],
+            }
+        }
+    }
+
+    impl LbfsBlockDevice for V2TestRamDisk {
+        fn capacity_sectors(&self) -> u64 {
+            self.sectors.len() as u64
+        }
+
+        fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), LbfsError> {
+            if dst.len() % SECTOR_SIZE != 0 {
+                return Err(LbfsError::IoError);
+            }
+            let n = dst.len() / SECTOR_SIZE;
+            let start = start_lba as usize;
+            if start + n > self.sectors.len() {
+                return Err(LbfsError::IoError);
+            }
+            for i in 0..n {
+                dst[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]
+                    .copy_from_slice(&self.sectors[start + i]);
+            }
+            Ok(())
+        }
+
+        fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), LbfsError> {
+            if src.len() % SECTOR_SIZE != 0 {
+                return Err(LbfsError::IoError);
+            }
+            let n = src.len() / SECTOR_SIZE;
+            let start = start_lba as usize;
+            if start + n > self.sectors.len() {
+                return Err(LbfsError::IoError);
+            }
+            for i in 0..n {
+                self.sectors[start + i]
+                    .copy_from_slice(&src[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verify_step16a_v2_large_indirect_file_fragmented_cow_and_reclaim() {
+        extern crate std;
+        let mut dev = V2TestRamDisk::new(8192); // 4 MiB RAM disk
+        let mut vol = LbfsVolume::new_unmounted();
+        let st0 = vol.mount_or_format(&mut dev, 1_797_300_000).expect("format v2");
+        assert_eq!(st0.max_inodes, MAX_INODES as u16);
+
+        // 製造磁碟碎裂：寫入 6 個小檔再刪除偶數檔，迫使大檔跨離散區塊配置
+        for i in 0..6u8 {
+            let p = std::format!("/tmp/frag{}.bin", i);
+            vol.write_file(&mut dev, &p, &[0xA0 + i; 4096], 1_797_300_001).unwrap();
+        }
+        for i in (0..6u8).step_by(2) {
+            let p = std::format!("/tmp/frag{}.bin", i);
+            vol.remove(&mut dev, &p).unwrap();
+        }
+        let baseline_used = vol.stats().used_blocks;
+
+        // 寫入 300 KiB 大檔（75 個資料區塊 + 1 個間接區塊 = 76 區塊）
+        let mut big_a = std::vec![0u8; 300 * 1024];
+        for (idx, b) in big_a.iter_mut().enumerate() {
+            *b = ((idx * 31 + 17) & 0xFF) as u8;
+        }
+        vol.write_file(&mut dev, "/apps/large-app.elf", &big_a, 1_797_300_010)
+            .expect("write 300 KiB indirect file");
+        assert!(vol.is_file_indirect("/apps/large-app.elf").unwrap());
+        assert_eq!(vol.stats().used_blocks, baseline_used + 76);
+
+        // 冷重啟重新掛載並驗證完整讀取與分段串流讀取
+        let mut vol2 = LbfsVolume::new_unmounted();
+        vol2.mount(&mut dev).expect("cold remount v2");
+        let mut rd_full = std::vec![0u8; big_a.len()];
+        assert_eq!(vol2.read_file(&mut dev, "/apps/large-app.elf", &mut rd_full).unwrap(), big_a.len());
+        assert_eq!(rd_full, big_a);
+
+        let mut slice_buf = [0u8; 5000];
+        let off = 123_456usize;
+        assert_eq!(
+            vol2.read_file_range(&mut dev, "/apps/large-app.elf", off, &mut slice_buf).unwrap(),
+            slice_buf.len()
+        );
+        assert_eq!(&slice_buf[..], &big_a[off..off + slice_buf.len()]);
+
+        // CoW 覆寫為 320 KiB（80 + 1 = 81 區塊），確認舊 76 區塊全數回收
+        let old_ind = vol2.file_block_start("/apps/large-app.elf").unwrap();
+        let big_b = std::vec![0x5Cu8; 320 * 1024];
+        vol2.write_file(&mut dev, "/apps/large-app.elf", &big_b, 1_797_300_020)
+            .expect("cow overwrite 320 KiB");
+        assert_ne!(vol2.file_block_start("/apps/large-app.elf").unwrap(), old_ind);
+        assert_eq!(vol2.stats().used_blocks, baseline_used + 81);
+
+        // 刪除大檔後驗證 100% 資料與間接區塊回收，無任何洩漏
+        vol2.remove(&mut dev, "/apps/large-app.elf").expect("remove large file");
+        assert_eq!(vol2.stats().used_blocks, baseline_used);
+    }
+
+    #[test]
+    fn verify_step16a_v1_to_v2_seamless_upgrade() {
+        extern crate std;
+        let mut dev = V2TestRamDisk::new(2048);
+        // 手動建構一個標準 LBFS v1（ver=1, max_inodes=64, 128B bitmap）的 Slot A 磁碟映像
+        let mut root = LbfsInode::free();
+        root.id = ROOT_INODE_ID;
+        root.parent_id = ROOT_INODE_ID;
+        root.kind = NodeKind::Dir;
+        root.flags = INODE_FLAG_SYSTEM;
+        root.name_len = 1;
+        root.name[0] = b'/';
+
+        let mut hello = LbfsInode::free();
+        hello.id = 2;
+        hello.parent_id = ROOT_INODE_ID;
+        hello.kind = NodeKind::File;
+        hello.block_start = 0;
+        hello.block_count = 1;
+        hello.size_bytes = 11;
+        hello.name_len = 9;
+        hello.name[..9].copy_from_slice(b"legacy.tx");
+
+        let mut blk0 = [0u8; BLOCK_SIZE];
+        blk0[..11].copy_from_slice(b"HELLO-V1-FS");
+        dev.write_sectors_and_flush(LBFS_DATA_START_LBA, &blk0).unwrap();
+
+        let mut it_v1 = [0u8; INODE_TABLE_BYTES_V1];
+        let mut e0 = [0u8; INODE_WIRE_BYTES];
+        let mut e1 = [0u8; INODE_WIRE_BYTES];
+        root.encode(&mut e0);
+        hello.encode(&mut e1);
+        it_v1[0..64].copy_from_slice(&e0);
+        it_v1[64..128].copy_from_slice(&e1);
+        let it_hash = blake2s_256(&it_v1);
+
+        let mut sb_v1 = [0u8; SECTOR_SIZE];
+        sb_v1[0..8].copy_from_slice(&LBFS_MAGIC);
+        sb_v1[8..12].copy_from_slice(&LBFS_VERSION_V1.to_le_bytes());
+        sb_v1[12..20].copy_from_slice(&1u64.to_le_bytes());
+        sb_v1[20..28].copy_from_slice(&LBFS_DATA_START_LBA.to_le_bytes());
+        sb_v1[28..32].copy_from_slice(&200u32.to_le_bytes());
+        sb_v1[32..34].copy_from_slice(&(MAX_INODES_V1 as u16).to_le_bytes());
+        sb_v1[64] = 0b0000_0001; // block 0 used
+        sb_v1[448..480].copy_from_slice(&it_hash);
+        let sb_hash = blake2s_256(&sb_v1[..480]);
+        sb_v1[480..512].copy_from_slice(&sb_hash);
+
+        dev.write_sectors_and_flush(LBFS_META_SLOT_A_LBA + 1, &it_v1).unwrap();
+        dev.write_sectors_and_flush(LBFS_META_SLOT_A_LBA, &sb_v1).unwrap();
+
+        // 以 LBFS v2 掛載既有 v1 磁碟，驗證舊檔完好且寫入大檔後無痛升級為 v2
+        let mut vol = LbfsVolume::new_unmounted();
+        let st = vol.mount(&mut dev).expect("mount legacy v1 disk");
+        assert_eq!(st.generation, 1);
+        let mut out = [0u8; 32];
+        let n = vol.read_file(&mut dev, "/legacy.tx", &mut out).unwrap();
+        assert_eq!(&out[..n], b"HELLO-V1-FS");
+
+        let big = std::vec![0x7Au8; 64 * 1024];
+        vol.write_file(&mut dev, "/upgraded.bin", &big, 1_797_300_099)
+            .expect("upgrade to v2 with 64 KiB file");
+        let mut vol2 = LbfsVolume::new_unmounted();
+        let st2 = vol2.mount(&mut dev).expect("remount upgraded v2");
+        assert_eq!(st2.generation, 2);
+        assert_eq!(st2.max_inodes, MAX_INODES as u16);
+        let mut out_big = std::vec![0u8; big.len()];
+        assert_eq!(vol2.read_file(&mut dev, "/upgraded.bin", &mut out_big).unwrap(), big.len());
+        assert_eq!(out_big, big);
     }
 }

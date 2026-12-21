@@ -3,7 +3,7 @@
 
 use services_compositor::{jelly_outer_bounds, DirtyRegionSet, JellyParams, JellySlot, Rect};
 
-pub const JELLY_SLOT_COUNT: usize = 26;
+pub const JELLY_SLOT_COUNT: usize = 30;
 
 /// 全系統支援滑鼠懸浮放大與邊緣磁吸果凍拉扯之互動按鈕槽位識別碼
 #[repr(usize)]
@@ -35,6 +35,10 @@ pub enum JellyBtnId {
     StartAppItem1 = 23,
     StartAppItem2 = 24,
     StartAppItem3 = 25,
+    TaskbarApp4 = 26,
+    TaskbarApp5 = 27,
+    TaskbarApp6 = 28,
+    TaskbarApp7 = 29,
 }
 
 impl JellyBtnId {
@@ -49,6 +53,10 @@ impl JellyBtnId {
             1 => Some(Self::TaskbarApp1),
             2 => Some(Self::TaskbarApp2),
             3 => Some(Self::TaskbarApp3),
+            4 => Some(Self::TaskbarApp4),
+            5 => Some(Self::TaskbarApp5),
+            6 => Some(Self::TaskbarApp6),
+            7 => Some(Self::TaskbarApp7),
             _ => None,
         }
     }
