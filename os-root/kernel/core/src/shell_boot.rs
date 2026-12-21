@@ -1211,6 +1211,49 @@ impl LiveDesktopSession {
         Some(out)
     }
 
+    fn net_term_log_line<H: ArchHal>(line: &services_desktop_shell::terminal::TermLine) {
+        H::debug_write_str("[NET-TERM] ");
+        H::debug_write_str(line.as_str());
+        H::debug_write_str("\n");
+    }
+
+    fn drain_net_requests_inner_with_net<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        net_backend: &mut B,
+    ) {
+        while let Some(req) = self.shell.take_pending_net_request() {
+            match req.op {
+                VfsShellOp::NetStatTerm => {
+                    self.handle_terminal_net_stat::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
+                VfsShellOp::NetPingTerm => {
+                    self.handle_terminal_net_ping::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetDnsTerm => {
+                    self.handle_terminal_net_dns::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetCrashTerm => {
+                    self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
+                _ => {}
+            }
+            self.check_and_announce_netd_recovery::<H>();
+        }
+    }
+
     fn format_net_err(e: crate::net_sup::NetServiceError) -> &'static str {
         use crate::net_sup::NetServiceError;
         match e {
@@ -1240,6 +1283,7 @@ impl LiveDesktopSession {
                 &mut l,
                 "[netd] mode=offline (stage sys-netd.lbp to enable user-space networking)",
             );
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -1262,6 +1306,7 @@ impl LiveDesktopSession {
                         if st.link_up { "UP" } else { "DOWN" }
                     ),
                 );
+                Self::net_term_log_line::<H>(&l1);
                 self.shell.terminal_mut_push_line(l1);
 
                 let mut l2 = TermLine::with_tone(TermLineTone::Normal);
@@ -1275,6 +1320,7 @@ impl LiveDesktopSession {
                         st.dns_server[0], st.dns_server[1], st.dns_server[2], st.dns_server[3]
                     ),
                 );
+                Self::net_term_log_line::<H>(&l2);
                 self.shell.terminal_mut_push_line(l2);
 
                 let mut l3 = TermLine::with_tone(TermLineTone::Muted);
@@ -1290,6 +1336,7 @@ impl LiveDesktopSession {
                         self.net_sup.total_reclaimed_frames()
                     ),
                 );
+                Self::net_term_log_line::<H>(&l3);
                 self.shell.terminal_mut_push_line(l3);
             }
             Err(e) => {
@@ -1298,6 +1345,7 @@ impl LiveDesktopSession {
                     &mut l,
                     format_args!("net-stat: {}", Self::format_net_err(e)),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
         }
@@ -1317,6 +1365,7 @@ impl LiveDesktopSession {
                 &mut l,
                 format_args!("ping: invalid IPv4 address '{}'", target),
             );
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -1324,6 +1373,7 @@ impl LiveDesktopSession {
         if !self.net_sup.is_online() {
             let mut l = TermLine::with_tone(TermLineTone::Error);
             let _ = core::fmt::Write::write_str(&mut l, "ping: user-space netd not active");
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -1351,6 +1401,7 @@ impl LiveDesktopSession {
                         rep.payload_len, rep.seq, rep.ttl, rep.rtt_ms
                     ),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
             Err(e) => {
@@ -1359,6 +1410,7 @@ impl LiveDesktopSession {
                     &mut l,
                     format_args!("ping {}: {}", target, Self::format_net_err(e)),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
         }
@@ -1375,6 +1427,7 @@ impl LiveDesktopSession {
         if !self.net_sup.is_online() {
             let mut l = TermLine::with_tone(TermLineTone::Error);
             let _ = core::fmt::Write::write_str(&mut l, "dns: user-space netd not active");
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -1400,6 +1453,7 @@ impl LiveDesktopSession {
                         rep.rtt_ms
                     ),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
             Err(e) => {
@@ -1408,6 +1462,7 @@ impl LiveDesktopSession {
                     &mut l,
                     format_args!("dns {}: {}", domain, Self::format_net_err(e)),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
         }
@@ -1426,6 +1481,7 @@ impl LiveDesktopSession {
                 &mut l,
                 "net-crash: user-space netd not active (stage sys-netd.lbp)",
             );
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -1447,6 +1503,7 @@ impl LiveDesktopSession {
                         rep.crashed_pid, rep.fault_vaddr
                     ),
                 );
+                Self::net_term_log_line::<H>(&l1);
                 self.shell.terminal_mut_push_line(l1);
 
                 let mut l2 = TermLine::with_tone(TermLineTone::Accent);
@@ -1457,6 +1514,7 @@ impl LiveDesktopSession {
                         rep.reclaimed_frames, rep.restarted_pid
                     ),
                 );
+                Self::net_term_log_line::<H>(&l2);
                 self.shell.terminal_mut_push_line(l2);
                 self.check_and_announce_netd_recovery::<H>();
             }
@@ -1466,6 +1524,7 @@ impl LiveDesktopSession {
                     &mut l,
                     format_args!("net-crash: {}", e),
                 );
+                Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
             }
         }
@@ -2028,6 +2087,7 @@ impl LiveDesktopSession {
     ) {
         self.ensure_user_vfsd_ready::<H, A>(alloc.as_deref_mut());
         self.ensure_user_netd_ready::<H, A>(alloc.as_deref_mut());
+        self.drain_net_requests_inner_with_net::<H, A, B>(alloc.as_deref_mut(), net_backend);
         if self.lbfs_mounted && !self.boot_pkgs_synced {
             self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
         }
@@ -3409,6 +3469,14 @@ impl LiveDesktopSession {
         }
         self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.ensure_user_netd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+        {
+            let mut live_net =
+                crate::net_sup::LiveVirtioNetBackend::<H>::new(monotonic_micros() / 1000);
+            self.drain_net_requests_inner_with_net::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                &mut live_net,
+            );
+        }
         if !self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
@@ -5731,11 +5799,8 @@ mod tests {
         assert_eq!(pid1, 1);
         let steady_frames = alloc.live;
 
-        // 首次呼叫先完成 LBFS 掛載（對齊 verify_step18a4）
-        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
-            &mut alloc, &mut disk, &mut nic,
-        );
-        assert!(session.lbfs_mounted);
+        // 刻意不預先掛載 LBFS：驗證未掛載前送出之 NetStatTerm 唔會被首次掛載覆蓋或阻塞
+        assert!(!session.lbfs_mounted);
 
         // 1) net-stat + ping 10.0.2.2 + dns liberate.os
         for (op, arg) in [
@@ -5761,6 +5826,7 @@ mod tests {
         }
         assert!(dump.contains("mode=user-space IPC") && dump.contains("pid=#1"), "net-stat dump:\n{}", dump);
         assert!(dump.contains("REPLY from 10.0.2.2"), "ping dump:\n{}", dump);
+        assert!(session.lbfs_mounted, "LBFS should mount cleanly alongside net-stat");
         assert!(dump.contains("DNS A liberate.os -> 10.0.2.2"), "dns dump:\n{}", dump);
 
         // 2) net-crash 觸發 #PF 自癒並驗證 Toast 與零洩漏

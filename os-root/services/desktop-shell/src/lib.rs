@@ -1755,6 +1755,24 @@ impl LiberateDesktopShell {
         self.pending_vfs_req.take()
     }
 
+    /// 僅取出排隊中的網路診斷／連線指令（供核心在 LBFS 掛載前與無磁碟環境下即時派發）
+    pub fn take_pending_net_request(&mut self) -> Option<VfsShellRequest> {
+        let is_net = matches!(
+            self.pending_vfs_req.as_ref().map(|r| r.op),
+            Some(
+                VfsShellOp::NetStatTerm
+                    | VfsShellOp::NetPingTerm
+                    | VfsShellOp::NetDnsTerm
+                    | VfsShellOp::NetCrashTerm
+            )
+        );
+        if is_net {
+            self.pending_vfs_req.take()
+        } else {
+            None
+        }
+    }
+
     pub fn set_live_vfs_state(&mut self, active: bool, fs_gen: u64, dirty: &mut DirtyRegionSet) {
         self.live_vfs_active = active;
         self.fs_generation = fs_gen;
@@ -1939,7 +1957,14 @@ impl LiberateDesktopShell {
     }
 
     pub fn submit_vfs_request(&mut self, req: VfsShellRequest, dirty: &mut DirtyRegionSet) {
-        if self.live_vfs_active {
+        let is_net = matches!(
+            req.op,
+            VfsShellOp::NetStatTerm
+                | VfsShellOp::NetPingTerm
+                | VfsShellOp::NetDnsTerm
+                | VfsShellOp::NetCrashTerm
+        );
+        if self.live_vfs_active || is_net {
             self.pending_vfs_req = Some(req);
             dirty.mark_full();
             return;
