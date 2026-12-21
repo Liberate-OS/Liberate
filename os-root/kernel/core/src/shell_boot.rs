@@ -318,6 +318,9 @@ pub struct LiveDesktopSession {
     last_synced_clipboard_seq: u32,
     host_arch_id: u16,
     boot_pkgs_synced: bool,
+    vfs_sup: crate::service_sup::VfsServiceSupervisor,
+    vfs_sup_boot_attempted: bool,
+    last_reported_vfs_restarts: u32,
 }
 
 pub const MAX_BOOT_LBP_MODULES: usize = 8;
@@ -348,6 +351,17 @@ static BOOT_LBP_MODULES: kernel_hal::sync::SpinLock<([BootLbpModule; MAX_BOOT_LB
     kernel_hal::sync::SpinLock::new(([BootLbpModule::empty(); MAX_BOOT_LBP_MODULES], 0));
 
 /// 由 Bootloader 註冊隨開機載入之 `.lbp` 套件模組（零 `unsafe` 靜態切片交接，掛載 LBFS 時自動同步至 `/apps/pkgs/`）
+/// 依檔名查詢隨開機載入之 `.lbp` 唯讀模組位元組（例如 `"sys-vfsd.lbp"`）
+pub fn find_boot_lbp_module(file_name: &str) -> Option<&'static [u8]> {
+    let (slots, count) = *BOOT_LBP_MODULES.lock();
+    for m in &slots[..count] {
+        if m.name_str() == file_name && !m.bytes.is_empty() {
+            return Some(m.bytes);
+        }
+    }
+    None
+}
+
 pub fn register_boot_lbp_module(file_name: &str, bytes: &'static [u8]) -> bool {
     let nb = file_name.as_bytes();
     if nb.is_empty()
@@ -469,7 +483,772 @@ const fn compile_time_host_arch_id() -> u16 {
     }
 }
 
+
+struct VfsDiagBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for VfsDiagBuf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let rem = self.buf.len().saturating_sub(self.len);
+        if rem == 0 {
+            return Ok(());
+        }
+        let b = s.as_bytes();
+        let mut n = b.len().min(rem);
+        while n > 0 && core::str::from_utf8(&b[..n]).is_err() {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn vfsd_debug_write_u64<H: ArchHal>(mut v: u64) {
+    let mut tmp = [0u8; 20];
+    if v == 0 {
+        H::debug_write_str("0");
+        return;
+    }
+    let mut i = tmp.len();
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&tmp[i..]) {
+        H::debug_write_str(s);
+    }
+}
+
+fn vfsd_debug_write_hex<H: ArchHal>(v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 18];
+    out[0] = b'0';
+    out[1] = b'x';
+    for i in 0..16 {
+        let nib = ((v >> ((15 - i) * 4)) & 0xF) as usize;
+        out[2 + i] = HEX[nib];
+    }
+    if let Ok(s) = core::str::from_utf8(&out) {
+        H::debug_write_str(s);
+    }
+}
+
+struct SvcRuntimeAlloc<'a, H: ArchHal, A: FrameAllocator> {
+    explicit: Option<&'a mut A>,
+    _hal: core::marker::PhantomData<H>,
+}
+
+impl<H: ArchHal, A: FrameAllocator> FrameAllocator for SvcRuntimeAlloc<'_, H, A> {
+    fn alloc_frame_4k(&mut self) -> Option<kernel_hal::PhysAddr> {
+        if let Some(ref mut a) = self.explicit {
+            a.alloc_frame_4k()
+        } else if has_global_pmm() {
+            let mut ga = GlobalPmmFrameAlloc::<H>::new();
+            ga.alloc_frame_4k()
+        } else {
+            None
+        }
+    }
+
+    fn free_frame_4k(&mut self, paddr: kernel_hal::PhysAddr) {
+        if let Some(ref mut a) = self.explicit {
+            a.free_frame_4k(paddr);
+        } else if has_global_pmm() {
+            let mut ga = GlobalPmmFrameAlloc::<H>::new();
+            ga.free_frame_4k(paddr);
+        }
+    }
+}
+
+/// 統一路由至 User-Space `vfsd` IPC（優先）或核心內建 `LbfsVolume`（無模組測試後備）
+struct DualVfs<'a, H: ArchHal, A: FrameAllocator> {
+    fallback_lbfs: &'a mut services_vfs_server::LbfsVolume,
+    vfs_sup: &'a mut crate::service_sup::VfsServiceSupervisor,
+    alloc: SvcRuntimeAlloc<'a, H, A>,
+    now_s: u64,
+}
+
+impl<'a, H: ArchHal, A: FrameAllocator> DualVfs<'a, H, A> {
+    fn new(
+        fallback_lbfs: &'a mut services_vfs_server::LbfsVolume,
+        vfs_sup: &'a mut crate::service_sup::VfsServiceSupervisor,
+        explicit_alloc: Option<&'a mut A>,
+        now_s: u64,
+    ) -> Self {
+        Self {
+            fallback_lbfs,
+            vfs_sup,
+            alloc: SvcRuntimeAlloc {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            },
+            now_s,
+        }
+    }
+
+    fn mount_or_format<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        now_secs: u64,
+    ) -> Result<services_vfs_server::VolumeStats, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .mount_or_format::<H, _, B>(&mut self.alloc, dev, now_secs)
+        } else {
+            self.fallback_lbfs.mount_or_format(dev, now_secs)
+        }
+    }
+
+    fn ensure_default_app_manifests<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        now_secs: u64,
+    ) -> Result<bool, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .ensure_default_app_manifests::<H, _, B>(&mut self.alloc, dev, now_secs)
+        } else {
+            self.fallback_lbfs.ensure_default_app_manifests(dev, now_secs)
+        }
+    }
+
+    fn stat<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+    ) -> Result<services_vfs_server::DirEntry, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .stat::<H, _, B>(&mut self.alloc, dev, path, self.now_s)
+        } else {
+            let _ = dev;
+            self.fallback_lbfs.stat(path)
+        }
+    }
+
+    fn list_dir<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        out: &mut [services_vfs_server::DirEntry],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .list_dir::<H, _, B>(&mut self.alloc, dev, path, out, self.now_s)
+        } else {
+            let _ = dev;
+            self.fallback_lbfs.list_dir(path, out)
+        }
+    }
+
+    fn mkdir<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .mkdir::<H, _, B>(&mut self.alloc, dev, path, now_secs)
+        } else {
+            self.fallback_lbfs.mkdir(dev, path, now_secs)
+        }
+    }
+
+    fn write_file<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        data: &[u8],
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .write_file::<H, _, B>(&mut self.alloc, dev, path, data, now_secs)
+        } else {
+            self.fallback_lbfs.write_file(dev, path, data, now_secs)
+        }
+    }
+
+    fn write_file_with_flags<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        data: &[u8],
+        flags: u8,
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup.write_file_with_flags::<H, _, B>(
+                &mut self.alloc,
+                dev,
+                path,
+                data,
+                flags,
+                now_secs,
+            )
+        } else {
+            self.fallback_lbfs
+                .write_file_with_flags(dev, path, data, flags, now_secs)
+        }
+    }
+
+    fn read_file_range<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup.read_file_range::<H, _, B>(
+                &mut self.alloc,
+                dev,
+                path,
+                offset,
+                out,
+                self.now_s,
+            )
+        } else {
+            self.fallback_lbfs.read_file_range(dev, path, offset, out)
+        }
+    }
+
+    fn read_file<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .read_file::<H, _, B>(&mut self.alloc, dev, path, out, self.now_s)
+        } else {
+            self.fallback_lbfs.read_file(dev, path, out)
+        }
+    }
+
+    fn remove<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        path: &str,
+    ) -> Result<(), services_vfs_server::LbfsError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .remove::<H, _, B>(&mut self.alloc, dev, path, self.now_s)
+        } else {
+            self.fallback_lbfs.remove(dev, path)
+        }
+    }
+
+    fn list_installed_packages<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        out: &mut [services_vfs_server::InstalledPackageInfo],
+    ) -> Result<usize, services_vfs_server::LbpError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .list_installed_packages::<H, _, B>(&mut self.alloc, dev, out, self.now_s)
+        } else {
+            self.fallback_lbfs.list_installed_packages(dev, out)
+        }
+    }
+
+    fn install_lbp_from_path<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        lbp_path: &str,
+        scratch: &mut [u8],
+        host_arch_id: u16,
+        now_secs: u64,
+    ) -> Result<services_vfs_server::InstalledPackageInfo, services_vfs_server::LbpError> {
+        if self.vfs_sup.is_online() {
+            let _ = scratch;
+            self.vfs_sup.install_lbp_from_path::<H, _, B>(
+                &mut self.alloc,
+                dev,
+                lbp_path,
+                host_arch_id,
+                now_secs,
+            )
+        } else {
+            self.fallback_lbfs
+                .install_lbp_from_path(dev, lbp_path, scratch, host_arch_id, now_secs)
+        }
+    }
+
+    fn remove_lbp_package<B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        dev: &mut B,
+        pkg_id: &str,
+    ) -> Result<(), services_vfs_server::LbpError> {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup
+                .remove_lbp_package::<H, _, B>(&mut self.alloc, dev, pkg_id, self.now_s)
+        } else {
+            self.fallback_lbfs.remove_lbp_package(dev, pkg_id)
+        }
+    }
+}
+
 impl LiveDesktopSession {
+    /// 手動自指定 `sys-vfsd.lbp` 位元組啟動 User-Space `vfsd`（供宿主機與整合測試使用）
+    pub fn boot_user_vfsd_from_lbp<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        raw_lbp: &[u8],
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
+        self.vfs_sup_boot_attempted = true;
+        self.vfs_sup.boot_from_lbp_bytes::<H, A>(raw_lbp, alloc)
+    }
+
+    pub fn user_vfsd_active_pid(&self) -> Option<u32> {
+        self.vfs_sup.active_pid()
+    }
+
+    pub const fn user_vfsd_restart_count(&self) -> u32 {
+        self.vfs_sup.restart_count()
+    }
+
+    pub fn shutdown_user_vfsd<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
+        self.vfs_sup.shutdown_and_free_all::<H, A>(alloc)
+    }
+
+    fn active_vfs_generation(&self) -> u64 {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup.stats().generation
+        } else {
+            self.lbfs.stats().generation
+        }
+    }
+
+    fn active_vfs_stats(&self) -> services_vfs_server::VolumeStats {
+        if self.vfs_sup.is_online() {
+            self.vfs_sup.stats()
+        } else {
+            self.lbfs.stats()
+        }
+    }
+
+    fn dual_mount_or_format<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        now_secs: u64,
+    ) -> Result<services_vfs_server::VolumeStats, services_vfs_server::LbfsError> {
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
+            .mount_or_format(dev, now_secs)
+    }
+
+    fn dual_stat<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+    ) -> Result<services_vfs_server::DirEntry, services_vfs_server::LbfsError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s).stat(dev, path)
+    }
+
+    fn dual_list_dir<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        out: &mut [services_vfs_server::DirEntry],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
+            .list_dir(dev, path, out)
+    }
+
+    fn dual_mkdir<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
+            .mkdir(dev, path, now_secs)
+    }
+
+    fn dual_write_file<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        data: &[u8],
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
+            .write_file(dev, path, data, now_secs)
+    }
+
+    fn dual_write_file_with_flags<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: services_vfs_server::LbfsBlockDevice,
+    >(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        data: &[u8],
+        flags: u8,
+        now_secs: u64,
+    ) -> Result<u16, services_vfs_server::LbfsError> {
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
+            .write_file_with_flags(dev, path, data, flags, now_secs)
+    }
+
+    fn dual_read_file_range<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: services_vfs_server::LbfsBlockDevice,
+    >(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
+            .read_file_range(dev, path, offset, out)
+    }
+
+    fn dual_read_file<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
+            .read_file(dev, path, out)
+    }
+
+    fn dual_remove<H: ArchHal, A: FrameAllocator, B: services_vfs_server::LbfsBlockDevice>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        path: &str,
+    ) -> Result<(), services_vfs_server::LbfsError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s).remove(dev, path)
+    }
+
+    fn dual_list_installed_packages<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: services_vfs_server::LbfsBlockDevice,
+    >(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        out: &mut [services_vfs_server::InstalledPackageInfo],
+    ) -> Result<usize, services_vfs_server::LbpError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
+            .list_installed_packages(dev, out)
+    }
+
+    fn dual_install_lbp_from_path<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: services_vfs_server::LbfsBlockDevice,
+    >(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        lbp_path: &str,
+        scratch: &mut [u8],
+        host_arch_id: u16,
+        now_secs: u64,
+    ) -> Result<services_vfs_server::InstalledPackageInfo, services_vfs_server::LbpError> {
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
+            .install_lbp_from_path(dev, lbp_path, scratch, host_arch_id, now_secs)
+    }
+
+    fn dual_remove_lbp_package<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: services_vfs_server::LbfsBlockDevice,
+    >(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut B,
+        pkg_id: &str,
+    ) -> Result<(), services_vfs_server::LbpError> {
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
+            .remove_lbp_package(dev, pkg_id)
+    }
+
+    fn ensure_user_vfsd_ready<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+    ) {
+        if self.vfs_sup.is_online() || self.vfs_sup_boot_attempted {
+            return;
+        }
+        if explicit_alloc.is_none() && !has_global_pmm() {
+            return;
+        }
+        if find_boot_lbp_module("sys-vfsd.lbp").is_none() {
+            self.vfs_sup_boot_attempted = true;
+            return;
+        }
+        self.vfs_sup_boot_attempted = true;
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.vfs_sup.boot_from_staged_module::<H, _>(&mut rt_alloc) {
+            Ok(pid) => {
+                H::debug_write_str(
+                    "[VFSD] User-Space VFS service online (isolated VMAR + SHM IPC) | pid=",
+                );
+                vfsd_debug_write_u64::<H>(pid as u64);
+                H::debug_write_str("\n");
+            }
+            Err(e) => {
+                H::debug_write_str("[VFSD] WARN: fallback to in-kernel LBFS: ");
+                H::debug_write_str(e);
+                H::debug_write_str("\n");
+            }
+        }
+    }
+
+    fn check_and_announce_vfsd_recovery<H: ArchHal>(&mut self) {
+        let cur = self.vfs_sup.restart_count();
+        if cur <= self.last_reported_vfs_restarts {
+            return;
+        }
+        self.last_reported_vfs_restarts = cur;
+        if let Some(rep) = self.vfs_sup.last_crash_report() {
+            let gen_now = self.active_vfs_generation();
+            H::debug_write_str("[VFSD-SELF-HEAL] Crash isolated & auto-restarted | old_pid=");
+            vfsd_debug_write_u64::<H>(rep.crashed_pid as u64);
+            H::debug_write_str(" new_pid=");
+            vfsd_debug_write_u64::<H>(rep.restarted_pid as u64);
+            H::debug_write_str(" fault_va=");
+            vfsd_debug_write_hex::<H>(rep.fault_vaddr);
+            H::debug_write_str(" reclaimed_pages=");
+            vfsd_debug_write_u64::<H>(rep.reclaimed_frames as u64);
+            H::debug_write_str(" lbfs_gen=");
+            vfsd_debug_write_u64::<H>(gen_now);
+            H::debug_write_str("\n");
+
+            let mut raw = [0u8; 180];
+            let msg_len = {
+                let mut f = VfsDiagBuf {
+                    buf: &mut raw,
+                    len: 0,
+                };
+                let _ = core::fmt::Write::write_fmt(
+                    &mut f,
+                    format_args!(
+                        "vfsd PID #{} #PF @ 0x{:X} isolated — auto-restarted PID #{} ({} pages freed, gen #{})",
+                        rep.crashed_pid,
+                        rep.fault_vaddr,
+                        rep.restarted_pid,
+                        rep.reclaimed_frames,
+                        gen_now
+                    ),
+                );
+                f.len
+            };
+            let note =
+                core::str::from_utf8(&raw[..msg_len]).unwrap_or("vfsd #PF isolated & restarted");
+            self.shell.notify_sandbox_toast(note, &mut self.dirty);
+            self.animating = true;
+        }
+    }
+
+    fn handle_terminal_vfs_stat<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        dev: &mut D,
+        now_s: u64,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if self.vfs_sup.is_online() {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            };
+            let mut adapter = LbfsBlkAdapter(dev);
+            let ping_info = self
+                .vfs_sup
+                .ping::<H, _, _>(&mut rt_alloc, &mut adapter, now_s)
+                .unwrap_or((0, 0));
+            let _ = self
+                .vfs_sup
+                .refresh_stats::<H, _, _>(&mut rt_alloc, &mut adapter, now_s);
+            let pid = self.vfs_sup.active_pid().unwrap_or(0);
+            let arch_lbl = self
+                .vfs_sup
+                .active_guest_arch()
+                .map(|a| a.label())
+                .unwrap_or("native");
+            let st = self.vfs_sup.stats();
+            let slot_ch = if st.active_slot == 0 { 'A' } else { 'B' };
+
+            let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l1,
+                format_args!(
+                    "[vfsd] user-space IPC | pid=#{} [{}] | rpc={} remnt={}",
+                    pid, arch_lbl, ping_info.0, ping_info.1
+                ),
+            );
+            self.shell.terminal_mut_push_line(l1);
+
+            let mut l2 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l2,
+                format_args!(
+                    "lbfs : gen=#{} slot={} | blk={}/{} | ino={}/{}",
+                    st.generation,
+                    slot_ch,
+                    st.used_blocks,
+                    st.total_blocks,
+                    st.used_inodes,
+                    st.max_inodes
+                ),
+            );
+            self.shell.terminal_mut_push_line(l2);
+
+            let mut l3 = TermLine::with_tone(TermLineTone::Muted);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l3,
+                format_args!(
+                    "heal : crashes={} | restarts={} | freed={} pages",
+                    self.vfs_sup.crash_count(),
+                    self.vfs_sup.restart_count(),
+                    self.vfs_sup.total_reclaimed_frames()
+                ),
+            );
+            self.shell.terminal_mut_push_line(l3);
+            self.check_and_announce_vfsd_recovery::<H>();
+        } else {
+            let st = self.active_vfs_stats();
+            let slot_ch = if st.active_slot == 0 { 'A' } else { 'B' };
+            let mut l1 = TermLine::with_tone(TermLineTone::Muted);
+            let _ = core::fmt::Write::write_str(
+                &mut l1,
+                "[vfsd] mode=in-kernel fallback (sys-vfsd.lbp not staged)",
+            );
+            self.shell.terminal_mut_push_line(l1);
+
+            let mut l2 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l2,
+                format_args!(
+                    "lbfs : gen=#{} slot={} | blk={}/{} | ino={}/{}",
+                    st.generation,
+                    slot_ch,
+                    st.used_blocks,
+                    st.total_blocks,
+                    st.used_inodes,
+                    st.max_inodes
+                ),
+            );
+            self.shell.terminal_mut_push_line(l2);
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_vfs_crash<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        dev: &mut D,
+        now_s: u64,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.vfs_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "vfs-crash: user-space vfsd not active (stage sys-vfsd.lbp)",
+            );
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        let crash_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            let r = self
+                .vfs_sup
+                .inject_debug_crash::<H, _, _>(&mut rt_alloc, &mut adapter);
+            if r.is_ok() {
+                let _ = self
+                    .vfs_sup
+                    .refresh_stats::<H, _, _>(&mut rt_alloc, &mut adapter, now_s);
+            }
+            r
+        };
+
+        match crash_res {
+            Ok(rep) => {
+                let gen_now = self.active_vfs_generation();
+                self.shell
+                    .set_live_vfs_state(true, gen_now, &mut self.dirty);
+
+                let mut l1 = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "[FAULT] vfsd pid=#{} #PF @ 0x{:x} isolated (kernel safe)",
+                        rep.crashed_pid, rep.fault_vaddr
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "[HEAL ] freed {} pages -> restarted vfsd pid=#{} [READY]",
+                        rep.reclaimed_frames, rep.restarted_pid
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l2);
+
+                let mut l3 = TermLine::with_tone(TermLineTone::Normal);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l3,
+                    format_args!(
+                        "[LBFS ] endpoint kept | auto-remounted gen=#{} (0 loss)",
+                        gen_now
+                    ),
+                );
+                self.shell.terminal_mut_push_line(l3);
+
+                self.check_and_announce_vfsd_recovery::<H>();
+            }
+            Err(e) => {
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(&mut err, format_args!("vfs-crash err: {}", e));
+                self.shell.terminal_mut_push_line(err);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
     pub const fn shell(&self) -> &LiberateDesktopShell {
         &self.shell
     }
@@ -597,6 +1376,14 @@ impl LiveDesktopSession {
         &mut self,
         dev: &mut D,
     ) -> Result<u64, DiskPersistError> {
+        self.restore_from_block_device_with_hal::<kernel_hal::MockHal, D>(dev)
+    }
+
+    pub fn restore_from_block_device_with_hal<H: ArchHal, D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<u64, DiskPersistError> {
+        self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.disk_sectors = dev.capacity_sectors();
         let loaded = load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, None)?;
         self.disk_generation = loaded.generation;
@@ -604,13 +1391,14 @@ impl LiveDesktopSession {
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         let mount_res = {
             let mut adapter = LbfsBlkAdapter(dev);
-            self.lbfs.mount_or_format(&mut adapter, now_s)
+            self.dual_mount_or_format::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut adapter, now_s)
         };
+        self.check_and_announce_vfsd_recovery::<H>();
         if let Ok(st) = mount_res {
             self.lbfs_mounted = true;
             self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
-            self.sync_app_registry_from_lbfs(dev);
-            self.refresh_shell_dir(dev, "/");
+            self.sync_app_registry_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, dev);
+            self.refresh_shell_dir_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, dev, "/");
         }
         Ok(loaded.generation)
     }
@@ -636,20 +1424,36 @@ impl LiveDesktopSession {
             self.shell.notify_terminal_sync_done(new_gen, &mut self.dirty);
         }
         if self.lbfs_mounted && self.shell.take_vfs_disk_dirty() {
-            let _ = self.lbfs.stat("/");
+            {
+                let mut adapter = LbfsBlkAdapter(dev);
+                let _ = self.dual_stat::<
+                    kernel_hal::MockHal,
+                    GlobalPmmFrameAlloc<kernel_hal::MockHal>,
+                    _,
+                >(None, &mut adapter, "/");
+            }
             self.refresh_current_shell_dir(dev);
         }
         Ok(new_gen)
     }
 
 
-    fn refresh_shell_dir<D: BlockDeviceIo>(&mut self, dev: &mut D, path: &str) {
-        let _ = dev;
+    fn refresh_shell_dir_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+        path: &str,
+    ) {
         if !self.lbfs_mounted {
             return;
         }
         let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
-        if let Ok(n) = self.lbfs.list_dir(path, &mut raw_entries) {
+        let ls_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_list_dir::<H, A, _>(alloc, &mut adapter, path, &mut raw_entries)
+        };
+        self.check_and_announce_vfsd_recovery::<H>();
+        if let Ok(n) = ls_res {
             let mut snaps = [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES];
             for i in 0..n {
                 let e = &raw_entries[i];
@@ -660,32 +1464,68 @@ impl LiveDesktopSession {
                 };
                 snaps[i] = VfsEntrySnapshot::from_name(kind, e.flags, e.size_bytes, e.name_str());
             }
-            let gen_now = self.lbfs.stats().generation;
-            self.shell.apply_vfs_dir_result(path, &snaps[..n], gen_now, &mut self.dirty);
+            let gen_now = self.active_vfs_generation();
+            self.shell
+                .apply_vfs_dir_result(path, &snaps[..n], gen_now, &mut self.dirty);
         }
     }
 
     fn refresh_current_shell_dir<D: BlockDeviceIo>(&mut self, dev: &mut D) {
-        let mut cwd_buf = [0u8; MAX_TERM_VFS_PATH];
-        let b = self.shell.vfs_cwd_str().as_bytes();
-        let n = b.len().min(MAX_TERM_VFS_PATH);
-        cwd_buf[..n].copy_from_slice(&b[..n]);
-        let cwd_s = core::str::from_utf8(&cwd_buf[..n]).unwrap_or("/");
-        self.refresh_shell_dir(dev, cwd_s);
+        self.refresh_current_shell_dir_inner::<
+            kernel_hal::MockHal,
+            GlobalPmmFrameAlloc<kernel_hal::MockHal>,
+            D,
+        >(None, dev);
     }
 
-    /// 掃描真實 LBFS `/apps/*.lba` 描述檔並動態更新桌面與 Start Menu 應用程式註冊表
+    fn refresh_current_shell_dir_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        let mut cwd_buf = [0u8; MAX_TERM_VFS_PATH];
+        let cwd_s = self.shell.vfs_cwd_str();
+        let n = cwd_s.len().min(MAX_TERM_VFS_PATH);
+        cwd_buf[..n].copy_from_slice(&cwd_s.as_bytes()[..n]);
+        let path = core::str::from_utf8(&cwd_buf[..n]).unwrap_or("/");
+        let target = if path.is_empty() { "/" } else { path };
+        self.refresh_shell_dir_inner::<H, A, D>(alloc, dev, target);
+    }
+
     pub fn sync_app_registry_from_lbfs<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        self.sync_app_registry_inner::<
+            kernel_hal::MockHal,
+            GlobalPmmFrameAlloc<kernel_hal::MockHal>,
+            D,
+        >(None, dev);
+    }
+
+    fn sync_app_registry_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
         if !self.lbfs_mounted {
             return;
         }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         {
             let mut adapter = LbfsBlkAdapter(dev);
-            let _ = self.lbfs.ensure_default_app_manifests(&mut adapter, now_s);
+            let _ = DualVfs::<H, A>::new(
+                &mut self.lbfs,
+                &mut self.vfs_sup,
+                alloc.as_deref_mut(),
+                now_s,
+            )
+            .ensure_default_app_manifests(&mut adapter, now_s);
         }
         let mut raw_entries = [services_vfs_server::DirEntry::empty(); 32];
-        let Ok(cnt) = self.lbfs.list_dir("/apps", &mut raw_entries) else {
+        let ls_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_list_dir::<H, A, _>(alloc.as_deref_mut(), &mut adapter, "/apps", &mut raw_entries)
+        };
+        let Ok(cnt) = ls_res else {
+            self.check_and_announce_vfsd_recovery::<H>();
             return;
         };
         self.shell.begin_app_registry_reload();
@@ -712,7 +1552,12 @@ impl LiveDesktopSession {
             };
             let rd = {
                 let mut adapter = LbfsBlkAdapter(dev);
-                self.lbfs.read_file(&mut adapter, full_path, &mut content_buf)
+                self.dual_read_file::<H, A, _>(
+                    alloc.as_deref_mut(),
+                    &mut adapter,
+                    full_path,
+                    &mut content_buf,
+                )
             };
             if let Ok(n) = rd {
                 if let Ok(txt) = core::str::from_utf8(&content_buf[..n]) {
@@ -720,37 +1565,68 @@ impl LiveDesktopSession {
                 }
             }
         }
+        self.check_and_announce_vfsd_recovery::<H>();
         self.shell.finish_app_registry_reload(&mut self.dirty);
     }
 
     pub fn process_vfs_requests_with_dev<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        self.process_vfs_requests_inner::<
+            kernel_hal::MockHal,
+            GlobalPmmFrameAlloc<kernel_hal::MockHal>,
+            D,
+        >(None, dev);
+    }
+
+    pub fn process_vfs_requests_with_hal<H: ArchHal, D: BlockDeviceIo>(&mut self, dev: &mut D) {
+        self.process_vfs_requests_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, dev);
+    }
+
+    pub fn process_vfs_requests_with_hal_and_alloc<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+    >(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+    ) {
+        self.process_vfs_requests_inner::<H, A, D>(Some(alloc), dev);
+    }
+
+    fn process_vfs_requests_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        self.ensure_user_vfsd_ready::<H, A>(alloc.as_deref_mut());
         if self.lbfs_mounted && !self.boot_pkgs_synced {
-            self.sync_boot_lbp_modules_to_lbfs(dev);
+            self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
         }
         if !self.lbfs_mounted {
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
             let mount_res = {
                 let mut adapter = LbfsBlkAdapter(dev);
-                self.lbfs.mount_or_format(&mut adapter, now_s)
+                self.dual_mount_or_format::<H, A, _>(alloc.as_deref_mut(), &mut adapter, now_s)
             };
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
-                self.sync_boot_lbp_modules_to_lbfs(dev);
+                self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                 self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
-                self.sync_app_registry_from_lbfs(dev);
-                self.refresh_shell_dir(dev, "/");
+                self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, "/");
             }
         }
         while let Some(req) = self.shell.take_pending_vfs_request() {
             let p = req.path_str();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+            let host_arch_id = self.host_arch_id;
             match req.op {
                 VfsShellOp::ListDir => {
-                    self.refresh_shell_dir(dev, p);
+                    self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, p);
                 }
                 VfsShellOp::ChangeDirTerm => {
                     let mut probe = [services_vfs_server::DirEntry::empty(); 1];
-                    if self.lbfs.list_dir(p, &mut probe).is_ok() {
+                    if { let mut __ad = LbfsBlkAdapter(dev); self.dual_list_dir::<H, A, _>(alloc.as_deref_mut(), &mut __ad, p, &mut probe) }.is_ok() {
                         self.shell.set_terminal_cwd(p);
                         let mut line = services_desktop_shell::terminal::TermLine::with_tone(
                             services_desktop_shell::terminal::TermLineTone::Muted,
@@ -771,7 +1647,7 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::ListDirTerm => {
                     let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
-                    match self.lbfs.list_dir(p, &mut raw_entries) {
+                    match { let mut __ad = LbfsBlkAdapter(dev); self.dual_list_dir::<H, A, _>(alloc.as_deref_mut(), &mut __ad, p, &mut raw_entries) } {
                         Ok(0) => {
                             let mut line = services_desktop_shell::terminal::TermLine::with_tone(
                                 services_desktop_shell::terminal::TermLineTone::Muted,
@@ -813,15 +1689,15 @@ impl LiveDesktopSession {
                     let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
                     let rd = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                        self.dual_read_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, &mut buf)
                     };
                     match rd {
                         Ok(n) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_file_result(p, &buf[..n], g, &mut self.dirty);
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("read error", g, false, false, &mut self.dirty);
                         }
                     }
@@ -831,15 +1707,15 @@ impl LiveDesktopSession {
                     let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
                     let rd = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                        self.dual_read_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, &mut buf)
                     };
                     match rd {
                         Ok(n) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.open_text_viewer_with_content(p, &buf[..n], g, &mut self.dirty);
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("open failed", g, false, false, &mut self.dirty);
                         }
                     }
@@ -849,7 +1725,7 @@ impl LiveDesktopSession {
                     let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
                     let rd = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.read_file(&mut adapter, p, &mut buf)
+                        self.dual_read_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, &mut buf)
                     };
                     match rd {
                         Ok(n) => {
@@ -864,7 +1740,7 @@ impl LiveDesktopSession {
                             self.dirty.mark_full();
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("cat: read error", g, false, true, &mut self.dirty);
                         }
                     }
@@ -872,16 +1748,16 @@ impl LiveDesktopSession {
                 VfsShellOp::MakeDir => {
                     let r = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.mkdir(&mut adapter, p, now_s)
+                        self.dual_mkdir::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, now_s)
                     };
                     match r {
                         Ok(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("mkdir ok", g, true, req.from_terminal, &mut self.dirty);
-                            self.refresh_current_shell_dir(dev);
+                            self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("mkdir failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
@@ -889,22 +1765,22 @@ impl LiveDesktopSession {
                 VfsShellOp::WriteFile => {
                     let r = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.write_file(&mut adapter, p, req.data_bytes(), now_s)
+                        self.dual_write_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, req.data_bytes(), now_s)
                     };
                     match r {
                         Ok(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             if !req.from_terminal {
                                 self.shell.apply_vfs_file_result(p, req.data_bytes(), g, &mut self.dirty);
                             }
                             self.shell.apply_vfs_op_feedback_scoped("write committed", g, true, req.from_terminal, &mut self.dirty);
                             if p.starts_with("/apps/") {
-                                self.sync_app_registry_from_lbfs(dev);
+                                self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                             }
-                            self.refresh_current_shell_dir(dev);
+                            self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("write failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
@@ -912,19 +1788,19 @@ impl LiveDesktopSession {
                 VfsShellOp::Remove => {
                     let r = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.remove(&mut adapter, p)
+                        self.dual_remove::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p)
                     };
                     match r {
                         Ok(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("removed", g, true, req.from_terminal, &mut self.dirty);
                             if p.starts_with("/apps/") {
-                                self.sync_app_registry_from_lbfs(dev);
+                                self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                             }
-                            self.refresh_current_shell_dir(dev);
+                            self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                         }
                         Err(_) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("remove failed", g, false, req.from_terminal, &mut self.dirty);
                         }
                     }
@@ -933,7 +1809,7 @@ impl LiveDesktopSession {
                     let mut list = [services_vfs_server::InstalledPackageInfo::empty(); 24];
                     let res = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.list_installed_packages(&mut adapter, &mut list)
+                        self.dual_list_installed_packages::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &mut list)
                     };
                     match res {
                         Ok(0) => {
@@ -988,7 +1864,7 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::PkgAvailTerm => {
                     let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
-                    match self.lbfs.list_dir("/apps/pkgs", &mut raw_entries) {
+                    match { let mut __ad = LbfsBlkAdapter(dev); self.dual_list_dir::<H, A, _>(alloc.as_deref_mut(), &mut __ad, "/apps/pkgs", &mut raw_entries) } {
                         Ok(n) => {
                             let mut found = 0usize;
                             for ent in &raw_entries[..n] {
@@ -1002,7 +1878,7 @@ impl LiveDesktopSession {
                                 let mut hdr_buf = [0u8; services_vfs_server::LBP_HEADER_BYTES];
                                 let rd = {
                                     let mut adapter = LbfsBlkAdapter(dev);
-                                    self.lbfs.read_file_range(&mut adapter, &full_p, 0, &mut hdr_buf)
+                                    self.dual_read_file_range::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &full_p, 0, &mut hdr_buf)
                                 };
                                 let (arch_lbl, mode_lbl) = if rd == Ok(services_vfs_server::LBP_HEADER_BYTES)
                                     && hdr_buf[0..4] == services_vfs_server::LBP_MAGIC
@@ -1010,7 +1886,7 @@ impl LiveDesktopSession {
                                     let aid = u16::from_le_bytes([hdr_buf[6], hdr_buf[7]]);
                                     let emu = services_vfs_server::lbp_arch_requires_emulation(
                                         aid,
-                                        self.host_arch_id,
+                                        host_arch_id,
                                     );
                                     (
                                         services_vfs_server::lbp_arch_label(aid),
@@ -1054,36 +1930,36 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::PkgInstallTerm => {
                     let mut resolved = alloc::string::String::from(p);
-                    if self.lbfs.stat(&resolved).is_err() {
+                    if { let mut __ad = LbfsBlkAdapter(dev); self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut __ad, &resolved) }.is_err() {
                         let leaf = p.trim_start_matches('/');
                         let cand1 = alloc::format!("/apps/pkgs/{}", leaf);
                         let cand2 = alloc::format!("/apps/pkgs/{}.lbp", leaf);
-                        if self.lbfs.stat(&cand1).is_ok() {
+                        if { let mut __ad = LbfsBlkAdapter(dev); self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut __ad, &cand1) }.is_ok() {
                             resolved = cand1;
-                        } else if self.lbfs.stat(&cand2).is_ok() {
+                        } else if { let mut __ad = LbfsBlkAdapter(dev); self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut __ad, &cand2) }.is_ok() {
                             resolved = cand2;
                         }
                     }
-                    match self.lbfs.stat(&resolved) {
+                    match { let mut __ad = LbfsBlkAdapter(dev); self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut __ad, &resolved) } {
                         Ok(st) if st.kind == services_vfs_server::NodeKind::File => {
                             let sz = (st.size_bytes as usize).min(services_vfs_server::MAX_FILE_BYTES);
                             let mut scratch = alloc::vec![0u8; sz];
                             let inst_res = {
                                 let mut adapter = LbfsBlkAdapter(dev);
-                                self.lbfs.install_lbp_from_path(
+                                self.dual_install_lbp_from_path::<H, A, _>(alloc.as_deref_mut(), 
                                     &mut adapter,
                                     &resolved,
                                     &mut scratch,
-                                    self.host_arch_id,
+                                    host_arch_id,
                                     now_s,
                                 )
                             };
                             match inst_res {
                                 Ok(info) => {
-                                    let g = self.lbfs.stats().generation;
+                                    let g = self.active_vfs_generation();
                                     self.shell.set_live_vfs_state(true, g, &mut self.dirty);
-                                    self.sync_app_registry_from_lbfs(dev);
-                                    self.refresh_current_shell_dir(dev);
+                                    self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                                    self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                                     let mut ok_l = services_desktop_shell::terminal::TermLine::with_tone(
                                         services_desktop_shell::terminal::TermLineTone::Accent,
                                     );
@@ -1157,14 +2033,14 @@ impl LiveDesktopSession {
                     let pkg_id = p.trim().trim_start_matches('/');
                     let rm_res = {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.lbfs.remove_lbp_package(&mut adapter, pkg_id)
+                        self.dual_remove_lbp_package::<H, A, _>(alloc.as_deref_mut(), &mut adapter, pkg_id)
                     };
                     match rm_res {
                         Ok(()) => {
-                            let g = self.lbfs.stats().generation;
+                            let g = self.active_vfs_generation();
                             self.shell.set_live_vfs_state(true, g, &mut self.dirty);
-                            self.sync_app_registry_from_lbfs(dev);
-                            self.refresh_current_shell_dir(dev);
+                            self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                             let mut ok_l = services_desktop_shell::terminal::TermLine::with_tone(
                                 services_desktop_shell::terminal::TermLineTone::Accent,
                             );
@@ -1192,8 +2068,15 @@ impl LiveDesktopSession {
                     }
                     self.dirty.mark_full();
                 }
+                VfsShellOp::VfsStatTerm => {
+                    self.handle_terminal_vfs_stat::<H, A, D>(alloc.as_deref_mut(), dev, now_s);
+                }
+                VfsShellOp::VfsCrashTerm => {
+                    self.handle_terminal_vfs_crash::<H, A, D>(alloc.as_deref_mut(), dev, now_s);
+                }
                 VfsShellOp::None => {}
             }
+            self.check_and_announce_vfsd_recovery::<H>();
         }
     }
 
@@ -1207,7 +2090,7 @@ impl LiveDesktopSession {
         }
         self.disk_sectors = live_blk_capacity_sectors();
         let mut live_dev = LiveVirtioBlkIo::<H>::new();
-        self.process_vfs_requests_with_dev(&mut live_dev);
+        self.process_vfs_requests_with_hal::<H, _>(&mut live_dev);
         if let Ok((_slot, new_gen)) =
             live_commit_persisted_state::<H>(&self.persisted, b"/sys/cloud.bak:live-cow-sync")
         {
@@ -1344,7 +2227,11 @@ impl LiveDesktopSession {
 
 
     /// 階段 15C-3：確保 LBFS `/apps/bin/` 目錄內已寫入宿主原生 ELF64 沙盒執行檔與多格式示範二進位檔
-    fn sync_boot_lbp_modules_to_lbfs<D: BlockDeviceIo>(&mut self, dev: &mut D) {
+    fn sync_boot_lbp_modules_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
         if !self.lbfs_mounted || self.boot_pkgs_synced {
             return;
         }
@@ -1355,27 +2242,26 @@ impl LiveDesktopSession {
         }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         let mut adapter = LbfsBlkAdapter(dev);
-        if self.lbfs.stat("/apps").is_err() {
-            let _ = self.lbfs.mkdir(&mut adapter, "/apps", now_s);
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps").is_err() {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps", now_s);
         }
-        if self.lbfs.stat("/apps/pkgs").is_err() {
-            let _ = self.lbfs.mkdir(&mut adapter, "/apps/pkgs", now_s);
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs").is_err() {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs", now_s);
         }
         for m in &mods[..mod_cnt] {
             let fname = m.name_str();
-            if fname.is_empty() || m.bytes.len() < 32 {
+            // sys-*.lbp（如 sys-vfsd.lbp）為開機常駐無頭微核心服務，不寫入 /apps/pkgs/
+            if fname.is_empty() || m.bytes.len() < 32 || fname.starts_with("sys-") {
                 continue;
             }
             let dst = alloc::format!("/apps/pkgs/{}", fname);
             let mut up_to_date = false;
-            if let Ok(st) = self.lbfs.stat(&dst) {
+            if let Ok(st) = self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, &dst) {
                 if st.kind == services_vfs_server::NodeKind::File
                     && (st.size_bytes as usize) == m.bytes.len()
                 {
                     let mut disk_tail = [0u8; 32];
-                    if self
-                        .lbfs
-                        .read_file_range(&mut adapter, &dst, m.bytes.len() - 32, &mut disk_tail)
+                    if self.dual_read_file_range::<H, _, _>(alloc.as_deref_mut(), &mut adapter, &dst, m.bytes.len() - 32, &mut disk_tail)
                         == Ok(32)
                         && disk_tail == m.bytes[m.bytes.len() - 32..]
                     {
@@ -1384,7 +2270,7 @@ impl LiveDesktopSession {
                 }
             }
             if !up_to_date {
-                let _ = self.lbfs.write_file_with_flags(
+                let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     &dst,
                     m.bytes,
@@ -1396,17 +2282,19 @@ impl LiveDesktopSession {
     }
 
     pub fn seed_lbfs_executable_bins<H: ArchHal, D: BlockDeviceIo>(&mut self, dev: &mut D) {
-        self.sync_boot_lbp_modules_to_lbfs(dev);
+        self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+        self.sync_boot_lbp_modules_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, dev);
+        let mut alloc: Option<&mut GlobalPmmFrameAlloc<H>> = None;
         if !self.lbfs_mounted || self.lbfs_bins_seeded {
             return;
         }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         let mut adapter = LbfsBlkAdapter(dev);
-        if self.lbfs.stat("/apps").is_err() {
-            let _ = self.lbfs.mkdir(&mut adapter, "/apps", now_s);
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps").is_err() {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps", now_s);
         }
-        if self.lbfs.stat("/apps/bin").is_err() {
-            let _ = self.lbfs.mkdir(&mut adapter, "/apps/bin", now_s);
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin").is_err() {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin", now_s);
         }
 
         let arch_id = H::user_code_arch_id();
@@ -1441,12 +2329,12 @@ impl LiveDesktopSession {
         };
         if let Some(len) = packed_len {
             let mut old_buf = alloc::vec![0u8; 8192];
-            let sandbox_need_sync = match self.lbfs.read_file(&mut adapter, "/apps/bin/sandbox-canvas.elf", &mut old_buf) {
+            let sandbox_need_sync = match self.dual_read_file::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin/sandbox-canvas.elf", &mut old_buf) {
                 Ok(n) => &old_buf[..n] != &bin_buf[..len],
                 Err(_) => true,
             };
             if sandbox_need_sync {
-                let _ = self.lbfs.write_file(
+                let _ = self.dual_write_file::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/bin/sandbox-canvas.elf",
                     &bin_buf[..len],
@@ -1454,7 +2342,7 @@ impl LiveDesktopSession {
                 );
             }
         }
-        if self.lbfs.stat("/apps/bin/win32-demo.exe").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin/win32-demo.exe").is_err() {
             bin_buf.fill(0);
             if let Some(len) = crate::binfmt::write_minimal_pe32_image(
                 &mut bin_buf,
@@ -1462,7 +2350,7 @@ impl LiveDesktopSession {
                 0x1000,
                 &[0x90, 0xC3],
             ) {
-                let _ = self.lbfs.write_file(
+                let _ = self.dual_write_file::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/bin/win32-demo.exe",
                     &bin_buf[..len],
@@ -1470,14 +2358,14 @@ impl LiveDesktopSession {
                 );
             }
         }
-        if self.lbfs.stat("/apps/bin/win16-demo.exe").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin/win16-demo.exe").is_err() {
             bin_buf.fill(0);
             if let Some(len) = crate::binfmt::write_minimal_win16_ne_image(
                 &mut bin_buf,
                 &[0x90, 0xCB],
                 &[0x42, 0x00],
             ) {
-                let _ = self.lbfs.write_file(
+                let _ = self.dual_write_file::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/bin/win16-demo.exe",
                     &bin_buf[..len],
@@ -1485,13 +2373,13 @@ impl LiveDesktopSession {
                 );
             }
         }
-        if self.lbfs.stat("/apps/bin/dos-demo.exe").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin/dos-demo.exe").is_err() {
             bin_buf.fill(0);
             if let Some(len) = crate::binfmt::write_minimal_dos_mz_image(
                 &mut bin_buf,
                 &[0xB8, 0x00, 0x4C, 0xCD, 0x21],
             ) {
-                let _ = self.lbfs.write_file(
+                let _ = self.dual_write_file::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/bin/dos-demo.exe",
                     &bin_buf[..len],
@@ -1499,12 +2387,12 @@ impl LiveDesktopSession {
                 );
             }
         }
-        if self.lbfs.stat("/apps/pkgs").is_err() {
-            let _ = self.lbfs.mkdir(&mut adapter, "/apps/pkgs", now_s);
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs").is_err() {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs", now_s);
         }
 
         // 1) 原生架構 24 KiB 大檔 .lbp（突破舊 LBFS v1 16 KiB 上限，驗證單間接區塊封包安裝與執行）
-        if self.lbfs.stat("/apps/pkgs/studio-native.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/studio-native.lbp").is_err() {
             let mut large_elf = alloc::vec![0u8; 24 * 1024];
             let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
             if let Some(hdr_code_len) = crate::binfmt::write_minimal_elf64_image(
@@ -1529,7 +2417,7 @@ impl LiveDesktopSession {
                     &large_elf,
                     &mut pkg_raw,
                 ) {
-                    let _ = self.lbfs.write_file_with_flags(
+                    let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                         &mut adapter,
                         "/apps/pkgs/studio-native.lbp",
                         &pkg_raw[..plen],
@@ -1541,7 +2429,7 @@ impl LiveDesktopSession {
         }
 
         // 2) MIPS64 異質架構 Liberate 原生應用程式 .lbp（於 x86_64 / AArch64 / RISC-V 64 皆觸發跨架構模擬提示並照常執行）
-        if self.lbfs.stat("/apps/pkgs/mips64-radar.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/mips64-radar.lbp").is_err() {
             bin_buf.fill(0);
             if let Some(mlen) = crate::binfmt::write_minimal_elf64_image(
                 &mut bin_buf,
@@ -1562,7 +2450,7 @@ impl LiveDesktopSession {
                     &bin_buf[..mlen],
                     &mut pkg_raw,
                 ) {
-                    let _ = self.lbfs.write_file_with_flags(
+                    let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                         &mut adapter,
                         "/apps/pkgs/mips64-radar.lbp",
                         &pkg_raw[..plen],
@@ -1574,7 +2462,7 @@ impl LiveDesktopSession {
         }
 
         // 3) ARM32 32 位元 Linux Debian ELF32 跨架構應用程式 .lbp
-        if self.lbfs.stat("/apps/pkgs/arm32-retro.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/arm32-retro.lbp").is_err() {
             bin_buf.fill(0);
             if let Some(alen) = crate::binfmt::write_minimal_elf32_image(&mut bin_buf, 40, 0x0804_8000, &[0x00, 0xF0, 0x20, 0xE3], Some("/lib/ld-linux-armhf.so.3")) {
                 let man = b"id=ext.arm32-retro\npersonality=linux\narch=arm32\ndistro=debian\nexec=/apps/bin/arm32-retro.elf\nformat=elf32\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=ARM32 Retro\nname.zh-HK=ARM32 \xE6\xA8\xA1\xE6\x93\xAC\xE5\x99\xA8\n";
@@ -1589,7 +2477,7 @@ impl LiveDesktopSession {
                     &bin_buf[..alen],
                     &mut pkg_raw,
                 ) {
-                    let _ = self.lbfs.write_file_with_flags(
+                    let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                         &mut adapter,
                         "/apps/pkgs/arm32-retro.lbp",
                         &pkg_raw[..plen],
@@ -1601,7 +2489,7 @@ impl LiveDesktopSession {
         }
 
         // 4) 階段 16C-3：三架構原生真實 Linux ABI ELF64 探針 .lbp（真 syscall/svc/ecall 讀 /etc/os-release + 寫 /home/linux-probe.txt）
-        if self.lbfs.stat("/apps/pkgs/linux-probe.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/linux-probe.lbp").is_err() {
             let probe_code = crate::linux_abi::emit_linux_probe_code_bytes(
                 arch_id,
                 crate::sandbox_win::SANDBOX_CODE_VADDR,
@@ -1626,7 +2514,7 @@ impl LiveDesktopSession {
                     &bin_buf[..plen_elf],
                     &mut pkg_raw,
                 ) {
-                    let _ = self.lbfs.write_file_with_flags(
+                    let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                         &mut adapter,
                         "/apps/pkgs/linux-probe.lbp",
                         &pkg_raw[..plen],
@@ -1638,7 +2526,7 @@ impl LiveDesktopSession {
         }
 
         // 5) 階段 16C-3：真實 64-bit Win32 PE32+ IAT 跳板實機驗證 .lbp
-        if self.lbfs.stat("/apps/pkgs/win32-x64.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/win32-x64.lbp").is_err() {
             let pe64 = crate::win32_abi::build_live_win32_x64_demo_pe32plus();
             let man = b"id=ext.win32-x64\npersonality=win32\narch=x86_64\nexec=/apps/bin/win32-x64.exe\nformat=pe32plus\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Win32 PE32+ x64\nname.zh-HK=Win32 64\xE4\xBD\x8D\xE5\x85\x83\xE7\xA4\xBA\xE7\xAF\x84\n";
             let mut pkg_raw = alloc::vec![0u8; pe64.len() + 1024];
@@ -1652,7 +2540,7 @@ impl LiveDesktopSession {
                 &pe64,
                 &mut pkg_raw,
             ) {
-                let _ = self.lbfs.write_file_with_flags(
+                let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/pkgs/win32-x64.lbp",
                     &pkg_raw[..plen],
@@ -1663,7 +2551,7 @@ impl LiveDesktopSession {
         }
 
         // 6) 階段 16C-3：真實 32-bit Win32 PE32 (Compat32 CS=0x23 + stdcall) 實機驗證 .lbp
-        if self.lbfs.stat("/apps/pkgs/win32-x86.lbp").is_err() {
+        if self.dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/apps/pkgs/win32-x86.lbp").is_err() {
             let pe32 = crate::win32_abi::build_live_win32_x86_demo_pe32();
             let man = b"id=ext.win32-x86\npersonality=win32\narch=x86_32\nexec=/apps/bin/win32-x86.exe\nformat=pe32\nicon=sandbox\ngroup=standalone\ndesktop=false\npinned=false\nmulti_instance=true\nname.en-US=Win32 PE32 x86\nname.zh-HK=Win32 32\xE4\xBD\x8D\xE5\x85\x83\xE7\xA4\xBA\xE7\xAF\x84\n";
             let mut pkg_raw = alloc::vec![0u8; pe32.len() + 1024];
@@ -1677,7 +2565,7 @@ impl LiveDesktopSession {
                 &pe32,
                 &mut pkg_raw,
             ) {
-                let _ = self.lbfs.write_file_with_flags(
+                let _ = self.dual_write_file_with_flags::<H, _, _>(alloc.as_deref_mut(), 
                     &mut adapter,
                     "/apps/pkgs/win32-x86.lbp",
                     &pkg_raw[..plen],
@@ -1686,6 +2574,7 @@ impl LiveDesktopSession {
                 );
             }
         }
+        self.check_and_announce_vfsd_recovery::<H>();
         self.lbfs_bins_seeded = true;
     }
 
@@ -1766,22 +2655,30 @@ impl LiveDesktopSession {
             let mut disk_bytes: Option<alloc::vec::Vec<u8>> = None;
             if !exec_path.is_empty() && self.lbfs_mounted {
                 if let Some(dev) = disk_dev.as_deref_mut() {
-                    if let Ok(st) = self.lbfs.stat(exec_path) {
-                        let sz = (st.size_bytes as usize).min(services_vfs_server::MAX_FILE_BYTES);
-                        if sz > 0 {
-                            let mut tmp = alloc::vec![0u8; sz];
-                            let rd = {
-                                let mut adapter = LbfsBlkAdapter(dev);
-                                self.lbfs.read_file(&mut adapter, exec_path, &mut tmp)
-                            };
-                            if let Ok(n) = rd {
-                                if n > 0 {
-                                    tmp.truncate(n);
-                                    disk_bytes = Some(tmp);
+                    {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        if let Ok(st) =
+                            self.dual_stat::<H, A, _>(Some(alloc), &mut adapter, exec_path)
+                        {
+                            let sz =
+                                (st.size_bytes as usize).min(services_vfs_server::MAX_FILE_BYTES);
+                            if sz > 0 {
+                                let mut tmp = alloc::vec![0u8; sz];
+                                if let Ok(n) = self.dual_read_file::<H, A, _>(
+                                    Some(alloc),
+                                    &mut adapter,
+                                    exec_path,
+                                    &mut tmp,
+                                ) {
+                                    if n > 0 {
+                                        tmp.truncate(n);
+                                        disk_bytes = Some(tmp);
+                                    }
                                 }
                             }
                         }
                     }
+                    self.check_and_announce_vfsd_recovery::<H>();
                 }
             }
             match self
@@ -1876,26 +2773,34 @@ impl LiveDesktopSession {
         self.last_sandbox_step_us = now_us;
         self.sandbox_host_tick = self.sandbox_host_tick.wrapping_add(1);
 
-        struct LbfsSandboxVfs<'a, D: BlockDeviceIo> {
+        struct LbfsSandboxVfs<'a, H: ArchHal, D: BlockDeviceIo> {
             lbfs: &'a mut LbfsVolume,
+            vfs_sup: &'a mut crate::service_sup::VfsServiceSupervisor,
             dev: &'a mut D,
             now_s: u64,
             wrote_any: bool,
+            _hal: core::marker::PhantomData<H>,
         }
-        impl<D: BlockDeviceIo> crate::linux_abi::SandboxVfsBackend for LbfsSandboxVfs<'_, D> {
+        impl<H: ArchHal, D: BlockDeviceIo> crate::linux_abi::SandboxVfsBackend
+            for LbfsSandboxVfs<'_, H, D>
+        {
             fn vfs_read_file(&mut self, canonical_path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
-                let st = self
-                    .lbfs
-                    .stat(canonical_path)
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                let st = vfs
+                    .stat(&mut adapter, canonical_path)
                     .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
                 let total = (st.size_bytes as usize).min(crate::linux_abi::MAX_LINUX_FILE_BYTES);
                 let mut out = alloc::vec![0u8; total];
-                let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut off = 0usize;
                 while off < total {
                     let chunk = (total - off).min(4096);
-                    let n = self
-                        .lbfs
+                    let n = vfs
                         .read_file_range(&mut adapter, canonical_path, off, &mut out[off..off + chunk])
                         .map_err(|_| crate::linux_abi::LINUX_EINVAL)?;
                     if n == 0 {
@@ -1908,21 +2813,32 @@ impl LiveDesktopSession {
             }
             fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64> {
                 let mut adapter = LbfsBlkAdapter(self.dev);
-                if canonical_path.starts_with("/tmp/") && self.lbfs.stat("/tmp").is_err() {
-                    let _ = self.lbfs.mkdir(&mut adapter, "/tmp", self.now_s);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                if canonical_path.starts_with("/tmp/") && vfs.stat(&mut adapter, "/tmp").is_err() {
+                    let _ = vfs.mkdir(&mut adapter, "/tmp", self.now_s);
                 }
-                if canonical_path.starts_with("/home/") && self.lbfs.stat("/home").is_err() {
-                    let _ = self.lbfs.mkdir(&mut adapter, "/home", self.now_s);
+                if canonical_path.starts_with("/home/") && vfs.stat(&mut adapter, "/home").is_err() {
+                    let _ = vfs.mkdir(&mut adapter, "/home", self.now_s);
                 }
-                self.lbfs
-                    .write_file(&mut adapter, canonical_path, data, self.now_s)
+                vfs.write_file(&mut adapter, canonical_path, data, self.now_s)
                     .map_err(|_| crate::linux_abi::LINUX_EACCES)?;
                 self.wrote_any = true;
                 Ok(())
             }
             fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64> {
-                self.lbfs
-                    .stat(canonical_path)
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                vfs.stat(&mut adapter, canonical_path)
                     .map(|st| st.size_bytes as u64)
                     .map_err(|_| crate::linux_abi::LINUX_ENOENT)
             }
@@ -1932,11 +2848,13 @@ impl LiveDesktopSession {
         let events = if self.lbfs_mounted {
             if let Some(dev) = disk_dev.as_deref_mut() {
                 let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
-                let mut vfs_bridge = LbfsSandboxVfs {
+                let mut vfs_bridge = LbfsSandboxVfs::<H, D> {
                     lbfs: &mut self.lbfs,
+                    vfs_sup: &mut self.vfs_sup,
                     dev,
                     now_s,
                     wrote_any: false,
+                    _hal: core::marker::PhantomData,
                 };
                 let evs = self.sandbox_mgr.step_all_processes_with_vfs::<H, A, _>(
                     self.sandbox_host_tick,
@@ -1944,6 +2862,7 @@ impl LiveDesktopSession {
                     &mut vfs_bridge,
                 );
                 linux_vfs_dirty = vfs_bridge.wrote_any;
+                self.check_and_announce_vfsd_recovery::<H>();
                 evs
             } else {
                 self.sandbox_mgr
@@ -1954,7 +2873,7 @@ impl LiveDesktopSession {
                 .step_all_processes::<H, A>(self.sandbox_host_tick, alloc)
         };
         if linux_vfs_dirty {
-            let latest_gen = self.lbfs.stats().generation;
+            let latest_gen = self.active_vfs_generation();
             self.shell
                 .set_live_vfs_state(true, latest_gen, &mut self.dirty);
         }
@@ -2038,23 +2957,38 @@ impl LiveDesktopSession {
         if n > 0 {
             self.apply_input_batch(&msgs[..n]);
         }
+        self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         if !self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
             let mount_res = {
                 let mut adapter = LbfsBlkAdapter(&mut live_dev);
-                self.lbfs.mount_or_format(&mut adapter, now_s)
+                self.dual_mount_or_format::<H, GlobalPmmFrameAlloc<H>, _>(
+                    None,
+                    &mut adapter,
+                    now_s,
+                )
             };
+            self.check_and_announce_vfsd_recovery::<H>();
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
-                self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
-                self.sync_app_registry_from_lbfs(&mut live_dev);
-                self.refresh_shell_dir(&mut live_dev, "/");
+                self.sync_boot_lbp_modules_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                    None,
+                    &mut live_dev,
+                );
+                self.shell
+                    .set_live_vfs_state(true, st.generation, &mut self.dirty);
+                self.sync_app_registry_inner::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut live_dev);
+                self.refresh_shell_dir_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                    None,
+                    &mut live_dev,
+                    "/",
+                );
             }
         }
         if self.lbfs_mounted {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
-            self.process_vfs_requests_with_dev(&mut live_dev);
+            self.process_vfs_requests_with_hal::<H, _>(&mut live_dev);
         }
         if self.persist_dirty {
             self.flush_persisted_if_dirty::<H>();
@@ -2331,6 +3265,9 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         last_synced_clipboard_seq: 0,
             host_arch_id: compile_time_host_arch_id(),
             boot_pkgs_synced: false,
+            vfs_sup: crate::service_sup::VfsServiceSupervisor::new(),
+            vfs_sup_boot_attempted: false,
+            last_reported_vfs_restarts: 0,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -2345,6 +3282,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         session.last_rtc_sec = base_secs;
         let _ = session.shell.update_wall_clock(base_secs, &mut session.dirty);
     }
+    session.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
     Some(session)
 }
 
@@ -2415,6 +3353,9 @@ pub fn start_custom_virtio_gpu_desktop(
         last_synced_clipboard_seq: 0,
             host_arch_id: compile_time_host_arch_id(),
             boot_pkgs_synced: false,
+            vfs_sup: crate::service_sup::VfsServiceSupervisor::new(),
+            vfs_sup_boot_attempted: false,
+            last_reported_vfs_restarts: 0,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -3967,5 +4908,164 @@ mod tests {
             .expect("valid live PE32");
         assert_eq!(p32.bitness, crate::win32_abi::PeBitness::Pe32);
         assert_eq!(p32.imports.len(), 6);
+    }
+
+    #[test]
+    fn verify_step18a4_desktop_terminal_vfs_stat_and_crash_self_heal_toast_end_to_end() {
+        struct Step18a4Disk {
+            sectors: ::std::vec::Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step18a4Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_exact_mut(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    chunk.copy_from_slice(&self.sectors[lba]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks_exact(512).enumerate() {
+                    let lba = (start_lba as usize) + i;
+                    self.sectors[lba].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+
+        let lbp_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        );
+        let raw_lbp = std::fs::read(lbp_path)
+            .expect("build/pkgs/riscv64/sys-vfsd.lbp must exist from build-userspace.sh");
+
+        struct TrackAlloc {
+            next_pa: PhysAddr,
+            free_list: alloc::vec::Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for TrackAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.free_list.pop().unwrap_or_else(|| {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    p
+                });
+                let _ = MockHal::with_phys_frame_mut(pa, 12, |b| b.fill(0));
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                assert!(paddr != 0 && self.live > 0);
+                self.live -= 1;
+                self.free_list.push(paddr);
+            }
+        }
+
+        let mut alloc = TrackAlloc {
+            next_pa: 0x0A80_0000,
+            free_list: alloc::vec::Vec::new(),
+            live: 0,
+        };
+        let mut disk = Step18a4Disk {
+            sectors: ::std::vec![[0u8; 512]; 4096],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+
+        let pid1 = session
+            .boot_user_vfsd_from_lbp::<MockHal, _>(&raw_lbp, &mut alloc)
+            .expect("boot user-space vfsd");
+        assert_eq!(pid1, 1);
+        let steady_frames = alloc.live;
+
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(session.lbfs_mounted);
+        assert_eq!(session.user_vfsd_active_pid(), Some(1));
+
+        let payload = b"Desktop survives vfsd #PF self-heal!";
+        session.shell.submit_vfs_request(
+            services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                VfsShellOp::WriteFile,
+                "/home/desktop_heal.txt",
+                payload,
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        session.shell.submit_vfs_request(
+            services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                VfsShellOp::VfsStatTerm,
+                "/",
+                &[],
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        let mut stat_dump = alloc::string::String::new();
+        for i in 0..session.shell.terminal().line_count() {
+            if let Some(l) = session.shell.terminal().line(i) {
+                stat_dump.push_str(l.as_str());
+                stat_dump.push('\n');
+            }
+        }
+        assert!(
+            stat_dump.contains("user-space IPC") && stat_dump.contains("pid=#1"),
+            "unexpected vfs-stat output: {}",
+            stat_dump
+        );
+
+        session.shell.submit_vfs_request(
+            services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                VfsShellOp::VfsCrashTerm,
+                "/",
+                &[],
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        assert_eq!(session.user_vfsd_active_pid(), Some(2));
+        assert_eq!(session.user_vfsd_restart_count(), 1);
+        assert_eq!(alloc.live, steady_frames, "zero physical frame leak after vfs-crash");
+
+        let toast = session.shell.sandbox_toast_str();
+        assert!(
+            toast.contains("PID #1") && toast.contains("PID #2"),
+            "expected self-heal desktop toast, got: '{}'",
+            toast
+        );
+
+        session.shell.submit_vfs_request(
+            services_desktop_shell::terminal::VfsShellRequest::from_terminal(
+                VfsShellOp::ReadFileTerm,
+                "/home/desktop_heal.txt",
+                &[],
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        let mut post_dump = alloc::string::String::new();
+        for i in 0..session.shell.terminal().line_count() {
+            if let Some(l) = session.shell.terminal().line(i) {
+                post_dump.push_str(l.as_str());
+                post_dump.push('\n');
+            }
+        }
+        assert!(
+            post_dump.contains("[FAULT]")
+                && post_dump.contains("[HEAL ]")
+                && post_dump.contains("Desktop survives vfsd #PF self-heal!"),
+            "unexpected post-crash terminal output: {}",
+            post_dump
+        );
+
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0);
     }
 }

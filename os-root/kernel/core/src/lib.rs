@@ -29,6 +29,7 @@ pub mod linux_abi;
 pub mod rv64_exec;
 pub mod x86_exec;
 pub mod win32_abi;
+pub mod service_sup;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};

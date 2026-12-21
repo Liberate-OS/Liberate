@@ -169,7 +169,10 @@ static ACTIVE_SANDBOX_SYSCALL_CTX: kernel_hal::sync::SpinLock<ActiveForeignSysca
     kernel_hal::sync::SpinLock::new(ActiveForeignSyscallState::idle());
 
 /// 沙盒專用微核心系統呼叫橋接器（支援原生 Liberate ABI 與多架構 Linux POSIX 人格層分流）
-fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
+pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallAction {
+    if let Some(act) = crate::service_sup::try_intercept_service_syscall(nr, args) {
+        return act;
+    }
     {
         let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
         let route_to_linux = match st.abi_mode {

@@ -518,6 +518,26 @@ pub fn decompress_rvc64(c: u16) -> Option<u32> {
 }
 
 /// 執行一個跨架構 RV64IMAC 時間片，直至 Yield / Exit / Preempted / PageFault / IllegalInstruction
+/// 執行純原生 Liberate ABI 之跨架構 RV64IMAC 無頭系統服務時間片（免全域靜態鎖，支援多執行緒並行測試）
+pub fn step_rv64_service_slice<H: ArchHal, S: Rv64AddrSpace>(
+    cpu: &mut Rv64CpuState,
+    space: &S,
+    insn_budget: u32,
+    trap_ev: &mut crate::service_sup::ServiceTrapEvent,
+) -> UserRunOutcome {
+    *trap_ev = crate::service_sup::ServiceTrapEvent::None;
+    step_rv64_slice_inner::<H, S, crate::linux_abi::NoopVfsBackend>(
+        cpu,
+        space,
+        SyscallAbiMode::LiberateNative,
+        None,
+        0,
+        None,
+        Some(trap_ev),
+        insn_budget,
+    )
+}
+
 pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
     cpu: &mut Rv64CpuState,
     space: &S,
@@ -525,6 +545,28 @@ pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
     linux_ctx: &mut LinuxPersonalityState,
     host_tick: u32,
     vfs: &mut V,
+    insn_budget: u32,
+) -> UserRunOutcome {
+    step_rv64_slice_inner::<H, S, V>(
+        cpu,
+        space,
+        abi_mode,
+        Some(linux_ctx),
+        host_tick,
+        Some(vfs),
+        None,
+        insn_budget,
+    )
+}
+
+fn step_rv64_slice_inner<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
+    cpu: &mut Rv64CpuState,
+    space: &S,
+    abi_mode: SyscallAbiMode,
+    mut linux_ctx: Option<&mut LinuxPersonalityState>,
+    host_tick: u32,
+    mut vfs: Option<&mut V>,
+    mut service_trap: Option<&mut crate::service_sup::ServiceTrapEvent>,
     insn_budget: u32,
 ) -> UserRunOutcome {
     let mut tlb = SwTlb::<H, S>::new(space);
@@ -1095,11 +1137,19 @@ pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
                     };
 
                     if use_linux {
+                        let (Some(lctx), Some(vfs_be)) = (linux_ctx.as_deref_mut(), vfs.as_deref_mut()) else {
+                            return UserRunOutcome::Faulted {
+                                reason: TrapReason::IllegalInstruction,
+                                access: FaultAccessKind::Execute,
+                                fault_vaddr: pc,
+                                ip: pc,
+                            };
+                        };
                         let mem_view = Rv64LinuxMemView::<H, S> {
                             space,
                             _hal: core::marker::PhantomData,
                         };
-                        match dispatch_linux_syscall(linux_ctx, 3, nr, args, host_tick, &mem_view, vfs) {
+                        match dispatch_linux_syscall(lctx, 3, nr, args, host_tick, &mem_view, vfs_be) {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 cpu.x[10] = ret as u64;
                                 continue;
@@ -1113,6 +1163,21 @@ pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
                             }
                         }
                     } else {
+                        if let Some(ev_slot) = service_trap.as_deref_mut() {
+                            match crate::service_sup::eval_service_syscall(nr, args, ev_slot) {
+                                kernel_hal::UserSyscallAction::Resume(ret) => {
+                                    cpu.x[10] = ret as u64;
+                                    continue;
+                                }
+                                kernel_hal::UserSyscallAction::Yielded(ret) => {
+                                    cpu.x[10] = ret as u64;
+                                    return UserRunOutcome::Yielded;
+                                }
+                                kernel_hal::UserSyscallAction::Exit(code) => {
+                                    return UserRunOutcome::Exited(code);
+                                }
+                            }
+                        }
                         match SyscallId::from_raw(nr) {
                             Some(SyscallId::Yield) => {
                                 cpu.x[10] = 0;
