@@ -15,17 +15,28 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use liberate_sdk::{
     liberate_net_service_main, LiberateNetService, NetNicOp, NetNicShmHeader, NetRpcHeader,
     NetRpcOp, NetServiceShmContext, NET_RPC_ERR_ARP_UNRESOLVED, NET_RPC_ERR_BAD_PROTOCOL,
-    NET_RPC_ERR_BUF_TOO_SMALL, NET_RPC_ERR_DNS_FAILED, NET_RPC_ERR_INVALID_ARG,
-    NET_RPC_ERR_LINK_DOWN, NET_RPC_ERR_NO_NIC, NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TX_FAILED,
-    NET_RPC_OK, USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME, USER_NET_RPC_HEADER_BYTES,
+    NET_RPC_ERR_BUF_TOO_SMALL, NET_RPC_ERR_CONN_REFUSED, NET_RPC_ERR_CONN_RESET,
+    NET_RPC_ERR_DHCP_NAK, NET_RPC_ERR_DNS_FAILED, NET_RPC_ERR_HTTP_BAD_RESP,
+    NET_RPC_ERR_IN_PROGRESS, NET_RPC_ERR_INVALID_ARG, NET_RPC_ERR_INVALID_STATE,
+    NET_RPC_ERR_LINK_DOWN, NET_RPC_ERR_NO_FREE_SOCKET, NET_RPC_ERR_NO_NIC,
+    NET_RPC_ERR_PERM_DENIED, NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TX_FAILED,
+    NET_RPC_ERR_WOULD_BLOCK, NET_RPC_FLAG_NONBLOCK, NET_RPC_OK, NET_TCP_POLL_CLOSED,
+    NET_TCP_POLL_CONNECTED, NET_TCP_POLL_CONNECTING, NET_TCP_POLL_EOF,
+    NET_TCP_POLL_READABLE, NET_TCP_POLL_WRITABLE, USER_NET_MAX_TCP_SOCKETS,
+    USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME, USER_NET_RPC_HEADER_BYTES,
 };
-use services_net_stack::{Ipv4Config, NetFrameIo, NetStack, NetStackError, NicLinkInfo};
+use services_net_stack::{
+    http_get_ip, parse_http_url, poll_tcp_pool_budget, poll_tcp_pool_once, DhcpError,
+    DhcpLease, HttpError, Ipv4Config, NetFrameIo, NetStack, NetStackError, NicLinkInfo,
+    TcpClient, TcpError, HTTP_MAX_REQ_BYTES,
+};
 
 /// 非零 `.data` 區段標記（確保產生標準三段式 W^X PT_LOAD：RX .text / R .rodata / RW .data+.bss）
 static NETD_PROTOCOL_COOKIE: AtomicU32 = AtomicU32::new(0x4E45_5444); // "NETD"
 
 const DEFAULT_PING_PAYLOAD: &[u8] = b"liberate-netd-icmp";
 const SCRATCH_BYTES: usize = 1536;
+const REP_SCRATCH_BYTES: usize = 8192;
 
 fn map_stack_err(e: NetStackError) -> i32 {
     match e {
@@ -37,6 +48,48 @@ fn map_stack_err(e: NetStackError) -> i32 {
         NetStackError::BufferTooSmall => NET_RPC_ERR_BUF_TOO_SMALL,
         NetStackError::ArpUnresolved => NET_RPC_ERR_ARP_UNRESOLVED,
         NetStackError::DnsFailed => NET_RPC_ERR_DNS_FAILED,
+    }
+}
+
+fn map_dhcp_err(e: DhcpError) -> i32 {
+    match e {
+        DhcpError::Net(n) => map_stack_err(n),
+        DhcpError::Nak => NET_RPC_ERR_DHCP_NAK,
+        DhcpError::InvalidPacket => NET_RPC_ERR_BAD_PROTOCOL,
+        DhcpError::Timeout => NET_RPC_ERR_TIMEOUT,
+    }
+}
+
+fn map_tcp_err(e: TcpError) -> i32 {
+    match e {
+        TcpError::Net(n) => map_stack_err(n),
+        TcpError::InvalidState => NET_RPC_ERR_INVALID_STATE,
+        TcpError::ConnectionRefused => NET_RPC_ERR_CONN_REFUSED,
+        TcpError::ConnectionReset => NET_RPC_ERR_CONN_RESET,
+        TcpError::Timeout => NET_RPC_ERR_TIMEOUT,
+        TcpError::WouldBlock => NET_RPC_ERR_WOULD_BLOCK,
+        TcpError::InProgress => NET_RPC_ERR_IN_PROGRESS,
+    }
+}
+
+fn slot_poll_flags(cli: &TcpClient) -> u16 {
+    let mut f = 0u16;
+    if cli.is_connecting() { f |= NET_TCP_POLL_CONNECTING; }
+    if cli.is_established() { f |= NET_TCP_POLL_CONNECTED; }
+    if cli.can_read_now() { f |= NET_TCP_POLL_READABLE; }
+    if cli.can_write_now() { f |= NET_TCP_POLL_WRITABLE; }
+    if cli.peer_fin_seen() { f |= NET_TCP_POLL_EOF; }
+    if cli.is_closed() { f |= NET_TCP_POLL_CLOSED; }
+    f
+}
+
+fn map_http_err(e: HttpError) -> i32 {
+    match e {
+        HttpError::InvalidUrl => NET_RPC_ERR_INVALID_ARG,
+        HttpError::BadResponse
+        | HttpError::HeaderTooLarge
+        | HttpError::InvalidChunkedEncoding => NET_RPC_ERR_HTTP_BAD_RESP,
+        HttpError::Tcp(t) => map_tcp_err(t),
     }
 }
 
@@ -129,10 +182,64 @@ impl NetFrameIo for ShmNicIo<'_, '_> {
     }
 }
 
+#[derive(Copy, Clone)]
+struct TcpSlotMeta {
+    allocated: bool,
+    owner_id: u32,
+    generation: u32,
+}
+
+impl TcpSlotMeta {
+    const fn new() -> Self {
+        Self { allocated: false, owner_id: 0, generation: 1 }
+    }
+
+    const fn pack_handle(&self, slot_idx: usize) -> u32 {
+        ((self.generation & 0x00FF_FFFF) << 8) | ((slot_idx as u32) + 1)
+    }
+
+    fn release(&mut self, cli: &mut TcpClient) {
+        self.allocated = false;
+        self.owner_id = 0;
+        self.generation = (self.generation.wrapping_add(1) & 0x00FF_FFFF).max(1);
+        cli.reset();
+    }
+}
+
+const EMPTY_TCP_CLIENT: TcpClient = TcpClient::new();
+
+fn find_free_slot_idx(meta: &[TcpSlotMeta; USER_NET_MAX_TCP_SOCKETS]) -> Option<usize> {
+    meta.iter().position(|m| !m.allocated)
+}
+
+fn find_owned_slot_idx(
+    meta: &[TcpSlotMeta; USER_NET_MAX_TCP_SOCKETS],
+    handle: u32,
+    owner_id: u32,
+) -> Result<usize, i32> {
+    let raw_slot = (handle & 0xFF) as usize;
+    let slot_gen = (handle >> 8) & 0x00FF_FFFF;
+    if raw_slot == 0 || raw_slot > USER_NET_MAX_TCP_SOCKETS || slot_gen == 0 {
+        return Err(NET_RPC_ERR_CONN_RESET);
+    }
+    let idx = raw_slot - 1;
+    let m = &meta[idx];
+    if !m.allocated || m.generation != slot_gen {
+        return Err(NET_RPC_ERR_CONN_RESET);
+    }
+    if m.owner_id != owner_id {
+        return Err(NET_RPC_ERR_PERM_DENIED);
+    }
+    Ok(idx)
+}
+
 pub struct NetDaemon {
     stack: NetStack,
+    tcp_meta: [TcpSlotMeta; USER_NET_MAX_TCP_SOCKETS],
+    tcp_clients: [TcpClient; USER_NET_MAX_TCP_SOCKETS],
+    dhcp_lease: Option<DhcpLease>,
     req_scratch: [u8; SCRATCH_BYTES],
-    rep_scratch: [u8; SCRATCH_BYTES],
+    rep_scratch: [u8; REP_SCRATCH_BYTES],
     handled_requests: u64,
 }
 
@@ -140,8 +247,11 @@ impl NetDaemon {
     pub const fn new() -> Self {
         Self {
             stack: NetStack::new(Ipv4Config::qemu_slirp()),
+            tcp_meta: [TcpSlotMeta::new(); USER_NET_MAX_TCP_SOCKETS],
+            tcp_clients: [EMPTY_TCP_CLIENT; USER_NET_MAX_TCP_SOCKETS],
+            dhcp_lease: None,
             req_scratch: [0u8; SCRATCH_BYTES],
-            rep_scratch: [0u8; SCRATCH_BYTES],
+            rep_scratch: [0u8; REP_SCRATCH_BYTES],
             handled_requests: 0,
         }
     }
@@ -222,6 +332,12 @@ impl LiberateNetService for NetDaemon {
                     let info = self.stack.sync_nic(&mut nic_io).ok();
                     self.fill_common_fields(&mut resp, info);
                     resp.result_u32 = self.handled_requests as u32;
+                    if let Some(lease) = self.dhcp_lease {
+                        resp.flags |= 1;
+                        resp.dst_ipv4 = lease.server_ip;
+                        resp.max_out_len = lease.lease_secs;
+                        resp.timeout_ms = lease.t1_secs;
+                    }
                 }
                 NetRpcOp::ConfigureIpv4 => {
                     let mut cfg = self.stack.config();
@@ -238,6 +354,7 @@ impl LiberateNetService for NetDaemon {
                         cfg.dns_server = req.dns_server;
                     }
                     self.stack.set_config(cfg);
+                    self.dhcp_lease = None;
                     let info = self.stack.sync_nic(&mut nic_io).ok();
                     self.fill_common_fields(&mut resp, info);
                 }
@@ -250,7 +367,7 @@ impl LiberateNetService for NetDaemon {
                     match self.stack.sync_nic(&mut nic_io) {
                         Ok(info) => {
                             let start_ms = if req.now_ms != 0 { req.now_ms } else { info.now_ms };
-                            match self.stack.poll_background(&mut nic_io, start_ms, budget) {
+                            match poll_tcp_pool_budget(&mut self.stack, &mut self.tcp_clients, &mut nic_io, start_ms, budget, 3) {
                                 Ok(n) => {
                                     resp.result_u32 = n as u32;
                                     let latest = self.stack.sync_nic(&mut nic_io).ok();
@@ -341,6 +458,521 @@ impl LiberateNetService for NetDaemon {
                             let latest = self.stack.sync_nic(&mut nic_io).ok();
                             self.fill_common_fields(&mut resp, latest);
                         }
+                    }
+                }
+                NetRpcOp::DhcpAcquire => {
+                    let retries = if req.flags == 0 {
+                        3
+                    } else {
+                        (req.flags as usize).clamp(1, 6)
+                    };
+                    let start_ms = if req.now_ms != 0 {
+                        req.now_ms
+                    } else {
+                        nic_io.query_info().map(|q| q.now_ms).unwrap_or(0)
+                    };
+                    match self
+                        .stack
+                        .acquire_dhcp_lease(&mut nic_io, start_ms, max_polls, retries)
+                    {
+                        Ok(lease) => {
+                            self.dhcp_lease = Some(lease);
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                            self.fill_common_fields(&mut resp, latest);
+                            resp.dst_ipv4 = lease.server_ip;
+                            resp.result_u32 = lease.lease_secs;
+                            resp.max_out_len = lease.t1_secs;
+                            resp.timeout_ms = lease.t2_secs;
+                            resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                        }
+                        Err(e) => {
+                            resp.status = map_dhcp_err(e);
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            self.fill_common_fields(&mut resp, latest);
+                        }
+                    }
+                }
+                NetRpcOp::DhcpRenew => {
+                    let retries = if req.flags == 0 {
+                        3
+                    } else {
+                        (req.flags as usize).clamp(1, 6)
+                    };
+                    let start_ms = if req.now_ms != 0 {
+                        req.now_ms
+                    } else {
+                        nic_io.query_info().map(|q| q.now_ms).unwrap_or(0)
+                    };
+                    let res = match self.dhcp_lease {
+                        Some(cur) => self
+                            .stack
+                            .renew_dhcp_lease(&mut nic_io, cur, start_ms, max_polls, retries),
+                        None => self
+                            .stack
+                            .acquire_dhcp_lease(&mut nic_io, start_ms, max_polls, retries),
+                    };
+                    match res {
+                        Ok(lease) => {
+                            self.dhcp_lease = Some(lease);
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                            self.fill_common_fields(&mut resp, latest);
+                            resp.dst_ipv4 = lease.server_ip;
+                            resp.result_u32 = lease.lease_secs;
+                            resp.max_out_len = lease.t1_secs;
+                            resp.timeout_ms = lease.t2_secs;
+                            resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                        }
+                        Err(e) => {
+                            resp.status = map_dhcp_err(e);
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            self.fill_common_fields(&mut resp, latest);
+                        }
+                    }
+                }
+                NetRpcOp::TcpConnect => {
+                    let nonblock = (req.flags & NET_RPC_FLAG_NONBLOCK) != 0;
+                    let raw_retries = (req.flags >> 4) as usize;
+                    let retries = if raw_retries == 0 { 3 } else { raw_retries.clamp(1, 6) };
+                    if let Some(idx) = find_free_slot_idx(&self.tcp_meta) {
+                        let start_ms = if req.now_ms != 0 {
+                            req.now_ms
+                        } else {
+                            nic_io.query_info().map(|q| q.now_ms).unwrap_or(0)
+                        };
+                        let arp_polls = if nonblock { max_polls.min(64) } else { max_polls };
+                        match self.tcp_clients[idx].connect_nonblock(
+                            &mut self.stack,
+                            &mut nic_io,
+                            req.dst_ipv4,
+                            req.dst_port,
+                            start_ms,
+                            arp_polls,
+                        ) {
+                            Ok(()) | Err(TcpError::InProgress) => {
+                                self.tcp_meta[idx].allocated = true;
+                                self.tcp_meta[idx].owner_id = req.owner_id;
+                                let handle = self.tcp_meta[idx].pack_handle(idx);
+                                if nonblock {
+                                    let _ = poll_tcp_pool_budget(
+                                        &mut self.stack,
+                                        &mut self.tcp_clients,
+                                        &mut nic_io,
+                                        start_ms,
+                                        2,
+                                        retries,
+                                    );
+                                    if let Some(err) = self.tcp_clients[idx].take_last_error() {
+                                        self.tcp_meta[idx].release(&mut self.tcp_clients[idx]);
+                                        resp.status = map_tcp_err(err);
+                                    } else {
+                                        resp.result_u32 = handle;
+                                        resp.src_port = self.tcp_clients[idx].local_port();
+                                        resp.dst_ipv4 = req.dst_ipv4;
+                                        resp.dst_port = req.dst_port;
+                                        resp.flags = slot_poll_flags(&self.tcp_clients[idx]);
+                                    }
+                                } else {
+                                    let budget = max_polls.saturating_mul(retries + 2);
+                                    let mut connected = self.tcp_clients[idx].is_established();
+                                    let mut err_code: Option<i32> = None;
+                                    for _ in 0..budget {
+                                        if connected { break; }
+                                        let now_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                        if let Err(ne) = poll_tcp_pool_once(
+                                            &mut self.stack,
+                                            &mut self.tcp_clients,
+                                            &mut nic_io,
+                                            now_ms,
+                                            retries,
+                                        ) {
+                                            err_code = Some(map_stack_err(ne));
+                                            break;
+                                        }
+                                        if let Some(te) = self.tcp_clients[idx].take_last_error() {
+                                            err_code = Some(map_tcp_err(te));
+                                            break;
+                                        }
+                                        if self.tcp_clients[idx].is_established() {
+                                            connected = true;
+                                            break;
+                                        }
+                                    }
+                                    if let Some(code) = err_code {
+                                        self.tcp_meta[idx].release(&mut self.tcp_clients[idx]);
+                                        resp.status = code;
+                                    } else if !connected {
+                                        self.tcp_clients[idx].abort(&mut self.stack, &mut nic_io);
+                                        self.tcp_meta[idx].release(&mut self.tcp_clients[idx]);
+                                        resp.status = NET_RPC_ERR_TIMEOUT;
+                                    } else {
+                                        resp.result_u32 = handle;
+                                        resp.src_port = self.tcp_clients[idx].local_port();
+                                        resp.dst_ipv4 = req.dst_ipv4;
+                                        resp.dst_port = req.dst_port;
+                                        resp.flags = slot_poll_flags(&self.tcp_clients[idx]);
+                                    }
+                                }
+                                let latest = self.stack.sync_nic(&mut nic_io).ok();
+                                let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                                self.fill_common_fields(&mut resp, latest);
+                                resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                            }
+                            Err(e) => {
+                                self.tcp_clients[idx].reset();
+                                resp.status = map_tcp_err(e);
+                                let latest = self.stack.sync_nic(&mut nic_io).ok();
+                                self.fill_common_fields(&mut resp, latest);
+                            }
+                        }
+                    } else {
+                        resp.status = NET_RPC_ERR_NO_FREE_SOCKET;
+                        let latest = self.stack.sync_nic(&mut nic_io).ok();
+                        self.fill_common_fields(&mut resp, latest);
+                    }
+                }
+                NetRpcOp::TcpSend => {
+                    match find_owned_slot_idx(&self.tcp_meta, req.result_u32, req.owner_id) {
+                        Err(code) => resp.status = code,
+                        Ok(_) if (req.data_len as usize) > SCRATCH_BYTES => {
+                            resp.status = NET_RPC_ERR_INVALID_ARG;
+                        }
+                        Ok(idx) => {
+                            let nonblock = (req.flags & NET_RPC_FLAG_NONBLOCK) != 0;
+                            let raw_retries = (req.flags >> 4) as usize;
+                            let retries = if raw_retries == 0 { 3 } else { raw_retries.clamp(1, 6) };
+                            let start_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(0);
+                            let _ = poll_tcp_pool_budget(
+                                &mut self.stack,
+                                &mut self.tcp_clients,
+                                &mut nic_io,
+                                start_ms,
+                                4,
+                                retries,
+                            );
+                            if nonblock {
+                                let now_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                match self.tcp_clients[idx].send_nonblock(
+                                    &mut self.stack,
+                                    &mut nic_io,
+                                    &self.req_scratch[..in_len],
+                                    now_ms,
+                                ) {
+                                    Ok(sent) => {
+                                        let _ = poll_tcp_pool_budget(
+                                            &mut self.stack,
+                                            &mut self.tcp_clients,
+                                            &mut nic_io,
+                                            now_ms,
+                                            2,
+                                            retries,
+                                        );
+                                        resp.result_u32 = req.result_u32;
+                                        resp.data_len = sent as u32;
+                                        resp.flags = slot_poll_flags(&self.tcp_clients[idx]);
+                                    }
+                                    Err(e) => resp.status = map_tcp_err(e),
+                                }
+                            } else {
+                                let mut offset = 0usize;
+                                let budget = max_polls.saturating_mul(retries + 2);
+                                while offset < in_len {
+                                    if !self.tcp_clients[idx].can_write_now() {
+                                        let mut ready = false;
+                                        for _ in 0..budget {
+                                            let t_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                            if let Err(ne) = poll_tcp_pool_once(&mut self.stack, &mut self.tcp_clients, &mut nic_io, t_ms, retries) {
+                                                resp.status = map_stack_err(ne);
+                                                break;
+                                            }
+                                            if let Some(te) = self.tcp_clients[idx].take_last_error() {
+                                                resp.status = map_tcp_err(te);
+                                                break;
+                                            }
+                                            if self.tcp_clients[idx].can_write_now() {
+                                                ready = true;
+                                                break;
+                                            }
+                                        }
+                                        if resp.status != NET_RPC_OK { break; }
+                                        if !ready { resp.status = NET_RPC_ERR_TIMEOUT; break; }
+                                    }
+                                    let now_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                    match self.tcp_clients[idx].send_nonblock(
+                                        &mut self.stack,
+                                        &mut nic_io,
+                                        &self.req_scratch[offset..in_len],
+                                        now_ms,
+                                    ) {
+                                        Ok(chunk_len) => {
+                                            let mut acked = false;
+                                            for _ in 0..budget {
+                                                let t_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(now_ms);
+                                                if let Err(ne) = poll_tcp_pool_once(&mut self.stack, &mut self.tcp_clients, &mut nic_io, t_ms, retries) {
+                                                    resp.status = map_stack_err(ne);
+                                                    break;
+                                                }
+                                                if let Some(te) = self.tcp_clients[idx].take_last_error() {
+                                                    resp.status = map_tcp_err(te);
+                                                    break;
+                                                }
+                                                if !self.tcp_clients[idx].has_in_flight() {
+                                                    acked = true;
+                                                    break;
+                                                }
+                                            }
+                                            if resp.status != NET_RPC_OK { break; }
+                                            if !acked { resp.status = NET_RPC_ERR_TIMEOUT; break; }
+                                            offset += chunk_len;
+                                        }
+                                        Err(e) => { resp.status = map_tcp_err(e); break; }
+                                    }
+                                }
+                                if resp.status == NET_RPC_OK {
+                                    resp.result_u32 = req.result_u32;
+                                    resp.data_len = in_len as u32;
+                                    resp.flags = slot_poll_flags(&self.tcp_clients[idx]);
+                                }
+                            }
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                            self.fill_common_fields(&mut resp, latest);
+                            resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                        }
+                    }
+                }
+                NetRpcOp::TcpRecv => {
+                    match find_owned_slot_idx(&self.tcp_meta, req.result_u32, req.owner_id) {
+                        Err(code) => resp.status = code,
+                        Ok(idx) => {
+                            let nonblock = (req.flags & NET_RPC_FLAG_NONBLOCK) != 0;
+                            let want = if req.max_out_len == 0 {
+                                REP_SCRATCH_BYTES
+                            } else {
+                                (req.max_out_len as usize).min(REP_SCRATCH_BYTES)
+                            };
+                            let start_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(0);
+                            if nonblock {
+                                let _ = poll_tcp_pool_budget(&mut self.stack, &mut self.tcp_clients, &mut nic_io, start_ms, 8, 3);
+                                match self.tcp_clients[idx].recv_nonblock(&mut self.rep_scratch[..want]) {
+                                    Ok(n) => {
+                                        out_copy_len = n;
+                                        resp.result_u32 = req.result_u32;
+                                        resp.data_len = n as u32;
+                                        resp.flags = if n == 0 { 1 } else { 0 };
+                                    }
+                                    Err(e) => resp.status = map_tcp_err(e),
+                                }
+                            } else {
+                                let mut done = false;
+                                match self.tcp_clients[idx].recv_nonblock(&mut self.rep_scratch[..want]) {
+                                    Ok(n) => {
+                                        out_copy_len = n;
+                                        resp.result_u32 = req.result_u32;
+                                        resp.data_len = n as u32;
+                                        resp.flags = if n == 0 { 1 } else { 0 };
+                                        done = true;
+                                    }
+                                    Err(TcpError::WouldBlock) => {}
+                                    Err(e) => { resp.status = map_tcp_err(e); done = true; }
+                                }
+                                if !done {
+                                    for _ in 0..max_polls.max(1) {
+                                        let now_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                        if let Err(ne) = poll_tcp_pool_once(&mut self.stack, &mut self.tcp_clients, &mut nic_io, now_ms, 3) {
+                                            resp.status = map_stack_err(ne);
+                                            done = true;
+                                            break;
+                                        }
+                                        match self.tcp_clients[idx].recv_nonblock(&mut self.rep_scratch[..want]) {
+                                            Ok(n) => {
+                                                out_copy_len = n;
+                                                resp.result_u32 = req.result_u32;
+                                                resp.data_len = n as u32;
+                                                resp.flags = if n == 0 { 1 } else { 0 };
+                                                done = true;
+                                                break;
+                                            }
+                                            Err(TcpError::WouldBlock) => {}
+                                            Err(e) => { resp.status = map_tcp_err(e); done = true; break; }
+                                        }
+                                    }
+                                    if !done { resp.status = NET_RPC_ERR_TIMEOUT; }
+                                }
+                            }
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                            self.fill_common_fields(&mut resp, latest);
+                            resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                        }
+                    }
+                }
+                NetRpcOp::TcpClose => {
+                    match find_owned_slot_idx(&self.tcp_meta, req.result_u32, req.owner_id) {
+                        Err(code) => resp.status = code,
+                        Ok(idx) => {
+                            let nonblock = (req.flags & NET_RPC_FLAG_NONBLOCK) != 0;
+                            let raw_retries = (req.flags >> 4) as usize;
+                            let retries = if raw_retries == 0 { 2 } else { raw_retries.clamp(1, 6) };
+                            let start_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(0);
+                            if nonblock {
+                                if self.tcp_clients[idx].close_nonblock(&mut self.stack, &mut nic_io, start_ms).is_err() {
+                                    self.tcp_clients[idx].abort(&mut self.stack, &mut nic_io);
+                                } else {
+                                    let _ = poll_tcp_pool_budget(&mut self.stack, &mut self.tcp_clients, &mut nic_io, start_ms, 4, retries);
+                                }
+                                self.tcp_meta[idx].release(&mut self.tcp_clients[idx]);
+                            } else {
+                                let init_closed = matches!(
+                                    self.tcp_clients[idx].close_nonblock(&mut self.stack, &mut nic_io, start_ms),
+                                    Ok(true)
+                                );
+                                if !init_closed {
+                                    let budget = max_polls.saturating_mul(retries + 2);
+                                    let mut closed = false;
+                                    for _ in 0..budget {
+                                        let now_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(start_ms);
+                                        if let Err(ne) = poll_tcp_pool_once(&mut self.stack, &mut self.tcp_clients, &mut nic_io, now_ms, retries) {
+                                            resp.status = map_stack_err(ne);
+                                            break;
+                                        }
+                                        if self.tcp_clients[idx].is_closed() {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    if !closed && resp.status == NET_RPC_OK {
+                                        self.tcp_clients[idx].abort(&mut self.stack, &mut nic_io);
+                                        resp.status = NET_RPC_ERR_TIMEOUT;
+                                    }
+                                }
+                                self.tcp_meta[idx].release(&mut self.tcp_clients[idx]);
+                            }
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                            self.fill_common_fields(&mut resp, latest);
+                            resp.result_u32 = req.result_u32;
+                            resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                        }
+                    }
+                }
+                NetRpcOp::TcpPoll => {
+                    match find_owned_slot_idx(&self.tcp_meta, req.result_u32, req.owner_id) {
+                        Err(code) => resp.status = code,
+                        Ok(idx) => {
+                            let budget = if req.max_out_len == 0 { 8 } else { (req.max_out_len as usize).clamp(1, 32) };
+                            let start_ms = nic_io.query_info().map(|q| q.now_ms).unwrap_or(0);
+                            let _ = poll_tcp_pool_budget(&mut self.stack, &mut self.tcp_clients, &mut nic_io, start_ms, budget, 3);
+                            if let Some(err) = self.tcp_clients[idx].take_last_error() {
+                                resp.status = map_tcp_err(err);
+                            } else {
+                                resp.result_u32 = req.result_u32;
+                                resp.flags = slot_poll_flags(&self.tcp_clients[idx]);
+                                resp.data_len = self.tcp_clients[idx].buffered_len() as u32;
+                                resp.src_port = self.tcp_clients[idx].local_port();
+                                resp.dst_ipv4 = self.tcp_clients[idx].remote_ip();
+                                resp.dst_port = self.tcp_clients[idx].remote_port();
+                            }
+                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                            self.fill_common_fields(&mut resp, latest);
+                        }
+                    }
+                }
+                NetRpcOp::CloseOwnerSockets => {
+                    let mut closed_cnt = 0u32;
+                    for i in 0..USER_NET_MAX_TCP_SOCKETS {
+                        if self.tcp_meta[i].allocated && self.tcp_meta[i].owner_id == req.owner_id {
+                            self.tcp_clients[i].abort(&mut self.stack, &mut nic_io);
+                            self.tcp_meta[i].release(&mut self.tcp_clients[i]);
+                            closed_cnt += 1;
+                        }
+                    }
+                    let latest = self.stack.sync_nic(&mut nic_io).ok();
+                    self.fill_common_fields(&mut resp, latest);
+                    resp.result_u32 = closed_cnt;
+                }
+                NetRpcOp::HttpGet => {
+                    if let Some(free_idx) = find_free_slot_idx(&self.tcp_meta) {
+                        let mut url_buf = [0u8; HTTP_MAX_REQ_BYTES];
+                        let raw_url = if in_len > 0 {
+                            &self.req_scratch[..in_len]
+                        } else {
+                            req.name_str().as_bytes()
+                        };
+                        if raw_url.is_empty() || raw_url.len() > url_buf.len() {
+                            resp.status = NET_RPC_ERR_INVALID_ARG;
+                        } else {
+                            url_buf[..raw_url.len()].copy_from_slice(raw_url);
+                            let url_str = core::str::from_utf8(&url_buf[..raw_url.len()]).unwrap_or("");
+                            let retries = if req.flags == 0 { 2 } else { (req.flags as usize).clamp(1, 6) };
+                            let start_ms = if req.now_ms != 0 {
+                                req.now_ms
+                            } else {
+                                nic_io.query_info().map(|q| q.now_ms).unwrap_or(0)
+                            };
+                            let want = if req.max_out_len == 0 {
+                                REP_SCRATCH_BYTES
+                            } else {
+                                (req.max_out_len as usize).min(REP_SCRATCH_BYTES)
+                            };
+                            match parse_http_url(url_str) {
+                                Ok(parsed) => {
+                                    let resolved = match parsed.literal_ipv4 {
+                                        Some(ip) => Ok(ip),
+                                        None => self.stack.dns_query_a(&mut nic_io, parsed.host, start_ms, max_polls).map(|(ip, _)| ip),
+                                    };
+                                    match resolved {
+                                        Ok(server_ip) => {
+                                            let r = http_get_ip(
+                                                &mut self.stack,
+                                                &mut self.tcp_clients[free_idx],
+                                                &mut nic_io,
+                                                server_ip,
+                                                parsed.host,
+                                                parsed.port,
+                                                parsed.path,
+                                                &mut self.rep_scratch[..want],
+                                                start_ms,
+                                                max_polls,
+                                                retries,
+                                            );
+                                            self.tcp_clients[free_idx].reset();
+                                            match r {
+                                                Ok(info) => {
+                                                    out_copy_len = info.body_len;
+                                                    let latest = self.stack.sync_nic(&mut nic_io).ok();
+                                                    let end_ms = latest.as_ref().map(|q| q.now_ms).unwrap_or(start_ms);
+                                                    self.fill_common_fields(&mut resp, latest);
+                                                    resp.result_u32 = info.status_code as u32;
+                                                    resp.dst_ipv4 = server_ip;
+                                                    resp.dst_port = parsed.port;
+                                                    resp.data_len = info.body_len as u32;
+                                                    resp.max_out_len = info.total_body_seen as u32;
+                                                    resp.flags = (if info.truncated { 1 } else { 0 }) | (if info.chunked { 2 } else { 0 });
+                                                    resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
+                                                }
+                                                Err(e) => {
+                                                    resp.status = map_http_err(e);
+                                                    let latest = self.stack.sync_nic(&mut nic_io).ok();
+                                                    self.fill_common_fields(&mut resp, latest);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            resp.status = map_stack_err(e);
+                                            let latest = self.stack.sync_nic(&mut nic_io).ok();
+                                            self.fill_common_fields(&mut resp, latest);
+                                        }
+                                    }
+                                }
+                                Err(e) => resp.status = map_http_err(e),
+                            }
+                        }
+                    } else {
+                        resp.status = NET_RPC_ERR_NO_FREE_SOCKET;
+                        let latest = self.stack.sync_nic(&mut nic_io).ok();
+                        self.fill_common_fields(&mut resp, latest);
                     }
                 }
                 NetRpcOp::DebugCrash => {}
