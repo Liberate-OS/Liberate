@@ -14,7 +14,27 @@ pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const ETHERTYPE_ARP: u16 = 0x0806;
 
 pub const IP_PROTO_ICMP: u8 = 1;
+pub const IP_PROTO_TCP: u8 = 6;
 pub const IP_PROTO_UDP: u8 = 17;
+
+pub mod dhcp;
+pub mod tcp;
+pub mod http;
+
+pub use dhcp::{
+    encode_dhcp_request, parse_dhcp_reply, DhcpError, DhcpLease, ParsedDhcpReply,
+    DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+};
+pub use tcp::{
+    poll_tcp_pool_budget, poll_tcp_pool_once, seq_ge, seq_gt, seq_le, seq_lt,
+    tcp_ipv4_checksum, TcpClient, TcpError, TcpPollEvent,
+    TcpState, TCP_HEADER_LEN, TCP_MSS, TCP_RX_BUF_BYTES,
+};
+pub use http::{
+    http_get_ip, parse_http_response_head, parse_http_url, ChunkedDecoder, HttpError,
+    HttpResponseInfo, ParsedHttpUrl, HTTP_DEFAULT_PORT, HTTP_MAX_HEADER_BYTES,
+    HTTP_MAX_REQ_BYTES,
+};
 
 pub const ICMP_TYPE_ECHO_REPLY: u8 = 0;
 pub const ICMP_TYPE_ECHO_REQUEST: u8 = 8;
@@ -381,6 +401,132 @@ impl NetStack {
 
     pub const fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    pub(crate) fn alloc_ephemeral_port(&mut self) -> u16 {
+        let p = self.next_ephemeral_port;
+        self.next_ephemeral_port = if p >= 65000 { 49152 } else { p + 1 };
+        p
+    }
+
+    pub(crate) fn send_ipv4_with_src<I: NetFrameIo>(
+        &mut self,
+        io: &mut I,
+        dst_mac: [u8; 6],
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        proto: u8,
+        l4_len: usize,
+    ) -> Result<(), NetStackError> {
+        let total_ip = IPV4_MIN_HEADER_LEN + l4_len;
+        let frame_len = ETH_HEADER_LEN + total_ip;
+        if frame_len > MAX_ETH_FRAME {
+            return Err(NetStackError::BufferTooSmall);
+        }
+        let ip_id = self.next_ip_id;
+        self.next_ip_id = self.next_ip_id.wrapping_add(1);
+
+        self.tx_buf[0..6].copy_from_slice(&dst_mac);
+        self.tx_buf[6..12].copy_from_slice(&self.mac);
+        self.tx_buf[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+
+        let ip = &mut self.tx_buf[ETH_HEADER_LEN..ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN];
+        ip[0] = 0x45;
+        ip[1] = 0;
+        ip[2..4].copy_from_slice(&(total_ip as u16).to_be_bytes());
+        ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
+        ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[10..12].fill(0);
+        ip[12..16].copy_from_slice(&src_ip);
+        ip[16..20].copy_from_slice(&dst_ip);
+        let csum = internet_checksum(ip);
+        ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+        io.tx_frame(&self.tx_buf[..frame_len])
+    }
+
+    pub(crate) fn send_raw_arp_reply<I: NetFrameIo>(
+        &mut self,
+        io: &mut I,
+        dst_mac: [u8; 6],
+        dst_ip: [u8; 4],
+    ) -> Result<(), NetStackError> {
+        let mut frame = [0u8; ETH_HEADER_LEN + ARP_PACKET_LEN];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&self.mac);
+        frame[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+        let a = &mut frame[ETH_HEADER_LEN..];
+        a[0..2].copy_from_slice(&1u16.to_be_bytes());
+        a[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        a[4] = 6;
+        a[5] = 4;
+        a[6..8].copy_from_slice(&2u16.to_be_bytes());
+        a[8..14].copy_from_slice(&self.mac);
+        a[14..18].copy_from_slice(&self.cfg.ipv4);
+        a[18..24].copy_from_slice(&dst_mac);
+        a[24..28].copy_from_slice(&dst_ip);
+        io.tx_frame(&frame)
+    }
+
+    pub(crate) fn reply_icmp_echo_from_rx<I: NetFrameIo>(
+        &mut self,
+        io: &mut I,
+        frame_len: usize,
+    ) -> Result<bool, NetStackError> {
+        if self.cfg.ipv4 == [0; 4]
+            || frame_len < ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN + ICMP_HEADER_LEN
+            || frame_len > self.rx_buf.len()
+        {
+            return Ok(false);
+        }
+        let peer_mac: [u8; 6] = [
+            self.rx_buf[6],
+            self.rx_buf[7],
+            self.rx_buf[8],
+            self.rx_buf[9],
+            self.rx_buf[10],
+            self.rx_buf[11],
+        ];
+        let ip = &self.rx_buf[ETH_HEADER_LEN..frame_len];
+        if (ip[0] >> 4) != 4 {
+            return Ok(false);
+        }
+        let ihl = ((ip[0] & 0x0F) as usize) * 4;
+        if ihl < IPV4_MIN_HEADER_LEN || ihl > ip.len() {
+            return Ok(false);
+        }
+        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        if total_len < ihl + ICMP_HEADER_LEN || total_len > ip.len() {
+            return Ok(false);
+        }
+        if ip[9] != IP_PROTO_ICMP || internet_checksum(&ip[..ihl]) != 0 {
+            return Ok(false);
+        }
+        let peer_ip = [ip[12], ip[13], ip[14], ip[15]];
+        let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+        if dst_ip != self.cfg.ipv4 {
+            return Ok(false);
+        }
+        let icmp_len = total_len - ihl;
+        let icmp = &ip[ihl..total_len];
+        if icmp[0] != ICMP_TYPE_ECHO_REQUEST || icmp[1] != 0 || internet_checksum(icmp) != 0 {
+            return Ok(false);
+        }
+        let tx_l4 = ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN;
+        if tx_l4 + icmp_len > self.tx_buf.len() {
+            return Ok(false);
+        }
+        self.tx_buf[tx_l4..tx_l4 + icmp_len].copy_from_slice(icmp);
+        let tx_icmp = &mut self.tx_buf[tx_l4..tx_l4 + icmp_len];
+        tx_icmp[0] = ICMP_TYPE_ECHO_REPLY;
+        tx_icmp[2..4].fill(0);
+        let csum = internet_checksum(tx_icmp);
+        tx_icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+        let local_ip = self.cfg.ipv4;
+        self.send_ipv4_with_src(io, peer_mac, local_ip, peer_ip, IP_PROTO_ICMP, icmp_len)?;
+        Ok(true)
     }
 
     pub fn arp_count(&self) -> u16 {

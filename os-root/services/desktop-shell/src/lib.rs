@@ -1764,6 +1764,8 @@ impl LiberateDesktopShell {
                     | VfsShellOp::NetPingTerm
                     | VfsShellOp::NetDnsTerm
                     | VfsShellOp::NetCrashTerm
+                    | VfsShellOp::NetDhcpTerm
+                    | VfsShellOp::NetHttpGetTerm
             )
         );
         if is_net {
@@ -1963,6 +1965,8 @@ impl LiberateDesktopShell {
                 | VfsShellOp::NetPingTerm
                 | VfsShellOp::NetDnsTerm
                 | VfsShellOp::NetCrashTerm
+                | VfsShellOp::NetDhcpTerm
+                | VfsShellOp::NetHttpGetTerm
         );
         if self.live_vfs_active || is_net {
             self.pending_vfs_req = Some(req);
@@ -2071,7 +2075,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }

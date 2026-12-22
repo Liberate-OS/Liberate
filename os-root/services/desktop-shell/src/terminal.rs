@@ -106,6 +106,8 @@ pub enum VfsShellOp {
     NetPingTerm,
     NetDnsTerm,
     NetCrashTerm,
+    NetDhcpTerm,
+    NetHttpGetTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -369,8 +371,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 29] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "ping", "dns", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 31] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -712,7 +714,7 @@ impl TerminalState {
                 );
                 self.push_text(
                     TermLineTone::Normal,
-                    "Net   : net-stat | ping <ip> | dns <domain> | net-crash (user-space netd)",
+                    "Net   : net-stat | dhcp [renew] | ping <ip> | dns <domain> | http-get <url> | net-crash",
                 );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
@@ -1029,6 +1031,34 @@ impl TerminalState {
                 }
                 TerminalKeyOutcome::Redraw
             }
+            "dhcp" => {
+                let (mode, _) = split_first_word(rest.trim());
+                let arg = if mode == "renew" { "renew" } else { "acquire" };
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::NetDhcpTerm, arg, &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "http-get" | "http" => {
+                let (url, _) = split_first_word(rest.trim());
+                if url.is_empty() {
+                    self.push_text(
+                        TermLineTone::Error,
+                        "usage: http-get <http://host[:port]/path>",
+                    );
+                } else if url.len() > MAX_TERM_PREVIEW_BYTES {
+                    self.push_text(
+                        TermLineTone::Error,
+                        "http-get: URL too long (max 512 bytes)",
+                    );
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::NetHttpGetTerm,
+                        "/",
+                        url.as_bytes(),
+                    ));
+                }
+                TerminalKeyOutcome::Redraw
+            }
             "net-crash" => {
                 self.pending_vfs_req =
                     Some(VfsShellRequest::from_terminal(VfsShellOp::NetCrashTerm, "/", &[]));
@@ -1068,6 +1098,35 @@ impl TerminalState {
                             ));
                         }
                     }
+                    "dhcp" => {
+                        let (mode, _) = split_first_word(sub_rest.trim());
+                        let arg = if mode == "renew" { "renew" } else { "acquire" };
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::NetDhcpTerm,
+                            arg,
+                            &[],
+                        ));
+                    }
+                    "http-get" | "http" => {
+                        let (url, _) = split_first_word(sub_rest.trim());
+                        if url.is_empty() {
+                            self.push_text(
+                                TermLineTone::Error,
+                                "usage: net http-get <http://host[:port]/path>",
+                            );
+                        } else if url.len() > MAX_TERM_PREVIEW_BYTES {
+                            self.push_text(
+                                TermLineTone::Error,
+                                "http-get: URL too long (max 512 bytes)",
+                            );
+                        } else {
+                            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                                VfsShellOp::NetHttpGetTerm,
+                                "/",
+                                url.as_bytes(),
+                            ));
+                        }
+                    }
                     "crash" | "fault" | "kill" => {
                         self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
                             VfsShellOp::NetCrashTerm,
@@ -1078,7 +1137,7 @@ impl TerminalState {
                     _ => {
                         self.push_text(
                             TermLineTone::Error,
-                            "usage: net-stat | ping <ip> | dns <domain> | net-crash",
+                            "usage: net-stat | dhcp | ping <ip> | dns <domain> | http-get <url> | net-crash",
                         );
                     }
                 }
@@ -1774,5 +1833,30 @@ mod tests {
         let _ = term.execute_current_input(&ctx);
         let r6 = term.take_pending_vfs_request().expect("net crash subcmd");
         assert_eq!(r6.op, VfsShellOp::NetCrashTerm);
+    }
+
+    #[test]
+    fn verify_step18c3_terminal_dhcp_and_http_get_commands() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+
+        let _ = term.paste_str("dhcp");
+        let _ = term.execute_current_input(&ctx);
+        let d1 = term.take_pending_vfs_request().expect("dhcp acquire");
+        assert_eq!(d1.op, VfsShellOp::NetDhcpTerm);
+        assert_eq!(d1.path_str(), "acquire");
+
+        let _ = term.paste_str("net dhcp renew");
+        let _ = term.execute_current_input(&ctx);
+        let d2 = term.take_pending_vfs_request().expect("dhcp renew");
+        assert_eq!(d2.op, VfsShellOp::NetDhcpTerm);
+        assert_eq!(d2.path_str(), "renew");
+
+        let url = "http://10.0.2.2:8000/hello.txt";
+        let _ = term.paste_str("http-get http://10.0.2.2:8000/hello.txt");
+        let _ = term.execute_current_input(&ctx);
+        let h1 = term.take_pending_vfs_request().expect("http-get request");
+        assert_eq!(h1.op, VfsShellOp::NetHttpGetTerm);
+        assert_eq!(h1.data_bytes(), url.as_bytes());
     }
 }
