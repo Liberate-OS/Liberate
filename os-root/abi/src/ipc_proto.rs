@@ -1891,6 +1891,15 @@ pub const USER_NET_RPC_SHM_SIZE: usize = USER_NET_RPC_SHM_PAGES * (USER_ABI_PAGE
 pub const USER_NET_RPC_HEADER_BYTES: usize = 256;
 pub const USER_NET_RPC_MAX_DATA: usize = USER_NET_RPC_SHM_SIZE - USER_NET_RPC_HEADER_BYTES;
 pub const USER_NET_RPC_MAX_NAME: usize = 96;
+pub const USER_NET_MAX_TCP_SOCKETS: usize = 8;
+
+pub const NET_RPC_FLAG_NONBLOCK: u16 = 1 << 0;
+pub const NET_TCP_POLL_CONNECTED: u16 = 1 << 0;
+pub const NET_TCP_POLL_READABLE: u16 = 1 << 1;
+pub const NET_TCP_POLL_WRITABLE: u16 = 1 << 2;
+pub const NET_TCP_POLL_EOF: u16 = 1 << 3;
+pub const NET_TCP_POLL_CLOSED: u16 = 1 << 4;
+pub const NET_TCP_POLL_CONNECTING: u16 = 1 << 5;
 
 /// `netd` 受控底層網卡訊框收發共享 VMO（4 KiB：64B Header + 單一乙太網路訊框緩衝）
 pub const USER_NET_NIC_SHM_VADDR: u64 = 0x0000_0000_00E3_0000;
@@ -1923,6 +1932,16 @@ pub const NET_RPC_ERR_TX_FAILED: i32 = -6;
 pub const NET_RPC_ERR_BUF_TOO_SMALL: i32 = -7;
 pub const NET_RPC_ERR_ARP_UNRESOLVED: i32 = -8;
 pub const NET_RPC_ERR_DNS_FAILED: i32 = -9;
+pub const NET_RPC_ERR_DHCP_NAK: i32 = -10;
+pub const NET_RPC_ERR_CONN_REFUSED: i32 = -11;
+pub const NET_RPC_ERR_CONN_RESET: i32 = -12;
+pub const NET_RPC_ERR_INVALID_STATE: i32 = -13;
+pub const NET_RPC_ERR_HTTP_BAD_RESP: i32 = -14;
+pub const NET_RPC_ERR_WOULD_BLOCK: i32 = -15;
+pub const NET_RPC_ERR_IN_PROGRESS: i32 = -16;
+pub const NET_RPC_ERR_NO_FREE_SOCKET: i32 = -17;
+pub const NET_RPC_ERR_PERM_DENIED: i32 = -18;
+pub const NET_RPC_ERR_ALREADY_CONN: i32 = -19;
 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1934,6 +1953,15 @@ pub enum NetRpcOp {
     IcmpPing = 5,
     UdpSendRecv = 6,
     DnsQueryA = 7,
+    DhcpAcquire = 8,
+    DhcpRenew = 9,
+    TcpConnect = 10,
+    TcpSend = 11,
+    TcpRecv = 12,
+    TcpClose = 13,
+    HttpGet = 14,
+    TcpPoll = 15,
+    CloseOwnerSockets = 16,
     DebugCrash = 0x00FF,
 }
 
@@ -1947,6 +1975,15 @@ impl NetRpcOp {
             5 => Some(Self::IcmpPing),
             6 => Some(Self::UdpSendRecv),
             7 => Some(Self::DnsQueryA),
+            8 => Some(Self::DhcpAcquire),
+            9 => Some(Self::DhcpRenew),
+            10 => Some(Self::TcpConnect),
+            11 => Some(Self::TcpSend),
+            12 => Some(Self::TcpRecv),
+            13 => Some(Self::TcpClose),
+            14 => Some(Self::HttpGet),
+            15 => Some(Self::TcpPoll),
+            16 => Some(Self::CloseOwnerSockets),
             0x00FF => Some(Self::DebugCrash),
             _ => None,
         }
@@ -2000,6 +2037,7 @@ pub struct NetRpcHeader {
     pub rx_packets: u64,
     pub name_len: u16,
     pub name: [u8; USER_NET_RPC_MAX_NAME],
+    pub owner_id: u32,
 }
 
 impl NetRpcHeader {
@@ -2030,6 +2068,7 @@ impl NetRpcHeader {
             rx_packets: 0,
             name_len: 0,
             name: [0; USER_NET_RPC_MAX_NAME],
+            owner_id: 0,
         }
     }
 
@@ -2082,6 +2121,7 @@ impl NetRpcHeader {
         let nlen = self.name_len.min(USER_NET_RPC_MAX_NAME as u16);
         shm[0x60..0x62].copy_from_slice(&nlen.to_le_bytes());
         shm[0x64..0x64 + USER_NET_RPC_MAX_NAME].copy_from_slice(&self.name);
+        shm[0xC4..0xC8].copy_from_slice(&self.owner_id.to_le_bytes());
         true
     }
 
@@ -2124,6 +2164,7 @@ impl NetRpcHeader {
             rx_packets: u64::from_le_bytes(shm[0x58..0x60].try_into().ok()?),
             name_len,
             name,
+            owner_id: u32::from_le_bytes(shm[0xC4..0xC8].try_into().ok()?),
         })
     }
 }
