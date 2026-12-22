@@ -8,9 +8,15 @@ use core::marker::PhantomData;
 
 use abi::ipc_proto::{
     NetNicOp, NetNicShmHeader, NetRpcHeader, NetRpcOp, TargetCpuArch, NET_RPC_ERR_ARP_UNRESOLVED,
-    NET_RPC_ERR_BAD_PROTOCOL, NET_RPC_ERR_BUF_TOO_SMALL, NET_RPC_ERR_DNS_FAILED,
-    NET_RPC_ERR_INVALID_ARG, NET_RPC_ERR_LINK_DOWN, NET_RPC_ERR_NO_NIC, NET_RPC_ERR_TIMEOUT,
-    NET_RPC_ERR_TX_FAILED, NET_RPC_OK, USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME,
+    NET_RPC_ERR_ALREADY_CONN, NET_RPC_ERR_BAD_PROTOCOL, NET_RPC_ERR_BUF_TOO_SMALL,
+    NET_RPC_ERR_CONN_REFUSED, NET_RPC_ERR_CONN_RESET, NET_RPC_ERR_DHCP_NAK,
+    NET_RPC_ERR_DNS_FAILED, NET_RPC_ERR_HTTP_BAD_RESP, NET_RPC_ERR_IN_PROGRESS,
+    NET_RPC_ERR_INVALID_ARG, NET_RPC_ERR_INVALID_STATE, NET_RPC_ERR_LINK_DOWN,
+    NET_RPC_ERR_NO_FREE_SOCKET, NET_RPC_ERR_NO_NIC, NET_RPC_ERR_PERM_DENIED,
+    NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TX_FAILED, NET_RPC_ERR_WOULD_BLOCK,
+    NET_RPC_FLAG_NONBLOCK, NET_RPC_OK, NET_TCP_POLL_CLOSED, NET_TCP_POLL_CONNECTED,
+    NET_TCP_POLL_CONNECTING, NET_TCP_POLL_EOF, NET_TCP_POLL_READABLE, NET_TCP_POLL_WRITABLE,
+    USER_NET_MAX_TCP_SOCKETS, USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME,
     USER_NET_NIC_SHM_PAGES, USER_NET_NIC_SHM_SIZE, USER_NET_NIC_SHM_VADDR,
     USER_NET_RPC_HEADER_BYTES, USER_NET_RPC_MAX_DATA, USER_NET_RPC_SHM_PAGES,
     USER_NET_RPC_SHM_SIZE, USER_NET_RPC_SHM_VADDR,
@@ -25,11 +31,13 @@ use crate::service_sup::{
     HeadlessShmLayout, ServiceCrashRecoveryReport, ServiceFaultInfo, ServiceProcessInstance,
     ServiceTrapEvent,
 };
+use crate::cspace::{CSpace, CapHandle, CapRights, NetProtoMask};
+use crate::linux_abi::SandboxNetBackend;
 use crate::syscall::E_BADCAP;
 use crate::virtio_bus::{live_net_info, live_net_poll_rx_frame, live_net_send_frame};
 use crate::vmm::FrameAllocator;
 
-const MAX_NIC_CALLS_PER_RPC: usize = 16_384;
+const MAX_NIC_CALLS_PER_RPC: usize = 65_536;
 const MAX_NET_PREEMPTS_WITHOUT_PROGRESS: u32 = 32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,6 +52,16 @@ pub enum NetServiceError {
     BufferTooSmall,
     ArpUnresolved,
     DnsFailed,
+    DhcpNak,
+    ConnectionRefused,
+    ConnectionReset,
+    InvalidState,
+    HttpBadResponse,
+    WouldBlock,
+    InProgress,
+    NoFreeSocket,
+    PermissionDenied,
+    AlreadyConnected,
     ServiceFault(&'static str),
 }
 
@@ -57,6 +75,16 @@ fn rpc_status_to_net_err(status: i32) -> NetServiceError {
         NET_RPC_ERR_BUF_TOO_SMALL => NetServiceError::BufferTooSmall,
         NET_RPC_ERR_ARP_UNRESOLVED => NetServiceError::ArpUnresolved,
         NET_RPC_ERR_DNS_FAILED => NetServiceError::DnsFailed,
+        NET_RPC_ERR_DHCP_NAK => NetServiceError::DhcpNak,
+        NET_RPC_ERR_CONN_REFUSED => NetServiceError::ConnectionRefused,
+        NET_RPC_ERR_CONN_RESET => NetServiceError::ConnectionReset,
+        NET_RPC_ERR_INVALID_STATE => NetServiceError::InvalidState,
+        NET_RPC_ERR_HTTP_BAD_RESP => NetServiceError::HttpBadResponse,
+        NET_RPC_ERR_WOULD_BLOCK => NetServiceError::WouldBlock,
+        NET_RPC_ERR_IN_PROGRESS => NetServiceError::InProgress,
+        NET_RPC_ERR_NO_FREE_SOCKET => NetServiceError::NoFreeSocket,
+        NET_RPC_ERR_PERM_DENIED => NetServiceError::PermissionDenied,
+        NET_RPC_ERR_ALREADY_CONN => NetServiceError::AlreadyConnected,
         _ => NetServiceError::BadProtocol,
     }
 }
@@ -179,6 +207,67 @@ pub struct NetDnsOutcome {
     pub rtt_ms: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetDhcpLease {
+    pub ipv4: [u8; 4],
+    pub netmask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns_server: [u8; 4],
+    pub server_ip: [u8; 4],
+    pub lease_secs: u32,
+    pub t1_secs: u32,
+    pub t2_secs: u32,
+    pub rtt_ms: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetTcpConn {
+    pub handle: u32,
+    pub local_port: u16,
+    pub remote_ip: [u8; 4],
+    pub remote_port: u16,
+    pub daemon_pid: u32,
+    pub owner_pid: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetTcpConnectOutcome {
+    pub conn: NetTcpConn,
+    pub connected: bool,
+    pub poll_flags: u16,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetTcpPollStatus {
+    pub flags: u16,
+    pub buffered_bytes: usize,
+    pub connected: bool,
+    pub connecting: bool,
+    pub readable: bool,
+    pub writable: bool,
+    pub eof: bool,
+    pub closed: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetTcpRecvOutcome {
+    pub data_len: usize,
+    pub eof: bool,
+    pub rtt_ms: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetHttpOutcome {
+    pub status_code: u16,
+    pub server_ip: [u8; 4],
+    pub port: u16,
+    pub body_len: usize,
+    pub total_body_seen: usize,
+    pub truncated: bool,
+    pub chunked: bool,
+    pub rtt_ms: u32,
+}
+
 impl HeadlessShmLayout {
     pub const fn netd() -> Self {
         Self {
@@ -207,6 +296,9 @@ pub struct NetServiceSupervisor {
     total_reclaimed_frames: usize,
     last_crash: Option<ServiceCrashRecoveryReport>,
     cached_status: NetServiceStatus,
+    cached_dhcp_lease: Option<NetDhcpLease>,
+    active_tcp_conns: [Option<NetTcpConn>; USER_NET_MAX_TCP_SOCKETS],
+    last_bg_poll_ms: u64,
 }
 
 impl Default for NetServiceSupervisor {
@@ -242,6 +334,9 @@ impl NetServiceSupervisor {
                 rx_packets: 0,
                 handled_requests: 0,
             },
+            cached_dhcp_lease: None,
+            active_tcp_conns: [None; USER_NET_MAX_TCP_SOCKETS],
+            last_bg_poll_ms: 0,
         }
     }
 
@@ -275,6 +370,26 @@ impl NetServiceSupervisor {
 
     pub const fn cached_status(&self) -> NetServiceStatus {
         self.cached_status
+    }
+
+    pub const fn cached_dhcp_lease(&self) -> Option<NetDhcpLease> {
+        self.cached_dhcp_lease
+    }
+
+    pub fn active_tcp_conn(&self) -> Option<NetTcpConn> {
+        self.active_tcp_conns.iter().flatten().copied().next()
+    }
+
+    pub fn active_tcp_count(&self) -> usize {
+        self.active_tcp_conns.iter().filter(|c| c.is_some()).count()
+    }
+
+    pub fn owner_tcp_count(&self, owner_pid: u32) -> usize {
+        self.active_tcp_conns
+            .iter()
+            .flatten()
+            .filter(|c| c.owner_pid == owner_pid)
+            .count()
     }
 
     pub fn boot_from_lbp_bytes<H: ArchHal, A: FrameAllocator>(
@@ -339,6 +454,9 @@ impl NetServiceSupervisor {
             }
             self.shm_allocated = false;
         }
+        self.active_tcp_conns = [None; USER_NET_MAX_TCP_SOCKETS];
+        self.cached_dhcp_lease = None;
+        self.last_bg_poll_ms = 0;
         freed
     }
 
@@ -426,6 +544,8 @@ impl NetServiceSupervisor {
         alloc: &mut A,
     ) -> Result<ServiceCrashRecoveryReport, &'static str> {
         let crashed_pid = self.active_pid().unwrap_or(0);
+        // netd 崩潰後既有 TCP 連線狀態失效；必須清除句柄避免跨 PID 誤用
+        self.active_tcp_conns = [None; USER_NET_MAX_TCP_SOCKETS];
         let reclaimed = self.reclaim_active_process::<H, A>(alloc);
         self.crash_count = self.crash_count.saturating_add(1);
         let restarted_pid = self.spawn_and_drive_to_ready::<H, A>(alloc)?;
@@ -743,10 +863,31 @@ impl NetServiceSupervisor {
 
     fn call_rpc_with_auto_restart<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
         &mut self,
+        hdr: NetRpcHeader,
+        in_data: &[u8],
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetRpcHeader, NetServiceError> {
+        self.call_rpc_inner::<H, A, B>(hdr, in_data, backend, alloc, true)
+    }
+
+    fn call_rpc_no_replay<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        hdr: NetRpcHeader,
+        in_data: &[u8],
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetRpcHeader, NetServiceError> {
+        self.call_rpc_inner::<H, A, B>(hdr, in_data, backend, alloc, false)
+    }
+
+    fn call_rpc_inner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
         mut hdr: NetRpcHeader,
         in_data: &[u8],
         backend: &mut B,
         alloc: &mut A,
+        replay_on_fault: bool,
     ) -> Result<NetRpcHeader, NetServiceError> {
         if !self.is_online() {
             return Err(NetServiceError::NotRunning);
@@ -769,9 +910,13 @@ impl NetServiceSupervisor {
                 }
             }
             Err(fault) => {
-                // 請求處理途中遇非預期崩潰：回收舊行程並重啟新 PID，透明重播原請求一次
+                // 無論是否重播，都先零洩漏回收舊 PID 並拉起全新 netd
                 self.recover_from_crash::<H, A>(fault, alloc)
                     .map_err(NetServiceError::ServiceFault)?;
+                if !replay_on_fault {
+                    // 非冪等／具連線狀態之 TCP 操作絕不重播，立即回傳 ConnectionReset 供上層安全重連
+                    return Err(NetServiceError::ConnectionReset);
+                }
                 match self.drive_single_rpc_attempt::<H, B>(&hdr, in_data, backend) {
                     Ok((rep, status)) => {
                         if status == NET_RPC_OK && rep.status == NET_RPC_OK {
@@ -858,6 +1003,7 @@ impl NetServiceSupervisor {
         hdr.gateway = gateway;
         hdr.dns_server = dns_server;
         let _ = self.call_rpc_with_auto_restart::<H, A, B>(hdr, &[], backend, alloc)?;
+        self.cached_dhcp_lease = None;
         Ok(self.cached_status)
     }
 
@@ -872,6 +1018,28 @@ impl NetServiceSupervisor {
         hdr.max_out_len = budget;
         let rep = self.call_rpc_with_auto_restart::<H, A, B>(hdr, &[], backend, alloc)?;
         Ok(rep.result_u32)
+    }
+
+    pub fn poll_background_if_due<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        now_ms: u64,
+        backend: &mut B,
+        alloc: &mut A,
+    ) {
+        if !self.is_online() {
+            return;
+        }
+        let has_tcp = self.active_tcp_count() > 0;
+        let interval_ms = if has_tcp { 4 } else { 64 };
+        if self.last_bg_poll_ms != 0 && now_ms.saturating_sub(self.last_bg_poll_ms) < interval_ms {
+            return;
+        }
+        if !backend.query_info().map(|i| i.link_up).unwrap_or(false) {
+            return;
+        }
+        self.last_bg_poll_ms = now_ms.max(1);
+        let budget = if has_tcp { 8 } else { 2 };
+        let _ = self.poll_nic::<H, A, B>(now_ms, budget, backend, alloc);
     }
 
     pub fn icmp_ping<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
@@ -954,6 +1122,607 @@ impl NetServiceSupervisor {
             resolved_ipv4: rep.dst_ipv4,
             rtt_ms: rep.rtt_ms,
         })
+    }
+
+    pub fn dhcp_acquire<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetDhcpLease, NetServiceError> {
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::DhcpAcquire, 0, now_ms);
+        hdr.timeout_ms = polls_per_try;
+        hdr.flags = max_retries;
+        let rep = self.call_rpc_with_auto_restart::<H, A, B>(hdr, &[], backend, alloc)?;
+        let lease = NetDhcpLease {
+            ipv4: rep.ipv4,
+            netmask: rep.netmask,
+            gateway: rep.gateway,
+            dns_server: rep.dns_server,
+            server_ip: rep.dst_ipv4,
+            lease_secs: rep.result_u32,
+            t1_secs: rep.max_out_len,
+            t2_secs: rep.timeout_ms,
+            rtt_ms: rep.rtt_ms,
+        };
+        self.cached_dhcp_lease = Some(lease);
+        Ok(lease)
+    }
+
+    pub fn dhcp_renew<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetDhcpLease, NetServiceError> {
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::DhcpRenew, 0, now_ms);
+        hdr.timeout_ms = polls_per_try;
+        hdr.flags = max_retries;
+        let rep = self.call_rpc_with_auto_restart::<H, A, B>(hdr, &[], backend, alloc)?;
+        let lease = NetDhcpLease {
+            ipv4: rep.ipv4,
+            netmask: rep.netmask,
+            gateway: rep.gateway,
+            dns_server: rep.dns_server,
+            server_ip: rep.dst_ipv4,
+            lease_secs: rep.result_u32,
+            t1_secs: rep.max_out_len,
+            t2_secs: rep.timeout_ms,
+            rtt_ms: rep.rtt_ms,
+        };
+        self.cached_dhcp_lease = Some(lease);
+        Ok(lease)
+    }
+
+    fn pack_tcp_rpc_flags(nonblocking: bool, max_retries: u16) -> u16 {
+        let r = (max_retries.min(15)) << 4;
+        if nonblocking { r | NET_RPC_FLAG_NONBLOCK } else { r }
+    }
+
+    fn record_tracked_conn(&mut self, conn: NetTcpConn) -> Result<(), NetServiceError> {
+        for slot in &mut self.active_tcp_conns {
+            if slot.map(|c| c.handle) == Some(conn.handle) {
+                *slot = Some(conn);
+                return Ok(());
+            }
+        }
+        for slot in &mut self.active_tcp_conns {
+            if slot.is_none() {
+                *slot = Some(conn);
+                return Ok(());
+            }
+        }
+        Err(NetServiceError::NoFreeSocket)
+    }
+
+    fn remove_tracked_conn(&mut self, handle: u32) {
+        for slot in &mut self.active_tcp_conns {
+            if slot.map(|c| c.handle) == Some(handle) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn verify_tcp_conn_for_owner(
+        &self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+    ) -> Result<(), NetServiceError> {
+        if !self.is_online() {
+            return Err(NetServiceError::NotRunning);
+        }
+        if conn.owner_pid != owner_pid {
+            return Err(NetServiceError::PermissionDenied);
+        }
+        let cur_pid = self.active_pid().unwrap_or(0);
+        if conn.daemon_pid != cur_pid {
+            return Err(NetServiceError::ConnectionReset);
+        }
+        if !self.active_tcp_conns.iter().any(|&s| s == Some(conn)) {
+            return Err(NetServiceError::ConnectionReset);
+        }
+        Ok(())
+    }
+
+    pub fn tcp_connect_authorized<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        cspace: &CSpace,
+        net_cap: CapHandle,
+        owner_pid: u32,
+        dst_ipv4: [u8; 4],
+        dst_port: u16,
+        nonblocking: bool,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError> {
+        cspace
+            .check_net_endpoint(
+                net_cap,
+                CapRights::SEND.union(CapRights::RECV),
+                NetProtoMask::TCP_CONNECT,
+                dst_ipv4,
+                dst_port,
+            )
+            .map_err(|_| NetServiceError::PermissionDenied)?;
+        self.tcp_connect_for_owner::<H, A, B>(
+            owner_pid, dst_ipv4, dst_port, nonblocking, now_ms, polls_per_try, max_retries, backend, alloc,
+        )
+    }
+
+    pub fn tcp_connect_for_owner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        dst_ipv4: [u8; 4],
+        dst_port: u16,
+        nonblocking: bool,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError> {
+        if self.active_tcp_count() >= USER_NET_MAX_TCP_SOCKETS {
+            return Err(NetServiceError::NoFreeSocket);
+        }
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpConnect, 0, now_ms);
+        hdr.owner_id = owner_pid;
+        hdr.dst_ipv4 = dst_ipv4;
+        hdr.dst_port = dst_port;
+        hdr.timeout_ms = polls_per_try;
+        hdr.flags = Self::pack_tcp_rpc_flags(nonblocking, max_retries);
+        let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc)?;
+        let conn = NetTcpConn {
+            handle: rep.result_u32,
+            local_port: rep.src_port,
+            remote_ip: dst_ipv4,
+            remote_port: dst_port,
+            daemon_pid: self.active_pid().unwrap_or(0),
+            owner_pid,
+        };
+        self.record_tracked_conn(conn)?;
+        Ok(NetTcpConnectOutcome {
+            conn,
+            connected: (rep.flags & NET_TCP_POLL_CONNECTED) != 0,
+            poll_flags: rep.flags,
+        })
+    }
+
+    pub fn tcp_connect<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        dst_ipv4: [u8; 4],
+        dst_port: u16,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpConn, NetServiceError> {
+        self.tcp_connect_for_owner::<H, A, B>(
+            0, dst_ipv4, dst_port, false, now_ms, polls_per_try, max_retries, backend, alloc,
+        )
+        .map(|o| o.conn)
+    }
+
+    pub fn tcp_send_for_owner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        data: &[u8],
+        nonblocking: bool,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<usize, NetServiceError> {
+        self.verify_tcp_conn_for_owner(owner_pid, conn)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if nonblocking {
+            let chunk_len = data.len().min(1460);
+            let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpSend, 0, 0);
+            hdr.owner_id = owner_pid;
+            hdr.result_u32 = conn.handle;
+            hdr.data_len = chunk_len as u32;
+            hdr.timeout_ms = polls_per_try;
+            hdr.flags = Self::pack_tcp_rpc_flags(true, max_retries);
+            let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &data[..chunk_len], backend, alloc)?;
+            return Ok(rep.data_len as usize);
+        }
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let chunk_end = (sent + 1536).min(data.len());
+            let chunk = &data[sent..chunk_end];
+            let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpSend, 0, 0);
+            hdr.owner_id = owner_pid;
+            hdr.result_u32 = conn.handle;
+            hdr.data_len = chunk.len() as u32;
+            hdr.timeout_ms = polls_per_try;
+            hdr.flags = Self::pack_tcp_rpc_flags(false, max_retries);
+            let rep = self.call_rpc_no_replay::<H, A, B>(hdr, chunk, backend, alloc)?;
+            sent += rep.data_len as usize;
+        }
+        Ok(sent)
+    }
+
+    pub fn tcp_send<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        conn: NetTcpConn,
+        data: &[u8],
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<usize, NetServiceError> {
+        self.tcp_send_for_owner::<H, A, B>(0, conn, data, false, polls_per_try, max_retries, backend, alloc)
+    }
+
+    pub fn tcp_recv_for_owner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        out_buf: &mut [u8],
+        nonblocking: bool,
+        max_polls: u32,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError> {
+        self.verify_tcp_conn_for_owner(owner_pid, conn)?;
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpRecv, 0, 0);
+        hdr.owner_id = owner_pid;
+        hdr.result_u32 = conn.handle;
+        hdr.max_out_len = out_buf.len().min(USER_NET_RPC_MAX_DATA) as u32;
+        hdr.timeout_ms = max_polls;
+        hdr.flags = Self::pack_tcp_rpc_flags(nonblocking, 3);
+        let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc)?;
+        let n = (rep.data_len as usize).min(out_buf.len());
+        if n > 0
+            && read_shm_bytes::<H>(
+                &self.rpc_shm_frames,
+                USER_NET_RPC_HEADER_BYTES,
+                &mut out_buf[..n],
+            )
+            .is_err()
+        {
+            return Err(NetServiceError::BufferTooSmall);
+        }
+        Ok(NetTcpRecvOutcome {
+            data_len: n,
+            eof: (rep.flags & 1) != 0,
+            rtt_ms: rep.rtt_ms,
+        })
+    }
+
+    pub fn tcp_recv<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        conn: NetTcpConn,
+        out_buf: &mut [u8],
+        max_polls: u32,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError> {
+        self.tcp_recv_for_owner::<H, A, B>(0, conn, out_buf, false, max_polls, backend, alloc)
+    }
+
+    pub fn tcp_poll_for_owner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        poll_budget: u32,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetTcpPollStatus, NetServiceError> {
+        self.verify_tcp_conn_for_owner(owner_pid, conn)?;
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpPoll, 0, 0);
+        hdr.owner_id = owner_pid;
+        hdr.result_u32 = conn.handle;
+        hdr.max_out_len = poll_budget;
+        let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc)?;
+        let f = rep.flags;
+        Ok(NetTcpPollStatus {
+            flags: f,
+            buffered_bytes: rep.data_len as usize,
+            connected: (f & NET_TCP_POLL_CONNECTED) != 0,
+            connecting: (f & NET_TCP_POLL_CONNECTING) != 0,
+            readable: (f & NET_TCP_POLL_READABLE) != 0,
+            writable: (f & NET_TCP_POLL_WRITABLE) != 0,
+            eof: (f & NET_TCP_POLL_EOF) != 0,
+            closed: (f & NET_TCP_POLL_CLOSED) != 0,
+        })
+    }
+
+    pub fn tcp_close_for_owner<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        nonblocking: bool,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<(), NetServiceError> {
+        self.verify_tcp_conn_for_owner(owner_pid, conn)?;
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::TcpClose, 0, 0);
+        hdr.owner_id = owner_pid;
+        hdr.result_u32 = conn.handle;
+        hdr.timeout_ms = polls_per_try;
+        hdr.flags = Self::pack_tcp_rpc_flags(nonblocking, max_retries);
+        let res = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc);
+        self.remove_tracked_conn(conn.handle);
+        res.map(|_| ())
+    }
+
+    pub fn tcp_close<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        conn: NetTcpConn,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<(), NetServiceError> {
+        self.tcp_close_for_owner::<H, A, B>(0, conn, false, polls_per_try, max_retries, backend, alloc)
+    }
+
+    pub fn udp_exchange_raw<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        src_port: u16,
+        dst_ipv4: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+        out_buf: &mut [u8],
+        now_ms: u64,
+        max_polls: u32,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<([u8; 4], u16, usize), NetServiceError> {
+        if payload.len() > 1472 {
+            return Err(NetServiceError::InvalidArg);
+        }
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::UdpSendRecv, 0, now_ms);
+        hdr.src_port = src_port;
+        hdr.dst_ipv4 = dst_ipv4;
+        hdr.dst_port = dst_port;
+        hdr.data_len = payload.len() as u32;
+        hdr.max_out_len = out_buf.len().min(1536) as u32;
+        hdr.timeout_ms = max_polls;
+        let rep = self.call_rpc_with_auto_restart::<H, A, B>(hdr, payload, backend, alloc)?;
+        let n = (rep.data_len as usize).min(out_buf.len());
+        if n > 0
+            && read_shm_bytes::<H>(
+                &self.rpc_shm_frames,
+                USER_NET_RPC_HEADER_BYTES,
+                &mut out_buf[..n],
+            )
+            .is_err()
+        {
+            return Err(NetServiceError::BufferTooSmall);
+        }
+        let peer_ip = if rep.dst_ipv4 == [0; 4] { dst_ipv4 } else { rep.dst_ipv4 };
+        let peer_port = if rep.dst_port == 0 { dst_port } else { rep.dst_port };
+        Ok((peer_ip, peer_port, n))
+    }
+
+    pub fn close_owner_sockets<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        owner_pid: u32,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<u32, NetServiceError> {
+        for slot in &mut self.active_tcp_conns {
+            if slot.map(|c| c.owner_pid) == Some(owner_pid) {
+                *slot = None;
+            }
+        }
+        if !self.is_online() {
+            return Ok(0);
+        }
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::CloseOwnerSockets, 0, 0);
+        hdr.owner_id = owner_pid;
+        let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc)?;
+        Ok(rep.result_u32)
+    }
+
+    pub fn http_get<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        url: &str,
+        out_buf: &mut [u8],
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetHttpOutcome, NetServiceError> {
+        let mut hdr = NetRpcHeader::new_request(NetRpcOp::HttpGet, 0, now_ms);
+        hdr.timeout_ms = polls_per_try;
+        hdr.flags = max_retries;
+        hdr.max_out_len = out_buf.len().min(USER_NET_RPC_MAX_DATA) as u32;
+        let url_bytes = url.as_bytes();
+        let in_data: &[u8] = if hdr.set_name(url) {
+            &[]
+        } else if url_bytes.len() <= 512 {
+            hdr.data_len = url_bytes.len() as u32;
+            url_bytes
+        } else {
+            return Err(NetServiceError::InvalidArg);
+        };
+        let rep = self.call_rpc_with_auto_restart::<H, A, B>(hdr, in_data, backend, alloc)?;
+        let n = (rep.data_len as usize).min(out_buf.len());
+        if n > 0
+            && read_shm_bytes::<H>(
+                &self.rpc_shm_frames,
+                USER_NET_RPC_HEADER_BYTES,
+                &mut out_buf[..n],
+            )
+            .is_err()
+        {
+            return Err(NetServiceError::BufferTooSmall);
+        }
+        Ok(NetHttpOutcome {
+            status_code: rep.result_u32 as u16,
+            server_ip: rep.dst_ipv4,
+            port: rep.dst_port,
+            body_len: n,
+            total_body_seen: rep.max_out_len as usize,
+            truncated: (rep.flags & 1) != 0,
+            chunked: (rep.flags & 2) != 0,
+            rtt_ms: rep.rtt_ms,
+        })
+    }
+}
+
+/// 將 `NetServiceSupervisor` 對接至 `linux_abi::SandboxNetBackend` 之零 unsafe 適配器
+pub struct NetSupervisorSandboxAdapter<'a, H: ArchHal, A: FrameAllocator, B: NetNicBackend> {
+    pub sup: &'a mut NetServiceSupervisor,
+    pub backend: &'a mut B,
+    pub alloc: &'a mut A,
+    pub now_ms: u64,
+    pub blocking_polls: u32,
+    pub max_retries: u16,
+    _hal: PhantomData<H>,
+}
+
+impl<'a, H: ArchHal, A: FrameAllocator, B: NetNicBackend> NetSupervisorSandboxAdapter<'a, H, A, B> {
+    pub fn new(
+        sup: &'a mut NetServiceSupervisor,
+        backend: &'a mut B,
+        alloc: &'a mut A,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            sup,
+            backend,
+            alloc,
+            now_ms,
+            blocking_polls: 256,
+            max_retries: 3,
+            _hal: PhantomData,
+        }
+    }
+}
+
+impl<'a, H: ArchHal, A: FrameAllocator, B: NetNicBackend> SandboxNetBackend
+    for NetSupervisorSandboxAdapter<'a, H, A, B>
+{
+    fn net_tcp_connect(
+        &mut self,
+        owner_pid: u32,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        nonblocking: bool,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError> {
+        let polls = if nonblocking { 32 } else { self.blocking_polls };
+        self.sup.tcp_connect_for_owner::<H, A, B>(
+            owner_pid,
+            dst_ip,
+            dst_port,
+            nonblocking,
+            self.now_ms,
+            polls,
+            self.max_retries,
+            self.backend,
+            self.alloc,
+        )
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        data: &[u8],
+        nonblocking: bool,
+    ) -> Result<usize, NetServiceError> {
+        let polls = if nonblocking { 16 } else { self.blocking_polls };
+        self.sup.tcp_send_for_owner::<H, A, B>(
+            owner_pid,
+            conn,
+            data,
+            nonblocking,
+            polls,
+            self.max_retries,
+            self.backend,
+            self.alloc,
+        )
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        out_buf: &mut [u8],
+        nonblocking: bool,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError> {
+        let polls = if nonblocking { 16 } else { self.blocking_polls };
+        self.sup.tcp_recv_for_owner::<H, A, B>(
+            owner_pid,
+            conn,
+            out_buf,
+            nonblocking,
+            polls,
+            self.backend,
+            self.alloc,
+        )
+    }
+
+    fn net_tcp_poll(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+    ) -> Result<NetTcpPollStatus, NetServiceError> {
+        self.sup
+            .tcp_poll_for_owner::<H, A, B>(owner_pid, conn, 8, self.backend, self.alloc)
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        nonblocking: bool,
+    ) -> Result<(), NetServiceError> {
+        let polls = if nonblocking { 16 } else { self.blocking_polls };
+        self.sup.tcp_close_for_owner::<H, A, B>(
+            owner_pid,
+            conn,
+            nonblocking,
+            polls,
+            self.max_retries,
+            self.backend,
+            self.alloc,
+        )
+    }
+
+    fn net_udp_exchange(
+        &mut self,
+        _owner_pid: u32,
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<([u8; 4], u16, usize), NetServiceError> {
+        self.sup.udp_exchange_raw::<H, A, B>(
+            src_port,
+            dst_ip,
+            dst_port,
+            payload,
+            out_buf,
+            self.now_ms,
+            self.blocking_polls,
+            self.backend,
+            self.alloc,
+        )
+    }
+
+    fn net_close_owner(&mut self, owner_pid: u32) {
+        let _ = self
+            .sup
+            .close_owner_sockets::<H, A, B>(owner_pid, self.backend, self.alloc);
     }
 }
 
@@ -1293,6 +2062,1089 @@ mod tests {
         assert_eq!(sup.crash_count(), 1);
         assert_eq!(sup.restart_count(), 1);
         assert_eq!(alloc.live_frames(), baseline_frames);
+
+        let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    struct VirtualTransportNic {
+        now_ms: u64,
+        tx_packets: u64,
+        rx_packets: u64,
+        rx_q: VecDeque<Vec<u8>>,
+        gw_mac: [u8; 6],
+        gw_ip: [u8; 4],
+        offer_ip: [u8; 4],
+        dns_answer: [u8; 4],
+        cli_port: u16,
+        srv_seq: u32,
+        expected_cli_seq: u32,
+        data_pkts_seen: usize,
+        tcp_req_buf: Vec<u8>,
+        http_replied: bool,
+    }
+
+    impl VirtualTransportNic {
+        fn new() -> Self {
+            Self {
+                now_ms: 20_000,
+                tx_packets: 0,
+                rx_packets: 0,
+                rx_q: VecDeque::new(),
+                gw_mac: [0x52, 0x55, 0xC0, 0xA8, 0x32, 0x01],
+                gw_ip: [192, 168, 50, 1],
+                offer_ip: [192, 168, 50, 42],
+                dns_answer: [192, 168, 50, 1],
+                cli_port: 0,
+                srv_seq: 0x3000_0000,
+                expected_cli_seq: 0,
+                data_pkts_seen: 0,
+                tcp_req_buf: Vec::new(),
+                http_replied: false,
+            }
+        }
+
+        fn tcp_csum(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(6u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        fn push_ipv4(&mut self, dst_mac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) {
+            let ip_total = 20 + l4.len();
+            let mut f = alloc::vec![0u8; 14 + ip_total];
+            f[0..6].copy_from_slice(&dst_mac);
+            f[6..12].copy_from_slice(&self.gw_mac);
+            f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            let ip = &mut f[14..34];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+            ip[8] = 64;
+            ip[9] = proto;
+            ip[12..16].copy_from_slice(&src);
+            ip[16..20].copy_from_slice(&dst);
+            let c = rfc1071_checksum(ip);
+            ip[10..12].copy_from_slice(&c.to_be_bytes());
+            f[34..].copy_from_slice(l4);
+            self.rx_q.push_back(f);
+        }
+
+        fn push_tcp(&mut self, dst_mac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+            let mut seg = alloc::vec![0u8; 20 + payload.len()];
+            seg[0..2].copy_from_slice(&sport.to_be_bytes());
+            seg[2..4].copy_from_slice(&dport.to_be_bytes());
+            seg[4..8].copy_from_slice(&seq.to_be_bytes());
+            seg[8..12].copy_from_slice(&ack.to_be_bytes());
+            seg[12] = 0x50;
+            seg[13] = flags;
+            seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+            seg[20..].copy_from_slice(payload);
+            let tc = Self::tcp_csum(self.gw_ip, self.offer_ip, &seg);
+            seg[16..18].copy_from_slice(&tc.to_be_bytes());
+            self.push_ipv4(dst_mac, self.gw_ip, self.offer_ip, 6, &seg);
+        }
+
+        fn push_dhcp_reply(&mut self, xid: u32, msg_type: u8) {
+            let mut d = alloc::vec![0u8; 300];
+            d[0] = 2;
+            d[1] = 1;
+            d[2] = 6;
+            d[4..8].copy_from_slice(&xid.to_be_bytes());
+            d[16..20].copy_from_slice(&self.offer_ip);
+            d[20..24].copy_from_slice(&self.gw_ip);
+            d[28..34].copy_from_slice(&TEST_NIC_MAC);
+            d[236..240].copy_from_slice(&[99, 130, 83, 99]);
+            let mut p = 240usize;
+            d[p..p + 3].copy_from_slice(&[53, 1, msg_type]);
+            p += 3;
+            d[p..p + 6].copy_from_slice(&[54, 4, self.gw_ip[0], self.gw_ip[1], self.gw_ip[2], self.gw_ip[3]]);
+            p += 6;
+            d[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]);
+            p += 6;
+            d[p..p + 6].copy_from_slice(&[3, 4, self.gw_ip[0], self.gw_ip[1], self.gw_ip[2], self.gw_ip[3]]);
+            p += 6;
+            d[p..p + 6].copy_from_slice(&[6, 4, self.gw_ip[0], self.gw_ip[1], self.gw_ip[2], self.gw_ip[3]]);
+            p += 6;
+            d[p..p + 2].copy_from_slice(&[51, 4]);
+            d[p + 2..p + 6].copy_from_slice(&3600u32.to_be_bytes());
+            p += 6;
+            d[p] = 255;
+
+            let ulen = (8 + d.len()) as u16;
+            let mut udp = alloc::vec![0u8; ulen as usize];
+            udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+            udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+            udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+            udp[8..].copy_from_slice(&d);
+            let uc = udp_checksum(self.gw_ip, [255, 255, 255, 255], &udp);
+            udp[6..8].copy_from_slice(&uc.to_be_bytes());
+            self.push_ipv4([0xFF; 6], self.gw_ip, [255, 255, 255, 255], 17, &udp);
+        }
+    }
+
+    impl NetNicBackend for VirtualTransportNic {
+        fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+            Ok(NicBackendInfo {
+                mac: TEST_NIC_MAC,
+                link_up: true,
+                now_ms: self.now_ms,
+                tx_packets: self.tx_packets,
+                rx_packets: self.rx_packets,
+            })
+        }
+
+        fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+            self.tx_packets += 1;
+            self.now_ms += 2;
+            let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+            let etype = u16::from_be_bytes([frame[12], frame[13]]);
+            if etype == 0x0806 && frame.len() >= 42 {
+                let a = &frame[14..42];
+                if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                    let spa: [u8; 4] = a[14..18].try_into().unwrap();
+                    let tpa: [u8; 4] = a[24..28].try_into().unwrap();
+                    if tpa == self.gw_ip {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&src_mac);
+                        f[6..12].copy_from_slice(&self.gw_mac);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6;
+                        r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&self.gw_mac);
+                        r[14..18].copy_from_slice(&tpa);
+                        r[18..24].copy_from_slice(&src_mac);
+                        r[24..28].copy_from_slice(&spa);
+                        self.rx_q.push_back(f);
+                    }
+                }
+            } else if etype == 0x0800 && frame.len() >= 34 {
+                let ip = &frame[14..];
+                let proto = ip[9];
+                let sip: [u8; 4] = ip[12..16].try_into().unwrap();
+                let dip: [u8; 4] = ip[16..20].try_into().unwrap();
+                let l4 = &ip[20..];
+                if proto == 17 && l4.len() >= 8 {
+                    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    if dport == 67 && l4.len() >= 248 {
+                        let d = &l4[8..];
+                        let xid = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                        let mut i = 240usize;
+                        let mut mt = 0u8;
+                        while i < d.len() {
+                            let c = d[i];
+                            i += 1;
+                            if c == 0 {
+                                continue;
+                            }
+                            if c == 255 || i >= d.len() {
+                                break;
+                            }
+                            let l = d[i] as usize;
+                            i += 1;
+                            if c == 53 && l == 1 && i < d.len() {
+                                mt = d[i];
+                            }
+                            i += l;
+                        }
+                        if mt == 1 {
+                            self.push_dhcp_reply(xid, 2);
+                        } else if mt == 3 {
+                            self.push_dhcp_reply(xid, 5);
+                        }
+                    } else if dport == 53 {
+                        let mut dns = l4[8..].to_vec();
+                        dns[2] = 0x81;
+                        dns[3] = 0x80;
+                        dns[6..8].copy_from_slice(&1u16.to_be_bytes());
+                        dns.extend_from_slice(&[
+                            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4,
+                            self.dns_answer[0], self.dns_answer[1], self.dns_answer[2],
+                            self.dns_answer[3],
+                        ]);
+                        let ulen = (8 + dns.len()) as u16;
+                        let mut udp = alloc::vec![0u8; ulen as usize];
+                        udp[0..2].copy_from_slice(&53u16.to_be_bytes());
+                        udp[2..4].copy_from_slice(&sport.to_be_bytes());
+                        udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+                        udp[8..].copy_from_slice(&dns);
+                        let uc = udp_checksum(dip, sip, &udp);
+                        udp[6..8].copy_from_slice(&uc.to_be_bytes());
+                        self.push_ipv4(src_mac, dip, sip, 17, &udp);
+                    }
+                } else if proto == 6 && l4.len() >= 20 {
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+                    self.cli_port = cport;
+                    if (flags & 0x02) != 0 {
+                        self.tcp_req_buf.clear();
+                        self.http_replied = false;
+                        self.expected_cli_seq = seq.wrapping_add(1);
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(1);
+                        self.push_tcp(src_mac, dport, cport, s, self.expected_cli_seq, 0x12, &[]);
+                    } else if !payload.is_empty() {
+                        self.data_pkts_seen += 1;
+                        if seq == self.expected_cli_seq {
+                            self.tcp_req_buf.extend_from_slice(payload);
+                            self.expected_cli_seq = self.expected_cli_seq.wrapping_add(payload.len() as u32);
+                        }
+                        self.push_tcp(src_mac, dport, cport, self.srv_seq, self.expected_cli_seq, 0x10, &[]);
+                        if dport == 9000 && payload == b"ping-tcp" {
+                            let s = self.srv_seq;
+                            self.srv_seq = s.wrapping_add(8);
+                            self.push_tcp(src_mac, dport, cport, s, self.expected_cli_seq, 0x18, b"pong-tcp");
+                            let sf = self.srv_seq;
+                            self.srv_seq = sf.wrapping_add(1);
+                            self.push_tcp(src_mac, dport, cport, sf, self.expected_cli_seq, 0x11, &[]);
+                        } else if !self.http_replied && self.tcp_req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            self.http_replied = true;
+                            let body: &[u8] = if dport == 8000 {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\nLiberate NetD OK!"
+                            } else {
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-netd!\r\n0\r\n\r\n"
+                            };
+                            let s = self.srv_seq;
+                            self.srv_seq = s.wrapping_add(body.len() as u32);
+                            self.push_tcp(src_mac, dport, cport, s, self.expected_cli_seq, 0x18, body);
+                            let sf = self.srv_seq;
+                            self.srv_seq = sf.wrapping_add(1);
+                            self.push_tcp(src_mac, dport, cport, sf, self.expected_cli_seq, 0x11, &[]);
+                        }
+                    } else if (flags & 0x01) != 0 {
+                        self.expected_cli_seq = self.expected_cli_seq.wrapping_add(1);
+                        self.push_tcp(src_mac, dport, cport, self.srv_seq, self.expected_cli_seq, 0x10, &[]);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+            let Some(pkt) = self.rx_q.pop_front() else {
+                self.now_ms += 1;
+                return Ok(None);
+            };
+            dst[..pkt.len()].copy_from_slice(&pkt);
+            self.rx_packets += 1;
+            self.now_ms += 1;
+            Ok(Some(pkt.len()))
+        }
+    }
+
+    #[test]
+    fn verify_step18c2_real_netd_dhcp_tcp_http_get_end_to_end() {
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut alloc = NetRecyclingAlloc::new(0x1A00_0000);
+        let mut nic = VirtualTransportNic::new();
+        let mut sup = NetServiceSupervisor::new();
+
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot real riscv64/sys-netd.lbp");
+
+        // 1) DHCP DORA 取得 192.168.50.42/24 租約
+        let lease = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire");
+        assert_eq!(lease.ipv4, [192, 168, 50, 42]);
+        assert_eq!(lease.gateway, [192, 168, 50, 1]);
+        assert_eq!(lease.dns_server, [192, 168, 50, 1]);
+        assert_eq!(lease.lease_secs, 3600);
+        assert_eq!(sup.cached_dhcp_lease(), Some(lease));
+
+        // 2) TCP Connect / Send / Recv (含 EOF) / Close
+        let conn = sup
+            .tcp_connect::<MockHal, _, _>([192, 168, 50, 1], 9000, nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("tcp_connect");
+        assert_eq!(conn.daemon_pid, 1);
+        let sent = sup
+            .tcp_send::<MockHal, _, _>(conn, b"ping-tcp", 64, 2, &mut nic, &mut alloc)
+            .expect("tcp_send");
+        assert_eq!(sent, 8);
+        let mut rbuf = [0u8; 64];
+        let r1 = sup
+            .tcp_recv::<MockHal, _, _>(conn, &mut rbuf, 64, &mut nic, &mut alloc)
+            .expect("tcp_recv data");
+        assert_eq!(&rbuf[..r1.data_len], b"pong-tcp");
+        let r2 = sup
+            .tcp_recv::<MockHal, _, _>(conn, &mut rbuf, 64, &mut nic, &mut alloc)
+            .expect("tcp_recv eof");
+        assert!(r2.eof && r2.data_len == 0);
+        sup.tcp_close::<MockHal, _, _>(conn, 64, 2, &mut nic, &mut alloc)
+            .expect("tcp_close");
+        assert!(sup.active_tcp_conn().is_none());
+
+        // 3) HTTP/1.1 GET (Content-Length + IP literal)
+        let mut hbuf = [0u8; 128];
+        let h1 = sup
+            .http_get::<MockHal, _, _>("http://192.168.50.1:8000/hello.txt", &mut hbuf, nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("http_get content-length");
+        assert_eq!(h1.status_code, 200);
+        assert!(!h1.chunked && !h1.truncated);
+        assert_eq!(&hbuf[..h1.body_len], b"Liberate NetD OK!");
+
+        // 4) HTTP/1.1 GET (DNS + Transfer-Encoding: chunked)
+        let h2 = sup
+            .http_get::<MockHal, _, _>("http://demo.local/chunked", &mut hbuf, nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("http_get chunked");
+        assert_eq!(h2.status_code, 200);
+        assert!(h2.chunked && !h2.truncated);
+        assert_eq!(&hbuf[..h2.body_len], b"hello-netd!");
+
+        let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_step18c2_real_netd_pf_during_tcp_send_never_replays_and_returns_conn_reset() {
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut alloc = NetRecyclingAlloc::new(0x1B00_0000);
+        let mut nic = VirtualTransportNic::new();
+        let mut sup = NetServiceSupervisor::new();
+
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot netd");
+        let steady_frames = alloc.live_frames();
+
+        let _ = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire");
+        let conn1 = sup
+            .tcp_connect::<MockHal, _, _>([192, 168, 50, 1], 9000, nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("tcp_connect on pid 1");
+        assert_eq!(conn1.daemon_pid, 1);
+        assert_eq!(nic.data_pkts_seen, 0);
+
+        // 在非冪等 TcpSend 途中注入硬體 #PF，驗證：1) 自動重啟 PID 2 零洩漏；2) 絕不重播封包；3) 回報 ConnectionReset
+        if let Some(ref mut p) = sup.proc {
+            if let Some(ref mut rv) = p.rv64_cpu {
+                rv.pc = USER_NET_FAULT_INJECT_VADDR;
+            }
+            p.ctx.pc = USER_NET_FAULT_INJECT_VADDR;
+        }
+        let err = sup
+            .tcp_send::<MockHal, _, _>(conn1, b"non-idempotent", 64, 2, &mut nic, &mut alloc)
+            .expect_err("mid-TcpSend #PF must NOT replay");
+        assert_eq!(err, NetServiceError::ConnectionReset);
+        assert_eq!(nic.data_pkts_seen, 0, "TcpSend payload must never be replayed across crash");
+        assert_eq!(sup.active_pid(), Some(2));
+        assert_eq!(sup.crash_count(), 1);
+        assert_eq!(sup.restart_count(), 1);
+        assert!(sup.active_tcp_conn().is_none());
+        assert_eq!(alloc.live_frames(), steady_frames);
+
+        // 舊句柄後續操作立即回傳 ConnectionReset
+        let mut rbuf = [0u8; 32];
+        assert_eq!(
+            sup.tcp_recv::<MockHal, _, _>(conn1, &mut rbuf, 32, &mut nic, &mut alloc),
+            Err(NetServiceError::ConnectionReset)
+        );
+
+        // 重啟後新 PID 2 可立即重新取得租約並建立全新 TCP 連線
+        let _ = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire after self-heal");
+        let conn2 = sup
+            .tcp_connect::<MockHal, _, _>([192, 168, 50, 1], 9000, nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("tcp_connect on pid 2");
+        assert_eq!(conn2.daemon_pid, 2);
+        let _ = sup.tcp_close::<MockHal, _, _>(conn2, 64, 2, &mut nic, &mut alloc);
+
+        let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_step19a2_real_netd_multi_owner_nonblock_pool_cspace_isolation_and_owner_cleanup() {
+        use crate::cspace::NetCapPolicy;
+        use alloc::collections::BTreeMap;
+
+        struct MultiSandboxNic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            gw_mac: [u8; 6],
+            gw_ip: [u8; 4],
+            guest_ip: [u8; 4],
+            pending_syn_acks: Vec<(u16, u16, u32, u32, [u8; 6])>,
+            conns: BTreeMap<u16, (u32, u32)>,
+        }
+
+        impl MultiSandboxNic {
+            fn new() -> Self {
+                Self {
+                    now_ms: 30_000,
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    rx_q: VecDeque::new(),
+                    gw_mac: [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02],
+                    gw_ip: [10, 0, 2, 2],
+                    guest_ip: [10, 0, 2, 15],
+                    pending_syn_acks: Vec::new(),
+                    conns: BTreeMap::new(),
+                }
+            }
+
+            fn flush_deferred_syn_acks(&mut self) {
+                let items = core::mem::take(&mut self.pending_syn_acks);
+                for (sport, cport, srv_iss, exp_cli, dmac) in items {
+                    self.push_tcp(dmac, sport, cport, srv_iss, exp_cli, 0x12, &[]);
+                }
+            }
+
+            fn push_tcp(&mut self, dst_mac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = VirtualTransportNic::tcp_csum(self.gw_ip, self.guest_ip, &seg);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                let ip_total = 20 + seg.len();
+                let mut f = alloc::vec![0u8; 14 + ip_total];
+                f[0..6].copy_from_slice(&dst_mac);
+                f[6..12].copy_from_slice(&self.gw_mac);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(ip_total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&self.gw_ip);
+                ip[16..20].copy_from_slice(&self.guest_ip);
+                let c = rfc1071_checksum(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(&seg);
+                self.rx_q.push_back(f);
+            }
+        }
+
+        impl NetNicBackend for MultiSandboxNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: TEST_NIC_MAC,
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 1;
+                let src_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&src_mac);
+                        f[6..12].copy_from_slice(&self.gw_mac);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&self.gw_mac);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&src_mac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 54 && frame[23] == 6 {
+                    let l4 = &frame[34..];
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+
+                    if (flags & 0x02) != 0 {
+                        let srv_iss = 0x6000_0000u32 ^ ((cport as u32) << 12);
+                        let exp_cli = seq.wrapping_add(1);
+                        self.conns.insert(cport, (srv_iss.wrapping_add(1), exp_cli));
+                        self.pending_syn_acks.push((dport, cport, srv_iss, exp_cli, src_mac));
+                    } else if let Some(&(mut s_seq, mut exp_cli)) = self.conns.get(&cport) {
+                        if !payload.is_empty() {
+                            if seq == exp_cli {
+                                exp_cli = exp_cli.wrapping_add(payload.len() as u32);
+                            }
+                            let mut reply = alloc::vec::Vec::from(b"ACK:".as_slice());
+                            reply.extend_from_slice(payload);
+                            let old_s = s_seq;
+                            s_seq = s_seq.wrapping_add(reply.len() as u32);
+                            self.conns.insert(cport, (s_seq, exp_cli));
+                            self.push_tcp(src_mac, dport, cport, old_s, exp_cli, 0x18, &reply);
+                        } else if (flags & 0x01) != 0 {
+                            exp_cli = exp_cli.wrapping_add(1);
+                            let old_s = s_seq;
+                            s_seq = s_seq.wrapping_add(1);
+                            self.conns.insert(cport, (s_seq, exp_cli));
+                            self.push_tcp(src_mac, dport, cport, old_s, exp_cli, 0x11, &[]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut alloc = NetRecyclingAlloc::new(0x1C00_0000);
+        let mut nic = MultiSandboxNic::new();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc).expect("boot netd");
+
+        let mut cs_101 = CSpace::new(101);
+        let mut cs_202 = CSpace::new(202);
+        let rw = CapRights::SEND.union(CapRights::RECV);
+        let cap_101 = cs_101.mint_net_access(
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 32, 9001, 9001).unwrap(),
+            rw,
+        ).unwrap();
+        let cap_202 = cs_202.mint_net_access(
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 32, 9002, 9002).unwrap(),
+            rw,
+        ).unwrap();
+
+        assert_eq!(
+            sup.tcp_connect_authorized::<MockHal, _, _>(
+                &cs_101, cap_101, 101, [10, 0, 2, 2], 9002, true, nic.now_ms, 32, 2, &mut nic, &mut alloc
+            ),
+            Err(NetServiceError::PermissionDenied)
+        );
+
+        let out_101 = sup.tcp_connect_authorized::<MockHal, _, _>(
+            &cs_101, cap_101, 101, [10, 0, 2, 2], 9001, true, nic.now_ms, 32, 2, &mut nic, &mut alloc
+        ).expect("connect 101");
+        let out_202 = sup.tcp_connect_authorized::<MockHal, _, _>(
+            &cs_202, cap_202, 202, [10, 0, 2, 2], 9002, true, nic.now_ms, 32, 2, &mut nic, &mut alloc
+        ).expect("connect 202");
+        assert!(!out_101.connected && !out_202.connected);
+        assert_eq!(sup.active_tcp_count(), 2);
+
+        let mut rbuf = [0u8; 64];
+        assert_eq!(
+            sup.tcp_send_for_owner::<MockHal, _, _>(101, out_101.conn, b"early", true, 16, 2, &mut nic, &mut alloc),
+            Err(NetServiceError::WouldBlock)
+        );
+        assert_eq!(
+            sup.tcp_recv_for_owner::<MockHal, _, _>(101, out_101.conn, &mut rbuf, true, 16, &mut nic, &mut alloc),
+            Err(NetServiceError::WouldBlock)
+        );
+
+        nic.flush_deferred_syn_acks();
+        nic.now_ms += 10;
+        sup.poll_background_if_due::<MockHal, _, _>(nic.now_ms, &mut nic, &mut alloc);
+
+        assert!(sup.tcp_poll_for_owner::<MockHal, _, _>(101, out_101.conn, 4, &mut nic, &mut alloc).unwrap().connected);
+        assert!(sup.tcp_poll_for_owner::<MockHal, _, _>(202, out_202.conn, 4, &mut nic, &mut alloc).unwrap().connected);
+
+        assert_eq!(
+            sup.tcp_send_for_owner::<MockHal, _, _>(202, out_101.conn, b"hijack", true, 16, 2, &mut nic, &mut alloc),
+            Err(NetServiceError::PermissionDenied)
+        );
+        let mut raw_hijack = NetRpcHeader::new_request(NetRpcOp::TcpRecv, 0, nic.now_ms);
+        raw_hijack.owner_id = 202;
+        raw_hijack.result_u32 = out_101.conn.handle;
+        raw_hijack.flags = NET_RPC_FLAG_NONBLOCK;
+        assert_eq!(
+            sup.call_rpc_no_replay::<MockHal, _, _>(raw_hijack, &[], &mut nic, &mut alloc),
+            Err(NetServiceError::PermissionDenied)
+        );
+
+        assert_eq!(sup.tcp_send_for_owner::<MockHal, _, _>(101, out_101.conn, b"msg-101", true, 16, 2, &mut nic, &mut alloc), Ok(7));
+        assert_eq!(sup.tcp_send_for_owner::<MockHal, _, _>(202, out_202.conn, b"msg-202", true, 16, 2, &mut nic, &mut alloc), Ok(7));
+
+        let r1 = sup.tcp_recv_for_owner::<MockHal, _, _>(101, out_101.conn, &mut rbuf, true, 16, &mut nic, &mut alloc).unwrap();
+        assert_eq!(&rbuf[..r1.data_len], b"ACK:msg-101");
+        let r2 = sup.tcp_recv_for_owner::<MockHal, _, _>(202, out_202.conn, &mut rbuf, true, 16, &mut nic, &mut alloc).unwrap();
+        assert_eq!(&rbuf[..r2.data_len], b"ACK:msg-202");
+
+        assert_eq!(sup.close_owner_sockets::<MockHal, _, _>(101, &mut nic, &mut alloc), Ok(1));
+        assert_eq!(sup.owner_tcp_count(101), 0);
+        assert_eq!(sup.owner_tcp_count(202), 1);
+        assert_eq!(sup.tcp_send_for_owner::<MockHal, _, _>(202, out_202.conn, b"ok", true, 16, 2, &mut nic, &mut alloc), Ok(2));
+        let r2b = sup.tcp_recv_for_owner::<MockHal, _, _>(202, out_202.conn, &mut rbuf, true, 16, &mut nic, &mut alloc).unwrap();
+        assert_eq!(&rbuf[..r2b.data_len], b"ACK:ok");
+
+        sup.tcp_close_for_owner::<MockHal, _, _>(202, out_202.conn, true, 16, 2, &mut nic, &mut alloc).unwrap();
+        assert_eq!(sup.active_tcp_count(), 0);
+        let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_step19a3_real_netd_linux_abi_sockets_x86_64_rv64_s390x_udp_and_pf_reset() {
+        use abi::ipc_proto::LinuxDistroFlavor;
+        use core::cell::RefCell;
+        use crate::cspace::NetCapPolicy;
+        use crate::linux_abi::{
+            dispatch_linux_syscall_with_net, LinuxPersonalityState, LinuxSyscallOutcome,
+            NoopVfsBackend, UserMemAccess, AF_INET, F_GETFL, F_SETFL, LINUX_EACCES,
+            LINUX_ECONNRESET, LINUX_EINPROGRESS, LINUX_EFAULT, O_NONBLOCK, POLLIN, POLLOUT,
+            SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
+        };
+
+        struct FlatSandboxMem {
+            base: u64,
+            buf: RefCell<Vec<u8>>,
+        }
+        impl FlatSandboxMem {
+            fn new(base: u64, size: usize) -> Self {
+                Self {
+                    base,
+                    buf: RefCell::new(alloc::vec![0u8; size]),
+                }
+            }
+            fn put(&self, va: u64, src: &[u8]) {
+                self.write_user_bytes(va, src).unwrap();
+            }
+            fn get(&self, va: u64, len: usize) -> Vec<u8> {
+                let mut out = alloc::vec![0u8; len];
+                self.read_user_bytes(va, &mut out).unwrap();
+                out
+            }
+        }
+        impl UserMemAccess for FlatSandboxMem {
+            fn read_user_bytes(&self, vaddr: u64, dst: &mut [u8]) -> Result<(), i64> {
+                let off = vaddr.checked_sub(self.base).ok_or(LINUX_EFAULT)? as usize;
+                let b = self.buf.borrow();
+                if off.saturating_add(dst.len()) > b.len() {
+                    return Err(LINUX_EFAULT);
+                }
+                dst.copy_from_slice(&b[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_user_bytes(&self, vaddr: u64, src: &[u8]) -> Result<(), i64> {
+                let off = vaddr.checked_sub(self.base).ok_or(LINUX_EFAULT)? as usize;
+                let mut b = self.buf.borrow_mut();
+                if off.saturating_add(src.len()) > b.len() {
+                    return Err(LINUX_EFAULT);
+                }
+                b[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut alloc = NetRecyclingAlloc::new(0x1D00_0000);
+        let mut nic = VirtualTransportNic::new();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc).expect("boot netd");
+        let _ = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire 192.168.50.42");
+        let steady_frames = alloc.live_frames();
+
+        let mem = FlatSandboxMem::new(0x00D0_0000, 0x4000);
+        let mut vfs = NoopVfsBackend;
+
+        // 1) x86_64 (arch_id=1) 非阻塞 POSIX TCP + fcntl + poll + getsockopt(SO_ERROR) + read/write
+        let mut st_x86 = LinuxPersonalityState::new(301, LinuxDistroFlavor::Ubuntu);
+        let mut cs_x86 = CSpace::new(301);
+        let root_rights = CapRights::SEND
+            .union(CapRights::RECV)
+            .union(CapRights::REVOKE);
+        let cap_x86 = cs_x86
+            .mint_net_access(
+                NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [192, 168, 50, 1], 32, 9000, 9000)
+                    .unwrap(),
+                root_rights,
+            )
+            .unwrap();
+
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 25_000,
+            );
+            // socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) -> fd 3
+            let fd = match dispatch_linux_syscall_with_net(
+                &mut st_x86,
+                &cs_x86,
+                1,
+                41,
+                [AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0, 0, 0, 0],
+                1,
+                &mem,
+                &mut vfs,
+                &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v,
+                other => panic!("unexpected socket outcome: {:?}", other),
+            };
+            assert_eq!(fd, 3);
+
+            // fcntl(3, F_GETFL) 確認含 O_NONBLOCK
+            let fl = match dispatch_linux_syscall_with_net(
+                &mut st_x86, &cs_x86, 1, 72, [3, F_GETFL, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v as u64,
+                _ => unreachable!(),
+            };
+            assert_ne!(fl & O_NONBLOCK, 0);
+
+            // 嘗試連線未授權埠 8000 -> CSpace 攔截回傳 LINUX_EACCES
+            let mut sa_bad = [0u8; 16];
+            sa_bad[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            sa_bad[2..4].copy_from_slice(&8000u16.to_be_bytes());
+            sa_bad[4..8].copy_from_slice(&[192, 168, 50, 1]);
+            mem.put(0x00D0_0100, &sa_bad);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 42, [3, 0x00D0_0100, 16, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_EACCES)
+            );
+
+            // 連線授權埠 9000 -> 0 或 LINUX_EINPROGRESS
+            let mut sa_ok = [0u8; 16];
+            sa_ok[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            sa_ok[2..4].copy_from_slice(&9000u16.to_be_bytes());
+            sa_ok[4..8].copy_from_slice(&[192, 168, 50, 1]);
+            mem.put(0x00D0_0120, &sa_ok);
+            let rc_conn = match dispatch_linux_syscall_with_net(
+                &mut st_x86, &cs_x86, 1, 42, [3, 0x00D0_0120, 16, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v,
+                _ => unreachable!(),
+            };
+            assert!(rc_conn == 0 || rc_conn == LINUX_EINPROGRESS);
+
+            // poll({fd=3, events=POLLIN|POLLOUT}) -> 就緒可寫
+            let mut pfd = [0u8; 8];
+            pfd[0..4].copy_from_slice(&3i32.to_le_bytes());
+            pfd[4..6].copy_from_slice(&(POLLIN | POLLOUT).to_le_bytes());
+            mem.put(0x00D0_0140, &pfd);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 7, [0x00D0_0140, 1, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(1)
+            );
+            let revents = u16::from_le_bytes(mem.get(0x00D0_0146, 2).try_into().unwrap());
+            assert_ne!(revents & POLLOUT, 0);
+
+            // getsockopt(3, SOL_SOCKET, SO_ERROR) -> 0
+            mem.put(0x00D0_0150, &99u32.to_le_bytes());
+            mem.put(0x00D0_0158, &4u32.to_le_bytes());
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86,
+                    &cs_x86,
+                    1,
+                    55,
+                    [3, SOL_SOCKET, SO_ERROR, 0x00D0_0150, 0x00D0_0158, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                    &mut ad,
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+            assert_eq!(u32::from_le_bytes(mem.get(0x00D0_0150, 4).try_into().unwrap()), 0);
+
+            // write(3, "ping-tcp", 8) & read(3) -> "pong-tcp"
+            mem.put(0x00D0_0200, b"ping-tcp");
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 1, [3, 0x00D0_0200, 8, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(8)
+            );
+            let n_rd = match dispatch_linux_syscall_with_net(
+                &mut st_x86, &cs_x86, 1, 0, [3, 0x00D0_0240, 32, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v as usize,
+                _ => unreachable!(),
+            };
+            assert_eq!(&mem.get(0x00D0_0240, n_rd), b"pong-tcp");
+
+            // fcntl(3, F_SETFL, 0) 切回阻塞並 close(3)
+            let _ = dispatch_linux_syscall_with_net(
+                &mut st_x86, &cs_x86, 1, 72, [3, F_SETFL, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            );
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 3, [3, 0, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+        }
+
+        // 2) s390x (arch_id=10) Big-Endian socketcall(102) + Big-Endian sockaddr_in & Writev
+        let mut st_s390 = LinuxPersonalityState::new(302, LinuxDistroFlavor::Debian);
+        let mut cs_s390 = CSpace::new(302);
+        let _ = cs_s390
+            .mint_net_access(
+                NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [192, 168, 50, 1], 32, 8000, 8000)
+                    .unwrap(),
+                CapRights::SEND.union(CapRights::RECV),
+            )
+            .unwrap();
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 26_000,
+            );
+            // SYS_SOCKET (call=1): [AF_INET, SOCK_STREAM, 0] Big-Endian u64
+            let mut argv_sock = [0u8; 24];
+            argv_sock[0..8].copy_from_slice(&AF_INET.to_be_bytes());
+            argv_sock[8..16].copy_from_slice(&SOCK_STREAM.to_be_bytes());
+            mem.put(0x00D0_0400, &argv_sock);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_s390, &cs_s390, 10, 102, [1, 0x00D0_0400, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(3)
+            );
+
+            // SYS_CONNECT (call=3): Big-Endian sin_family=0x0002, port=8000, ip=192.168.50.1
+            let mut sa_be = [0u8; 16];
+            sa_be[0..2].copy_from_slice(&(AF_INET as u16).to_be_bytes());
+            sa_be[2..4].copy_from_slice(&8000u16.to_be_bytes());
+            sa_be[4..8].copy_from_slice(&[192, 168, 50, 1]);
+            mem.put(0x00D0_0440, &sa_be);
+            let mut argv_conn = [0u8; 24];
+            argv_conn[0..8].copy_from_slice(&3u64.to_be_bytes());
+            argv_conn[8..16].copy_from_slice(&0x00D0_0440u64.to_be_bytes());
+            argv_conn[16..24].copy_from_slice(&16u64.to_be_bytes());
+            mem.put(0x00D0_0420, &argv_conn);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_s390, &cs_s390, 10, 102, [3, 0x00D0_0420, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+
+            // s390x Big-Endian Writev (nr=66) 送出 HTTP/1.1 GET
+            let req_http = b"GET / HTTP/1.1\r\nHost: 192.168.50.1\r\n\r\n";
+            mem.put(0x00D0_0500, req_http);
+            let mut iov_be = [0u8; 16];
+            iov_be[0..8].copy_from_slice(&0x00D0_0500u64.to_be_bytes());
+            iov_be[8..16].copy_from_slice(&(req_http.len() as u64).to_be_bytes());
+            mem.put(0x00D0_0480, &iov_be);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_s390, &cs_s390, 10, 66, [3, 0x00D0_0480, 1, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(req_http.len() as i64)
+            );
+
+            // SYS_RECV (call=10) 讀取 HTTP 回應
+            let mut argv_recv = [0u8; 32];
+            argv_recv[0..8].copy_from_slice(&3u64.to_be_bytes());
+            argv_recv[8..16].copy_from_slice(&0x00D0_0600u64.to_be_bytes());
+            argv_recv[16..24].copy_from_slice(&128u64.to_be_bytes());
+            mem.put(0x00D0_0580, &argv_recv);
+            let n_http = match dispatch_linux_syscall_with_net(
+                &mut st_s390, &cs_s390, 10, 102, [10, 0x00D0_0580, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v as usize,
+                _ => unreachable!(),
+            };
+            let http_resp = mem.get(0x00D0_0600, n_http);
+            assert!(
+                core::str::from_utf8(&http_resp).unwrap().contains("Liberate NetD OK!"),
+                "s390x http resp: {:?}",
+                core::str::from_utf8(&http_resp)
+            );
+
+            // ExitGroup 自動呼叫 close_all_sockets 清理 netd 槽位
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_s390, &cs_s390, 10, 94, [0, 0, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Exited(0)
+            );
+        }
+        assert_eq!(sup.active_tcp_count(), 0);
+
+        // 3) riscv64 (arch_id=3) SOCK_DGRAM 僅授權 DNS (埠 53)：埠 9999 被拒、埠 53 DNS 查詢正常收發
+        let mut st_rv = LinuxPersonalityState::new(303, LinuxDistroFlavor::Ubuntu);
+        let mut cs_rv = CSpace::new(303);
+        let _ = cs_rv
+            .mint_net_access(
+                NetCapPolicy::new(NetProtoMask::DNS, [192, 168, 50, 1], 32, 53, 53).unwrap(),
+                CapRights::SEND.union(CapRights::RECV),
+            )
+            .unwrap();
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 27_000,
+            );
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_rv, &cs_rv, 3, 198, [AF_INET, SOCK_DGRAM, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(3)
+            );
+            let dns_pkt: [u8; 29] = [
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+                0x00, 0x01, 0x00, 0x01,
+            ];
+            mem.put(0x00D0_0700, &dns_pkt);
+
+            let mut sa_9999 = [0u8; 16];
+            sa_9999[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            sa_9999[2..4].copy_from_slice(&9999u16.to_be_bytes());
+            sa_9999[4..8].copy_from_slice(&[192, 168, 50, 1]);
+            mem.put(0x00D0_0740, &sa_9999);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_rv,
+                    &cs_rv,
+                    3,
+                    206,
+                    [3, 0x00D0_0700, dns_pkt.len() as u64, 0, 0x00D0_0740, 16],
+                    1,
+                    &mem,
+                    &mut vfs,
+                    &mut ad,
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_EACCES)
+            );
+
+            let mut sa_53 = [0u8; 16];
+            sa_53[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+            sa_53[2..4].copy_from_slice(&53u16.to_be_bytes());
+            sa_53[4..8].copy_from_slice(&[192, 168, 50, 1]);
+            mem.put(0x00D0_0760, &sa_53);
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_rv,
+                    &cs_rv,
+                    3,
+                    206,
+                    [3, 0x00D0_0700, dns_pkt.len() as u64, 0, 0x00D0_0760, 16],
+                    1,
+                    &mem,
+                    &mut vfs,
+                    &mut ad,
+                ),
+                LinuxSyscallOutcome::Continue(dns_pkt.len() as i64)
+            );
+
+            mem.put(0x00D0_0790, &16u32.to_le_bytes());
+            let n_dns = match dispatch_linux_syscall_with_net(
+                &mut st_rv,
+                &cs_rv,
+                3,
+                207,
+                [3, 0x00D0_0800, 128, 0, 0x00D0_0780, 0x00D0_0790],
+                1,
+                &mem,
+                &mut vfs,
+                &mut ad,
+            ) {
+                LinuxSyscallOutcome::Continue(v) => v as usize,
+                _ => unreachable!(),
+            };
+            assert!(n_dns > dns_pkt.len());
+            assert_eq!(&mem.get(0x00D0_0800u64 + (n_dns as u64) - 4, 4), &[192, 168, 50, 1]);
+        }
+
+        // 4) 動態撤銷 CSpace 權限 + netd #PF 崩潰自癒對 POSIX Socket 之 ECONNRESET 隔離
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 28_000,
+            );
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 41, [AF_INET, SOCK_STREAM, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(3)
+            );
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 42, [3, 0x00D0_0120, 16, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+        }
+
+        // 注入 netd #PF：既有 POSIX socket write 絕不重播，立即回傳 LINUX_ECONNRESET (-104)，且零頁框洩漏
+        let pkts_before = nic.data_pkts_seen;
+        if let Some(ref mut p) = sup.proc {
+            if let Some(ref mut rv) = p.rv64_cpu {
+                rv.pc = USER_NET_FAULT_INJECT_VADDR;
+            }
+            p.ctx.pc = USER_NET_FAULT_INJECT_VADDR;
+        }
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 28_500,
+            );
+            mem.put(0x00D0_0200, b"never-replay");
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 1, [3, 0x00D0_0200, 12, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_ECONNRESET)
+            );
+            let _ = dispatch_linux_syscall_with_net(
+                &mut st_x86, &cs_x86, 1, 3, [3, 0, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad,
+            );
+        }
+        assert_eq!(nic.data_pkts_seen, pkts_before);
+        assert_eq!(sup.active_pid(), Some(2));
+        assert_eq!(alloc.live_frames(), steady_frames);
+
+        // 撤銷 cs_x86 根網路能力後，再次呼叫 socket() 立即回傳 LINUX_EACCES
+        cs_x86.revoke(cap_x86).expect("revoke cap_x86");
+        {
+            let mut ad = NetSupervisorSandboxAdapter::<MockHal, _, _>::new(
+                &mut sup, &mut nic, &mut alloc, 29_000,
+            );
+            assert_eq!(
+                dispatch_linux_syscall_with_net(
+                    &mut st_x86, &cs_x86, 1, 41, [AF_INET, SOCK_STREAM, 0, 0, 0, 0], 1, &mem, &mut vfs, &mut ad
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_EACCES)
+            );
+        }
 
         let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live_frames(), 0);

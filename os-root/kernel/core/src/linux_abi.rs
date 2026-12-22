@@ -10,6 +10,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::cspace::{CSpace, CapHandle, CapRights, NetProtoMask};
+use crate::net_sup::{
+    NetServiceError, NetTcpConn, NetTcpConnectOutcome, NetTcpPollStatus, NetTcpRecvOutcome,
+};
+
 pub const LINUX_EPERM: i64 = -1;
 pub const LINUX_ENOENT: i64 = -2;
 pub const LINUX_EBADF: i64 = -9;
@@ -20,6 +25,71 @@ pub const LINUX_EINVAL: i64 = -22;
 pub const LINUX_EMFILE: i64 = -24;
 pub const LINUX_ENAMETOOLONG: i64 = -36;
 pub const LINUX_ENOSYS: i64 = -38;
+pub const LINUX_EINTR: i64 = -4;
+pub const LINUX_EIO: i64 = -5;
+pub const LINUX_EAGAIN: i64 = -11;
+pub const LINUX_EWOULDBLOCK: i64 = -11;
+pub const LINUX_ESPIPE: i64 = -29;
+pub const LINUX_EPIPE: i64 = -32;
+pub const LINUX_ENOTSOCK: i64 = -88;
+pub const LINUX_EDESTADDRREQ: i64 = -89;
+pub const LINUX_EMSGSIZE: i64 = -90;
+pub const LINUX_EPROTONOSUPPORT: i64 = -93;
+pub const LINUX_EOPNOTSUPP: i64 = -95;
+pub const LINUX_EAFNOSUPPORT: i64 = -97;
+pub const LINUX_ENETDOWN: i64 = -100;
+pub const LINUX_ENETUNREACH: i64 = -101;
+pub const LINUX_ECONNRESET: i64 = -104;
+pub const LINUX_ENOBUFS: i64 = -105;
+pub const LINUX_EISCONN: i64 = -106;
+pub const LINUX_ENOTCONN: i64 = -107;
+pub const LINUX_ETIMEDOUT: i64 = -110;
+pub const LINUX_ECONNREFUSED: i64 = -111;
+pub const LINUX_EHOSTUNREACH: i64 = -113;
+pub const LINUX_EALREADY: i64 = -114;
+pub const LINUX_EINPROGRESS: i64 = -115;
+
+pub const O_NONBLOCK: u64 = 0o4000;
+pub const O_CLOEXEC: u64 = 0o2000000;
+
+pub const AF_INET: u64 = 2;
+pub const SOCK_STREAM: u64 = 1;
+pub const SOCK_DGRAM: u64 = 2;
+pub const SOCK_TYPE_MASK: u64 = 0xF;
+pub const SOCK_NONBLOCK: u64 = 0o4000;
+pub const SOCK_CLOEXEC: u64 = 0o2000000;
+
+pub const IPPROTO_IP: u64 = 0;
+pub const IPPROTO_TCP: u64 = 6;
+pub const IPPROTO_UDP: u64 = 17;
+
+pub const SOL_SOCKET: u64 = 1;
+pub const SO_REUSEADDR: u64 = 2;
+pub const SO_TYPE: u64 = 3;
+pub const SO_ERROR: u64 = 4;
+pub const SO_SNDBUF: u64 = 7;
+pub const SO_RCVBUF: u64 = 8;
+pub const SO_KEEPALIVE: u64 = 9;
+pub const TCP_NODELAY: u64 = 1;
+
+pub const MSG_DONTWAIT: u64 = 0x40;
+pub const MSG_NOSIGNAL: u64 = 0x4000;
+
+pub const F_DUPFD: u64 = 0;
+pub const F_GETFD: u64 = 1;
+pub const F_SETFD: u64 = 2;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+pub const F_DUPFD_CLOEXEC: u64 = 1030;
+pub const FD_CLOEXEC: u64 = 1;
+pub const FIONBIO: u64 = 0x5421;
+
+pub const POLLIN: u16 = 0x0001;
+pub const POLLOUT: u16 = 0x0004;
+pub const POLLERR: u16 = 0x0008;
+pub const POLLHUP: u16 = 0x0010;
+pub const POLLNVAL: u16 = 0x0020;
+pub const POLLRDHUP: u16 = 0x2000;
 
 pub const AT_FDCWD: i64 = -100;
 pub const O_ACCMODE: u64 = 0x3;
@@ -62,6 +132,22 @@ pub enum LinuxSyscallOp {
     Lseek,
     Brk,
     Writev,
+    Fcntl,
+    Ioctl,
+    Poll,
+    Ppoll,
+    Socket,
+    Connect,
+    SendTo,
+    RecvFrom,
+    Shutdown,
+    Bind,
+    Listen,
+    GetSockName,
+    GetPeerName,
+    SetSockOpt,
+    GetSockOpt,
+    SocketCall,
     SchedYield,
     GetPid,
     GetUid,
@@ -81,7 +167,7 @@ pub enum LinuxSyscallOp {
     Unknown(u64),
 }
 
-/// 依處理器架構解碼 Linux 系統呼叫號（arch_id: 1=x86_64, 2=aarch64, 3=riscv64）
+/// 依處理器架構解碼 Linux 系統呼叫號（1=x86_64, 2=aarch64, 3=riscv64, 4=x86_32, 6=riscv32, 9=loongarch64, 10=s390x）
 pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
     match arch_id {
         // x86_64 Linux ABI (arch/x86/entry/syscalls/syscall_64.tbl)
@@ -91,13 +177,27 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             2 => LinuxSyscallOp::Open,
             3 => LinuxSyscallOp::Close,
             5 => LinuxSyscallOp::Fstat,
+            7 => LinuxSyscallOp::Poll,
             8 => LinuxSyscallOp::Lseek,
             12 => LinuxSyscallOp::Brk,
+            16 => LinuxSyscallOp::Ioctl,
             20 => LinuxSyscallOp::Writev,
             24 => LinuxSyscallOp::SchedYield,
             39 => LinuxSyscallOp::GetPid,
+            41 => LinuxSyscallOp::Socket,
+            42 => LinuxSyscallOp::Connect,
+            44 => LinuxSyscallOp::SendTo,
+            45 => LinuxSyscallOp::RecvFrom,
+            48 => LinuxSyscallOp::Shutdown,
+            49 => LinuxSyscallOp::Bind,
+            50 => LinuxSyscallOp::Listen,
+            51 => LinuxSyscallOp::GetSockName,
+            52 => LinuxSyscallOp::GetPeerName,
+            54 => LinuxSyscallOp::SetSockOpt,
+            55 => LinuxSyscallOp::GetSockOpt,
             60 => LinuxSyscallOp::Exit,
             63 => LinuxSyscallOp::Uname,
+            72 => LinuxSyscallOp::Fcntl,
             79 => LinuxSyscallOp::GetCwd,
             102 => LinuxSyscallOp::GetUid,
             104 => LinuxSyscallOp::GetGid,
@@ -109,33 +209,82 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             231 => LinuxSyscallOp::ExitGroup,
             257 => LinuxSyscallOp::OpenAt,
             262 => LinuxSyscallOp::NewFstatAt,
+            271 => LinuxSyscallOp::Ppoll,
             318 => LinuxSyscallOp::GetRandom,
             _ => LinuxSyscallOp::Unknown(nr),
         },
-        // AArch64 (2)、RISC-V 64 (3) 與 LoongArch64 (9) 共用 Linux asm-generic/unistd.h
+        // AArch64 (2)、RISC-V 64 (3)、RISC-V 32 (6)、LoongArch64 (9) 與 s390x (10)
         2 | 3 | 6 | 9 | 10 => match nr {
             17 => LinuxSyscallOp::GetCwd,
+            25 => LinuxSyscallOp::Fcntl,
+            29 => LinuxSyscallOp::Ioctl,
+            55 if arch_id == 10 => LinuxSyscallOp::Fcntl,
             56 => LinuxSyscallOp::OpenAt,
             57 => LinuxSyscallOp::Close,
             62 => LinuxSyscallOp::Lseek,
             63 => LinuxSyscallOp::Read,
             64 => LinuxSyscallOp::Write,
             66 => LinuxSyscallOp::Writev,
+            73 => LinuxSyscallOp::Ppoll,
             79 => LinuxSyscallOp::NewFstatAt,
             80 => LinuxSyscallOp::Fstat,
             93 => LinuxSyscallOp::Exit,
             94 => LinuxSyscallOp::ExitGroup,
             96 => LinuxSyscallOp::SetTidAddress,
-            113 => LinuxSyscallOp::ClockGetTime,
+            102 if arch_id == 10 => LinuxSyscallOp::SocketCall,
+            113 | 403 => LinuxSyscallOp::ClockGetTime,
             124 => LinuxSyscallOp::SchedYield,
             160 => LinuxSyscallOp::Uname,
+            168 if arch_id == 10 => LinuxSyscallOp::Poll,
             172 => LinuxSyscallOp::GetPid,
             174 => LinuxSyscallOp::GetUid,
             175 => LinuxSyscallOp::GetEuid,
             176 => LinuxSyscallOp::GetGid,
             177 => LinuxSyscallOp::GetEgid,
+            198 => LinuxSyscallOp::Socket,
+            200 => LinuxSyscallOp::Bind,
+            201 => LinuxSyscallOp::Listen,
+            203 => LinuxSyscallOp::Connect,
+            204 => LinuxSyscallOp::GetSockName,
+            205 => LinuxSyscallOp::GetPeerName,
+            206 => LinuxSyscallOp::SendTo,
+            207 => LinuxSyscallOp::RecvFrom,
+            208 => LinuxSyscallOp::SetSockOpt,
+            209 => LinuxSyscallOp::GetSockOpt,
+            210 => LinuxSyscallOp::Shutdown,
             214 => LinuxSyscallOp::Brk,
             278 => LinuxSyscallOp::GetRandom,
+            359 if arch_id == 10 => LinuxSyscallOp::Socket,
+            361 if arch_id == 10 => LinuxSyscallOp::Bind,
+            362 if arch_id == 10 => LinuxSyscallOp::Connect,
+            363 if arch_id == 10 => LinuxSyscallOp::Listen,
+            365 if arch_id == 10 => LinuxSyscallOp::GetSockOpt,
+            366 if arch_id == 10 => LinuxSyscallOp::SetSockOpt,
+            367 if arch_id == 10 => LinuxSyscallOp::GetSockName,
+            368 if arch_id == 10 => LinuxSyscallOp::GetPeerName,
+            369 if arch_id == 10 => LinuxSyscallOp::SendTo,
+            371 if arch_id == 10 => LinuxSyscallOp::RecvFrom,
+            373 if arch_id == 10 => LinuxSyscallOp::Shutdown,
+            414 => LinuxSyscallOp::Ppoll,
+            _ => LinuxSyscallOp::Unknown(nr),
+        },
+        // 32-bit x86 (4) 傳統 socketcall 與直連 socket ABI
+        4 => match nr {
+            1 => LinuxSyscallOp::Exit,
+            3 => LinuxSyscallOp::Read,
+            4 => LinuxSyscallOp::Write,
+            6 => LinuxSyscallOp::Close,
+            54 => LinuxSyscallOp::Ioctl,
+            55 => LinuxSyscallOp::Fcntl,
+            102 => LinuxSyscallOp::SocketCall,
+            146 => LinuxSyscallOp::Writev,
+            168 => LinuxSyscallOp::Poll,
+            252 => LinuxSyscallOp::ExitGroup,
+            359 => LinuxSyscallOp::Socket,
+            362 => LinuxSyscallOp::Connect,
+            369 => LinuxSyscallOp::SendTo,
+            371 => LinuxSyscallOp::RecvFrom,
+            373 => LinuxSyscallOp::Shutdown,
             _ => LinuxSyscallOp::Unknown(nr),
         },
         _ => LinuxSyscallOp::Unknown(nr),
@@ -186,6 +335,137 @@ impl SandboxVfsBackend for NoopVfsBackend {
     fn vfs_stat_size(&mut self, _canonical_path: &str) -> Result<u64, i64> {
         Err(LINUX_ENOENT)
     }
+}
+
+/// 沙盒網路後端抽象（將 `linux_abi` 與底層 `ArchHal` / `FrameAllocator` 解耦，預設 Default-Deny）
+pub trait SandboxNetBackend {
+    fn net_tcp_connect(
+        &mut self,
+        owner_pid: u32,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        nonblocking: bool,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError>;
+
+    fn net_tcp_send(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        data: &[u8],
+        nonblocking: bool,
+    ) -> Result<usize, NetServiceError>;
+
+    fn net_tcp_recv(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        out_buf: &mut [u8],
+        nonblocking: bool,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError>;
+
+    fn net_tcp_poll(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+    ) -> Result<NetTcpPollStatus, NetServiceError>;
+
+    fn net_tcp_close(
+        &mut self,
+        owner_pid: u32,
+        conn: NetTcpConn,
+        nonblocking: bool,
+    ) -> Result<(), NetServiceError>;
+
+    fn net_udp_exchange(
+        &mut self,
+        owner_pid: u32,
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        payload: &[u8],
+        out_buf: &mut [u8],
+    ) -> Result<([u8; 4], u16, usize), NetServiceError>;
+
+    fn net_close_owner(&mut self, owner_pid: u32);
+}
+
+pub struct DenyNetBackend;
+
+impl SandboxNetBackend for DenyNetBackend {
+    fn net_tcp_connect(
+        &mut self,
+        _owner_pid: u32,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _nonblocking: bool,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _data: &[u8],
+        _nonblocking: bool,
+    ) -> Result<usize, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _out_buf: &mut [u8],
+        _nonblocking: bool,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_poll(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+    ) -> Result<NetTcpPollStatus, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _nonblocking: bool,
+    ) -> Result<(), NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_udp_exchange(
+        &mut self,
+        _owner_pid: u32,
+        _src_port: u16,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _payload: &[u8],
+        _out_buf: &mut [u8],
+    ) -> Result<([u8; 4], u16, usize), NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_close_owner(&mut self, _owner_pid: u32) {}
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinuxSocketProto {
+    TcpStream,
+    UdpDatagram,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LinuxTcpPhase {
+    Unconnected,
+    Connecting(NetTcpConn),
+    Connected(NetTcpConn),
+    Closed,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -295,6 +575,17 @@ enum FdKind {
         offset: usize,
         data: Vec<u8>,
     },
+    NetSocket {
+        proto: LinuxSocketProto,
+        nonblocking: bool,
+        cloexec: bool,
+        bound_cap: CapHandle,
+        local_port: u16,
+        peer_addr: Option<([u8; 4], u16)>,
+        tcp_phase: LinuxTcpPhase,
+        pending_error: i32,
+        udp_rx_queue: Vec<([u8; 4], u16, Vec<u8>)>,
+    },
 }
 
 /// 單一外部行程之 Linux 人格狀態（獨立 FD 表、Heap `brk`、stdout 緩衝與統計）
@@ -374,6 +665,26 @@ impl LinuxPersonalityState {
         (x & 0xFF) as u8
     }
 
+    pub fn close_all_sockets<N: SandboxNetBackend>(&mut self, net: &mut N) {
+        let mut had_sock = false;
+        for slot in &mut self.fds {
+            if matches!(slot, Some(FdKind::NetSocket { .. })) {
+                *slot = None;
+                had_sock = true;
+            }
+        }
+        if had_sock {
+            net.net_close_owner(self.pid);
+        }
+    }
+
+    pub fn active_socket_fds(&self) -> usize {
+        self.fds
+            .iter()
+            .filter(|s| matches!(s, Some(FdKind::NetSocket { .. })))
+            .count()
+    }
+
     pub fn flush_all_dirty_fds<V: SandboxVfsBackend>(&mut self, vfs: &mut V) {
         for slot in &mut self.fds {
             if let Some(FdKind::RegularFile {
@@ -431,12 +742,43 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
     mem: &M,
     vfs: &mut V,
 ) -> LinuxSyscallOutcome {
+    static EMPTY_DENY_CSPACE: CSpace = CSpace::new(0);
+    let mut deny_net = DenyNetBackend;
+    dispatch_linux_syscall_with_net(
+        state,
+        &EMPTY_DENY_CSPACE,
+        arch_id,
+        nr,
+        args,
+        host_tick,
+        mem,
+        vfs,
+        &mut deny_net,
+    )
+}
+
+pub fn dispatch_linux_syscall_with_net<
+    M: UserMemAccess,
+    V: SandboxVfsBackend,
+    N: SandboxNetBackend,
+>(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    arch_id: u8,
+    nr: u64,
+    args: [u64; 6],
+    host_tick: u32,
+    mem: &M,
+    vfs: &mut V,
+    net: &mut N,
+) -> LinuxSyscallOutcome {
     state.syscalls_handled = state.syscalls_handled.saturating_add(1);
     let op = decode_linux_syscall(arch_id, nr);
 
     match op {
         LinuxSyscallOp::Exit | LinuxSyscallOp::ExitGroup => {
             state.flush_all_dirty_fds(vfs);
+            state.close_all_sockets(net);
             LinuxSyscallOutcome::Exited(args[0] as i64)
         }
         LinuxSyscallOp::SchedYield => LinuxSyscallOutcome::Yielded(0),
@@ -548,19 +890,32 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
             if fd < 3 {
                 return LinuxSyscallOutcome::Continue(0);
             }
-            if let Some(FdKind::RegularFile {
-                path,
-                dirty,
-                data,
-                ..
-            }) = state.fds[fd].take()
-            {
-                if dirty {
-                    if let Err(e) = vfs.vfs_write_file(&path, &data) {
-                        return LinuxSyscallOutcome::Continue(e);
+            match state.fds[fd].take() {
+                Some(FdKind::RegularFile {
+                    path,
+                    dirty,
+                    data,
+                    ..
+                }) => {
+                    if dirty {
+                        if let Err(e) = vfs.vfs_write_file(&path, &data) {
+                            return LinuxSyscallOutcome::Continue(e);
+                        }
+                        state.vfs_writes_committed = state.vfs_writes_committed.saturating_add(1);
                     }
-                    state.vfs_writes_committed = state.vfs_writes_committed.saturating_add(1);
                 }
+                Some(FdKind::NetSocket {
+                    tcp_phase,
+                    nonblocking,
+                    ..
+                }) => {
+                    if let LinuxTcpPhase::Connecting(conn) | LinuxTcpPhase::Connected(conn) =
+                        tcp_phase
+                    {
+                        let _ = net.net_tcp_close(state.pid, conn, nonblocking);
+                    }
+                }
+                _ => {}
             }
             LinuxSyscallOutcome::Continue(0)
         }
@@ -568,15 +923,20 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
             let fd = args[0] as usize;
             let buf_va = args[1];
             let count = (args[2] as usize).min(4096);
-            if fd >= state.fds.len() {
+            if fd >= state.fds.len() || state.fds[fd].is_none() {
                 return LinuxSyscallOutcome::Continue(LINUX_EBADF);
             }
-            let Some(slot) = state.fds[fd].as_mut() else {
-                return LinuxSyscallOutcome::Continue(LINUX_EBADF);
-            };
-            match slot {
+            if matches!(state.fds[fd], Some(FdKind::NetSocket { .. })) {
+                let rc = handle_socket_recvfrom(
+                    state, cspace, arch_id, fd, buf_va, count, 0, 0, 0, mem, net,
+                );
+                return LinuxSyscallOutcome::Continue(rc);
+            }
+            match state.fds[fd].as_mut().unwrap() {
                 FdKind::Stdin => LinuxSyscallOutcome::Continue(0),
-                FdKind::Stdout | FdKind::Stderr => LinuxSyscallOutcome::Continue(LINUX_EBADF),
+                FdKind::Stdout | FdKind::Stderr | FdKind::NetSocket { .. } => {
+                    LinuxSyscallOutcome::Continue(LINUX_EBADF)
+                }
                 FdKind::VirtualFile { content, offset } => {
                     if *offset >= content.len() || count == 0 {
                         return LinuxSyscallOutcome::Continue(0);
@@ -614,25 +974,39 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
             }
         }
         LinuxSyscallOp::Write => {
-            let ret = handle_write_fd(state, args[0] as usize, args[1], args[2] as usize, mem, vfs);
+            let ret = handle_write_fd(
+                state,
+                cspace,
+                args[0] as usize,
+                args[1],
+                args[2] as usize,
+                mem,
+                vfs,
+                net,
+            );
             LinuxSyscallOutcome::Continue(ret)
         }
         LinuxSyscallOp::Writev => {
             let fd = args[0] as usize;
             let iov_va = args[1];
             let iovcnt = (args[2] as usize).min(16);
+            let word = if arch_is_32bit(arch_id) { 4u64 } else { 8u64 };
+            let stride = word * 2;
             let mut total = 0i64;
             for i in 0..iovcnt {
-                let mut entry = [0u8; 16];
-                if let Err(e) = mem.read_user_bytes(iov_va.wrapping_add((i * 16) as u64), &mut entry) {
-                    return LinuxSyscallOutcome::Continue(if total > 0 { total } else { e });
-                }
-                let base = u64::from_le_bytes(entry[0..8].try_into().unwrap());
-                let len = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as usize;
+                let entry_va = iov_va.wrapping_add((i as u64) * stride);
+                let base = match read_arch_ulong(mem, arch_id, entry_va) {
+                    Ok(v) => v,
+                    Err(e) => return LinuxSyscallOutcome::Continue(if total > 0 { total } else { e }),
+                };
+                let len = match read_arch_ulong(mem, arch_id, entry_va.wrapping_add(word)) {
+                    Ok(v) => v as usize,
+                    Err(e) => return LinuxSyscallOutcome::Continue(if total > 0 { total } else { e }),
+                };
                 if len == 0 {
                     continue;
                 }
-                let r = handle_write_fd(state, fd, base, len, mem, vfs);
+                let r = handle_write_fd(state, cspace, fd, base, len, mem, vfs, net);
                 if r < 0 {
                     return LinuxSyscallOutcome::Continue(if total > 0 { total } else { r });
                 }
@@ -650,6 +1024,7 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
             let (cur_off, len) = match slot {
                 FdKind::VirtualFile { content, offset } => (offset, content.len()),
                 FdKind::RegularFile { offset, data, .. } => (offset, data.len()),
+                FdKind::NetSocket { .. } => return LinuxSyscallOutcome::Continue(LINUX_ESPIPE),
                 _ => return LinuxSyscallOutcome::Continue(LINUX_EINVAL),
             };
             let target = match whence {
@@ -712,6 +1087,122 @@ pub fn dispatch_linux_syscall<M: UserMemAccess, V: SandboxVfsBackend>(
                 Err(e) => LinuxSyscallOutcome::Continue(e),
             }
         }
+        LinuxSyscallOp::Fcntl => LinuxSyscallOutcome::Continue(handle_fcntl(
+            state,
+            args[0] as usize,
+            args[1],
+            args[2],
+        )),
+        LinuxSyscallOp::Ioctl => LinuxSyscallOutcome::Continue(handle_ioctl(
+            state,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2],
+            mem,
+        )),
+        LinuxSyscallOp::Poll | LinuxSyscallOp::Ppoll => LinuxSyscallOutcome::Continue(
+            handle_poll_fds(state, arch_id, args[0], args[1] as usize, mem, net),
+        ),
+        LinuxSyscallOp::Socket => LinuxSyscallOutcome::Continue(handle_socket_create(
+            state, cspace, args[0], args[1], args[2],
+        )),
+        LinuxSyscallOp::Connect => LinuxSyscallOutcome::Continue(handle_socket_connect(
+            state,
+            cspace,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2] as usize,
+            mem,
+            net,
+        )),
+        LinuxSyscallOp::SendTo => LinuxSyscallOutcome::Continue(handle_socket_sendto(
+            state,
+            cspace,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2] as usize,
+            args[3],
+            args[4],
+            args[5] as usize,
+            mem,
+            net,
+        )),
+        LinuxSyscallOp::RecvFrom => LinuxSyscallOutcome::Continue(handle_socket_recvfrom(
+            state,
+            cspace,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2] as usize,
+            args[3],
+            args[4],
+            args[5],
+            mem,
+            net,
+        )),
+        LinuxSyscallOp::Shutdown => LinuxSyscallOutcome::Continue(handle_socket_shutdown(
+            state,
+            args[0] as usize,
+            args[1],
+            net,
+        )),
+        LinuxSyscallOp::Bind => LinuxSyscallOutcome::Continue(handle_socket_bind(
+            state,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2] as usize,
+            mem,
+        )),
+        LinuxSyscallOp::Listen => {
+            let fd = args[0] as usize;
+            let rc = match state.fds.get(fd).and_then(|s| s.as_ref()) {
+                Some(FdKind::NetSocket { .. }) => LINUX_EACCES,
+                Some(_) => LINUX_ENOTSOCK,
+                None => LINUX_EBADF,
+            };
+            LinuxSyscallOutcome::Continue(rc)
+        }
+        LinuxSyscallOp::GetSockName => LinuxSyscallOutcome::Continue(handle_getsockname(
+            state,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2],
+            false,
+            mem,
+        )),
+        LinuxSyscallOp::GetPeerName => LinuxSyscallOutcome::Continue(handle_getsockname(
+            state,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2],
+            true,
+            mem,
+        )),
+        LinuxSyscallOp::SetSockOpt => LinuxSyscallOutcome::Continue(handle_setsockopt(
+            state,
+            args[0] as usize,
+            args[1],
+            args[2],
+        )),
+        LinuxSyscallOp::GetSockOpt => LinuxSyscallOutcome::Continue(handle_getsockopt(
+            state,
+            arch_id,
+            args[0] as usize,
+            args[1],
+            args[2],
+            args[3],
+            args[4],
+            mem,
+        )),
+        LinuxSyscallOp::SocketCall => LinuxSyscallOutcome::Continue(handle_socketcall(
+            state, cspace, arch_id, args[0], args[1], mem, net,
+        )),
         LinuxSyscallOp::Unknown(_) => LinuxSyscallOutcome::Continue(LINUX_ENOSYS),
     }
 }
@@ -785,16 +1276,21 @@ fn handle_openat<M: UserMemAccess, V: SandboxVfsBackend>(
     }
 }
 
-fn handle_write_fd<M: UserMemAccess, V: SandboxVfsBackend>(
+fn handle_write_fd<M: UserMemAccess, V: SandboxVfsBackend, N: SandboxNetBackend>(
     state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
     fd: usize,
     buf_va: u64,
     count: usize,
     mem: &M,
     vfs: &mut V,
+    net: &mut N,
 ) -> i64 {
     if fd >= state.fds.len() || state.fds[fd].is_none() {
         return LINUX_EBADF;
+    }
+    if matches!(state.fds[fd], Some(FdKind::NetSocket { .. })) {
+        return handle_socket_sendto(state, cspace, 1, fd, buf_va, count, 0, 0, 0, mem, net);
     }
     let clamped = count.min(4096);
     let mut kbuf = alloc::vec![0u8; clamped];
@@ -808,7 +1304,7 @@ fn handle_write_fd<M: UserMemAccess, V: SandboxVfsBackend>(
             state.append_console(&kbuf);
             clamped as i64
         }
-        FdKind::Stdin | FdKind::VirtualFile { .. } => LINUX_EBADF,
+        FdKind::Stdin | FdKind::VirtualFile { .. } | FdKind::NetSocket { .. } => LINUX_EBADF,
         FdKind::RegularFile {
             path,
             writable,
@@ -841,6 +1337,1083 @@ fn handle_write_fd<M: UserMemAccess, V: SandboxVfsBackend>(
             state.vfs_writes_committed = state.vfs_writes_committed.saturating_add(1);
             clamped as i64
         }
+    }
+}
+
+#[inline]
+const fn arch_is_big_endian(arch_id: u8) -> bool {
+    matches!(arch_id, 10 | 11 | 12 | 13 | 14)
+}
+
+#[inline]
+const fn arch_is_32bit(arch_id: u8) -> bool {
+    matches!(arch_id, 4 | 5 | 6 | 7 | 11 | 13)
+}
+
+#[inline]
+fn decode_arch_u16(arch_id: u8, b: [u8; 2]) -> u16 {
+    if arch_is_big_endian(arch_id) {
+        u16::from_be_bytes(b)
+    } else {
+        u16::from_le_bytes(b)
+    }
+}
+
+#[inline]
+fn encode_arch_u16(arch_id: u8, v: u16) -> [u8; 2] {
+    if arch_is_big_endian(arch_id) {
+        v.to_be_bytes()
+    } else {
+        v.to_le_bytes()
+    }
+}
+
+#[inline]
+fn decode_arch_u32(arch_id: u8, b: [u8; 4]) -> u32 {
+    if arch_is_big_endian(arch_id) {
+        u32::from_be_bytes(b)
+    } else {
+        u32::from_le_bytes(b)
+    }
+}
+
+#[inline]
+fn encode_arch_u32(arch_id: u8, v: u32) -> [u8; 4] {
+    if arch_is_big_endian(arch_id) {
+        v.to_be_bytes()
+    } else {
+        v.to_le_bytes()
+    }
+}
+
+fn read_arch_ulong<M: UserMemAccess>(mem: &M, arch_id: u8, va: u64) -> Result<u64, i64> {
+    if arch_is_32bit(arch_id) {
+        let mut b = [0u8; 4];
+        mem.read_user_bytes(va, &mut b)?;
+        Ok(decode_arch_u32(arch_id, b) as u64)
+    } else {
+        let mut b = [0u8; 8];
+        mem.read_user_bytes(va, &mut b)?;
+        let v = if arch_is_big_endian(arch_id) {
+            u64::from_be_bytes(b)
+        } else {
+            u64::from_le_bytes(b)
+        };
+        Ok(v)
+    }
+}
+
+pub fn map_net_err_to_linux(err: NetServiceError) -> i64 {
+    match err {
+        NetServiceError::NotRunning | NetServiceError::NoNic | NetServiceError::LinkDown => {
+            LINUX_ENETDOWN
+        }
+        NetServiceError::Timeout => LINUX_ETIMEDOUT,
+        NetServiceError::InvalidArg => LINUX_EINVAL,
+        NetServiceError::TxFailed | NetServiceError::BadProtocol | NetServiceError::ServiceFault(_) => {
+            LINUX_EIO
+        }
+        NetServiceError::BufferTooSmall => LINUX_EMSGSIZE,
+        NetServiceError::ArpUnresolved | NetServiceError::DnsFailed => LINUX_EHOSTUNREACH,
+        NetServiceError::DhcpNak => LINUX_ENETUNREACH,
+        NetServiceError::ConnectionRefused => LINUX_ECONNREFUSED,
+        NetServiceError::ConnectionReset => LINUX_ECONNRESET,
+        NetServiceError::InvalidState => LINUX_ENOTCONN,
+        NetServiceError::HttpBadResponse => LINUX_EIO,
+        NetServiceError::WouldBlock => LINUX_EAGAIN,
+        NetServiceError::InProgress => LINUX_EINPROGRESS,
+        NetServiceError::NoFreeSocket => LINUX_ENOBUFS,
+        NetServiceError::PermissionDenied => LINUX_EACCES,
+        NetServiceError::AlreadyConnected => LINUX_EISCONN,
+    }
+}
+
+fn read_sockaddr_in<M: UserMemAccess>(
+    mem: &M,
+    arch_id: u8,
+    addr_va: u64,
+    addr_len: usize,
+) -> Result<([u8; 4], u16), i64> {
+    if addr_va == 0 {
+        return Err(LINUX_EFAULT);
+    }
+    if addr_len < 16 {
+        return Err(LINUX_EINVAL);
+    }
+    let mut raw = [0u8; 16];
+    mem.read_user_bytes(addr_va, &mut raw)?;
+    let family = decode_arch_u16(arch_id, [raw[0], raw[1]]) as u64;
+    if family != AF_INET {
+        return Err(LINUX_EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    let ip = [raw[4], raw[5], raw[6], raw[7]];
+    Ok((ip, port))
+}
+
+fn write_sockaddr_in<M: UserMemAccess>(
+    mem: &M,
+    arch_id: u8,
+    addr_va: u64,
+    addrlen_va: u64,
+    ip: [u8; 4],
+    port: u16,
+) -> Result<(), i64> {
+    if addr_va == 0 {
+        return Ok(());
+    }
+    if addrlen_va == 0 {
+        return Err(LINUX_EFAULT);
+    }
+    let mut len_buf = [0u8; 4];
+    mem.read_user_bytes(addrlen_va, &mut len_buf)?;
+    let max_len = decode_arch_u32(arch_id, len_buf) as usize;
+    let mut raw = [0u8; 16];
+    raw[0..2].copy_from_slice(&encode_arch_u16(arch_id, AF_INET as u16));
+    raw[2..4].copy_from_slice(&port.to_be_bytes());
+    raw[4..8].copy_from_slice(&ip);
+    let copy_n = max_len.min(16);
+    if copy_n > 0 {
+        mem.write_user_bytes(addr_va, &raw[..copy_n])?;
+    }
+    mem.write_user_bytes(addrlen_va, &encode_arch_u32(arch_id, 16))?;
+    Ok(())
+}
+
+fn verify_socket_endpoint_cap(
+    cspace: &CSpace,
+    bound_cap: CapHandle,
+    required_rights: CapRights,
+    proto: LinuxSocketProto,
+    dst_ip: [u8; 4],
+    dst_port: u16,
+) -> Result<CapHandle, i64> {
+    match proto {
+        LinuxSocketProto::TcpStream => {
+            if cspace
+                .check_net_endpoint(bound_cap, required_rights, NetProtoMask::TCP_CONNECT, dst_ip, dst_port)
+                .is_ok()
+            {
+                return Ok(bound_cap);
+            }
+            cspace
+                .find_net_endpoint_cap(required_rights, NetProtoMask::TCP_CONNECT, dst_ip, dst_port)
+                .map(|(h, _)| h)
+                .map_err(|_| LINUX_EACCES)
+        }
+        LinuxSocketProto::UdpDatagram => {
+            if cspace
+                .check_net_endpoint(bound_cap, required_rights, NetProtoMask::UDP, dst_ip, dst_port)
+                .is_ok()
+            {
+                return Ok(bound_cap);
+            }
+            if dst_port == 53
+                && cspace
+                    .check_net_endpoint(bound_cap, required_rights, NetProtoMask::DNS, dst_ip, dst_port)
+                    .is_ok()
+            {
+                return Ok(bound_cap);
+            }
+            if let Ok((h, _)) =
+                cspace.find_net_endpoint_cap(required_rights, NetProtoMask::UDP, dst_ip, dst_port)
+            {
+                return Ok(h);
+            }
+            if dst_port == 53 {
+                if let Ok((h, _)) =
+                    cspace.find_net_endpoint_cap(required_rights, NetProtoMask::DNS, dst_ip, dst_port)
+                {
+                    return Ok(h);
+                }
+            }
+            Err(LINUX_EACCES)
+        }
+    }
+}
+
+fn handle_socket_create(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    domain: u64,
+    type_and_flags: u64,
+    protocol: u64,
+) -> i64 {
+    if domain != AF_INET {
+        return LINUX_EAFNOSUPPORT;
+    }
+    let known_flags = SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC;
+    if (type_and_flags & !known_flags) != 0 {
+        return LINUX_EINVAL;
+    }
+    let sock_type = type_and_flags & SOCK_TYPE_MASK;
+    let rw = CapRights::SEND.union(CapRights::RECV);
+    let (proto, bound_cap) = match sock_type {
+        SOCK_STREAM => {
+            if protocol != 0 && protocol != IPPROTO_TCP {
+                return LINUX_EPROTONOSUPPORT;
+            }
+            let Ok((cap_h, _)) = cspace.find_net_proto_cap(rw, NetProtoMask::TCP_CONNECT) else {
+                return LINUX_EACCES;
+            };
+            (LinuxSocketProto::TcpStream, cap_h)
+        }
+        SOCK_DGRAM => {
+            if protocol != 0 && protocol != IPPROTO_UDP {
+                return LINUX_EPROTONOSUPPORT;
+            }
+            let cap_res = cspace
+                .find_net_proto_cap(rw, NetProtoMask::UDP)
+                .or_else(|_| cspace.find_net_proto_cap(rw, NetProtoMask::DNS));
+            let Ok((cap_h, _)) = cap_res else {
+                return LINUX_EACCES;
+            };
+            (LinuxSocketProto::UdpDatagram, cap_h)
+        }
+        _ => return LINUX_EOPNOTSUPP,
+    };
+
+    let Some(slot) = state.alloc_fd_slot() else {
+        return LINUX_EMFILE;
+    };
+    state.fds[slot] = Some(FdKind::NetSocket {
+        proto,
+        nonblocking: (type_and_flags & SOCK_NONBLOCK) != 0,
+        cloexec: (type_and_flags & SOCK_CLOEXEC) != 0,
+        bound_cap,
+        local_port: 0,
+        peer_addr: None,
+        tcp_phase: LinuxTcpPhase::Unconnected,
+        pending_error: 0,
+        udp_rx_queue: Vec::new(),
+    });
+    slot as i64
+}
+
+fn handle_socket_bind<M: UserMemAccess>(
+    state: &mut LinuxPersonalityState,
+    arch_id: u8,
+    fd: usize,
+    addr_va: u64,
+    addr_len: usize,
+    mem: &M,
+) -> i64 {
+    let (_ip, port) = match read_sockaddr_in(mem, arch_id, addr_va, addr_len) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+        Some(FdKind::NetSocket { local_port, .. }) => {
+            *local_port = port;
+            0
+        }
+        Some(_) => LINUX_ENOTSOCK,
+        None => LINUX_EBADF,
+    }
+}
+
+fn handle_socket_connect<M: UserMemAccess, N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    arch_id: u8,
+    fd: usize,
+    addr_va: u64,
+    addr_len: usize,
+    mem: &M,
+    net: &mut N,
+) -> i64 {
+    let (dst_ip, dst_port) = match read_sockaddr_in(mem, arch_id, addr_va, addr_len) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if dst_port == 0 {
+        return LINUX_EINVAL;
+    }
+
+    let (proto, nonblocking, bound_cap, tcp_phase) = match state.fds.get(fd).and_then(|s| s.as_ref())
+    {
+        Some(FdKind::NetSocket {
+            proto,
+            nonblocking,
+            bound_cap,
+            tcp_phase,
+            ..
+        }) => (*proto, *nonblocking, *bound_cap, *tcp_phase),
+        Some(_) => return LINUX_ENOTSOCK,
+        None => return LINUX_EBADF,
+    };
+
+    let rw = CapRights::SEND.union(CapRights::RECV);
+    let verified_cap = match verify_socket_endpoint_cap(cspace, bound_cap, rw, proto, dst_ip, dst_port)
+    {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+
+    if proto == LinuxSocketProto::UdpDatagram {
+        if let Some(FdKind::NetSocket {
+            bound_cap: bc,
+            peer_addr,
+            ..
+        }) = state.fds[fd].as_mut()
+        {
+            *bc = verified_cap;
+            *peer_addr = Some((dst_ip, dst_port));
+        }
+        return 0;
+    }
+
+    match tcp_phase {
+        LinuxTcpPhase::Connected(_) => LINUX_EISCONN,
+        LinuxTcpPhase::Connecting(conn) => match net.net_tcp_poll(state.pid, conn) {
+            Ok(st) if st.connected => {
+                if let Some(FdKind::NetSocket {
+                    tcp_phase: ph, ..
+                }) = state.fds[fd].as_mut()
+                {
+                    *ph = LinuxTcpPhase::Connected(conn);
+                }
+                LINUX_EISCONN
+            }
+            Ok(_) => LINUX_EALREADY,
+            Err(e) => {
+                let lerr = map_net_err_to_linux(e);
+                if let Some(FdKind::NetSocket {
+                    tcp_phase: ph,
+                    pending_error,
+                    ..
+                }) = state.fds[fd].as_mut()
+                {
+                    *ph = LinuxTcpPhase::Closed;
+                    *pending_error = (-lerr) as i32;
+                }
+                lerr
+            }
+        },
+        LinuxTcpPhase::Unconnected | LinuxTcpPhase::Closed => {
+            match net.net_tcp_connect(state.pid, dst_ip, dst_port, nonblocking) {
+                Ok(out) => {
+                    if let Some(FdKind::NetSocket {
+                        bound_cap: bc,
+                        local_port,
+                        peer_addr,
+                        tcp_phase: ph,
+                        pending_error,
+                        ..
+                    }) = state.fds[fd].as_mut()
+                    {
+                        *bc = verified_cap;
+                        *local_port = out.conn.local_port;
+                        *peer_addr = Some((dst_ip, dst_port));
+                        *pending_error = 0;
+                        *ph = if out.connected {
+                            LinuxTcpPhase::Connected(out.conn)
+                        } else {
+                            LinuxTcpPhase::Connecting(out.conn)
+                        };
+                    }
+                    if out.connected {
+                        0
+                    } else {
+                        LINUX_EINPROGRESS
+                    }
+                }
+                Err(e) => map_net_err_to_linux(e),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_socket_sendto<M: UserMemAccess, N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    arch_id: u8,
+    fd: usize,
+    buf_va: u64,
+    count: usize,
+    msg_flags: u64,
+    dst_addr_va: u64,
+    dst_addr_len: usize,
+    mem: &M,
+    net: &mut N,
+) -> i64 {
+    let (proto, sock_nonblock, bound_cap, local_port, peer_addr, mut tcp_phase, prev_err) =
+        match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+            Some(FdKind::NetSocket {
+                proto,
+                nonblocking,
+                bound_cap,
+                local_port,
+                peer_addr,
+                tcp_phase,
+                pending_error,
+                ..
+            }) => {
+                let pe = *pending_error;
+                *pending_error = 0;
+                (
+                    *proto,
+                    *nonblocking,
+                    *bound_cap,
+                    *local_port,
+                    *peer_addr,
+                    *tcp_phase,
+                    pe,
+                )
+            }
+            Some(_) => return LINUX_ENOTSOCK,
+            None => return LINUX_EBADF,
+        };
+
+    if prev_err != 0 {
+        return -(prev_err as i64);
+    }
+
+    let clamped = count.min(4096);
+    let mut kbuf = alloc::vec![0u8; clamped];
+    if clamped > 0 {
+        if let Err(e) = mem.read_user_bytes(buf_va, &mut kbuf) {
+            return e;
+        }
+    }
+
+    if proto == LinuxSocketProto::UdpDatagram {
+        let target = if dst_addr_va != 0 {
+            match read_sockaddr_in(mem, arch_id, dst_addr_va, dst_addr_len) {
+                Ok(t) => t,
+                Err(e) => return e,
+            }
+        } else if let Some(t) = peer_addr {
+            t
+        } else {
+            return LINUX_EDESTADDRREQ;
+        };
+        if target.1 == 0 {
+            return LINUX_EINVAL;
+        }
+        let verified_cap = match verify_socket_endpoint_cap(
+            cspace,
+            bound_cap,
+            CapRights::SEND,
+            LinuxSocketProto::UdpDatagram,
+            target.0,
+            target.1,
+        ) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let mut rx_tmp = alloc::vec![0u8; 1536];
+        match net.net_udp_exchange(
+            state.pid,
+            local_port,
+            target.0,
+            target.1,
+            &kbuf,
+            &mut rx_tmp,
+        ) {
+            Ok((src_ip, src_port, rx_len)) => {
+                if let Some(FdKind::NetSocket {
+                    bound_cap: bc,
+                    udp_rx_queue,
+                    ..
+                }) = state.fds[fd].as_mut()
+                {
+                    *bc = verified_cap;
+                    if rx_len > 0 && udp_rx_queue.len() < 8 {
+                        rx_tmp.truncate(rx_len);
+                        udp_rx_queue.push((src_ip, src_port, rx_tmp));
+                    }
+                }
+                clamped as i64
+            }
+            Err(NetServiceError::Timeout) => clamped as i64,
+            Err(e) => map_net_err_to_linux(e),
+        }
+    } else {
+        // TCP stream：每次傳送皆重新確認 CSpace 句柄未被撤銷
+        let Some((dst_ip, dst_port)) = peer_addr else {
+            return LINUX_ENOTCONN;
+        };
+        if verify_socket_endpoint_cap(
+            cspace,
+            bound_cap,
+            CapRights::SEND,
+            LinuxSocketProto::TcpStream,
+            dst_ip,
+            dst_port,
+        )
+        .is_err()
+        {
+            return LINUX_EACCES;
+        }
+
+        if let LinuxTcpPhase::Connecting(conn) = tcp_phase {
+            match net.net_tcp_poll(state.pid, conn) {
+                Ok(st) if st.connected => {
+                    tcp_phase = LinuxTcpPhase::Connected(conn);
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = tcp_phase;
+                    }
+                }
+                Ok(_) => return LINUX_EAGAIN,
+                Err(e) => {
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = LinuxTcpPhase::Closed;
+                    }
+                    return map_net_err_to_linux(e);
+                }
+            }
+        }
+
+        let conn = match tcp_phase {
+            LinuxTcpPhase::Connected(c) => c,
+            LinuxTcpPhase::Unconnected => return LINUX_ENOTCONN,
+            LinuxTcpPhase::Closed => return LINUX_EPIPE,
+            LinuxTcpPhase::Connecting(_) => return LINUX_EAGAIN,
+        };
+        if clamped == 0 {
+            return 0;
+        }
+        let nonblock = sock_nonblock || ((msg_flags & MSG_DONTWAIT) != 0);
+        match net.net_tcp_send(state.pid, conn, &kbuf, nonblock) {
+            Ok(sent) => sent as i64,
+            Err(e) => {
+                if e == NetServiceError::ConnectionReset {
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = LinuxTcpPhase::Closed;
+                    }
+                }
+                map_net_err_to_linux(e)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_socket_recvfrom<M: UserMemAccess, N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    arch_id: u8,
+    fd: usize,
+    buf_va: u64,
+    count: usize,
+    msg_flags: u64,
+    src_addr_va: u64,
+    src_addrlen_va: u64,
+    mem: &M,
+    net: &mut N,
+) -> i64 {
+    let (proto, sock_nonblock, bound_cap, peer_addr, mut tcp_phase, prev_err) =
+        match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+            Some(FdKind::NetSocket {
+                proto,
+                nonblocking,
+                bound_cap,
+                peer_addr,
+                tcp_phase,
+                pending_error,
+                ..
+            }) => {
+                let pe = *pending_error;
+                *pending_error = 0;
+                (
+                    *proto,
+                    *nonblocking,
+                    *bound_cap,
+                    *peer_addr,
+                    *tcp_phase,
+                    pe,
+                )
+            }
+            Some(_) => return LINUX_ENOTSOCK,
+            None => return LINUX_EBADF,
+        };
+
+    if prev_err != 0 {
+        return -(prev_err as i64);
+    }
+
+    let clamped = count.min(4096);
+    if proto == LinuxSocketProto::UdpDatagram {
+        let cap_ok = cspace
+            .check_net_proto(bound_cap, CapRights::RECV, NetProtoMask::UDP)
+            .or_else(|_| cspace.check_net_proto(bound_cap, CapRights::RECV, NetProtoMask::DNS))
+            .is_ok();
+        if !cap_ok {
+            return LINUX_EACCES;
+        }
+        let popped = match state.fds[fd].as_mut() {
+            Some(FdKind::NetSocket { udp_rx_queue, .. }) if !udp_rx_queue.is_empty() => {
+                Some(udp_rx_queue.remove(0))
+            }
+            _ => None,
+        };
+        let Some((src_ip, src_port, pkt)) = popped else {
+            return LINUX_EAGAIN;
+        };
+        let copy_n = clamped.min(pkt.len());
+        if copy_n > 0 {
+            if let Err(e) = mem.write_user_bytes(buf_va, &pkt[..copy_n]) {
+                return e;
+            }
+        }
+        if src_addr_va != 0 {
+            if let Err(e) = write_sockaddr_in(mem, arch_id, src_addr_va, src_addrlen_va, src_ip, src_port) {
+                return e;
+            }
+        }
+        copy_n as i64
+    } else {
+        let Some((dst_ip, dst_port)) = peer_addr else {
+            return LINUX_ENOTCONN;
+        };
+        if verify_socket_endpoint_cap(
+            cspace,
+            bound_cap,
+            CapRights::RECV,
+            LinuxSocketProto::TcpStream,
+            dst_ip,
+            dst_port,
+        )
+        .is_err()
+        {
+            return LINUX_EACCES;
+        }
+        if clamped == 0 {
+            return 0;
+        }
+
+        if let LinuxTcpPhase::Connecting(conn) = tcp_phase {
+            match net.net_tcp_poll(state.pid, conn) {
+                Ok(st) if st.connected => {
+                    tcp_phase = LinuxTcpPhase::Connected(conn);
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = tcp_phase;
+                    }
+                }
+                Ok(_) => return LINUX_EAGAIN,
+                Err(e) => {
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = LinuxTcpPhase::Closed;
+                    }
+                    return map_net_err_to_linux(e);
+                }
+            }
+        }
+
+        let conn = match tcp_phase {
+            LinuxTcpPhase::Connected(c) => c,
+            LinuxTcpPhase::Unconnected => return LINUX_ENOTCONN,
+            LinuxTcpPhase::Closed => return 0,
+            LinuxTcpPhase::Connecting(_) => return LINUX_EAGAIN,
+        };
+
+        let nonblock = sock_nonblock || ((msg_flags & MSG_DONTWAIT) != 0);
+        let mut kbuf = alloc::vec![0u8; clamped];
+        match net.net_tcp_recv(state.pid, conn, &mut kbuf, nonblock) {
+            Ok(out) => {
+                if out.data_len > 0 {
+                    if let Err(e) = mem.write_user_bytes(buf_va, &kbuf[..out.data_len]) {
+                        return e;
+                    }
+                }
+                if src_addr_va != 0 {
+                    if let Err(e) =
+                        write_sockaddr_in(mem, arch_id, src_addr_va, src_addrlen_va, dst_ip, dst_port)
+                    {
+                        return e;
+                    }
+                }
+                out.data_len as i64
+            }
+            Err(e) => {
+                if e == NetServiceError::ConnectionReset {
+                    if let Some(FdKind::NetSocket { tcp_phase: ph, .. }) = state.fds[fd].as_mut() {
+                        *ph = LinuxTcpPhase::Closed;
+                    }
+                }
+                map_net_err_to_linux(e)
+            }
+        }
+    }
+}
+
+fn handle_socket_shutdown<N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    fd: usize,
+    how: u64,
+    net: &mut N,
+) -> i64 {
+    if how > 2 {
+        return LINUX_EINVAL;
+    }
+    match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+        Some(FdKind::NetSocket {
+            tcp_phase,
+            nonblocking,
+            ..
+        }) => {
+            if let LinuxTcpPhase::Connecting(conn) | LinuxTcpPhase::Connected(conn) = *tcp_phase {
+                let _ = net.net_tcp_close(state.pid, conn, *nonblocking);
+                *tcp_phase = LinuxTcpPhase::Closed;
+            }
+            0
+        }
+        Some(_) => LINUX_ENOTSOCK,
+        None => LINUX_EBADF,
+    }
+}
+
+fn handle_getsockname<M: UserMemAccess>(
+    state: &LinuxPersonalityState,
+    arch_id: u8,
+    fd: usize,
+    addr_va: u64,
+    addrlen_va: u64,
+    want_peer: bool,
+    mem: &M,
+) -> i64 {
+    match state.fds.get(fd).and_then(|s| s.as_ref()) {
+        Some(FdKind::NetSocket {
+            local_port,
+            peer_addr,
+            ..
+        }) => {
+            let (ip, port) = if want_peer {
+                match peer_addr {
+                    Some(p) => *p,
+                    None => return LINUX_ENOTCONN,
+                }
+            } else {
+                ([0, 0, 0, 0], *local_port)
+            };
+            match write_sockaddr_in(mem, arch_id, addr_va, addrlen_va, ip, port) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        Some(_) => LINUX_ENOTSOCK,
+        None => LINUX_EBADF,
+    }
+}
+
+fn handle_setsockopt(
+    state: &LinuxPersonalityState,
+    fd: usize,
+    level: u64,
+    optname: u64,
+) -> i64 {
+    match state.fds.get(fd).and_then(|s| s.as_ref()) {
+        Some(FdKind::NetSocket { .. }) => match (level, optname) {
+            (SOL_SOCKET, SO_REUSEADDR | SO_KEEPALIVE | SO_SNDBUF | SO_RCVBUF)
+            | (IPPROTO_TCP, TCP_NODELAY) => 0,
+            _ => 0,
+        },
+        Some(_) => LINUX_ENOTSOCK,
+        None => LINUX_EBADF,
+    }
+}
+
+fn handle_getsockopt<M: UserMemAccess>(
+    state: &mut LinuxPersonalityState,
+    arch_id: u8,
+    fd: usize,
+    level: u64,
+    optname: u64,
+    optval_va: u64,
+    optlen_va: u64,
+    mem: &M,
+) -> i64 {
+    let val_u32 = match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+        Some(FdKind::NetSocket {
+            proto,
+            pending_error,
+            ..
+        }) => match (level, optname) {
+            (SOL_SOCKET, SO_ERROR) => {
+                let e = *pending_error;
+                *pending_error = 0;
+                e as u32
+            }
+            (SOL_SOCKET, SO_TYPE) => match proto {
+                LinuxSocketProto::TcpStream => SOCK_STREAM as u32,
+                LinuxSocketProto::UdpDatagram => SOCK_DGRAM as u32,
+            },
+            (SOL_SOCKET, SO_RCVBUF | SO_SNDBUF) => 8192,
+            _ => 0,
+        },
+        Some(_) => return LINUX_ENOTSOCK,
+        None => return LINUX_EBADF,
+    };
+
+    if optval_va == 0 || optlen_va == 0 {
+        return LINUX_EFAULT;
+    }
+    let mut len_buf = [0u8; 4];
+    if let Err(e) = mem.read_user_bytes(optlen_va, &mut len_buf) {
+        return e;
+    }
+    let avail = decode_arch_u32(arch_id, len_buf) as usize;
+    if avail < 4 {
+        return LINUX_EINVAL;
+    }
+    if let Err(e) = mem.write_user_bytes(optval_va, &encode_arch_u32(arch_id, val_u32)) {
+        return e;
+    }
+    if let Err(e) = mem.write_user_bytes(optlen_va, &encode_arch_u32(arch_id, 4)) {
+        return e;
+    }
+    0
+}
+
+fn handle_fcntl(
+    state: &mut LinuxPersonalityState,
+    fd: usize,
+    cmd: u64,
+    arg: u64,
+) -> i64 {
+    let Some(slot) = state.fds.get_mut(fd).and_then(|s| s.as_mut()) else {
+        return LINUX_EBADF;
+    };
+    match cmd {
+        F_GETFD => match slot {
+            FdKind::NetSocket { cloexec, .. } => {
+                if *cloexec {
+                    FD_CLOEXEC as i64
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        },
+        F_SETFD => {
+            if let FdKind::NetSocket { cloexec, .. } = slot {
+                *cloexec = (arg & FD_CLOEXEC) != 0;
+            }
+            0
+        }
+        F_GETFL => match slot {
+            FdKind::NetSocket { nonblocking, .. } => {
+                (O_RDWR | if *nonblocking { O_NONBLOCK } else { 0 }) as i64
+            }
+            FdKind::RegularFile {
+                readable,
+                writable,
+                append,
+                ..
+            } => {
+                let acc = match (*readable, *writable) {
+                    (true, true) => O_RDWR,
+                    (false, true) => O_WRONLY,
+                    _ => O_RDONLY,
+                };
+                (acc | if *append { O_APPEND } else { 0 }) as i64
+            }
+            FdKind::Stdin | FdKind::VirtualFile { .. } => O_RDONLY as i64,
+            FdKind::Stdout | FdKind::Stderr => O_WRONLY as i64,
+        },
+        F_SETFL => {
+            if let FdKind::NetSocket { nonblocking, .. } = slot {
+                *nonblocking = (arg & O_NONBLOCK) != 0;
+            }
+            0
+        }
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let min_fd = arg as usize;
+            let cloned = match slot {
+                FdKind::Stdin => FdKind::Stdin,
+                FdKind::Stdout => FdKind::Stdout,
+                FdKind::Stderr => FdKind::Stderr,
+                FdKind::VirtualFile { content, offset } => FdKind::VirtualFile {
+                    content: content.clone(),
+                    offset: *offset,
+                },
+                FdKind::RegularFile { .. } | FdKind::NetSocket { .. } => {
+                    return LINUX_EOPNOTSUPP;
+                }
+            };
+            let Some(dst) = (min_fd..state.fds.len()).find(|&i| state.fds[i].is_none()) else {
+                return LINUX_EMFILE;
+            };
+            state.fds[dst] = Some(cloned);
+            dst as i64
+        }
+        _ => LINUX_EINVAL,
+    }
+}
+
+fn handle_ioctl<M: UserMemAccess>(
+    state: &mut LinuxPersonalityState,
+    arch_id: u8,
+    fd: usize,
+    req: u64,
+    arg_va: u64,
+    mem: &M,
+) -> i64 {
+    let Some(slot) = state.fds.get_mut(fd).and_then(|s| s.as_mut()) else {
+        return LINUX_EBADF;
+    };
+    if req == FIONBIO {
+        let mut raw = [0u8; 4];
+        if let Err(e) = mem.read_user_bytes(arg_va, &mut raw) {
+            return e;
+        }
+        let val = decode_arch_u32(arch_id, raw);
+        if let FdKind::NetSocket { nonblocking, .. } = slot {
+            *nonblocking = val != 0;
+            return 0;
+        }
+        return LINUX_ENOTSOCK;
+    }
+    LINUX_EINVAL
+}
+
+fn handle_poll_fds<M: UserMemAccess, N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    arch_id: u8,
+    fds_va: u64,
+    nfds: usize,
+    mem: &M,
+    net: &mut N,
+) -> i64 {
+    if nfds > 32 {
+        return LINUX_EINVAL;
+    }
+    let mut ready_count = 0i64;
+    for i in 0..nfds {
+        let entry_va = fds_va.wrapping_add((i * 8) as u64);
+        let mut raw = [0u8; 8];
+        if let Err(e) = mem.read_user_bytes(entry_va, &mut raw) {
+            return e;
+        }
+        let fd_i32 = decode_arch_u32(arch_id, [raw[0], raw[1], raw[2], raw[3]]) as i32;
+        let events = decode_arch_u16(arch_id, [raw[4], raw[5]]);
+        let mut revents = 0u16;
+
+        if fd_i32 >= 0 {
+            let fd = fd_i32 as usize;
+            match state.fds.get_mut(fd).and_then(|s| s.as_mut()) {
+                None => {
+                    revents = POLLNVAL;
+                }
+                Some(FdKind::Stdin) => {}
+                Some(FdKind::Stdout | FdKind::Stderr) => {
+                    revents = events & POLLOUT;
+                }
+                Some(FdKind::VirtualFile { .. } | FdKind::RegularFile { .. }) => {
+                    revents = events & (POLLIN | POLLOUT);
+                }
+                Some(FdKind::NetSocket {
+                    proto,
+                    tcp_phase,
+                    pending_error,
+                    udp_rx_queue,
+                    ..
+                }) => {
+                    if *proto == LinuxSocketProto::UdpDatagram {
+                        if !udp_rx_queue.is_empty() {
+                            revents |= events & POLLIN;
+                        }
+                        revents |= events & POLLOUT;
+                    } else {
+                        match *tcp_phase {
+                            LinuxTcpPhase::Unconnected => {}
+                            LinuxTcpPhase::Closed => {
+                                revents |= POLLHUP | (events & (POLLIN | POLLRDHUP));
+                                if *pending_error != 0 {
+                                    revents |= POLLERR;
+                                }
+                            }
+                            LinuxTcpPhase::Connecting(conn) | LinuxTcpPhase::Connected(conn) => {
+                                match net.net_tcp_poll(state.pid, conn) {
+                                    Ok(st) => {
+                                        if st.connected {
+                                            *tcp_phase = LinuxTcpPhase::Connected(conn);
+                                        }
+                                        if st.readable || st.eof {
+                                            revents |= events & POLLIN;
+                                        }
+                                        if st.writable {
+                                            revents |= events & POLLOUT;
+                                        }
+                                        if st.eof {
+                                            revents |= events & POLLRDHUP;
+                                        }
+                                        if st.closed {
+                                            *tcp_phase = LinuxTcpPhase::Closed;
+                                            revents |= POLLHUP;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let lerr = map_net_err_to_linux(e);
+                                        *pending_error = (-lerr) as i32;
+                                        *tcp_phase = LinuxTcpPhase::Closed;
+                                        revents |= POLLERR | POLLHUP | (events & (POLLIN | POLLOUT));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = mem.write_user_bytes(entry_va.wrapping_add(6), &encode_arch_u16(arch_id, revents)) {
+            return e;
+        }
+        if revents != 0 {
+            ready_count += 1;
+        }
+    }
+    ready_count
+}
+
+/// Linux `sys_socketcall(int call, unsigned long *args)` 多工入口（支援 Big-Endian s390x 與 32-bit x86）
+fn handle_socketcall<M: UserMemAccess, N: SandboxNetBackend>(
+    state: &mut LinuxPersonalityState,
+    cspace: &CSpace,
+    arch_id: u8,
+    call: u64,
+    argv_va: u64,
+    mem: &M,
+    net: &mut N,
+) -> i64 {
+    let needed = match call {
+        1 | 2 | 3 | 6 | 7 => 3usize, // SOCKET, BIND, CONNECT, GETSOCKNAME, GETPEERNAME
+        4 | 13 => 2usize,            // LISTEN, SHUTDOWN
+        9 | 10 => 4usize,            // SEND, RECV
+        14 | 15 => 5usize,           // SETSOCKOPT, GETSOCKOPT
+        11 | 12 => 6usize,           // SENDTO, RECVFROM
+        _ => return LINUX_EINVAL,
+    };
+    let word = if arch_is_32bit(arch_id) { 4u64 } else { 8u64 };
+    let mut a = [0u64; 6];
+    for (i, slot) in a.iter_mut().take(needed).enumerate() {
+        match read_arch_ulong(mem, arch_id, argv_va.wrapping_add((i as u64) * word)) {
+            Ok(v) => *slot = v,
+            Err(e) => return e,
+        }
+    }
+    match call {
+        1 => handle_socket_create(state, cspace, a[0], a[1], a[2]),
+        2 => handle_socket_bind(state, arch_id, a[0] as usize, a[1], a[2] as usize, mem),
+        3 => handle_socket_connect(state, cspace, arch_id, a[0] as usize, a[1], a[2] as usize, mem, net),
+        4 => match state.fds.get(a[0] as usize).and_then(|s| s.as_ref()) {
+            Some(FdKind::NetSocket { .. }) => LINUX_EACCES,
+            Some(_) => LINUX_ENOTSOCK,
+            None => LINUX_EBADF,
+        },
+        6 => handle_getsockname(state, arch_id, a[0] as usize, a[1], a[2], false, mem),
+        7 => handle_getsockname(state, arch_id, a[0] as usize, a[1], a[2], true, mem),
+        9 => handle_socket_sendto(state, cspace, arch_id, a[0] as usize, a[1], a[2] as usize, a[3], 0, 0, mem, net),
+        10 => handle_socket_recvfrom(state, cspace, arch_id, a[0] as usize, a[1], a[2] as usize, a[3], 0, 0, mem, net),
+        11 => handle_socket_sendto(state, cspace, arch_id, a[0] as usize, a[1], a[2] as usize, a[3], a[4], a[5] as usize, mem, net),
+        12 => handle_socket_recvfrom(state, cspace, arch_id, a[0] as usize, a[1], a[2] as usize, a[3], a[4], a[5], mem, net),
+        13 => handle_socket_shutdown(state, a[0] as usize, a[1], net),
+        14 => handle_setsockopt(state, a[0] as usize, a[1], a[2]),
+        15 => handle_getsockopt(state, arch_id, a[0] as usize, a[1], a[2], a[3], a[4], mem),
+        _ => LINUX_EINVAL,
     }
 }
 
@@ -1451,5 +3024,49 @@ mod tests {
             );
         }
     }
-}
 
+    #[test]
+    fn verify_step19a3_six_arch_socket_syscall_decode_and_default_deny() {
+        assert_eq!(decode_linux_syscall(1, 41), LinuxSyscallOp::Socket);
+        assert_eq!(decode_linux_syscall(1, 42), LinuxSyscallOp::Connect);
+        assert_eq!(decode_linux_syscall(1, 44), LinuxSyscallOp::SendTo);
+        assert_eq!(decode_linux_syscall(1, 45), LinuxSyscallOp::RecvFrom);
+        assert_eq!(decode_linux_syscall(1, 72), LinuxSyscallOp::Fcntl);
+        assert_eq!(decode_linux_syscall(1, 7), LinuxSyscallOp::Poll);
+
+        for arch_id in [2u8, 3, 6, 9] {
+            assert_eq!(decode_linux_syscall(arch_id, 198), LinuxSyscallOp::Socket);
+            assert_eq!(decode_linux_syscall(arch_id, 203), LinuxSyscallOp::Connect);
+            assert_eq!(decode_linux_syscall(arch_id, 206), LinuxSyscallOp::SendTo);
+            assert_eq!(decode_linux_syscall(arch_id, 207), LinuxSyscallOp::RecvFrom);
+            assert_eq!(decode_linux_syscall(arch_id, 25), LinuxSyscallOp::Fcntl);
+            assert_eq!(decode_linux_syscall(arch_id, 73), LinuxSyscallOp::Ppoll);
+        }
+
+        assert_eq!(decode_linux_syscall(10, 102), LinuxSyscallOp::SocketCall);
+        assert_eq!(decode_linux_syscall(10, 359), LinuxSyscallOp::Socket);
+        assert_eq!(decode_linux_syscall(10, 362), LinuxSyscallOp::Connect);
+        assert_eq!(decode_linux_syscall(10, 369), LinuxSyscallOp::SendTo);
+        assert_eq!(decode_linux_syscall(10, 371), LinuxSyscallOp::RecvFrom);
+        assert_eq!(decode_linux_syscall(10, 55), LinuxSyscallOp::Fcntl);
+        assert_eq!(decode_linux_syscall(10, 168), LinuxSyscallOp::Poll);
+
+        // 未授權之預設 dispatch_linux_syscall 必須 Default-Deny 回傳 LINUX_EACCES (-13)
+        struct ZeroMem;
+        impl UserMemAccess for ZeroMem {
+            fn read_user_bytes(&self, _va: u64, dst: &mut [u8]) -> Result<(), i64> {
+                dst.fill(0);
+                Ok(())
+            }
+            fn write_user_bytes(&self, _va: u64, _src: &[u8]) -> Result<(), i64> {
+                Ok(())
+            }
+        }
+        let mut st = LinuxPersonalityState::new(99, abi::ipc_proto::LinuxDistroFlavor::Ubuntu);
+        let mut vfs = NoopVfsBackend;
+        assert_eq!(
+            dispatch_linux_syscall(&mut st, 1, 41, [AF_INET, SOCK_STREAM, 0, 0, 0, 0], 1, &ZeroMem, &mut vfs),
+            LinuxSyscallOutcome::Continue(LINUX_EACCES)
+        );
+    }
+}

@@ -12,7 +12,8 @@ use abi::{FaultAccessKind, TrapReason};
 use kernel_hal::{ArchHal, PhysAddr, UserContext, UserRunOutcome};
 
 use crate::linux_abi::{
-    dispatch_linux_syscall, LinuxPersonalityState, LinuxSyscallOutcome, SandboxVfsBackend,
+    dispatch_linux_syscall_with_net, DenyNetBackend, LinuxPersonalityState,
+    LinuxSyscallOutcome, SandboxNetBackend, SandboxVfsBackend,
     SyscallAbiMode, UserMemAccess, LINUX_EFAULT,
 };
 use crate::rv64_exec::Rv64AddrSpace;
@@ -602,6 +603,38 @@ pub fn step_x86_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
     linux_ctx: &mut LinuxPersonalityState,
     host_tick: u32,
     vfs: &mut V,
+    insn_budget: u32,
+) -> UserRunOutcome {
+    static EMPTY_DENY_CSPACE: crate::cspace::CSpace = crate::cspace::CSpace::new(0);
+    let mut deny_net = DenyNetBackend;
+    step_x86_slice_with_net::<H, S, V, DenyNetBackend>(
+        cpu,
+        space,
+        abi_mode,
+        linux_ctx,
+        &EMPTY_DENY_CSPACE,
+        host_tick,
+        vfs,
+        &mut deny_net,
+        insn_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn step_x86_slice_with_net<
+    H: ArchHal,
+    S: Rv64AddrSpace,
+    V: SandboxVfsBackend,
+    N: SandboxNetBackend,
+>(
+    cpu: &mut X86CpuState,
+    space: &S,
+    abi_mode: SyscallAbiMode,
+    linux_ctx: &mut LinuxPersonalityState,
+    cspace: &crate::cspace::CSpace,
+    host_tick: u32,
+    vfs: &mut V,
+    net: &mut N,
     insn_budget: u32,
 ) -> UserRunOutcome {
     let mut tlb = SwTlb::<H, S>::new(space);
@@ -1271,8 +1304,8 @@ pub fn step_x86_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
                                 space,
                                 _hal: core::marker::PhantomData,
                             };
-                            match dispatch_linux_syscall(
-                                linux_ctx, 1, nr, args, host_tick, &mem_view, vfs,
+                            match dispatch_linux_syscall_with_net(
+                                linux_ctx, cspace, 1, nr, args, host_tick, &mem_view, vfs, net,
                             ) {
                                 LinuxSyscallOutcome::Continue(ret) => {
                                     cpu.regs[0] = ret as u64;

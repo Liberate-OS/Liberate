@@ -15,15 +15,16 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::rv64_exec::{rv64_adaptive_insn_budget, step_rv64_slice, Rv64AddrSpace, Rv64CpuState};
-use crate::x86_exec::{step_x86_slice, X86CpuState};
+use crate::rv64_exec::{rv64_adaptive_insn_budget, step_rv64_slice_with_net, Rv64AddrSpace, Rv64CpuState};
+use crate::x86_exec::{step_x86_slice_with_net, X86CpuState};
 use crate::win32_abi::{
     dispatch_win32_thunk, parse_pe_image_and_imports, render_win32_console_to_canvas,
     win32_stdcall_stack_arg_count, PeBitness, Win32ApiKind, Win32PersonalityState,
     Win32ThunkOutcome, WIN32_THUNK_BASE, WIN32_THUNK_END,
 };
 use crate::linux_abi::{
-    dispatch_linux_syscall, render_linux_console_to_canvas, LinuxPersonalityState,
+    dispatch_linux_syscall_with_net, render_linux_console_to_canvas, DenyNetBackend,
+    LinuxPersonalityState, SandboxNetBackend,
     LinuxSyscallOutcome, NoopVfsBackend, SandboxVfsBackend, SyscallAbiMode, UserMemAccess,
     LINUX_EFAULT,
 };
@@ -50,7 +51,7 @@ use crate::binfmt::BinaryFormatRegistry;
 use abi::{FaultAccessKind, TrapReason};
 use kernel_hal::{ArchHal, PhysAddr, UserContext, UserRunOutcome, UserSyscallAction};
 
-use crate::cspace::{CSpace, CapObject, CapRights};
+use crate::cspace::{CSpace, CapError, CapHandle, CapObject, CapRights, NetCapPolicy};
 use crate::syscall::SyscallId;
 use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
 use crate::vmm::{FrameAllocator, MapPerms, PageTableWalker, Vmar, VmarFlags, PAGE_4K};
@@ -110,6 +111,13 @@ const ACCENT_AMBER: u32 = 0xFFF5_9E0B;
 const BRUSH_AMBER: u32 = 0xFFFD_E68A;
 
 /// 沙盒行程單步執行結果
+/// 沙盒時間片執行完畢後延遲至釋放 `SandboxNetBackend` 借用後回收之頁框項目
+#[derive(Copy, Clone, Debug)]
+pub struct PendingSandboxReclaim {
+    pub slot_idx: usize,
+    pub event_idx: usize,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SandboxStepEvent {
     /// 正常繪完本幀並經由 `SyscallId::Yield (0)` 交還控制權（攜帶最新幀序號與是否有新選單）
@@ -2023,6 +2031,20 @@ impl SandboxWindowProcess {
         host_tick: u32,
         vfs: &mut V,
     ) -> Result<UserRunOutcome, kernel_hal::HalError> {
+        let mut deny_net = DenyNetBackend;
+        self.run_native_or_x86_user_step_with_net::<H, V, DenyNetBackend>(host_tick, vfs, &mut deny_net)
+    }
+
+    pub fn run_native_or_x86_user_step_with_net<
+        H: ArchHal,
+        V: SandboxVfsBackend,
+        N: SandboxNetBackend,
+    >(
+        &mut self,
+        host_tick: u32,
+        vfs: &mut V,
+        net: &mut N,
+    ) -> Result<UserRunOutcome, kernel_hal::HalError> {
         if let Some(mut x86) = self.x86_cpu.take() {
             x86.sync_from_user_ctx(&self.ctx);
             struct ProcX86Space {
@@ -2064,13 +2086,15 @@ impl SandboxWindowProcess {
                 mapped_run_count: self.mapped_run_count,
             };
             let budget = rv64_adaptive_insn_budget(self.last_frame_seq, self.consecutive_preempts);
-            let out = step_x86_slice::<H, _, _>(
+            let out = step_x86_slice_with_net::<H, _, _, N>(
                 &mut x86,
                 &space,
                 self.abi_mode,
                 &mut self.linux_ctx,
+                &self.cspace,
                 host_tick,
                 vfs,
+                net,
                 budget,
             );
             x86.sync_to_user_ctx(&mut self.ctx);
@@ -2216,6 +2240,26 @@ impl SandboxWindowProcess {
         host_tick: u32,
         vfs: &mut V,
     ) -> LinuxSyscallOutcome {
+        let mut deny_net = DenyNetBackend;
+        self.invoke_linux_syscall_with_net::<H, V, DenyNetBackend>(
+            arch_id, nr, args, host_tick, vfs, &mut deny_net,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_linux_syscall_with_net<
+        H: ArchHal,
+        V: SandboxVfsBackend,
+        N: SandboxNetBackend,
+    >(
+        &mut self,
+        arch_id: u8,
+        nr: u64,
+        args: [u64; 6],
+        host_tick: u32,
+        vfs: &mut V,
+        net: &mut N,
+    ) -> LinuxSyscallOutcome {
         struct ProcMemView<'a, H: ArchHal> {
             pt_root: PhysAddr,
             mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
@@ -2304,7 +2348,9 @@ impl SandboxWindowProcess {
             mapped_run_count: self.mapped_run_count,
             _hal: core::marker::PhantomData,
         };
-        dispatch_linux_syscall(&mut self.linux_ctx, arch_id, nr, args, host_tick, &view, vfs)
+        dispatch_linux_syscall_with_net(
+            &mut self.linux_ctx, &self.cspace, arch_id, nr, args, host_tick, &view, vfs, net,
+        )
     }
 
     /// 供 MockHal (arch_id == 0) 宿主機單元測試使用：逐段驗證真實硬體頁表映射與 W^X 權限後執行等價沙盒畫布語意
@@ -2586,6 +2632,35 @@ impl UserWindowProcessManager {
     }
 
     /// 啟動一個獨立頁表、W^X 程式碼保護與 256KiB 共享 VMO 畫布的 User-Space 視窗行程（內建預設負載）
+    pub fn pid_by_window(&self, window_id: u32) -> Option<u32> {
+        self.find_by_window(window_id).map(|p| p.pid)
+    }
+
+    /// 於指定沙盒視窗之專屬 `CSpace` 鑄造受控 `CapObject::NetAccess` 網路能力（維持預設拒絕原則）
+    pub fn grant_net_access(
+        &mut self,
+        window_id: u32,
+        policy: NetCapPolicy,
+        rights: CapRights,
+    ) -> Result<CapHandle, CapError> {
+        let Some(p) = self.find_by_window_mut(window_id) else {
+            return Err(CapError::InvalidHandle);
+        };
+        p.cspace.mint_net_access(policy, rights)
+    }
+
+    /// 撤銷指定沙盒視窗之網路能力控制碼（及其所有派生子能力）
+    pub fn revoke_net_access(
+        &mut self,
+        window_id: u32,
+        cap: CapHandle,
+    ) -> Result<usize, CapError> {
+        let Some(p) = self.find_by_window_mut(window_id) else {
+            return Err(CapError::InvalidHandle);
+        };
+        p.cspace.revoke(cap)
+    }
+
     pub fn spawn_sandbox_window<H: ArchHal, A: FrameAllocator>(
         &mut self,
         window_id: u32,
@@ -3377,12 +3452,34 @@ impl UserWindowProcessManager {
         alloc: &mut A,
         vfs: &mut V,
     ) -> Vec<SandboxStepEvent> {
+        self.prepare_live_preemption::<H, A>(alloc);
+        let mut deny_net = DenyNetBackend;
+        let (mut events, pending) = self.step_all_processes_deferred::<H, V, DenyNetBackend>(
+            host_tick,
+            vfs,
+            &mut deny_net,
+        );
+        self.finish_deferred_reclaims::<H, A>(pending, &mut events, alloc);
+        events
+    }
+
+    pub fn prepare_live_preemption<H: ArchHal, A: FrameAllocator>(&self, alloc: &mut A) {
+        crate::sched::ensure_live_user_preemption_armed::<H, A>(alloc, 250);
+    }
+
+    /// 階段 19A-4：推進所有沙盒行程並透傳 `CSpace` 與 `SandboxNetBackend`；退出的行程立即清理網路槽位，頁框回收交由 `finish_deferred_reclaims` 執行
+    pub fn step_all_processes_deferred<H: ArchHal, V: SandboxVfsBackend, N: SandboxNetBackend>(
+        &mut self,
+        host_tick: u32,
+        vfs: &mut V,
+        net: &mut N,
+    ) -> (Vec<SandboxStepEvent>, Vec<PendingSandboxReclaim>) {
         let mut events = Vec::new();
+        let mut pending_reclaims = Vec::new();
         let host_arch = H::user_code_arch_id();
         if host_arch != 0 {
             H::register_syscall_hook(sandbox_syscall_bridge);
         }
-        crate::sched::ensure_live_user_preemption_armed::<H, A>(alloc, 250);
 
         for slot_idx in 0..MAX_SANDBOX_PROCS {
             let (window_id, pid, outcome) = {
@@ -3435,13 +3532,15 @@ impl UserWindowProcessManager {
                     };
                     let slice_budget =
                         rv64_adaptive_insn_budget(p.last_frame_seq, p.consecutive_preempts);
-                    final_out = step_rv64_slice::<H, _, _>(
+                    final_out = step_rv64_slice_with_net::<H, _, _, N>(
                         &mut rv_cpu,
                         &rv_space,
                         p.abi_mode,
                         &mut p.linux_ctx,
+                        &p.cspace,
                         host_tick,
                         vfs,
+                        net,
                         slice_budget,
                     );
                     p.ctx.pc = rv_cpu.pc;
@@ -3463,7 +3562,7 @@ impl UserWindowProcessManager {
                     let run_res = if host_arch == 0 && p.x86_cpu.is_none() {
                         p.step_mock_verified::<H>()
                     } else {
-                        p.run_native_or_x86_user_step::<H, V>(host_tick, vfs)
+                        p.run_native_or_x86_user_step_with_net::<H, V, N>(host_tick, vfs, net)
                             .map_err(|_| "run_user_context failed")
                     };
 
@@ -3490,7 +3589,7 @@ impl UserWindowProcessManager {
                     };
 
                     if let Some((nr, args)) = pending_linux {
-                        match p.invoke_linux_syscall::<H, V>(host_arch, nr, args, host_tick, vfs) {
+                        match p.invoke_linux_syscall_with_net::<H, V, N>(host_arch, nr, args, host_tick, vfs, net) {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 match host_arch {
                                     3 | 6 => p.ctx.gpr[10] = ret as u64,
@@ -3544,7 +3643,7 @@ impl UserWindowProcessManager {
                             p.ctx.pc = p.ctx.pc.wrapping_add(2);
                             p.ctx.gpr[2] = p.ctx.pc;
                             p.ctx.gpr[10] = p.ctx.flags;
-                            match p.invoke_linux_syscall::<H, V>(1, nr, args, host_tick, vfs) {
+                            match p.invoke_linux_syscall_with_net::<H, V, N>(1, nr, args, host_tick, vfs, net) {
                                 LinuxSyscallOutcome::Continue(ret) => {
                                     p.ctx.gpr[0] = ret as u64;
                                     continue;
@@ -3710,12 +3809,19 @@ impl UserWindowProcessManager {
                     }
                 }
                 UserRunOutcome::Exited(code) => {
-                    let reclaimed = self.reclaim_slot::<H, A>(slot_idx, alloc);
+                    if let Some(ref mut p) = self.procs[slot_idx] {
+                        p.linux_ctx.close_all_sockets(net);
+                    }
+                    let event_idx = events.len();
                     events.push(SandboxStepEvent::GracefulExit {
                         window_id,
                         pid,
                         exit_code: code,
-                        reclaimed_frames: reclaimed,
+                        reclaimed_frames: 0,
+                    });
+                    pending_reclaims.push(PendingSandboxReclaim {
+                        slot_idx,
+                        event_idx,
                     });
                 }
                 UserRunOutcome::Faulted {
@@ -3724,21 +3830,53 @@ impl UserWindowProcessManager {
                     ip,
                     ..
                 } => {
+                    if let Some(ref mut p) = self.procs[slot_idx] {
+                        p.linux_ctx.close_all_sockets(net);
+                    }
                     self.total_faults_isolated = self.total_faults_isolated.saturating_add(1);
-                    let reclaimed = self.reclaim_slot::<H, A>(slot_idx, alloc);
+                    let event_idx = events.len();
                     events.push(SandboxStepEvent::FaultIsolated {
                         window_id,
                         pid,
                         reason,
                         fault_vaddr,
                         ip,
-                        reclaimed_frames: reclaimed,
+                        reclaimed_frames: 0,
+                    });
+                    pending_reclaims.push(PendingSandboxReclaim {
+                        slot_idx,
+                        event_idx,
                     });
                 }
             }
         }
         H::set_user_preempt_enabled(false);
-        events
+        (events, pending_reclaims)
+    }
+
+    /// 階段 19A-4：在 `SandboxNetBackend` 借用釋放後回收已退出／崩潰行程之頁框並原位回填 `reclaimed_frames`
+    pub fn finish_deferred_reclaims<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        pending: Vec<PendingSandboxReclaim>,
+        events: &mut Vec<SandboxStepEvent>,
+        alloc: &mut A,
+    ) {
+        for item in pending {
+            let reclaimed = self.reclaim_slot::<H, A>(item.slot_idx, alloc);
+            if let Some(ev) = events.get_mut(item.event_idx) {
+                match ev {
+                    SandboxStepEvent::GracefulExit {
+                        reclaimed_frames, ..
+                    }
+                    | SandboxStepEvent::FaultIsolated {
+                        reclaimed_frames, ..
+                    } => {
+                        *reclaimed_frames = reclaimed;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

@@ -1245,6 +1245,25 @@ impl LiveDesktopSession {
                         req.path_str(),
                     );
                 }
+                VfsShellOp::NetDhcpTerm => {
+                    self.handle_terminal_net_dhcp::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetHttpGetTerm => {
+                    let url = if !req.data_bytes().is_empty() {
+                        core::str::from_utf8(req.data_bytes()).unwrap_or("")
+                    } else {
+                        req.path_str()
+                    };
+                    self.handle_terminal_net_http_get::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        url,
+                    );
+                }
                 VfsShellOp::NetCrashTerm => {
                     self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
                 }
@@ -1267,6 +1286,16 @@ impl LiveDesktopSession {
             NetServiceError::BufferTooSmall => "buffer too small",
             NetServiceError::ArpUnresolved => "ARP resolution failed",
             NetServiceError::DnsFailed => "DNS lookup failed",
+            NetServiceError::DhcpNak => "DHCP server rejected lease (NAK)",
+            NetServiceError::ConnectionRefused => "TCP connection refused",
+            NetServiceError::ConnectionReset => "TCP connection reset (netd restarted or peer RST)",
+            NetServiceError::InvalidState => "network socket/session busy or invalid state",
+            NetServiceError::HttpBadResponse => "invalid or unsupported HTTP response",
+            NetServiceError::WouldBlock => "operation would block (EAGAIN)",
+            NetServiceError::InProgress => "connection in progress (EINPROGRESS)",
+            NetServiceError::NoFreeSocket => "no free socket slots in netd",
+            NetServiceError::PermissionDenied => "network capability / owner permission denied",
+            NetServiceError::AlreadyConnected => "socket already connected",
             NetServiceError::ServiceFault(m) => m,
         }
     }
@@ -1338,6 +1367,28 @@ impl LiveDesktopSession {
                 );
                 Self::net_term_log_line::<H>(&l3);
                 self.shell.terminal_mut_push_line(l3);
+
+                if let Some(lease) = self.net_sup.cached_dhcp_lease() {
+                    let mut l4 = TermLine::with_tone(TermLineTone::Normal);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut l4,
+                        format_args!(
+                            "       dhcp=LEASED | server={}.{}.{}.{} | lease={}s | t1={}s | t2={}s",
+                            lease.server_ip[0], lease.server_ip[1], lease.server_ip[2], lease.server_ip[3],
+                            lease.lease_secs, lease.t1_secs, lease.t2_secs
+                        ),
+                    );
+                    Self::net_term_log_line::<H>(&l4);
+                    self.shell.terminal_mut_push_line(l4);
+                } else {
+                    let mut l4 = TermLine::with_tone(TermLineTone::Muted);
+                    let _ = core::fmt::Write::write_str(
+                        &mut l4,
+                        "       dhcp=STATIC (run 'dhcp' to acquire dynamic lease)",
+                    );
+                    Self::net_term_log_line::<H>(&l4);
+                    self.shell.terminal_mut_push_line(l4);
+                }
             }
             Err(e) => {
                 let mut l = TermLine::with_tone(TermLineTone::Error);
@@ -1461,6 +1512,201 @@ impl LiveDesktopSession {
                 let _ = core::fmt::Write::write_fmt(
                     &mut l,
                     format_args!("dns {}: {}", domain, Self::format_net_err(e)),
+                );
+                Self::net_term_log_line::<H>(&l);
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01B3);
+        }
+        h
+    }
+
+    fn handle_terminal_net_dhcp<H: ArchHal, A: FrameAllocator, B: crate::net_sup::NetNicBackend>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        mode: &str,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "dhcp: user-space netd not active");
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let start_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        let res = if mode == "renew" {
+            self.net_sup
+                .dhcp_renew::<H, _, _>(start_ms, 1024, 3, net_backend, &mut rt_alloc)
+        } else {
+            self.net_sup
+                .dhcp_acquire::<H, _, _>(start_ms, 1024, 3, net_backend, &mut rt_alloc)
+        };
+        match res {
+            Ok(lease) => {
+                let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "DHCP ACK ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} ({}ms)",
+                        lease.ipv4[0], lease.ipv4[1], lease.ipv4[2], lease.ipv4[3],
+                        lease.gateway[0], lease.gateway[1], lease.gateway[2], lease.gateway[3],
+                        lease.dns_server[0], lease.dns_server[1], lease.dns_server[2], lease.dns_server[3],
+                        lease.rtt_ms
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l1);
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Muted);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "         mask={}.{}.{}.{} srv={}.{}.{}.{} lease={}s t1={}s",
+                        lease.netmask[0], lease.netmask[1], lease.netmask[2], lease.netmask[3],
+                        lease.server_ip[0], lease.server_ip[1], lease.server_ip[2], lease.server_ip[3],
+                        lease.lease_secs, lease.t1_secs
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l2);
+                self.shell.terminal_mut_push_line(l2);
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("dhcp: {}", Self::format_net_err(e)),
+                );
+                Self::net_term_log_line::<H>(&l);
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_http_get<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        url: &str,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "http-get: user-space netd not active");
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        if url.is_empty() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "usage: http-get <http://host[:port]/path>",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let start_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+        // 使用堆緩衝避免膨脹 rv32 / s390x 核心堆疊
+        let mut body = alloc::vec![0u8; 4096];
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.net_sup.http_get::<H, _, _>(
+            url,
+            &mut body,
+            start_ms,
+            1024,
+            3,
+            net_backend,
+            &mut rt_alloc,
+        ) {
+            Ok(rep) => {
+                let slice = &body[..rep.body_len];
+                let digest = Self::fnv1a_64(slice);
+                let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "HTTP {} {}.{}.{}.{}:{} bytes={}/{} fnv64={:016x}{}{} ({}ms)",
+                        rep.status_code,
+                        rep.server_ip[0], rep.server_ip[1], rep.server_ip[2], rep.server_ip[3],
+                        rep.port,
+                        rep.body_len,
+                        rep.total_body_seen,
+                        digest,
+                        if rep.chunked { " [chunked]" } else { "" },
+                        if rep.truncated { " [truncated]" } else { "" },
+                        rep.rtt_ms
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l1);
+                self.shell.terminal_mut_push_line(l1);
+
+                // 最多預覽 6 行、每行 96 可列印 ASCII 字元，防止洗版
+                let mut line_start = 0usize;
+                let mut emitted = 0usize;
+                while line_start < slice.len() && emitted < 6 {
+                    let mut end = line_start;
+                    while end < slice.len() && slice[end] != b'\n' {
+                        end += 1;
+                    }
+                    let mut seg = &slice[line_start..end];
+                    if let Some(&b'\r') = seg.last() {
+                        seg = &seg[..seg.len() - 1];
+                    }
+                    let take = seg.len().min(96);
+                    let mut lp = TermLine::with_tone(TermLineTone::Normal);
+                    for &b in &seg[..take] {
+                        let ch = if (0x20..=0x7E).contains(&b) { b as char } else { '.' };
+                        let _ = core::fmt::Write::write_char(&mut lp, ch);
+                    }
+                    if seg.len() > take {
+                        let _ = core::fmt::Write::write_str(&mut lp, "...");
+                    }
+                    Self::net_term_log_line::<H>(&lp);
+                    self.shell.terminal_mut_push_line(lp);
+                    emitted += 1;
+                    line_start = if end < slice.len() { end + 1 } else { end };
+                }
+                if line_start < slice.len() {
+                    let mut lm = TermLine::with_tone(TermLineTone::Muted);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut lm,
+                        format_args!("... ({} more bytes)", slice.len() - line_start),
+                    );
+                    Self::net_term_log_line::<H>(&lm);
+                    self.shell.terminal_mut_push_line(lm);
+                }
+            }
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("http-get {}: {}", url, Self::format_net_err(e)),
                 );
                 Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
@@ -2580,6 +2826,25 @@ impl LiveDesktopSession {
                         req.path_str(),
                     );
                 }
+                VfsShellOp::NetDhcpTerm => {
+                    self.handle_terminal_net_dhcp::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                    );
+                }
+                VfsShellOp::NetHttpGetTerm => {
+                    let url = if !req.data_bytes().is_empty() {
+                        core::str::from_utf8(req.data_bytes()).unwrap_or("")
+                    } else {
+                        req.path_str()
+                    };
+                    self.handle_terminal_net_http_get::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        url,
+                    );
+                }
                 VfsShellOp::NetCrashTerm => {
                     self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
                 }
@@ -2729,6 +2994,48 @@ impl LiveDesktopSession {
             self.terminal_sync_feedback = true;
         }
         self.sync_shell_storage_telemetry();
+    }
+
+    pub fn sandbox_manager_mut(&mut self) -> &mut UserWindowProcessManager {
+        &mut self.sandbox_mgr
+    }
+
+    /// 為桌面沙盒視窗授予受控 `CSpace` `NetAccess` 網路權限（預設 Default-Deny）
+    pub fn grant_sandbox_net_access(
+        &mut self,
+        window_id: u32,
+        policy: crate::cspace::NetCapPolicy,
+        rights: crate::cspace::CapRights,
+    ) -> Result<crate::cspace::CapHandle, crate::cspace::CapError> {
+        self.sandbox_mgr.grant_net_access(window_id, policy, rights)
+    }
+
+    /// 撤銷指定桌面沙盒視窗之網路能力（及其全部派生子句柄）
+    pub fn revoke_sandbox_net_access(
+        &mut self,
+        window_id: u32,
+        cap: crate::cspace::CapHandle,
+    ) -> Result<usize, crate::cspace::CapError> {
+        self.sandbox_mgr.revoke_net_access(window_id, cap)
+    }
+
+    /// 強殺或關閉指定沙盒視窗行程，同步回收頁框並自動釋放該 PID 於 `netd` 名下之全部 Socket 槽位
+    pub fn force_kill_sandbox_window_with_net<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        window_id: u32,
+        alloc: &mut A,
+        net_backend: &mut B,
+    ) -> Option<(u32, u32, bool, usize)> {
+        let rep = self.sandbox_mgr.force_kill_with_report::<H, A>(window_id, alloc)?;
+        let _ = self
+            .net_sup
+            .close_owner_sockets::<H, A, B>(rep.0, net_backend, alloc);
+        self.check_and_announce_netd_recovery::<H>();
+        Some(rep)
     }
 
     pub const fn sandbox_manager(&self) -> &UserWindowProcessManager {
@@ -3108,7 +3415,28 @@ impl LiveDesktopSession {
     >(
         &mut self,
         alloc: &mut A,
+        disk_dev: Option<&mut D>,
+        force_step: bool,
+    ) -> usize {
+        let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(monotonic_micros() / 1000);
+        self.step_sandbox_processes_with_alloc_dev_and_net::<H, A, D, _>(
+            alloc,
+            disk_dev,
+            &mut live_net,
+            force_step,
+        )
+    }
+
+    pub fn step_sandbox_processes_with_alloc_dev_and_net<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        alloc: &mut A,
         mut disk_dev: Option<&mut D>,
+        net_backend: &mut B,
         force_step: bool,
     ) -> usize {
         self.host_arch_id = H::user_code_arch_id() as u16;
@@ -3134,10 +3462,10 @@ impl LiveDesktopSession {
         let mut had_activity = false;
 
         for wid in self.shell.take_pending_sandbox_kills() {
-            if let Some((pid, streak, true, reclaimed)) =
-                self.sandbox_mgr.force_kill_with_report::<H, A>(wid, alloc)
+            if let Some((pid, streak, unresp, reclaimed)) =
+                self.force_kill_sandbox_window_with_net::<H, A, B>(wid, alloc, net_backend)
             {
-                if reclaimed > 0 {
+                if unresp && reclaimed > 0 {
                     let mut raw = [0u8; 96];
                     let msg_len = {
                         let mut f = StackFmt { buf: &mut raw, len: 0 };
@@ -3354,8 +3682,10 @@ impl LiveDesktopSession {
             }
         }
 
+        self.sandbox_mgr.prepare_live_preemption::<H, A>(alloc);
+        let net_now_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
         let mut linux_vfs_dirty = false;
-        let events = if self.lbfs_mounted {
+        let (mut events, pending_reclaims) = if self.lbfs_mounted {
             if let Some(dev) = disk_dev.as_deref_mut() {
                 let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
                 let mut vfs_bridge = LbfsSandboxVfs::<H, D> {
@@ -3366,22 +3696,51 @@ impl LiveDesktopSession {
                     wrote_any: false,
                     _hal: core::marker::PhantomData,
                 };
-                let evs = self.sandbox_mgr.step_all_processes_with_vfs::<H, A, _>(
-                    self.sandbox_host_tick,
+                let mut net_ad = crate::net_sup::NetSupervisorSandboxAdapter::<H, A, B>::new(
+                    &mut self.net_sup,
+                    net_backend,
                     alloc,
+                    net_now_ms,
+                );
+                let out = self.sandbox_mgr.step_all_processes_deferred::<H, _, _>(
+                    self.sandbox_host_tick,
                     &mut vfs_bridge,
+                    &mut net_ad,
                 );
                 linux_vfs_dirty = vfs_bridge.wrote_any;
-                self.check_and_announce_vfsd_recovery::<H>();
-                evs
+                out
             } else {
-                self.sandbox_mgr
-                    .step_all_processes::<H, A>(self.sandbox_host_tick, alloc)
+                let mut noop_vfs = crate::linux_abi::NoopVfsBackend;
+                let mut net_ad = crate::net_sup::NetSupervisorSandboxAdapter::<H, A, B>::new(
+                    &mut self.net_sup,
+                    net_backend,
+                    alloc,
+                    net_now_ms,
+                );
+                self.sandbox_mgr.step_all_processes_deferred::<H, _, _>(
+                    self.sandbox_host_tick,
+                    &mut noop_vfs,
+                    &mut net_ad,
+                )
             }
         } else {
-            self.sandbox_mgr
-                .step_all_processes::<H, A>(self.sandbox_host_tick, alloc)
+            let mut noop_vfs = crate::linux_abi::NoopVfsBackend;
+            let mut net_ad = crate::net_sup::NetSupervisorSandboxAdapter::<H, A, B>::new(
+                &mut self.net_sup,
+                net_backend,
+                alloc,
+                net_now_ms,
+            );
+            self.sandbox_mgr.step_all_processes_deferred::<H, _, _>(
+                self.sandbox_host_tick,
+                &mut noop_vfs,
+                &mut net_ad,
+            )
         };
+        self.sandbox_mgr
+            .finish_deferred_reclaims::<H, A>(pending_reclaims, &mut events, alloc);
+        self.check_and_announce_vfsd_recovery::<H>();
+        self.check_and_announce_netd_recovery::<H>();
         if linux_vfs_dirty {
             let latest_gen = self.active_vfs_generation();
             self.shell
@@ -3470,12 +3829,19 @@ impl LiveDesktopSession {
         self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.ensure_user_netd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         {
-            let mut live_net =
-                crate::net_sup::LiveVirtioNetBackend::<H>::new(monotonic_micros() / 1000);
+            let now_ms = monotonic_micros() / 1000;
+            let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(now_ms);
             self.drain_net_requests_inner_with_net::<H, GlobalPmmFrameAlloc<H>, _>(
                 None,
                 &mut live_net,
             );
+            let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalPmmFrameAlloc<H>> {
+                explicit: None,
+                _hal: core::marker::PhantomData,
+            };
+            self.net_sup
+                .poll_background_if_due::<H, _, _>(now_ms, &mut live_net, &mut rt_alloc);
+            self.check_and_announce_netd_recovery::<H>();
         }
         if !self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
@@ -5857,5 +6223,739 @@ mod tests {
         );
         let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live, 0, "zero total frame leak after netd shutdown");
+    }
+
+    #[test]
+    fn verify_step18c3_desktop_terminal_dhcp_stat_and_http_get_end_to_end() {
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use services_desktop_shell::terminal::VfsShellRequest;
+        use std::collections::VecDeque;
+
+        struct Step18c3Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step18c3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+        struct Step18c3Disk {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl BlockDeviceIo for Step18c3Disk {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in dst.chunks_mut(512).enumerate() {
+                    chunk.copy_from_slice(&self.sectors[(lba as usize) + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                for (i, chunk) in src.chunks(512).enumerate() {
+                    self.sectors[(lba as usize) + i].copy_from_slice(chunk);
+                }
+                Ok(())
+            }
+        }
+        fn csum(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        fn l4_csum(src: [u8; 4], dst: [u8; 4], proto: u8, seg: &[u8], udp_mode: bool) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(proto as u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            let r = !(sum as u16);
+            if udp_mode && r == 0 { 0xFFFF } else { r }
+        }
+        struct Step18c3Nic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            srv_seq: u32,
+            exp_cli_seq: u32,
+            req_buf: Vec<u8>,
+            replied: bool,
+        }
+        impl Step18c3Nic {
+            fn push_ipv4(&mut self, dmac: [u8; 6], src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8]) {
+                let total = 20 + l4.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dmac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = proto;
+                ip[12..16].copy_from_slice(&src);
+                ip[16..20].copy_from_slice(&dst);
+                let c = csum(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(l4);
+                self.rx_q.push_back(f);
+            }
+            fn push_dhcp(&mut self, xid: u32, mt: u8) {
+                let mut d = alloc::vec![0u8; 300];
+                d[0] = 2;
+                d[1] = 1;
+                d[2] = 6;
+                d[4..8].copy_from_slice(&xid.to_be_bytes());
+                d[16..20].copy_from_slice(&[10, 0, 2, 15]);
+                d[20..24].copy_from_slice(&[10, 0, 2, 2]);
+                d[28..34].copy_from_slice(&[0x52, 0x54, 0x00, 0x18, 0xC3, 0x01]);
+                d[236..240].copy_from_slice(&[99, 130, 83, 99]);
+                let mut p = 240usize;
+                d[p..p + 3].copy_from_slice(&[53, 1, mt]); p += 3;
+                d[p..p + 6].copy_from_slice(&[54, 4, 10, 0, 2, 2]); p += 6;
+                d[p..p + 6].copy_from_slice(&[1, 4, 255, 255, 255, 0]); p += 6;
+                d[p..p + 6].copy_from_slice(&[3, 4, 10, 0, 2, 2]); p += 6;
+                d[p..p + 6].copy_from_slice(&[6, 4, 10, 0, 2, 3]); p += 6;
+                d[p..p + 2].copy_from_slice(&[51, 4]);
+                d[p + 2..p + 6].copy_from_slice(&86400u32.to_be_bytes()); p += 6;
+                d[p] = 255;
+                let ulen = (8 + d.len()) as u16;
+                let mut udp = alloc::vec![0u8; ulen as usize];
+                udp[0..2].copy_from_slice(&67u16.to_be_bytes());
+                udp[2..4].copy_from_slice(&68u16.to_be_bytes());
+                udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+                udp[8..].copy_from_slice(&d);
+                let uc = l4_csum([10, 0, 2, 2], [255, 255, 255, 255], 17, &udp, true);
+                udp[6..8].copy_from_slice(&uc.to_be_bytes());
+                self.push_ipv4([0xFF; 6], [10, 0, 2, 2], [255, 255, 255, 255], 17, &udp);
+            }
+            fn push_tcp(&mut self, dmac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = l4_csum([10, 0, 2, 2], [10, 0, 2, 15], 6, &seg, false);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                self.push_ipv4(dmac, [10, 0, 2, 2], [10, 0, 2, 15], 6, &seg);
+            }
+        }
+        impl NetNicBackend for Step18c3Nic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x18, 0xC3, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 2;
+                let smac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&smac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&smac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 34 {
+                    let ip = &frame[14..];
+                    let proto = ip[9];
+                    let l4 = &ip[20..];
+                    if proto == 17 && l4.len() >= 248 && u16::from_be_bytes([l4[2], l4[3]]) == 67 {
+                        let d = &l4[8..];
+                        let xid = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+                        let mut i = 240usize;
+                        let mut mt = 0u8;
+                        while i < d.len() {
+                            let c = d[i]; i += 1;
+                            if c == 0 { continue; }
+                            if c == 255 || i >= d.len() { break; }
+                            let l = d[i] as usize; i += 1;
+                            if c == 53 && l == 1 && i < d.len() { mt = d[i]; }
+                            i += l;
+                        }
+                        if mt == 1 { self.push_dhcp(xid, 2); }
+                        else if mt == 3 { self.push_dhcp(xid, 5); }
+                    } else if proto == 6 && l4.len() >= 20 {
+                        let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                        let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                        let hlen = ((l4[12] >> 4) as usize) * 4;
+                        let flags = l4[13];
+                        let payload = &l4[hlen..];
+                        if (flags & 0x02) != 0 {
+                            self.req_buf.clear();
+                            self.replied = false;
+                            self.exp_cli_seq = seq.wrapping_add(1);
+                            let s = self.srv_seq; self.srv_seq = s.wrapping_add(1);
+                            self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x12, &[]);
+                        } else if !payload.is_empty() {
+                            if seq == self.exp_cli_seq {
+                                self.req_buf.extend_from_slice(payload);
+                                self.exp_cli_seq = self.exp_cli_seq.wrapping_add(payload.len() as u32);
+                            }
+                            self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                            if !self.replied && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                self.replied = true;
+                                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nLiberate 18C3 HTTP OK!";
+                                let s = self.srv_seq; self.srv_seq = s.wrapping_add(resp.len() as u32);
+                                self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x18, resp);
+                                let sf = self.srv_seq; self.srv_seq = sf.wrapping_add(1);
+                                self.push_tcp(smac, dport, cport, sf, self.exp_cli_seq, 0x11, &[]);
+                            }
+                        } else if (flags & 0x01) != 0 {
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(1);
+                            self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+        let raw_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("build/pkgs/riscv64/sys-netd.lbp must exist");
+
+        let mut alloc = Step18c3Alloc { next_pa: 0x2200_0000, free: Vec::new(), live: 0 };
+        let mut disk = Step18c3Disk { sectors: alloc::vec![[0u8; 512]; 4096] };
+        let mut nic = Step18c3Nic {
+            now_ms: 1000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+            srv_seq: 0x4000_0000,
+            exp_cli_seq: 0,
+            req_buf: Vec::new(),
+            replied: false,
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.boot_user_netd_from_lbp::<MockHal, _>(&raw_lbp, &mut alloc).expect("boot netd");
+        assert!(!session.lbfs_mounted);
+
+        for (op, path, data) in [
+            (VfsShellOp::NetDhcpTerm, "acquire", &[][..]),
+            (VfsShellOp::NetStatTerm, "/", &[][..]),
+            (VfsShellOp::NetHttpGetTerm, "/", b"http://10.0.2.2:8000/hello.txt".as_slice()),
+        ] {
+            session.shell.submit_vfs_request(
+                VfsShellRequest::from_terminal(op, path, data),
+                &mut session.dirty,
+            );
+            session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(
+                &mut alloc, &mut disk, &mut nic,
+            );
+        }
+
+        let mut dump = alloc::string::String::new();
+        for i in 0..session.shell.terminal().line_count() {
+            if let Some(l) = session.shell.terminal().line(i) {
+                dump.push_str(l.as_str());
+                dump.push('\n');
+            }
+        }
+        let expected_hash = LiveDesktopSession::fnv1a_64(b"Liberate 18C3 HTTP OK!");
+        let hash_tag = alloc::format!("HTTP 200 10.0.2.2:8000 bytes=22/22 fnv64={:016x}", expected_hash);
+        assert!(dump.contains("DHCP ACK ip=10.0.2.15"), "dhcp dump:\n{}", dump);
+        assert!(dump.contains("dhcp=LEASED | server=10.0.2.2 | lease=86400s"), "net-stat lease dump:\n{}", dump);
+        assert!(dump.contains(&hash_tag), "http-get header dump:\n{}", dump);
+        assert!(dump.contains("Liberate 18C3 HTTP OK!"), "http-get body dump:\n{}", dump);
+
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0);
+    }
+
+    #[test]
+    fn verify_step19a4_desktop_sandbox_rv64_socket_cspace_and_force_kill_cleanup() {
+        use abi::ipc_proto::{
+            AppPersonalityOrigin, BinaryFormatKind, LinuxDistroFlavor, TargetCpuArch,
+            USER_ABI_HEAP_VADDR,
+        };
+        use crate::cspace::{CapRights, NetCapPolicy, NetProtoMask};
+        use crate::linux_abi::{LINUX_EACCES, LINUX_ECONNRESET};
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use std::collections::VecDeque;
+
+        struct Step19a4Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step19a4Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+        struct Step19a4Disk;
+        impl BlockDeviceIo for Step19a4Disk {
+            fn capacity_sectors(&self) -> u64 {
+                0
+            }
+            fn read_sectors(
+                &mut self,
+                _lba: u64,
+                _dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                _lba: u64,
+                _src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                Ok(())
+            }
+        }
+        fn ip_csum(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        fn tcp_csum(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(6u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        struct Step19a4Nic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            srv_seq: u32,
+            exp_cli_seq: u32,
+            req_buf: Vec<u8>,
+            replied: bool,
+            rst_received: usize,
+        }
+        impl Step19a4Nic {
+            fn push_tcp(&mut self, dmac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = tcp_csum([10, 0, 2, 2], [10, 0, 2, 15], &seg);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                let total = 20 + seg.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dmac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+                ip[16..20].copy_from_slice(&[10, 0, 2, 15]);
+                let c = ip_csum(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(&seg);
+                self.rx_q.push_back(f);
+            }
+        }
+        impl NetNicBackend for Step19a4Nic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x19, 0xA4, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 1;
+                let smac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&smac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&smac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 54 && frame[23] == 6 {
+                    let l4 = &frame[34..];
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+                    if (flags & 0x04) != 0 {
+                        self.rst_received += 1;
+                    } else if (flags & 0x02) != 0 {
+                        self.req_buf.clear();
+                        self.replied = false;
+                        self.exp_cli_seq = seq.wrapping_add(1);
+                        let s = self.srv_seq; self.srv_seq = s.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x12, &[]);
+                    } else if !payload.is_empty() {
+                        if seq == self.exp_cli_seq {
+                            self.req_buf.extend_from_slice(payload);
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(payload.len() as u32);
+                        }
+                        self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                        if !self.replied && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            self.replied = true;
+                            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nLiberate 19A4 LIVE OK!";
+                            let s = self.srv_seq; self.srv_seq = s.wrapping_add(resp.len() as u32);
+                            self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x18, resp);
+                        }
+                    } else if (flags & 0x01) != 0 {
+                        self.exp_cli_seq = self.exp_cli_seq.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        // 編碼一段真實 RV64I Linux ELF64 沙盒機器碼：
+        // Slice 1 (未授權): socket(2, 1, 0) -> sw a0, 0(s0) -> sched_yield
+        // Slice 2 (獲授權): socket(2, 1, 0) -> connect(fd, s0+0x10, 16) -> write(fd, s0+0x100, 34) -> read(fd, s0+0x200, 128) -> sched_yield (保持 socket 開啟)
+        // Slice 3 (netd #PF 重啟後): write(fd, s0+0x100, 4) -> sw a0, 16(s0) -> sched_yield
+        fn rv_lui(rd: u32, imm20: u32) -> u32 {
+            (imm20 << 12) | (rd << 7) | 0x37
+        }
+        fn rv_addi(rd: u32, rs1: u32, imm: i32) -> u32 {
+            (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+        }
+        fn rv_sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
+            let u = (imm as u32) & 0xFFF;
+            ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1F) << 7) | 0x23
+        }
+        const RV_ECALL: u32 = 0x0000_0073;
+        let heap_hi20 = (USER_ABI_HEAP_VADDR >> 12) as u32;
+        let code: [u32; 39] = [
+            // s0 (x8) = USER_ABI_HEAP_VADDR
+            rv_lui(8, heap_hi20),
+            // --- Slice 1: 未授權呼叫 socket(AF_INET=2, SOCK_STREAM=1, 0) ---
+            rv_addi(17, 0, 198),
+            rv_addi(10, 0, 2),
+            rv_addi(11, 0, 1),
+            rv_addi(12, 0, 0),
+            RV_ECALL,
+            rv_sw(10, 8, 0),      // [heap+0] = -13 (LINUX_EACCES)
+            rv_addi(17, 0, 124),  // sched_yield
+            RV_ECALL,
+            // --- Slice 2: 獲授權後建立 TCP 連線並發送 HTTP GET ---
+            rv_addi(17, 0, 198),  // socket(2, 1, 0)
+            rv_addi(10, 0, 2),
+            rv_addi(11, 0, 1),
+            rv_addi(12, 0, 0),
+            RV_ECALL,
+            rv_addi(9, 10, 0),    // s1 (x9) = fd
+            rv_sw(9, 8, 4),       // [heap+4] = fd (3)
+            rv_addi(17, 0, 203),  // connect(fd, heap+0x10, 16)
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x10),
+            rv_addi(12, 0, 16),
+            RV_ECALL,
+            rv_sw(10, 8, 8),      // [heap+8] = 0
+            rv_addi(17, 0, 64),   // write(fd, heap+0x100, 34)
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x100),
+            rv_addi(12, 0, 34),
+            RV_ECALL,
+            rv_sw(10, 8, 12),     // [heap+12] = 34
+            rv_addi(17, 0, 63),   // read(fd, heap+0x200, 128)
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x200),
+            rv_addi(12, 0, 128),
+            RV_ECALL,
+            rv_sw(10, 8, 16),     // [heap+16] = recv len
+            rv_addi(17, 0, 124),  // sched_yield (故意不關閉 fd，讓測試檢驗 netd 槽位與強殺清理)
+            RV_ECALL,
+            // --- Slice 3: 持續讓出時間片等待視窗強殺 ---
+            rv_addi(17, 0, 124),
+            RV_ECALL,
+            0x0000_006F,          // jal x0, 0
+        ];
+
+        // 建構標準 W^X RV64 ELF64（單一 PF_R|PF_X PT_LOAD @ 0x0040_6000）
+        let entry: u64 = 0x0040_6000;
+        let code_len = code.len() * 4;
+        let mut elf = alloc::vec![0u8; 0x1000 + code_len];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());   // ET_EXEC
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes()); // EM_RISCV
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());   // EV_CURRENT
+        elf[24..32].copy_from_slice(&entry.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());  // e_phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());  // e_ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());  // e_phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());   // e_phnum
+        // Program Header 0: PT_LOAD, PF_R|PF_X (5)
+        let ph = &mut elf[64..120];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph[4..8].copy_from_slice(&5u32.to_le_bytes());
+        ph[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        ph[16..24].copy_from_slice(&entry.to_le_bytes());
+        ph[24..32].copy_from_slice(&entry.to_le_bytes());
+        ph[32..40].copy_from_slice(&(code_len as u64).to_le_bytes());
+        ph[40..48].copy_from_slice(&(code_len as u64).to_le_bytes());
+        ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        for (i, w) in code.iter().enumerate() {
+            elf[0x1000 + i * 4..0x1000 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+        let raw_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("build/pkgs/riscv64/sys-netd.lbp must exist");
+
+        let mut alloc = Step19a4Alloc { next_pa: 0x2400_0000, free: Vec::new(), live: 0 };
+        let mut disk = Step19a4Disk;
+        let mut nic = Step19a4Nic {
+            now_ms: 40_000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+            srv_seq: 0x5000_0000,
+            exp_cli_seq: 0,
+            req_buf: Vec::new(),
+            replied: false,
+            rst_received: 0,
+        };
+
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.boot_user_netd_from_lbp::<MockHal, _>(&raw_lbp, &mut alloc).expect("boot netd");
+
+        let wid = 9001u32;
+        let pid = session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid,
+                AppPersonalityOrigin::LinuxElf64,
+                Some(&elf),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn RV64 sandbox window");
+
+        // 預先將 sockaddr_in (10.0.2.2:8000) 與 HTTP GET 請求字串寫入沙盒 Heap 第 0 頁
+        let heap_pa = session.sandbox_manager().find_by_window(wid).unwrap().heap_frames[0];
+        let http_req = b"GET / HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n";
+        assert_eq!(http_req.len(), 34);
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| {
+            buf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());     // AF_INET
+            buf[0x12..0x14].copy_from_slice(&8000u16.to_be_bytes());  // port 8000
+            buf[0x14..0x18].copy_from_slice(&[10, 0, 2, 2]);
+            buf[0x100..0x100 + http_req.len()].copy_from_slice(http_req);
+        })
+        .unwrap();
+
+        // 1) 未授權執行 Slice 1：沙盒呼叫 socket() 必須遭到 Default-Deny (-13)
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            &mut nic,
+            true,
+        );
+        let mut r0 = [0u8; 4];
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| r0.copy_from_slice(&buf[0..4])).unwrap();
+        assert_eq!(i32::from_le_bytes(r0) as i64, LINUX_EACCES);
+        assert_eq!(session.net_sup.active_tcp_count(), 0);
+
+        // 2) 授予專屬 CSpace NetAccess (僅允許 TCP 連線 10.0.2.2:8000) 並執行 Slice 2
+        let cap_h = session
+            .grant_sandbox_net_access(
+                wid,
+                NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 32, 8000, 8000)
+                    .unwrap(),
+                CapRights::SEND.union(CapRights::RECV).union(CapRights::REVOKE),
+            )
+            .expect("grant_sandbox_net_access");
+
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            &mut nic,
+            true,
+        );
+        let mut out_meta = [0u8; 20];
+        let mut out_http = [0u8; 128];
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| {
+            out_meta.copy_from_slice(&buf[0..20]);
+            out_http.copy_from_slice(&buf[0x200..0x280]);
+        })
+        .unwrap();
+        let fd_val = i32::from_le_bytes(out_meta[4..8].try_into().unwrap());
+        let conn_rc = i32::from_le_bytes(out_meta[8..12].try_into().unwrap());
+        let wr_rc = i32::from_le_bytes(out_meta[12..16].try_into().unwrap());
+        let rd_rc = i32::from_le_bytes(out_meta[16..20].try_into().unwrap()) as usize;
+        assert_eq!(fd_val, 3);
+        assert_eq!(conn_rc, 0);
+        assert_eq!(wr_rc, 34);
+        let resp_str = core::str::from_utf8(&out_http[..rd_rc]).unwrap();
+        assert!(resp_str.contains("Liberate 19A4 LIVE OK!"), "resp={:?}", resp_str);
+        assert_eq!(session.net_sup.owner_tcp_count(pid), 1);
+
+        // 撤銷能力句柄不會影響已追蹤槽位，強殺視窗必須送出 RST 並自動清槽
+        assert_eq!(session.revoke_sandbox_net_access(wid, cap_h), Ok(1));
+        let kill_rep = session
+            .force_kill_sandbox_window_with_net::<MockHal, _, _>(wid, &mut alloc, &mut nic)
+            .expect("force kill sandbox");
+        assert_eq!(kill_rep.0, pid);
+        assert_eq!(session.net_sup.owner_tcp_count(pid), 0);
+        assert_eq!(session.net_sup.active_tcp_count(), 0);
+        assert!(nic.rst_received >= 1, "force-kill must abort active TCP slot in netd");
+        let _ = LINUX_ECONNRESET;
+
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak across sandbox + netd");
     }
 }

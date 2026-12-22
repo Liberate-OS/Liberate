@@ -16,7 +16,8 @@ use crate::syscall::SyscallId;
 use kernel_hal::{ArchHal, PhysAddr, UserRunOutcome};
 
 use crate::linux_abi::{
-    dispatch_linux_syscall, LinuxPersonalityState, LinuxSyscallOutcome, SandboxVfsBackend,
+    dispatch_linux_syscall_with_net, DenyNetBackend, LinuxPersonalityState,
+    LinuxSyscallOutcome, SandboxNetBackend, SandboxVfsBackend,
     SyscallAbiMode, UserMemAccess, LINUX_EFAULT,
 };
 use crate::vmm::{MapPerms, PageTableWalker};
@@ -526,7 +527,7 @@ pub fn step_rv64_service_slice<H: ArchHal, S: Rv64AddrSpace>(
     trap_ev: &mut crate::service_sup::ServiceTrapEvent,
 ) -> UserRunOutcome {
     *trap_ev = crate::service_sup::ServiceTrapEvent::None;
-    step_rv64_slice_inner::<H, S, crate::linux_abi::NoopVfsBackend>(
+    step_rv64_slice_inner::<H, S, crate::linux_abi::NoopVfsBackend, DenyNetBackend>(
         cpu,
         space,
         SyscallAbiMode::LiberateNative,
@@ -535,6 +536,8 @@ pub fn step_rv64_service_slice<H: ArchHal, S: Rv64AddrSpace>(
         None,
         Some(trap_ev),
         insn_budget,
+        None,
+        None,
     )
 }
 
@@ -547,7 +550,39 @@ pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
     vfs: &mut V,
     insn_budget: u32,
 ) -> UserRunOutcome {
-    step_rv64_slice_inner::<H, S, V>(
+    static EMPTY_DENY_CSPACE: crate::cspace::CSpace = crate::cspace::CSpace::new(0);
+    let mut deny_net = DenyNetBackend;
+    step_rv64_slice_with_net::<H, S, V, DenyNetBackend>(
+        cpu,
+        space,
+        abi_mode,
+        linux_ctx,
+        &EMPTY_DENY_CSPACE,
+        host_tick,
+        vfs,
+        &mut deny_net,
+        insn_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn step_rv64_slice_with_net<
+    H: ArchHal,
+    S: Rv64AddrSpace,
+    V: SandboxVfsBackend,
+    N: SandboxNetBackend,
+>(
+    cpu: &mut Rv64CpuState,
+    space: &S,
+    abi_mode: SyscallAbiMode,
+    linux_ctx: &mut LinuxPersonalityState,
+    cspace: &crate::cspace::CSpace,
+    host_tick: u32,
+    vfs: &mut V,
+    net: &mut N,
+    insn_budget: u32,
+) -> UserRunOutcome {
+    step_rv64_slice_inner::<H, S, V, N>(
         cpu,
         space,
         abi_mode,
@@ -556,10 +591,18 @@ pub fn step_rv64_slice<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
         Some(vfs),
         None,
         insn_budget,
+        Some(cspace),
+        Some(net),
     )
 }
 
-fn step_rv64_slice_inner<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
+#[allow(clippy::too_many_arguments)]
+fn step_rv64_slice_inner<
+    H: ArchHal,
+    S: Rv64AddrSpace,
+    V: SandboxVfsBackend,
+    N: SandboxNetBackend,
+>(
     cpu: &mut Rv64CpuState,
     space: &S,
     abi_mode: SyscallAbiMode,
@@ -568,6 +611,8 @@ fn step_rv64_slice_inner<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
     mut vfs: Option<&mut V>,
     mut service_trap: Option<&mut crate::service_sup::ServiceTrapEvent>,
     insn_budget: u32,
+    cspace: Option<&crate::cspace::CSpace>,
+    mut net: Option<&mut N>,
 ) -> UserRunOutcome {
     let mut tlb = SwTlb::<H, S>::new(space);
     let mut executed = 0u32;
@@ -1149,7 +1194,20 @@ fn step_rv64_slice_inner<H: ArchHal, S: Rv64AddrSpace, V: SandboxVfsBackend>(
                             space,
                             _hal: core::marker::PhantomData,
                         };
-                        match dispatch_linux_syscall(lctx, 3, nr, args, host_tick, &mem_view, vfs_be) {
+                        static EMPTY_DENY_CSPACE: crate::cspace::CSpace = crate::cspace::CSpace::new(0);
+                        let eff_cs = cspace.unwrap_or(&EMPTY_DENY_CSPACE);
+                        let outcome = match net.as_deref_mut() {
+                            Some(net_be) => dispatch_linux_syscall_with_net(
+                                lctx, eff_cs, 3, nr, args, host_tick, &mem_view, vfs_be, net_be,
+                            ),
+                            None => {
+                                let mut deny = DenyNetBackend;
+                                dispatch_linux_syscall_with_net(
+                                    lctx, eff_cs, 3, nr, args, host_tick, &mem_view, vfs_be, &mut deny,
+                                )
+                            }
+                        };
+                        match outcome {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 cpu.x[10] = ret as u64;
                                 continue;

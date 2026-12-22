@@ -84,6 +84,170 @@ impl CapHandle {
     }
 }
 
+/// 網路能力協定權限遮罩（配合 `CapObject::NetAccess` 實施微核心 Default-Deny 網路隔離）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetProtoMask(u16);
+
+impl NetProtoMask {
+    pub const NONE: Self = Self(0);
+    pub const ICMP: Self = Self(1 << 0);
+    pub const UDP: Self = Self(1 << 1);
+    pub const DNS: Self = Self(1 << 2);
+    pub const TCP_CONNECT: Self = Self(1 << 3);
+    pub const TCP_LISTEN: Self = Self(1 << 4);
+    pub const OUTBOUND_DEFAULT: Self =
+        Self(Self::ICMP.0 | Self::UDP.0 | Self::DNS.0 | Self::TCP_CONNECT.0);
+    pub const ALL: Self = Self(0x001F);
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+}
+
+/// 安全計算 IPv4 CIDR 遮罩（避免 `prefix_len == 0` 時 32-bit 位移溢位）
+#[inline]
+pub const fn ipv4_cidr_mask(prefix_len: u8) -> Option<u32> {
+    if prefix_len == 0 {
+        Some(0)
+    } else if prefix_len <= 32 {
+        Some(!0u32 << (32 - prefix_len))
+    } else {
+        None
+    }
+}
+
+/// 不可偽造之細粒度網路存取範圍（12 bytes，不增加 `CapObject` 既有 24-byte 體積）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetCapPolicy {
+    pub proto_mask: NetProtoMask,
+    pub prefix_len: u8,
+    pub allowed_ipv4: [u8; 4],
+    pub port_min: u16,
+    pub port_max: u16,
+}
+
+impl NetCapPolicy {
+    /// 建立並正規化網路存取策略（自動遮除 CIDR 主機位元；非法前綴或空協定回傳 `None`）
+    pub const fn new(
+        proto_mask: NetProtoMask,
+        allowed_ipv4: [u8; 4],
+        prefix_len: u8,
+        port_min: u16,
+        port_max: u16,
+    ) -> Option<Self> {
+        let clean_proto = NetProtoMask::from_bits(proto_mask.bits());
+        if clean_proto.is_empty() || port_min > port_max {
+            return None;
+        }
+        let Some(mask) = ipv4_cidr_mask(prefix_len) else {
+            return None;
+        };
+        let canon_ip = (u32::from_be_bytes(allowed_ipv4) & mask).to_be_bytes();
+        Some(Self {
+            proto_mask: clean_proto,
+            prefix_len,
+            allowed_ipv4: canon_ip,
+            port_min,
+            port_max,
+        })
+    }
+
+    /// 預設完整對外連網策略（允許 ICMP / UDP / DNS / TCP Connect，不限目標 IPv4，埠 `1..=65535`）
+    pub const fn full_outbound() -> Self {
+        Self {
+            proto_mask: NetProtoMask::OUTBOUND_DEFAULT,
+            prefix_len: 0,
+            allowed_ipv4: [0, 0, 0, 0],
+            port_min: 1,
+            port_max: u16::MAX,
+        }
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        if self.proto_mask.is_empty()
+            || self.proto_mask.bits() != NetProtoMask::from_bits(self.proto_mask.bits()).bits()
+            || self.port_min > self.port_max
+        {
+            return false;
+        }
+        let Some(mask) = ipv4_cidr_mask(self.prefix_len) else {
+            return false;
+        };
+        (u32::from_be_bytes(self.allowed_ipv4) & !mask) == 0
+    }
+
+    /// 檢查 `narrower` 是否嚴格為本策略之單調子集（供 `CSpace::derive_net_access` 防提權驗證）
+    pub const fn contains_policy(&self, narrower: &Self) -> bool {
+        if !self.is_valid() || !narrower.is_valid() {
+            return false;
+        }
+        if !self.proto_mask.contains(narrower.proto_mask) {
+            return false;
+        }
+        if narrower.prefix_len < self.prefix_len {
+            return false;
+        }
+        let Some(parent_mask) = ipv4_cidr_mask(self.prefix_len) else {
+            return false;
+        };
+        let self_net = u32::from_be_bytes(self.allowed_ipv4) & parent_mask;
+        let child_net = u32::from_be_bytes(narrower.allowed_ipv4) & parent_mask;
+        if self_net != child_net {
+            return false;
+        }
+        narrower.port_min >= self.port_min && narrower.port_max <= self.port_max
+    }
+
+    /// 僅檢查協定權限（例如 POSIX `socket(AF_INET, SOCK_STREAM, 0)` 建立尚未指定目標位址時）
+    pub const fn allows_proto(&self, proto: NetProtoMask) -> bool {
+        !proto.is_empty() && self.is_valid() && self.proto_mask.contains(proto)
+    }
+
+    /// 檢查協定與目標 IPv4 子網（適用於 ICMP 等無 L4 埠號協定）
+    pub const fn allows_ip(&self, proto: NetProtoMask, dst_ip: [u8; 4]) -> bool {
+        if !self.allows_proto(proto) {
+            return false;
+        }
+        let Some(mask) = ipv4_cidr_mask(self.prefix_len) else {
+            return false;
+        };
+        (u32::from_be_bytes(dst_ip) & mask) == (u32::from_be_bytes(self.allowed_ipv4) & mask)
+    }
+
+    /// 檢查協定、目標 IPv4 子網與非零目標埠號（適用於 TCP `connect` / UDP `sendto` / DNS）
+    pub const fn allows_endpoint(
+        &self,
+        proto: NetProtoMask,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    ) -> bool {
+        dst_port != 0
+            && self.allows_ip(proto, dst_ip)
+            && dst_port >= self.port_min
+            && dst_port <= self.port_max
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum CapObject {
@@ -117,6 +281,7 @@ pub enum CapObject {
         domain_id: u16,
         epoch: u32,
     },
+    NetAccess(NetCapPolicy),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -263,6 +428,159 @@ impl CSpace {
     pub fn active_count(&self) -> usize {
         self.entries.iter().filter(|e| e.active).count()
     }
+
+    /// 於本 CSpace 鑄造根網路能力（自動正規化並驗證 `NetCapPolicy`）
+    pub fn mint_net_access(
+        &mut self,
+        policy: NetCapPolicy,
+        rights: CapRights,
+    ) -> Result<CapHandle, CapError> {
+        let Some(canon) = NetCapPolicy::new(
+            policy.proto_mask,
+            policy.allowed_ipv4,
+            policy.prefix_len,
+            policy.port_min,
+            policy.port_max,
+        ) else {
+            return Err(CapError::PermissionDenied);
+        };
+        self.mint(CapObject::NetAccess(canon), rights)
+    }
+
+    /// 單調收窄派生網路能力：同時強制 `CapRights`、協定遮罩、IPv4 CIDR 與埠區間皆不可提權，並綁定 `parent_slot` 支援級聯撤銷
+    pub fn derive_net_access(
+        &mut self,
+        src: CapHandle,
+        new_rights: CapRights,
+        narrower: NetCapPolicy,
+    ) -> Result<CapHandle, CapError> {
+        let parent_entry = *self.lookup(src, CapRights::DERIVE)?;
+        if !parent_entry.rights.contains(new_rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        let CapObject::NetAccess(parent_policy) = parent_entry.object else {
+            return Err(CapError::PermissionDenied);
+        };
+        let Some(canon_child) = NetCapPolicy::new(
+            narrower.proto_mask,
+            narrower.allowed_ipv4,
+            narrower.prefix_len,
+            narrower.port_min,
+            narrower.port_max,
+        ) else {
+            return Err(CapError::RightsEscalation);
+        };
+        if !parent_policy.contains_policy(&canon_child) {
+            return Err(CapError::RightsEscalation);
+        }
+        let dst_slot = self.alloc_slot()?;
+        let dst = &mut self.entries[dst_slot];
+        dst.active = true;
+        dst.parent_slot = Some(src.slot() as u16);
+        dst.rights = new_rights;
+        dst.object = CapObject::NetAccess(canon_child);
+        Ok(CapHandle::pack(
+            self.cspace_id,
+            dst_slot as u16,
+            dst.generation,
+        ))
+    }
+
+    /// 以顯式 `CapHandle` 驗證協定權限
+    pub fn check_net_proto(
+        &self,
+        handle: CapHandle,
+        required_rights: CapRights,
+        proto: NetProtoMask,
+    ) -> Result<NetCapPolicy, CapError> {
+        let entry = self.lookup(handle, required_rights)?;
+        let CapObject::NetAccess(policy) = entry.object else {
+            return Err(CapError::PermissionDenied);
+        };
+        if !policy.allows_proto(proto) {
+            return Err(CapError::PermissionDenied);
+        }
+        Ok(policy)
+    }
+
+    /// 以顯式 `CapHandle` 驗證無埠協定（如 ICMP）與目標 IPv4
+    pub fn check_net_ip(
+        &self,
+        handle: CapHandle,
+        required_rights: CapRights,
+        proto: NetProtoMask,
+        dst_ip: [u8; 4],
+    ) -> Result<NetCapPolicy, CapError> {
+        let entry = self.lookup(handle, required_rights)?;
+        let CapObject::NetAccess(policy) = entry.object else {
+            return Err(CapError::PermissionDenied);
+        };
+        if !policy.allows_ip(proto, dst_ip) {
+            return Err(CapError::PermissionDenied);
+        }
+        Ok(policy)
+    }
+
+    /// 以顯式 `CapHandle` 驗證協定、目標 IPv4 子網與目標埠號
+    pub fn check_net_endpoint(
+        &self,
+        handle: CapHandle,
+        required_rights: CapRights,
+        proto: NetProtoMask,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    ) -> Result<NetCapPolicy, CapError> {
+        let entry = self.lookup(handle, required_rights)?;
+        let CapObject::NetAccess(policy) = entry.object else {
+            return Err(CapError::PermissionDenied);
+        };
+        if !policy.allows_endpoint(proto, dst_ip, dst_port) {
+            return Err(CapError::PermissionDenied);
+        }
+        Ok(policy)
+    }
+
+    /// 供 POSIX / `linux_abi` 沙盒於 `socket()` 建立階段查詢本 CSpace 是否持有匹配協定之 `NetAccess` 句柄（無則 Default-Deny）
+    pub fn find_net_proto_cap(
+        &self,
+        required_rights: CapRights,
+        proto: NetProtoMask,
+    ) -> Result<(CapHandle, NetCapPolicy), CapError> {
+        for (slot, entry) in self.entries.iter().enumerate() {
+            if !entry.active || !entry.rights.contains(required_rights) {
+                continue;
+            }
+            if let CapObject::NetAccess(policy) = entry.object {
+                if policy.allows_proto(proto) {
+                    let h = CapHandle::pack(self.cspace_id, slot as u16, entry.generation);
+                    return Ok((h, policy));
+                }
+            }
+        }
+        Err(CapError::PermissionDenied)
+    }
+
+    /// 供 POSIX / `linux_abi` 沙盒於 `connect()` / `sendto()` 階段查詢匹配目標 IP:Port 之 `NetAccess` 句柄
+    pub fn find_net_endpoint_cap(
+        &self,
+        required_rights: CapRights,
+        proto: NetProtoMask,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+    ) -> Result<(CapHandle, NetCapPolicy), CapError> {
+        for (slot, entry) in self.entries.iter().enumerate() {
+            if !entry.active || !entry.rights.contains(required_rights) {
+                continue;
+            }
+            if let CapObject::NetAccess(policy) = entry.object {
+                if policy.allows_endpoint(proto, dst_ip, dst_port) {
+                    let h = CapHandle::pack(self.cspace_id, slot as u16, entry.generation);
+                    return Ok((h, policy));
+                }
+            }
+        }
+        Err(CapError::PermissionDenied)
+    }
 }
 
 /// 跨 CSpace 授權轉移（供同步 IPC 傳遞能力控制碼至另一個進程／人格伺服器）
@@ -275,4 +593,200 @@ pub fn transfer_cap(
     let entry = src.lookup(handle, CapRights::GRANT)?;
     let granted_rights = entry.rights.intersect(mask);
     dst.mint(entry.object, granted_rights)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_step19a1_default_deny_and_cidr_port_proto_filtering() {
+        // 確保新增 NetAccess 不會膨脹 CapObject 既有 24-byte 佈局
+        assert!(core::mem::size_of::<CapObject>() <= 24);
+
+        let mut cspace = CSpace::new(7);
+        let vmo_cap = cspace
+            .mint(
+                CapObject::Vmo {
+                    vmo_id: 1,
+                    page_count: 4,
+                },
+                CapRights::READ.union(CapRights::WRITE).union(CapRights::SEND),
+            )
+            .expect("mint vmo");
+
+        let net_rw = CapRights::SEND.union(CapRights::RECV);
+
+        // 1) Default-Deny：未鑄造 NetAccess 時，POSIX 查詢與拿 VMO 句柄冒充均被拒絕
+        assert_eq!(
+            cspace.find_net_proto_cap(net_rw, NetProtoMask::TCP_CONNECT),
+            Err(CapError::PermissionDenied)
+        );
+        assert_eq!(
+            cspace.find_net_endpoint_cap(net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 80),
+            Err(CapError::PermissionDenied)
+        );
+        assert_eq!(
+            cspace.check_net_proto(vmo_cap, CapRights::SEND, NetProtoMask::TCP_CONNECT),
+            Err(CapError::PermissionDenied)
+        );
+
+        // 2) 非法前綴 (>32)、空協定或反轉埠區間一律拒絕建立
+        assert!(NetCapPolicy::new(NetProtoMask::NONE, [0; 4], 0, 1, 80).is_none());
+        assert!(NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0; 4], 33, 1, 80).is_none());
+        assert!(NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0; 4], 24, 8080, 80).is_none());
+
+        // 3) 鑄造 10.0.2.99/24（應自動正規化為 10.0.2.0/24），僅允許 TCP_CONNECT + DNS，埠 8000..=8080
+        let pol = NetCapPolicy::new(
+            NetProtoMask::TCP_CONNECT.union(NetProtoMask::DNS),
+            [10, 0, 2, 99],
+            24,
+            8000,
+            8080,
+        )
+        .expect("valid policy");
+        assert_eq!(pol.allowed_ipv4, [10, 0, 2, 0]);
+
+        let h_net = cspace.mint_net_access(pol, net_rw).expect("mint net");
+        assert!(cspace
+            .check_net_endpoint(h_net, net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 8000)
+            .is_ok());
+        assert!(cspace
+            .check_net_endpoint(h_net, net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 254], 8080)
+            .is_ok());
+        // 跨子網、越界埠、埠 0 與未授權協定（UDP）全數攔截
+        assert_eq!(
+            cspace.check_net_endpoint(h_net, net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 3, 2], 8000),
+            Err(CapError::PermissionDenied)
+        );
+        assert_eq!(
+            cspace.check_net_endpoint(h_net, net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 80),
+            Err(CapError::PermissionDenied)
+        );
+        assert_eq!(
+            cspace.check_net_endpoint(h_net, net_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 0),
+            Err(CapError::PermissionDenied)
+        );
+        assert_eq!(
+            cspace.check_net_endpoint(h_net, net_rw, NetProtoMask::UDP, [10, 0, 2, 2], 8000),
+            Err(CapError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn verify_step19a1_monotonic_attenuation_cascade_revoke_and_transfer() {
+        let mut cs_a = CSpace::new(10);
+        let mut cs_b = CSpace::new(20);
+
+        let root_rights = CapRights::SEND
+            .union(CapRights::RECV)
+            .union(CapRights::DERIVE)
+            .union(CapRights::REVOKE)
+            .union(CapRights::GRANT);
+        let root = cs_a
+            .mint_net_access(NetCapPolicy::full_outbound(), root_rights)
+            .expect("mint full_outbound root");
+
+        // 1) 第一層收窄：0.0.0.0/0 -> 10.0.0.0/8，協定收窄為 TCP_CONNECT | DNS，埠收窄為 80..=8080
+        let p_sub = NetCapPolicy::new(
+            NetProtoMask::TCP_CONNECT.union(NetProtoMask::DNS),
+            [10, 0, 0, 0],
+            8,
+            80,
+            8080,
+        )
+        .unwrap();
+        let child_rights = CapRights::SEND
+            .union(CapRights::RECV)
+            .union(CapRights::DERIVE)
+            .union(CapRights::GRANT);
+        let child = cs_a
+            .derive_net_access(root, child_rights, p_sub)
+            .expect("derive /8 child");
+
+        // 2) 測試各種提權企圖（放大 CIDR、跳出子網、放寬埠號、偷加 UDP 協定、偷加 REVOKE 權限）
+        let p_wider_cidr =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 0, 0], 4, 80, 8080).unwrap();
+        assert_eq!(
+            cs_a.derive_net_access(child, CapRights::SEND, p_wider_cidr),
+            Err(CapError::RightsEscalation)
+        );
+
+        let p_other_net =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [192, 168, 1, 0], 24, 80, 8080).unwrap();
+        assert_eq!(
+            cs_a.derive_net_access(child, CapRights::SEND, p_other_net),
+            Err(CapError::RightsEscalation)
+        );
+
+        let p_wider_port =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 2, 0], 24, 22, 8080).unwrap();
+        assert_eq!(
+            cs_a.derive_net_access(child, CapRights::SEND, p_wider_port),
+            Err(CapError::RightsEscalation)
+        );
+
+        let p_extra_proto = NetCapPolicy::new(
+            NetProtoMask::TCP_CONNECT.union(NetProtoMask::UDP),
+            [10, 0, 2, 0],
+            24,
+            80,
+            8080,
+        )
+        .unwrap();
+        assert_eq!(
+            cs_a.derive_net_access(child, CapRights::SEND, p_extra_proto),
+            Err(CapError::RightsEscalation)
+        );
+
+        assert_eq!(
+            cs_a.derive_net_access(child, root_rights, p_sub),
+            Err(CapError::RightsEscalation)
+        );
+
+        // 3) 第二層收窄：10.0.0.0/8 -> 10.0.2.2/32 單一主機單一埠 8000，且剝奪 DERIVE / GRANT
+        let p_host =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 32, 8000, 8000).unwrap();
+        let leaf_rw = CapRights::SEND.union(CapRights::RECV);
+        let leaf = cs_a
+            .derive_net_access(child, leaf_rw, p_host)
+            .expect("derive /32 leaf");
+        assert!(cs_a
+            .check_net_endpoint(leaf, leaf_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 8000)
+            .is_ok());
+        assert_eq!(
+            cs_a.check_net_endpoint(leaf, leaf_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 3], 8000),
+            Err(CapError::PermissionDenied)
+        );
+        // leaf 無 DERIVE 權限，禁止再派生
+        assert_eq!(
+            cs_a.derive_net_access(leaf, CapRights::SEND, p_host),
+            Err(CapError::PermissionDenied)
+        );
+
+        // 4) 跨 CSpace 轉移 child 至沙盒 cs_b（僅授予 SEND | RECV），並拒絕跨 CSpace 混用句柄
+        let sandbox_cap = transfer_cap(&cs_a, &mut cs_b, child, leaf_rw).expect("transfer_cap");
+        assert_eq!(
+            cs_b.check_net_proto(child, CapRights::SEND, NetProtoMask::TCP_CONNECT),
+            Err(CapError::WrongCSpace)
+        );
+        let (found_h, _) = cs_b
+            .find_net_endpoint_cap(leaf_rw, NetProtoMask::TCP_CONNECT, [10, 0, 2, 2], 8080)
+            .expect("posix find in cs_b");
+        assert_eq!(found_h, sandbox_cap);
+
+        // 5) 級聯撤銷 root：root + child + leaf 三個槽位一次過失效並推進 generation
+        let revoked = cs_a.revoke(root).expect("cascade revoke root");
+        assert_eq!(revoked, 3);
+        assert_eq!(cs_a.active_count(), 0);
+        assert_eq!(
+            cs_a.check_net_proto(leaf, CapRights::SEND, NetProtoMask::TCP_CONNECT),
+            Err(CapError::StaleHandle)
+        );
+        assert_eq!(
+            cs_a.find_net_proto_cap(CapRights::SEND, NetProtoMask::TCP_CONNECT),
+            Err(CapError::PermissionDenied)
+        );
+    }
 }
