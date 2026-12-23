@@ -23,8 +23,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpud"
+version = "1.0.0"
+dependencies = [
+ "abi",
+ "liberate-sdk",
+ "services-drv-virtio-gpu",
+ "services-virtio-core",
+]
+
+[[package]]
 name = "liberate-sdk"
 version = "0.1.0"
 dependencies = [
  "abi",
+]
+
+[[package]]
+name = "net-pulse"
+version = "1.0.0"
+dependencies = [
+ "liberate-sdk",
+]
+
+[[package]]
+name = "netd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "liberate-sdk",
+ "services-net-stack",
+]
+
+[[package]]
+name = "services-drv-virtio-gpu"
+version = "0.1.0"
+dependencies = [
+ "services-virtio-core",
+]
+
+[[package]]
+name = "services-net-stack"
+version = "0.1.0"
+
+[[package]]
+name = "services-vfs-server"
+version = "0.1.0"
+
+[[package]]
+name = "services-virtio-core"
+version = "0.1.0"
+
+[[package]]
+name = "vfsd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "liberate-sdk",
+ "services-vfs-server",
 ]

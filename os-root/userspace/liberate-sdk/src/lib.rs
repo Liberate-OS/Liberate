@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod heap;
+pub mod gpu_service;
 pub mod net_service;
 pub mod service;
 pub mod socket;
@@ -12,6 +13,7 @@ pub mod syscall;
 pub mod window;
 
 pub use heap::{heap_capacity_bytes, heap_used_bytes, UserArenaAllocator};
+pub use gpu_service::*;
 pub use net_service::*;
 pub use service::*;
 pub use socket::*;
@@ -94,5 +96,32 @@ mod tests {
             .expect("complete chunked");
         assert!(rep2.chunked);
         assert_eq!(&out[..rep2.body_len], b"NETPULSE-200");
+    }
+
+    #[test]
+    fn verify_step20b1_sdk_gpu_service_shm_split_zero_copy() {
+        let mut rpc_buf = alloc::vec::Vec::new();
+        let mut hw_buf = alloc::vec::Vec::new();
+        let mut called = 0u32;
+        let mut handler = |hdr_slice: &mut [u8]| -> i32 {
+            called += 1;
+            let mut h = GpuHwShmHeader::read_from_shm(hdr_slice).expect("valid hw hdr");
+            h.ret_val = 0xDEAD_BEEF;
+            assert!(h.write_to_shm(hdr_slice));
+            GPU_RPC_OK
+        };
+        GpuServiceShmContext::with_test_buffers(&mut rpc_buf, &mut hw_buf, &mut handler, |ctx| {
+            let (hdr_slice, ctrl_page, dispatch) = ctx.split_hw_mut();
+            ctrl_page[0] = 0x5A;
+            ctrl_page[4095] = 0xA5;
+            let req = GpuHwShmHeader::new_request(GpuHwOp::NotifyQueue, 1, 0, 0);
+            assert!(req.write_to_shm(hdr_slice));
+            assert_eq!(dispatch(hdr_slice), GPU_RPC_OK);
+            let rep = GpuHwShmHeader::read_from_shm(hdr_slice).unwrap();
+            assert_eq!(rep.ret_val, 0xDEAD_BEEF);
+        });
+        assert_eq!(called, 1);
+        assert_eq!(hw_buf[USER_GPU_HW_CTRL_PAGE_OFFSET], 0x5A);
+        assert_eq!(hw_buf[USER_GPU_HW_CTRL_PAGE_OFFSET + 4095], 0xA5);
     }
 }

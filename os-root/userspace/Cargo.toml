@@ -6,6 +6,7 @@ members = [
     "apps/net-pulse",
     "services/vfsd",
     "services/netd",
+    "services/gpud",
 ]
 
 [profile.release]

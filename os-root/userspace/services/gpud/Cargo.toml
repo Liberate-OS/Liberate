@@ -1,0 +1,11 @@
+[package]
+name = "gpud"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+abi = { path = "../../../abi" }
+liberate-sdk = { path = "../../liberate-sdk" }
+services-drv-virtio-gpu = { path = "../../../services/drv-virtio-gpu" }
+services-virtio-core = { path = "../../../services/virtio-core" }
