@@ -7,12 +7,14 @@ extern crate alloc;
 pub mod heap;
 pub mod net_service;
 pub mod service;
+pub mod socket;
 pub mod syscall;
 pub mod window;
 
 pub use heap::{heap_capacity_bytes, heap_used_bytes, UserArenaAllocator};
 pub use net_service::*;
 pub use service::*;
+pub use socket::*;
 pub use syscall::*;
 pub use window::*;
 
@@ -66,5 +68,31 @@ mod tests {
             arena.try_dealloc(p, layout);
         }
         assert_eq!(arena.used_bytes(), 0);
+    }
+
+    #[test]
+    fn verify_step19b3_sdk_socket_addr_and_http_parser() {
+        let addr = SocketAddrV4::parse("10.0.2.2:8080").expect("parse ipv4:port");
+        assert_eq!(addr.ip, [10, 0, 2, 2]);
+        assert_eq!(addr.port, 8080);
+        let raw_sa = addr.encode_sockaddr_in();
+        assert_eq!(SocketAddrV4::decode_sockaddr_in(&raw_sa), Some(addr));
+        assert_eq!(SdkNetError::from_ret(-13), SdkNetError::PermissionDenied);
+
+        let mut out = [0u8; 64];
+        let raw_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 19\r\n\r\nSTAGE19-SDK-LIVE-OK";
+        let rep = parse_http_response_bytes(raw_cl, &mut out)
+            .expect("valid http")
+            .expect("complete");
+        assert_eq!(rep.status_code, 200);
+        assert_eq!(&out[..rep.body_len], b"STAGE19-SDK-LIVE-OK");
+
+        let raw_ch =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7;ext=1\r\nNETPULS\r\n5\r\nE-200\r\n0\r\n\r\n";
+        let rep2 = parse_http_response_bytes(raw_ch, &mut out)
+            .expect("valid chunked")
+            .expect("complete chunked");
+        assert!(rep2.chunked);
+        assert_eq!(&out[..rep2.body_len], b"NETPULSE-200");
     }
 }

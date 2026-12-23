@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "liberate-sdk",
     "apps/calc-pad",
+    "apps/net-pulse",
     "services/vfsd",
     "services/netd",
 ]

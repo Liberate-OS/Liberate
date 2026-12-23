@@ -1,0 +1,8 @@
+[package]
+name = "net-pulse"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+liberate-sdk = { path = "../../liberate-sdk" }
