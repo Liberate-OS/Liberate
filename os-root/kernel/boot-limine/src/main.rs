@@ -996,7 +996,7 @@ mod rv32_boot {
 
     fn load_rv32_bootpack(
         font_out: &mut [BootFontModule; 4],
-        pkg_out: &mut [BootPackageModule<'static>; 8],
+        pkg_out: &mut [BootPackageModule<'static>; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES],
     ) -> (usize, usize, u32) {
         // SAFETY: VA 0xCC00_0000..0xCE00_0000 已於 RV32_KERNEL_ROOT_PT 映射為唯讀 32 MiB 視窗，
         // 對應 PA 0x8C00_0000..0x8E00_0000 且自 Usable RAM 切離，整個核心生命週期唯讀不變。
@@ -1179,7 +1179,7 @@ mod s390x_boot {
     fn load_s390x_bootpack(
         ram_bytes: u64,
         font_out: &mut [BootFontModule; 4],
-        pkg_out: &mut [BootPackageModule<'static>; 8],
+        pkg_out: &mut [BootPackageModule<'static>; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES],
     ) -> (usize, usize, u32) {
         let bp_end = (S390X_BOOTPACK_PADDR + S390X_BOOTPACK_MAX_BYTES) as u64;
         if ram_bytes < bp_end {
