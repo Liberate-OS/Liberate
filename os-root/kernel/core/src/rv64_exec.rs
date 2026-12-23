@@ -1176,7 +1176,7 @@ fn step_rv64_slice_inner<
                     cpu.pc = next_pc;
 
                     let use_linux = match abi_mode {
-                        SyscallAbiMode::LiberateNative => false,
+                        SyscallAbiMode::LiberateNative => service_trap.is_none() && nr >= 17,
                         SyscallAbiMode::StrictLinuxPosix => true,
                         SyscallAbiMode::HybridLinux => nr >= 17,
                     };

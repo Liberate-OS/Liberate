@@ -596,6 +596,273 @@ pub fn transfer_cap(
 }
 
 
+
+/// 供終端機 `net-caps` 與桌面管理介面檢視之單一 `NetAccess` 能力快照
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NetCapSnapshot {
+    pub handle: CapHandle,
+    pub slot: u16,
+    pub rights: CapRights,
+    pub policy: NetCapPolicy,
+}
+
+impl NetCapPolicy {
+    pub const fn policy_protos(&self) -> NetProtoMask {
+        self.proto_mask
+    }
+
+    pub const fn policy_prefix_ipv4(&self) -> [u8; 4] {
+        self.allowed_ipv4
+    }
+
+    pub const fn policy_prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    pub const fn policy_port_min(&self) -> u16 {
+        self.port_min
+    }
+
+    pub const fn policy_port_max(&self) -> u16 {
+        self.port_max
+    }
+}
+
+fn parse_ipv4_octets_strict(s: &str) -> Result<[u8; 4], &'static str> {
+    let mut out = [0u8; 4];
+    let mut count = 0usize;
+    for part in s.split('.') {
+        if count >= 4 || part.is_empty() {
+            return Err("invalid IPv4 address");
+        }
+        out[count] = part.parse::<u8>().map_err(|_| "invalid IPv4 octet")?;
+        count += 1;
+    }
+    if count != 4 {
+        return Err("invalid IPv4 address");
+    }
+    Ok(out)
+}
+
+fn parse_port_range_token(tok: &str) -> Result<(u16, u16), &'static str> {
+    if tok.is_empty() || tok == "*" || tok.eq_ignore_ascii_case("any") {
+        return Ok((1, u16::MAX));
+    }
+    let sep = tok.find('-').or_else(|| tok.find(':'));
+    if let Some(pos) = sep {
+        let lo = tok[..pos]
+            .parse::<u16>()
+            .map_err(|_| "invalid min port")?;
+        let hi = tok[pos + 1..]
+            .parse::<u16>()
+            .map_err(|_| "invalid max port")?;
+        if lo == 0 || lo > hi {
+            return Err("port range must satisfy 1 <= min <= max");
+        }
+        Ok((lo, hi))
+    } else {
+        let p = tok.parse::<u16>().map_err(|_| "invalid port")?;
+        if p == 0 {
+            return Err("port must be between 1 and 65535");
+        }
+        Ok((p, p))
+    }
+}
+
+fn parse_proto_mask_token(tok: &str) -> Result<NetProtoMask, &'static str> {
+    if tok.is_empty() {
+        return Ok(NetProtoMask::TCP_CONNECT
+            .union(NetProtoMask::UDP)
+            .union(NetProtoMask::DNS));
+    }
+    let mut mask = NetProtoMask::NONE;
+    for item in tok.split(&[',', '+', '|'][..]) {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.eq_ignore_ascii_case("tcp") || t.eq_ignore_ascii_case("tcp-connect") {
+            mask = mask.union(NetProtoMask::TCP_CONNECT);
+        } else if t.eq_ignore_ascii_case("listen") || t.eq_ignore_ascii_case("tcp-listen") {
+            mask = mask.union(NetProtoMask::TCP_LISTEN);
+        } else if t.eq_ignore_ascii_case("udp") {
+            mask = mask.union(NetProtoMask::UDP);
+        } else if t.eq_ignore_ascii_case("dns") {
+            mask = mask.union(NetProtoMask::DNS);
+        } else if t.eq_ignore_ascii_case("icmp") || t.eq_ignore_ascii_case("ping") {
+            mask = mask.union(NetProtoMask::ICMP);
+        } else if t.eq_ignore_ascii_case("outbound") || t.eq_ignore_ascii_case("default") {
+            mask = mask.union(NetProtoMask::OUTBOUND_DEFAULT);
+        } else if t == "*" || t.eq_ignore_ascii_case("all") {
+            mask = mask.union(NetProtoMask::ALL);
+        } else {
+            return Err("unknown protocol (expected tcp,udp,dns,icmp,listen,all)");
+        }
+    }
+    if mask.is_empty() {
+        return Err("empty protocol mask");
+    }
+    Ok(mask)
+}
+
+/// 解析 `net-grant` 權限描述字串：`<ip[/prefix]|ip:port|any> [port|min-max|any] [tcp,udp,dns,icmp]`
+pub fn parse_net_cap_spec(spec: &str) -> Result<NetCapPolicy, &'static str> {
+    let mut parts = spec.split_ascii_whitespace();
+    let Some(addr_tok) = parts.next() else {
+        return Err("missing target IPv4/CIDR");
+    };
+    let second_tok = parts.next();
+    let third_tok = parts.next();
+    if parts.next().is_some() {
+        return Err("too many arguments for net-grant");
+    }
+
+    let mut inline_ports: Option<(u16, u16)> = None;
+    let (raw_ip, prefix_len) = if addr_tok == "*"
+        || addr_tok.eq_ignore_ascii_case("any")
+        || addr_tok == "0.0.0.0/0"
+    {
+        ([0, 0, 0, 0], 0u8)
+    } else if let Some(slash) = addr_tok.find('/') {
+        let ip = parse_ipv4_octets_strict(&addr_tok[..slash])?;
+        let plen = addr_tok[slash + 1..]
+            .parse::<u8>()
+            .map_err(|_| "invalid CIDR prefix length")?;
+        if plen > 32 {
+            return Err("CIDR prefix length must be 0..=32");
+        }
+        (ip, plen)
+    } else if let Some(colon) = addr_tok.find(':') {
+        let ip = parse_ipv4_octets_strict(&addr_tok[..colon])?;
+        inline_ports = Some(parse_port_range_token(&addr_tok[colon + 1..])?);
+        (ip, 32u8)
+    } else {
+        (parse_ipv4_octets_strict(addr_tok)?, 32u8)
+    };
+
+    let mask_u32 = if prefix_len == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix_len)
+    };
+    let norm_ip = (u32::from_be_bytes(raw_ip) & mask_u32).to_be_bytes();
+
+    let default_protos = NetProtoMask::TCP_CONNECT
+        .union(NetProtoMask::UDP)
+        .union(NetProtoMask::DNS);
+
+    let ((port_min, port_max), protos) = if let Some(ports) = inline_ports {
+        if third_tok.is_some() {
+            return Err("ports already specified in ip:port");
+        }
+        let pr = match second_tok {
+            Some(t) => parse_proto_mask_token(t)?,
+            None => default_protos,
+        };
+        (ports, pr)
+    } else {
+        match (second_tok, third_tok) {
+            (None, None) => ((1u16, u16::MAX), default_protos),
+            (Some(t1), None) => {
+                let looks_like_port = t1 == "*"
+                    || t1.eq_ignore_ascii_case("any")
+                    || t1.bytes().next().map(|b| b.is_ascii_digit()).unwrap_or(false);
+                if looks_like_port {
+                    (parse_port_range_token(t1)?, default_protos)
+                } else {
+                    ((1u16, u16::MAX), parse_proto_mask_token(t1)?)
+                }
+            }
+            (Some(t1), Some(t2)) => (parse_port_range_token(t1)?, parse_proto_mask_token(t2)?),
+            (None, Some(_)) => unreachable!(),
+        }
+    };
+
+    NetCapPolicy::new(protos, norm_ip, prefix_len, port_min, port_max).ok_or("invalid CIDR/port/proto policy")
+}
+
+impl CSpace {
+    /// 列出此 `CSpace` 內所有有效 `CapObject::NetAccess` 能力快照，回傳有效總數
+    pub fn list_net_caps(&self, out: &mut [NetCapSnapshot]) -> usize {
+        let mut total = 0usize;
+        for idx in 0..MAX_CAPS_PER_CSPACE {
+            let gen_val = self.entries[idx].generation;
+            if gen_val == 0 {
+                continue;
+            }
+            let cand = CapHandle::pack(self.cspace_id, idx as u16, gen_val);
+            let Ok(entry) = self.lookup(cand, CapRights::NONE) else {
+                continue;
+            };
+            if let CapObject::NetAccess(policy) = entry.object {
+                if total < out.len() {
+                    out[total] = NetCapSnapshot {
+                        handle: cand,
+                        slot: idx as u16,
+                        rights: entry.rights,
+                        policy,
+                    };
+                }
+                total += 1;
+            }
+        }
+        total
+    }
+
+    pub fn find_net_cap_by_slot(&self, slot_idx: usize) -> Option<CapHandle> {
+        let mut snaps = [NetCapSnapshot {
+            handle: CapHandle::NULL,
+            slot: 0,
+            rights: CapRights::NONE,
+            policy: NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap(),
+        }; MAX_CAPS_PER_CSPACE];
+        let n = self.list_net_caps(&mut snaps);
+        for s in &snaps[..n.min(MAX_CAPS_PER_CSPACE)] {
+            if (s.slot as usize) == slot_idx {
+                return Some(s.handle);
+            }
+        }
+        None
+    }
+
+    /// 核心監督器強制級聯撤銷指定 `NetAccess` 控制碼（即使該派生子能力本身未帶 `REVOKE` 權限位元）
+    pub fn force_revoke_net_cap(&mut self, target: CapHandle) -> Result<usize, CapError> {
+        let entry = self.lookup(target, CapRights::NONE)?;
+        let is_net = matches!(entry.object, CapObject::NetAccess(_));
+        if !is_net {
+            return Err(CapError::InvalidHandle);
+        }
+        let slot_idx = target.slot();
+        if slot_idx >= MAX_CAPS_PER_CSPACE {
+            return Err(CapError::InvalidHandle);
+        }
+        self.entries[slot_idx].rights = self.entries[slot_idx].rights.union(CapRights::REVOKE);
+        self.revoke(target)
+    }
+
+    /// 一次撤銷此 `CSpace` 內所有有效 `NetAccess` 網路能力，回傳總撤銷槽位數
+    pub fn revoke_all_net_caps(&mut self) -> usize {
+        let mut total_revoked = 0usize;
+        for _ in 0..MAX_CAPS_PER_CSPACE {
+            let mut one = [NetCapSnapshot {
+                handle: CapHandle::NULL,
+                slot: 0,
+                rights: CapRights::NONE,
+                policy: NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1)
+                    .unwrap(),
+            }; 1];
+            if self.list_net_caps(&mut one) == 0 {
+                break;
+            }
+            match self.force_revoke_net_cap(one[0].handle) {
+                Ok(n) if n > 0 => total_revoked += n,
+                _ => break,
+            }
+        }
+        total_revoked
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

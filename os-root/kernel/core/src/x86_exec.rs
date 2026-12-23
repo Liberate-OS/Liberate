@@ -1275,6 +1275,116 @@ pub fn step_x86_slice_with_net<
                     ip: insn_ip,
                 };
             }
+            // INT imm8 (0xCD)：支援 Liberate x86_64 原生 int 0x80 與受控 Socket ABI (nr >= 17)
+            0xCD => {
+                let vec_no = fetch_or_fault!(tlb.fetch_u8(&mut cur_pc, cpu.compat32), insn_ip);
+                cpu.rip = cur_pc;
+                if vec_no != 0x80 {
+                    return UserRunOutcome::Faulted {
+                        reason: TrapReason::IllegalInstruction,
+                        access: FaultAccessKind::Execute,
+                        fault_vaddr: insn_ip,
+                        ip: insn_ip,
+                    };
+                }
+                if cpu.compat32 {
+                    let nr = cpu.regs[0] & 0xFFFF_FFFF;
+                    let args = [
+                        cpu.regs[3] & 0xFFFF_FFFF,
+                        cpu.regs[1] & 0xFFFF_FFFF,
+                        cpu.regs[2] & 0xFFFF_FFFF,
+                        cpu.regs[6] & 0xFFFF_FFFF,
+                        cpu.regs[7] & 0xFFFF_FFFF,
+                        cpu.regs[5] & 0xFFFF_FFFF,
+                    ];
+                    let mem_view = X86LinuxMemView::<H, S> {
+                        space,
+                        _hal: core::marker::PhantomData,
+                    };
+                    match dispatch_linux_syscall_with_net(
+                        linux_ctx, cspace, 4, nr, args, host_tick, &mem_view, vfs, net,
+                    ) {
+                        LinuxSyscallOutcome::Continue(ret) => {
+                            cpu.regs[0] = (ret as u32) as u64;
+                            continue;
+                        }
+                        LinuxSyscallOutcome::Yielded(ret) => {
+                            cpu.regs[0] = (ret as u32) as u64;
+                            return UserRunOutcome::Yielded;
+                        }
+                        LinuxSyscallOutcome::Exited(code) => {
+                            return UserRunOutcome::Exited(code);
+                        }
+                    }
+                } else {
+                    let nr = cpu.regs[0];
+                    let args = [
+                        cpu.regs[7],
+                        cpu.regs[6],
+                        cpu.regs[2],
+                        cpu.regs[10],
+                        cpu.regs[8],
+                        cpu.regs[9],
+                    ];
+                    let use_linux = match abi_mode {
+                        SyscallAbiMode::LiberateNative => nr >= 17,
+                        SyscallAbiMode::StrictLinuxPosix => true,
+                        SyscallAbiMode::HybridLinux => {
+                            nr >= 17 || matches!(nr, 0 | 1 | 2 | 3 | 5 | 8 | 9 | 10 | 11 | 12 | 16)
+                        }
+                    };
+                    if use_linux {
+                        let mem_view = X86LinuxMemView::<H, S> {
+                            space,
+                            _hal: core::marker::PhantomData,
+                        };
+                        match dispatch_linux_syscall_with_net(
+                            linux_ctx, cspace, 1, nr, args, host_tick, &mem_view, vfs, net,
+                        ) {
+                            LinuxSyscallOutcome::Continue(ret) => {
+                                cpu.regs[0] = ret as u64;
+                                continue;
+                            }
+                            LinuxSyscallOutcome::Yielded(ret) => {
+                                cpu.regs[0] = ret as u64;
+                                return UserRunOutcome::Yielded;
+                            }
+                            LinuxSyscallOutcome::Exited(code) => {
+                                return UserRunOutcome::Exited(code);
+                            }
+                        }
+                    } else {
+                        match SyscallId::from_raw(nr) {
+                            Some(SyscallId::Yield) => {
+                                cpu.regs[0] = 0;
+                                return UserRunOutcome::Yielded;
+                            }
+                            Some(SyscallId::ThreadExit) => {
+                                return UserRunOutcome::Exited(args[0] as i64);
+                            }
+                            Some(SyscallId::CapInspect) => {
+                                cpu.regs[0] = match args[0] {
+                                    USER_ABI_INSPECT_HEAP_BASE => USER_ABI_HEAP_VADDR,
+                                    USER_ABI_INSPECT_HEAP_SIZE => USER_ABI_HEAP_SIZE,
+                                    USER_ABI_INSPECT_STACK_TOP => cpu.stack_top,
+                                    USER_ABI_INSPECT_MAILBOX_BASE => USER_ABI_MAILBOX_VADDR,
+                                    USER_ABI_INSPECT_CANVAS_BASE => USER_ABI_CANVAS_VADDR,
+                                    _ => 0,
+                                };
+                                continue;
+                            }
+                            Some(SyscallId::DebugPing) => {
+                                cpu.regs[0] = args[1].wrapping_add(0x15B);
+                                continue;
+                            }
+                            _ => {
+                                cpu.regs[0] = 0;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             // Two-byte 0x0F opcodes
             0x0F => {
                 let op2 = fetch_or_fault!(tlb.fetch_u8(&mut cur_pc, cpu.compat32), insn_ip);
@@ -1292,7 +1402,7 @@ pub fn step_x86_slice_with_net<
                         ];
                         cpu.rip = cur_pc;
                         let use_linux = match abi_mode {
-                            SyscallAbiMode::LiberateNative => false,
+                            SyscallAbiMode::LiberateNative => nr >= 17,
                             SyscallAbiMode::StrictLinuxPosix => true,
                             SyscallAbiMode::HybridLinux => {
                                 nr >= 17

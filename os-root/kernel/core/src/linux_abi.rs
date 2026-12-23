@@ -128,6 +128,7 @@ pub enum LinuxSyscallOp {
     Write,
     Open,
     Close,
+    CloseRange,
     Fstat,
     Lseek,
     Brk,
@@ -211,6 +212,7 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             262 => LinuxSyscallOp::NewFstatAt,
             271 => LinuxSyscallOp::Ppoll,
             318 => LinuxSyscallOp::GetRandom,
+            436 => LinuxSyscallOp::CloseRange,
             _ => LinuxSyscallOp::Unknown(nr),
         },
         // AArch64 (2)、RISC-V 64 (3)、RISC-V 32 (6)、LoongArch64 (9) 與 s390x (10)
@@ -266,6 +268,7 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             371 if arch_id == 10 => LinuxSyscallOp::RecvFrom,
             373 if arch_id == 10 => LinuxSyscallOp::Shutdown,
             414 => LinuxSyscallOp::Ppoll,
+            436 => LinuxSyscallOp::CloseRange,
             _ => LinuxSyscallOp::Unknown(nr),
         },
         // 32-bit x86 (4) 傳統 socketcall 與直連 socket ABI
@@ -285,6 +288,7 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             369 => LinuxSyscallOp::SendTo,
             371 => LinuxSyscallOp::RecvFrom,
             373 => LinuxSyscallOp::Shutdown,
+            436 => LinuxSyscallOp::CloseRange,
             _ => LinuxSyscallOp::Unknown(nr),
         },
         _ => LinuxSyscallOp::Unknown(nr),
@@ -918,6 +922,32 @@ pub fn dispatch_linux_syscall_with_net<
                 _ => {}
             }
             LinuxSyscallOutcome::Continue(0)
+        }
+        LinuxSyscallOp::CloseRange => {
+            let first = args[0];
+            let last = args[1];
+            let flags = args[2];
+            if flags != 0 || first > last {
+                LinuxSyscallOutcome::Continue(LINUX_EINVAL)
+            } else {
+                let hi = last.min(64);
+                if first <= hi {
+                    for fd in first..=hi {
+                        let _ = dispatch_linux_syscall_with_net(
+                            state,
+                            cspace,
+                            3,
+                            57,
+                            [fd, 0, 0, 0, 0, 0],
+                            host_tick,
+                            mem,
+                            vfs,
+                            net,
+                        );
+                    }
+                }
+                LinuxSyscallOutcome::Continue(0)
+            }
         }
         LinuxSyscallOp::Read => {
             let fd = args[0] as usize;

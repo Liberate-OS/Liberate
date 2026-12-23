@@ -237,6 +237,17 @@ pub struct NetTcpConnectOutcome {
     pub poll_flags: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetHttpStreamOutcome {
+    pub status_code: u16,
+    pub server_ip: [u8; 4],
+    pub port: u16,
+    pub chunked: bool,
+    pub body: alloc::vec::Vec<u8>,
+    pub blake3_digest: [u8; 32],
+    pub rtt_ms: u32,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NetTcpPollStatus {
     pub flags: u16,
@@ -1527,6 +1538,454 @@ impl NetServiceSupervisor {
         hdr.owner_id = owner_pid;
         let rep = self.call_rpc_no_replay::<H, A, B>(hdr, &[], backend, alloc)?;
         Ok(rep.result_u32)
+    }
+
+    /// 階段 19B-1：基於多槽位 TCP 池之分塊串流 HTTP/1.1 下載器（支援超過單次 SHM 上限之大型 `.lbp` 套件、`chunked` 編碼與增量 BLAKE3 雜湊）
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_get_streaming<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        url: &str,
+        max_body_bytes: usize,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetHttpStreamOutcome, NetServiceError> {
+        use alloc::vec::Vec;
+        let trimmed = url.trim();
+        let no_frag = match trimmed.find('#') {
+            Some(idx) => &trimmed[..idx],
+            None => trimmed,
+        };
+        if no_frag.len() < 8 || !no_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+            return Err(NetServiceError::InvalidArg);
+        }
+        let rest = &no_frag[7..];
+        if rest.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err(NetServiceError::InvalidArg);
+        }
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if authority.is_empty() {
+            return Err(NetServiceError::InvalidArg);
+        }
+        let (host, port) = match authority.rfind(':') {
+            Some(colon) => {
+                let h = &authority[..colon];
+                let p_str = &authority[colon + 1..];
+                let p: u16 = p_str
+                    .parse::<u16>()
+                    .map_err(|_| NetServiceError::InvalidArg)?;
+                if p == 0 {
+                    return Err(NetServiceError::InvalidArg);
+                }
+                (h, p)
+            }
+            None => (authority, 80u16),
+        };
+        if host.is_empty() || host.len() > 96 {
+            return Err(NetServiceError::InvalidArg);
+        }
+
+        fn parse_ipv4_lit(s: &str) -> Option<[u8; 4]> {
+            let mut out = [0u8; 4];
+            let mut idx = 0usize;
+            for part in s.split('.') {
+                if idx >= 4 || part.is_empty() {
+                    return None;
+                }
+                out[idx] = part.parse::<u8>().ok()?;
+                idx += 1;
+            }
+            if idx == 4 { Some(out) } else { None }
+        }
+
+        let start_ms = backend.query_info().map(|i| i.now_ms).unwrap_or(now_ms);
+        let server_ip = match parse_ipv4_lit(host) {
+            Some(ip) => ip,
+            None => {
+                self.dns_query_a::<H, A, B>(host, start_ms, polls_per_try, backend, alloc)?.resolved_ipv4
+            }
+        };
+
+        let conn = self
+            .tcp_connect_for_owner::<H, A, B>(
+                0,
+                server_ip,
+                port,
+                false,
+                start_ms,
+                polls_per_try,
+                max_retries,
+                backend,
+                alloc,
+            )?
+            .conn;
+
+        let mut req_bytes = Vec::with_capacity(128 + path.len() + host.len());
+        req_bytes.extend_from_slice(b"GET ");
+        req_bytes.extend_from_slice(path.as_bytes());
+        req_bytes.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        req_bytes.extend_from_slice(host.as_bytes());
+        req_bytes.extend_from_slice(b"\r\nUser-Agent: LiberateOS/19B\r\nConnection: close\r\n\r\n");
+
+        if let Err(e) = self.tcp_send_for_owner::<H, A, B>(
+            0,
+            conn,
+            &req_bytes,
+            false,
+            polls_per_try,
+            max_retries,
+            backend,
+            alloc,
+        ) {
+            let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+            return Err(e);
+        }
+
+        let mut rx_chunk = alloc::vec![0u8; 4096];
+        let mut hdr_buf: Vec<u8> = Vec::with_capacity(512);
+        let hdr_end = loop {
+            if let Some(pos) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if hdr_buf.len() >= 8192 {
+                let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                return Err(NetServiceError::HttpBadResponse);
+            }
+            match self.tcp_recv_for_owner::<H, A, B>(
+                0,
+                conn,
+                &mut rx_chunk,
+                false,
+                polls_per_try,
+                backend,
+                alloc,
+            ) {
+                Ok(out) => {
+                    if out.data_len == 0 {
+                        let _ = self
+                            .tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                        return Err(NetServiceError::HttpBadResponse);
+                    }
+                    hdr_buf.extend_from_slice(&rx_chunk[..out.data_len]);
+                }
+                Err(e) => {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(e);
+                }
+            }
+        };
+
+        let hdr_text = match core::str::from_utf8(&hdr_buf[..hdr_end]) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                return Err(NetServiceError::HttpBadResponse);
+            }
+        };
+        let mut lines = hdr_text.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        if !status_line.starts_with("HTTP/1.") {
+            let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+            return Err(NetServiceError::HttpBadResponse);
+        }
+        let status_code = match status_line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            Some(code) => code,
+            None => {
+                let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                return Err(NetServiceError::HttpBadResponse);
+            }
+        };
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        for line in lines {
+            if let Some(colon) = line.find(':') {
+                let k = line[..colon].trim();
+                let v = line[colon + 1..].trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    let cl = match v.parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            let _ = self.tcp_close_for_owner::<H, A, B>(
+                                0, conn, true, 16, 1, backend, alloc,
+                            );
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                    };
+                    if cl > max_body_bytes {
+                        let _ = self.tcp_close_for_owner::<H, A, B>(
+                            0, conn, true, 16, 1, backend, alloc,
+                        );
+                        return Err(NetServiceError::BufferTooSmall);
+                    }
+                    content_length = Some(cl);
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.as_bytes()
+                        .windows(7)
+                        .any(|w| w.eq_ignore_ascii_case(b"chunked"))
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum ChunkPhase {
+            Size { acc: usize, digits: u8 },
+            Ext { size: usize },
+            SizeLf { size: usize },
+            Data { rem: usize },
+            DataCr,
+            DataLf,
+            TrailerLineStart,
+            TrailerLine,
+            TrailerEndLf,
+            Done,
+        }
+
+        fn feed_chunked_bytes(
+            phase: &mut ChunkPhase,
+            mut src: &[u8],
+            body: &mut Vec<u8>,
+            hasher: &mut crate::crypto::Blake3Hasher,
+            max_body_bytes: usize,
+        ) -> Result<(), NetServiceError> {
+            while !src.is_empty() && *phase != ChunkPhase::Done {
+                match *phase {
+                    ChunkPhase::Size { mut acc, mut digits } => {
+                        let b = src[0];
+                        src = &src[1..];
+                        let nib = match b {
+                            b'0'..=b'9' => Some((b - b'0') as usize),
+                            b'a'..=b'f' => Some((b - b'a' + 10) as usize),
+                            b'A'..=b'F' => Some((b - b'A' + 10) as usize),
+                            _ => None,
+                        };
+                        if let Some(d) = nib {
+                            if digits >= 12 {
+                                return Err(NetServiceError::HttpBadResponse);
+                            }
+                            acc = acc
+                                .checked_mul(16)
+                                .and_then(|v| v.checked_add(d))
+                                .ok_or(NetServiceError::HttpBadResponse)?;
+                            digits += 1;
+                            *phase = ChunkPhase::Size { acc, digits };
+                        } else if b == b';' && digits > 0 {
+                            *phase = ChunkPhase::Ext { size: acc };
+                        } else if b == b'\r' && digits > 0 {
+                            *phase = ChunkPhase::SizeLf { size: acc };
+                        } else if b == b' ' || b == b'\t' {
+                            *phase = ChunkPhase::Size { acc, digits };
+                        } else {
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                    }
+                    ChunkPhase::Ext { size } => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b == b'\r' {
+                            *phase = ChunkPhase::SizeLf { size };
+                        }
+                    }
+                    ChunkPhase::SizeLf { size } => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b != b'\n' {
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                        if size == 0 {
+                            *phase = ChunkPhase::TrailerLineStart;
+                        } else {
+                            if body.len().saturating_add(size) > max_body_bytes {
+                                return Err(NetServiceError::BufferTooSmall);
+                            }
+                            *phase = ChunkPhase::Data { rem: size };
+                        }
+                    }
+                    ChunkPhase::Data { rem } => {
+                        let take = rem.min(src.len());
+                        let part = &src[..take];
+                        hasher.update(part);
+                        body.extend_from_slice(part);
+                        src = &src[take..];
+                        if rem == take {
+                            *phase = ChunkPhase::DataCr;
+                        } else {
+                            *phase = ChunkPhase::Data { rem: rem - take };
+                        }
+                    }
+                    ChunkPhase::DataCr => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b != b'\r' {
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                        *phase = ChunkPhase::DataLf;
+                    }
+                    ChunkPhase::DataLf => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b != b'\n' {
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                        *phase = ChunkPhase::Size { acc: 0, digits: 0 };
+                    }
+                    ChunkPhase::TrailerLineStart => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b == b'\r' {
+                            *phase = ChunkPhase::TrailerEndLf;
+                        } else {
+                            *phase = ChunkPhase::TrailerLine;
+                        }
+                    }
+                    ChunkPhase::TrailerLine => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b == b'\n' {
+                            *phase = ChunkPhase::TrailerLineStart;
+                        }
+                    }
+                    ChunkPhase::TrailerEndLf => {
+                        let b = src[0];
+                        src = &src[1..];
+                        if b != b'\n' {
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                        *phase = ChunkPhase::Done;
+                    }
+                    ChunkPhase::Done => break,
+                }
+            }
+            Ok(())
+        }
+
+        let mut body: Vec<u8> = Vec::with_capacity(content_length.unwrap_or(4096).min(65536));
+        let mut hasher = crate::crypto::Blake3Hasher::new();
+        let mut cphase = ChunkPhase::Size { acc: 0, digits: 0 };
+
+        let initial_body = &hdr_buf[hdr_end + 4..];
+        if !initial_body.is_empty() {
+            if is_chunked {
+                if let Err(e) =
+                    feed_chunked_bytes(&mut cphase, initial_body, &mut body, &mut hasher, max_body_bytes)
+                {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(e);
+                }
+            } else {
+                let limit = content_length.unwrap_or(max_body_bytes);
+                let take = initial_body.len().min(limit);
+                if take > max_body_bytes {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(NetServiceError::BufferTooSmall);
+                }
+                hasher.update(&initial_body[..take]);
+                body.extend_from_slice(&initial_body[..take]);
+            }
+        }
+
+        loop {
+            if is_chunked {
+                if cphase == ChunkPhase::Done {
+                    break;
+                }
+            } else if let Some(cl) = content_length {
+                if body.len() >= cl {
+                    break;
+                }
+            }
+
+            match self.tcp_recv_for_owner::<H, A, B>(
+                0,
+                conn,
+                &mut rx_chunk,
+                false,
+                polls_per_try,
+                backend,
+                alloc,
+            ) {
+                Ok(out) => {
+                    if out.data_len == 0 {
+                        if is_chunked && cphase != ChunkPhase::Done {
+                            let _ = self.tcp_close_for_owner::<H, A, B>(
+                                0, conn, true, 16, 1, backend, alloc,
+                            );
+                            return Err(NetServiceError::HttpBadResponse);
+                        }
+                        if let Some(cl) = content_length {
+                            if body.len() < cl {
+                                let _ = self.tcp_close_for_owner::<H, A, B>(
+                                    0, conn, true, 16, 1, backend, alloc,
+                                );
+                                return Err(NetServiceError::HttpBadResponse);
+                            }
+                        }
+                        break;
+                    }
+                    let slice = &rx_chunk[..out.data_len];
+                    if is_chunked {
+                        if let Err(e) = feed_chunked_bytes(
+                            &mut cphase,
+                            slice,
+                            &mut body,
+                            &mut hasher,
+                            max_body_bytes,
+                        ) {
+                            let _ = self.tcp_close_for_owner::<H, A, B>(
+                                0, conn, true, 16, 1, backend, alloc,
+                            );
+                            return Err(e);
+                        }
+                    } else if let Some(cl) = content_length {
+                        let take = slice.len().min(cl - body.len());
+                        hasher.update(&slice[..take]);
+                        body.extend_from_slice(&slice[..take]);
+                    } else {
+                        if body.len().saturating_add(slice.len()) > max_body_bytes {
+                            let _ = self.tcp_close_for_owner::<H, A, B>(
+                                0, conn, true, 16, 1, backend, alloc,
+                            );
+                            return Err(NetServiceError::BufferTooSmall);
+                        }
+                        hasher.update(slice);
+                        body.extend_from_slice(slice);
+                    }
+                }
+                Err(e) => {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(e);
+                }
+            }
+        }
+
+        let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, false, 64, 2, backend, alloc);
+        let end_ms = backend.query_info().map(|i| i.now_ms).unwrap_or(start_ms);
+        let blake3_digest = hasher.finalize();
+
+        Ok(NetHttpStreamOutcome {
+            status_code,
+            server_ip,
+            port,
+            chunked: is_chunked,
+            body,
+            blake3_digest,
+            rtt_ms: end_ms.saturating_sub(start_ms) as u32,
+        })
     }
 
     pub fn http_get<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(

@@ -184,9 +184,10 @@ pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallActi
     {
         let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
         let route_to_linux = match st.abi_mode {
-            SyscallAbiMode::LiberateNative => false,
+            SyscallAbiMode::LiberateNative | SyscallAbiMode::HybridLinux => {
+                matches!(st.arch_id, 1 | 2 | 3 | 6 | 9 | 10) && nr >= 17
+            }
             SyscallAbiMode::StrictLinuxPosix => true,
-            SyscallAbiMode::HybridLinux => (st.arch_id == 2 || st.arch_id == 3 || st.arch_id == 6 || st.arch_id == 9 || st.arch_id == 10) && nr >= 17,
         };
         if route_to_linux {
             st.pending_nr = nr;
@@ -2632,6 +2633,46 @@ impl UserWindowProcessManager {
     }
 
     /// 啟動一個獨立頁表、W^X 程式碼保護與 256KiB 共享 VMO 畫布的 User-Space 視窗行程（內建預設負載）
+    pub fn iter_active(&self) -> impl Iterator<Item = &SandboxWindowProcess> {
+        self.procs.iter().filter_map(|s| s.as_ref())
+    }
+
+    pub fn list_window_net_caps(
+        &self,
+        window_id: u32,
+        out: &mut [crate::cspace::NetCapSnapshot],
+    ) -> Option<usize> {
+        self.find_by_window(window_id)
+            .map(|p| p.cspace.list_net_caps(out))
+    }
+
+    pub fn find_window_net_cap_by_slot(
+        &self,
+        window_id: u32,
+        slot_idx: usize,
+    ) -> Option<CapHandle> {
+        self.find_by_window(window_id)
+            .and_then(|p| p.cspace.find_net_cap_by_slot(slot_idx))
+    }
+
+    pub fn force_revoke_window_net_access(
+        &mut self,
+        window_id: u32,
+        cap: CapHandle,
+    ) -> Result<usize, CapError> {
+        let Some(p) = self.find_by_window_mut(window_id) else {
+            return Err(CapError::InvalidHandle);
+        };
+        p.cspace.force_revoke_net_cap(cap)
+    }
+
+    pub fn revoke_all_window_net_access(&mut self, window_id: u32) -> Result<usize, CapError> {
+        let Some(p) = self.find_by_window_mut(window_id) else {
+            return Err(CapError::InvalidHandle);
+        };
+        Ok(p.cspace.revoke_all_net_caps())
+    }
+
     pub fn pid_by_window(&self, window_id: u32) -> Option<u32> {
         self.find_by_window(window_id).map(|p| p.pid)
     }

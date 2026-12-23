@@ -1264,6 +1264,22 @@ impl LiveDesktopSession {
                         url,
                     );
                 }
+                VfsShellOp::NetCapsTerm => {
+                    self.handle_terminal_net_caps::<H>(req.path_str());
+                }
+                VfsShellOp::NetGrantTerm => {
+                    let spec = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_net_grant::<H>(req.path_str(), spec);
+                }
+                VfsShellOp::NetRevokeTerm => {
+                    let target = core::str::from_utf8(req.data_bytes()).unwrap_or("all");
+                    self.handle_terminal_net_revoke::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                        target,
+                    );
+                }
                 VfsShellOp::NetCrashTerm => {
                     self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
                 }
@@ -1593,6 +1609,623 @@ impl LiveDesktopSession {
                 );
                 Self::net_term_log_line::<H>(&l);
                 self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn format_proto_mask_short(mask: crate::cspace::NetProtoMask) -> alloc::string::String {
+        use crate::cspace::NetProtoMask;
+        let mut s = alloc::string::String::new();
+        for (bit, name) in [
+            (NetProtoMask::TCP_CONNECT, "tcp"),
+            (NetProtoMask::UDP, "udp"),
+            (NetProtoMask::DNS, "dns"),
+            (NetProtoMask::ICMP, "icmp"),
+            (NetProtoMask::TCP_LISTEN, "listen"),
+        ] {
+            if mask.contains(bit) {
+                if !s.is_empty() {
+                    s.push(',');
+                }
+                s.push_str(name);
+            }
+        }
+        if s.is_empty() {
+            s.push_str("none");
+        }
+        s
+    }
+
+    fn handle_terminal_net_caps<H: ArchHal>(&mut self, wid_arg: &str) {
+        use crate::cspace::{CapHandle, CapRights, NetCapPolicy, NetCapSnapshot, NetProtoMask, MAX_CAPS_PER_CSPACE};
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let trimmed = wid_arg.trim();
+        let filter_wid: Option<u32> = if trimmed.is_empty()
+            || trimmed == "/"
+            || trimmed.eq_ignore_ascii_case("all")
+        {
+            None
+        } else {
+            match trimmed.parse::<u32>() {
+                Ok(w) => Some(w),
+                Err(_) => {
+                    let mut err = TermLine::with_tone(TermLineTone::Error);
+                    let _ = core::fmt::Write::write_str(
+                        &mut err,
+                        "net-caps: window_id must be a positive integer",
+                    );
+                    self.shell.terminal_mut_push_line(err);
+                    self.dirty.mark_full();
+                    return;
+                }
+            }
+        };
+
+        let dummy_pol =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap();
+        let mut rows: alloc::vec::Vec<(
+            u32,
+            u32,
+            &'static str,
+            usize,
+            alloc::vec::Vec<NetCapSnapshot>,
+        )> = alloc::vec::Vec::new();
+
+        for p in self.sandbox_mgr.iter_active() {
+            if let Some(target_w) = filter_wid {
+                if p.window_id != target_w {
+                    continue;
+                }
+            }
+            let mut buf = [NetCapSnapshot {
+                handle: CapHandle::NULL,
+                slot: 0,
+                rights: CapRights::NONE,
+                policy: dummy_pol,
+            }; MAX_CAPS_PER_CSPACE];
+            let n = p.cspace.list_net_caps(&mut buf).min(MAX_CAPS_PER_CSPACE);
+            let mut caps = alloc::vec::Vec::with_capacity(n);
+            caps.extend_from_slice(&buf[..n]);
+            let tcp_open = self.net_sup.owner_tcp_count(p.pid);
+            rows.push((p.window_id, p.pid, p.guest_arch.label(), tcp_open, caps));
+        }
+
+        if rows.is_empty() {
+            let mut l = TermLine::with_tone( if filter_wid.is_some() {
+                TermLineTone::Error
+            } else {
+                TermLineTone::Muted
+            });
+            if let Some(w) = filter_wid {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("net-caps: sandbox window #{} not found", w),
+                );
+            } else {
+                let _ = core::fmt::Write::write_str(&mut l, "net-caps: no active sandbox windows");
+            }
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        for (wid, pid, arch_lbl, tcp_open, caps) in rows {
+            let mut hdr = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut hdr,
+                format_args!(
+                    "win #{} (pid={}, arch={}, tcp_open={}): {} net cap(s)",
+                    wid,
+                    pid,
+                    arch_lbl,
+                    tcp_open,
+                    caps.len()
+                ),
+            );
+            Self::net_term_log_line::<H>(&hdr);
+            self.shell.terminal_mut_push_line(hdr);
+
+            if caps.is_empty() {
+                let mut m = TermLine::with_tone(TermLineTone::Muted);
+                let _ = core::fmt::Write::write_str(
+                    &mut m,
+                    "  (default-deny: no NetAccess capabilities granted)",
+                );
+                self.shell.terminal_mut_push_line(m);
+            } else {
+                for s in caps {
+                    let ip = s.policy.policy_prefix_ipv4();
+                    let plen = s.policy.policy_prefix_len();
+                    let pmin = s.policy.policy_port_min();
+                    let pmax = s.policy.policy_port_max();
+                    let proto_s = Self::format_proto_mask_short(s.policy.policy_protos());
+                    let mut cl = TermLine::with_tone(TermLineTone::Normal);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut cl,
+                        format_args!(
+                            "  [slot {}] 0x{:016x} {}.{}.{}.{}/{} ports={}-{} proto={}",
+                            s.slot,
+                            s.handle.raw(),
+                            ip[0],
+                            ip[1],
+                            ip[2],
+                            ip[3],
+                            plen,
+                            pmin,
+                            pmax,
+                            proto_s
+                        ),
+                    );
+                    Self::net_term_log_line::<H>(&cl);
+                    self.shell.terminal_mut_push_line(cl);
+                }
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_grant<H: ArchHal>(&mut self, wid_str: &str, spec_str: &str) {
+        use crate::cspace::{parse_net_cap_spec, CapError, CapRights};
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let Ok(wid) = wid_str.trim().parse::<u32>() else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "net-grant: invalid window ID");
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+
+        let policy = match parse_net_cap_spec(spec_str) {
+            Ok(p) => p,
+            Err(msg) => {
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ =
+                    core::fmt::Write::write_fmt(&mut err, format_args!("net-grant: {}", msg));
+                Self::net_term_log_line::<H>(&err);
+                self.shell.terminal_mut_push_line(err);
+                self.dirty.mark_full();
+                return;
+            }
+        };
+
+        let rights = CapRights::SEND
+            .union(CapRights::RECV)
+            .union(CapRights::DERIVE)
+            .union(CapRights::REVOKE);
+
+        match self.grant_sandbox_net_access(wid, policy, rights) {
+            Ok(handle) => {
+                let pid = self.sandbox_mgr.pid_by_window(wid).unwrap_or(0);
+                let ip = policy.policy_prefix_ipv4();
+                let plen = policy.policy_prefix_len();
+                let pmin = policy.policy_port_min();
+                let pmax = policy.policy_port_max();
+                let proto_s = Self::format_proto_mask_short(policy.policy_protos());
+
+                let mut ok_l = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut ok_l,
+                    format_args!(
+                        "granted win #{} (pid={}) [slot {}] {}.{}.{}.{}/{} ports={}-{} proto={}",
+                        wid,
+                        pid,
+                        handle.slot(),
+                        ip[0],
+                        ip[1],
+                        ip[2],
+                        ip[3],
+                        plen,
+                        pmin,
+                        pmax,
+                        proto_s
+                    ),
+                );
+                Self::net_term_log_line::<H>(&ok_l);
+                self.shell.terminal_mut_push_line(ok_l);
+
+                let toast = alloc::format!(
+                    "已授權視窗 #{} 網路能力 ({}.{}.{}.{}/{} {}:{}-{})",
+                    wid, ip[0], ip[1], ip[2], ip[3], plen, proto_s, pmin, pmax
+                );
+                self.shell.notify_sandbox_toast(&toast, &mut self.dirty);
+            }
+            Err(e) => {
+                let msg = match e {
+                    CapError::InvalidHandle => "sandbox window not found",
+                    CapError::TableFull => "sandbox CSpace table full (max 24 caps)",
+                    _ => "capability mint rejected",
+                };
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut err,
+                    format_args!("net-grant win #{}: {}", wid, msg),
+                );
+                Self::net_term_log_line::<H>(&err);
+                self.shell.terminal_mut_push_line(err);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_net_revoke<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        wid_str: &str,
+        target_str: &str,
+    ) {
+        use crate::cspace::{CapHandle, CapRights, NetCapPolicy, NetCapSnapshot, NetProtoMask, MAX_CAPS_PER_CSPACE};
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let Ok(wid) = wid_str.trim().parse::<u32>() else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "net-revoke: invalid window ID");
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+
+        let Some(pid) = self.sandbox_mgr.pid_by_window(wid) else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(
+                &mut err,
+                format_args!("net-revoke: sandbox window #{} not found", wid),
+            );
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+
+        let target = target_str.trim();
+        let rev_res: Result<usize, &'static str> =
+            if target.is_empty() || target.eq_ignore_ascii_case("all") {
+                self.sandbox_mgr
+                    .revoke_all_window_net_access(wid)
+                    .map_err(|_| "failed to revoke window capabilities")
+            } else if let Some(hex_s) = target
+                .strip_prefix("0x")
+                .or_else(|| target.strip_prefix("0X"))
+            {
+                match u64::from_str_radix(hex_s, 16) {
+                    Ok(raw) => self
+                        .sandbox_mgr
+                        .force_revoke_window_net_access(wid, CapHandle::from_raw(raw))
+                        .map_err(|_| "stale or invalid capability handle"),
+                    Err(_) => Err("invalid hex capability handle"),
+                }
+            } else {
+                let slot_s = target.strip_prefix("slot:").unwrap_or(target);
+                match slot_s.parse::<usize>() {
+                    Ok(slot_idx) => match self.sandbox_mgr.find_window_net_cap_by_slot(wid, slot_idx)
+                    {
+                        Some(h) => self
+                            .sandbox_mgr
+                            .force_revoke_window_net_access(wid, h)
+                            .map_err(|_| "failed to revoke slot capability"),
+                        None => Err("no active NetAccess capability in specified slot"),
+                    },
+                    Err(_) => Err("expected 'all', slot index, or 0xHandle"),
+                }
+            };
+
+        let revoked_caps = match rev_res {
+            Ok(n) => n,
+            Err(msg) => {
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut err,
+                    format_args!("net-revoke win #{}: {}", wid, msg),
+                );
+                Self::net_term_log_line::<H>(&err);
+                self.shell.terminal_mut_push_line(err);
+                self.dirty.mark_full();
+                return;
+            }
+        };
+
+        let dummy_pol =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap();
+        let mut snap_probe = [NetCapSnapshot {
+            handle: CapHandle::NULL,
+            slot: 0,
+            rights: CapRights::NONE,
+            policy: dummy_pol,
+        }; MAX_CAPS_PER_CSPACE];
+        let remaining_caps = self
+            .sandbox_mgr
+            .list_window_net_caps(wid, &mut snap_probe)
+            .unwrap_or(0);
+
+        let mut closed_socks = 0u32;
+        if remaining_caps == 0 && self.net_sup.owner_tcp_count(pid) > 0 {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            };
+            closed_socks = self
+                .net_sup
+                .close_owner_sockets::<H, _, B>(pid, net_backend, &mut rt_alloc)
+                .unwrap_or(0);
+        }
+
+        let mut ok_l = TermLine::with_tone(TermLineTone::Accent);
+        let _ = core::fmt::Write::write_fmt(
+            &mut ok_l,
+            format_args!(
+                "revoked {} cap(s) on win #{} (pid={}, remaining_caps={}, closed_sockets={})",
+                revoked_caps, wid, pid, remaining_caps, closed_socks
+            ),
+        );
+        Self::net_term_log_line::<H>(&ok_l);
+        self.shell.terminal_mut_push_line(ok_l);
+
+        let toast = alloc::format!(
+            "已撤銷視窗 #{} 網路權限 (撤銷 {} 項，斷開 {} 條連線)",
+            wid, revoked_caps, closed_socks
+        );
+        self.shell.notify_sandbox_toast(&toast, &mut self.dirty);
+        self.dirty.mark_full();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_terminal_pkg_fetch<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+        net_backend: &mut B,
+        url: &str,
+        expected_blake3_hex: &str,
+        host_arch_id: u16,
+        now_s: u64,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.lbfs_mounted {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "pkg fetch: live LBFS disk not mounted");
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        if !self.net_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut l, "pkg fetch: user-space netd not active");
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        let start_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+        let dl_res = {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.net_sup.http_get_streaming::<H, _, B>(
+                url,
+                services_vfs_server::MAX_FILE_BYTES,
+                start_ms,
+                1024,
+                3,
+                net_backend,
+                &mut rt_alloc,
+            )
+        };
+
+        let rep = match dl_res {
+            Ok(r) => r,
+            Err(e) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!("pkg fetch failed: {}", Self::format_net_err(e)),
+                );
+                Self::net_term_log_line::<H>(&l);
+                self.shell.terminal_mut_push_line(l);
+                self.dirty.mark_full();
+                return;
+            }
+        };
+
+        if rep.status_code != 200 {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l,
+                format_args!("pkg fetch failed: HTTP status {}", rep.status_code),
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+        let mut b3_hex = [0u8; 64];
+        for (i, &byte) in rep.blake3_digest.iter().enumerate() {
+            b3_hex[i * 2] = HEX_LUT[(byte >> 4) as usize];
+            b3_hex[i * 2 + 1] = HEX_LUT[(byte & 0x0F) as usize];
+        }
+        let b3_str = core::str::from_utf8(&b3_hex).unwrap_or("");
+
+        if !expected_blake3_hex.is_empty() {
+            let pin = expected_blake3_hex.trim();
+            if pin.len() > 64 || !b3_str[..pin.len()].eq_ignore_ascii_case(pin) {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l,
+                    format_args!(
+                        "pkg fetch rejected: BLAKE3 mismatch (got {}..)",
+                        &b3_str[..16]
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l);
+                self.shell.terminal_mut_push_line(l);
+                self.dirty.mark_full();
+                return;
+            }
+        }
+
+        // 寫盤前於記憶體內先行驗證 LBP1 魔數與 BLAKE2s-256 尾部雜湊，防止損毀套件污染 LBFS
+        let min_lbp = services_vfs_server::LBP_HEADER_BYTES + services_vfs_server::LBP_TRAILER_BYTES;
+        if rep.body.len() < min_lbp || rep.body[0..4] != services_vfs_server::LBP_MAGIC {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "pkg fetch rejected: response is not a valid LBP1 package",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let payload_end = rep.body.len() - services_vfs_server::LBP_TRAILER_BYTES;
+        let calc_b2 = services_vfs_server::blake2s_256(&rep.body[..payload_end]);
+        let mut exp_b2 = [0u8; 32];
+        exp_b2.copy_from_slice(&rep.body[payload_end..]);
+        if !crate::crypto::ct_eq_32(&calc_b2, &exp_b2) {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "pkg fetch rejected: BLAKE2s-256 integrity mismatch",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        // 由 URL 尾段提取安全套件暫存檔名，落盤至 /apps/pkgs/<stem>.lbp
+        let url_no_q = url.split(&['?', '#'][..]).next().unwrap_or(url);
+        let url_leaf = url_no_q.rsplit('/').next().unwrap_or("fetched-pkg.lbp");
+        let raw_stem = url_leaf.strip_suffix(".lbp").unwrap_or(url_leaf);
+        let mut safe_stem = alloc::string::String::new();
+        for ch in raw_stem.chars() {
+            if (ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+                && safe_stem.len() < 24
+            {
+                safe_stem.push(ch);
+            }
+        }
+        if safe_stem.is_empty() || safe_stem.starts_with('.') {
+            safe_stem = alloc::string::String::from("fetched-pkg");
+        }
+        let stage_path = alloc::format!("/apps/pkgs/{}.lbp", safe_stem);
+
+        let _ = { let mut __ad = LbfsBlkAdapter(dev); self.dual_mkdir::<H, A, _>(alloc.as_deref_mut(), &mut __ad, "/apps", now_s) };
+        let _ = { let mut __ad = LbfsBlkAdapter(dev); self.dual_mkdir::<H, A, _>(alloc.as_deref_mut(), &mut __ad, "/apps/pkgs", now_s) };
+        let write_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_write_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &stage_path, &rep.body, now_s)
+        };
+        if write_res.is_err() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "pkg fetch failed: unable to stage .lbp to LBFS",
+            );
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        let mut scratch = alloc::vec![0u8; rep.body.len()];
+        let inst_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_install_lbp_from_path::<H, A, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                &stage_path,
+                &mut scratch,
+                host_arch_id,
+                now_s,
+            )
+        };
+
+        match inst_res {
+            Ok(info) => {
+                let g = self.active_vfs_generation();
+                self.shell.set_live_vfs_state(true, g, &mut self.dirty);
+                self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+
+                let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "fetched {} B from {}.{}.{}.{}:{}{} blake3={}.. ({}ms)",
+                        rep.body.len(),
+                        rep.server_ip[0],
+                        rep.server_ip[1],
+                        rep.server_ip[2],
+                        rep.server_ip[3],
+                        rep.port,
+                        if rep.chunked { " [chunked]" } else { "" },
+                        &b3_str[..16],
+                        rep.rtt_ms
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l1);
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "installed {} v{} [{}] -> {} ({} B, gen #{})",
+                        info.pkg_id_str(),
+                        info.pkg_ver_str(),
+                        info.arch_label(),
+                        info.bin_path_str(),
+                        info.binary_size,
+                        g
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l2);
+                self.shell.terminal_mut_push_line(l2);
+
+                if info.is_emulated_on(self.host_arch_id) {
+                    let host_lbl =
+                        abi::ipc_proto::TargetCpuArch::from_id(self.host_arch_id).label();
+                    let pkg_lbl = abi::ipc_proto::TargetCpuArch::from_id(info.arch_id).label();
+                    let toast = alloc::format!(
+                        "遠端跨架構套件已安裝 ({} -> {})：支援模擬執行",
+                        pkg_lbl, host_lbl
+                    );
+                    self.shell.notify_sandbox_toast(&toast, &mut self.dirty);
+                }
+            }
+            Err(e) => {
+                let _ = { let mut __ad = LbfsBlkAdapter(dev); self.dual_remove::<H, A, _>(alloc.as_deref_mut(), &mut __ad, &stage_path) };
+                let reason = match e {
+                    services_vfs_server::LbpError::IntegrityMismatch => {
+                        "BLAKE2s-256 integrity mismatch"
+                    }
+                    services_vfs_server::LbpError::ProtectedSystemPackage => {
+                        "cannot overwrite protected system app"
+                    }
+                    services_vfs_server::LbpError::InvalidMagic => "not a valid LBP1 package",
+                    _ => "invalid or corrupt .lbp package",
+                };
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut err,
+                    format_args!("pkg fetch install failed: {}", reason),
+                );
+                Self::net_term_log_line::<H>(&err);
+                self.shell.terminal_mut_push_line(err);
             }
         }
         self.dirty.mark_full();
@@ -2764,6 +3397,23 @@ impl LiveDesktopSession {
                     }
                     self.dirty.mark_full();
                 }
+                VfsShellOp::PkgFetchTerm => {
+                    let url = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    let expected_b3 = if req.path_len == 0 {
+                        ""
+                    } else {
+                        req.path_str().trim()
+                    };
+                    self.handle_terminal_pkg_fetch::<H, A, D, B>(
+                        alloc.as_deref_mut(),
+                        dev,
+                        net_backend,
+                        url,
+                        expected_b3,
+                        host_arch_id,
+                        now_s,
+                    );
+                }
                 VfsShellOp::PkgRemoveTerm => {
                     let pkg_id = p.trim().trim_start_matches('/');
                     let rm_res = {
@@ -2843,6 +3493,22 @@ impl LiveDesktopSession {
                         alloc.as_deref_mut(),
                         net_backend,
                         url,
+                    );
+                }
+                VfsShellOp::NetCapsTerm => {
+                    self.handle_terminal_net_caps::<H>(req.path_str());
+                }
+                VfsShellOp::NetGrantTerm => {
+                    let spec = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_net_grant::<H>(req.path_str(), spec);
+                }
+                VfsShellOp::NetRevokeTerm => {
+                    let target = core::str::from_utf8(req.data_bytes()).unwrap_or("all");
+                    self.handle_terminal_net_revoke::<H, A, B>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        req.path_str(),
+                        target,
                     );
                 }
                 VfsShellOp::NetCrashTerm => {
@@ -6957,5 +7623,1520 @@ mod tests {
 
         let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live, 0, "zero physical frame leak across sandbox + netd");
+    }
+
+    #[test]
+    fn verify_step19b1_pkg_fetch_streaming_27k_calcpad_lbp_blake3_tamper_and_hot_launch() {
+        use abi::ipc_proto::{AppPersonalityOrigin, LinuxDistroFlavor, TargetCpuArch};
+        use crate::crypto::blake3_hash;
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+        use std::collections::VecDeque;
+
+        struct Step19b1Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step19b1Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+
+        struct RamDisk19b1 {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl RamDisk19b1 {
+            fn new(n_sectors: usize) -> Self {
+                Self {
+                    sectors: alloc::vec![[0u8; 512]; n_sectors],
+                }
+            }
+        }
+        impl BlockDeviceIo for RamDisk19b1 {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = dst.len() / 512;
+                for i in 0..count {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = src.len() / 512;
+                for i in 0..count {
+                    self.sectors[start + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        fn ip_csum19(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        fn tcp_csum19(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(6u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        // 具備滑動視窗流控之模擬遠端 HTTP/1.1 套件倉庫伺服器（依客戶端 ACK 分段送出 27 KiB chunked .lbp）
+        struct RepoHttpNic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            srv_seq: u32,
+            exp_cli_seq: u32,
+            req_buf: Vec<u8>,
+            replied: bool,
+            tx_stream: Vec<u8>,
+            tx_offset: usize,
+            fin_sent: bool,
+            good_lbp: Vec<u8>,
+            tampered_lbp: Vec<u8>,
+        }
+        impl RepoHttpNic {
+            fn build_chunked_http(payload: &[u8]) -> Vec<u8> {
+                let mut out = Vec::from(
+                    &b"HTTP/1.1 200 OK\r\nContent-Type: application/x-liberate-lbp\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                );
+                for ch in payload.chunks(1097) {
+                    let hdr = alloc::format!("{:x};part=lbp\r\n", ch.len());
+                    out.extend_from_slice(hdr.as_bytes());
+                    out.extend_from_slice(ch);
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.extend_from_slice(b"0\r\nX-Repo: Liberate-19B1\r\n\r\n");
+                out
+            }
+
+            fn pump_window(&mut self, dmac: [u8; 6], sport: u16, cport: u16, cli_ack: u32) {
+                if !self.replied {
+                    return;
+                }
+                loop {
+                    let in_flight = self.srv_seq.wrapping_sub(cli_ack) as usize;
+                    if in_flight >= 3072 {
+                        break;
+                    }
+                    if self.tx_offset < self.tx_stream.len() {
+                        let end = (self.tx_offset + 1024).min(self.tx_stream.len());
+                        let chunk = self.tx_stream[self.tx_offset..end].to_vec();
+                        self.tx_offset = end;
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(chunk.len() as u32);
+                        self.push_tcp(dmac, sport, cport, s, self.exp_cli_seq, 0x18, &chunk);
+                    } else {
+                        if !self.fin_sent {
+                            self.fin_sent = true;
+                            let fin_s = self.srv_seq;
+                            self.srv_seq = fin_s.wrapping_add(1);
+                            self.push_tcp(dmac, sport, cport, fin_s, self.exp_cli_seq, 0x11, &[]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            fn push_tcp(&mut self, dmac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&8192u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = tcp_csum19([10, 0, 2, 2], [10, 0, 2, 15], &seg);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                let total = 20 + seg.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dmac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+                ip[16..20].copy_from_slice(&[10, 0, 2, 15]);
+                let c = ip_csum19(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(&seg);
+                self.rx_q.push_back(f);
+            }
+        }
+        impl NetNicBackend for RepoHttpNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x19, 0xB1, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 1;
+                let smac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&smac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&smac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 54 && frame[23] == 6 {
+                    let l4 = &frame[34..];
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let ack = u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+                    if (flags & 0x02) != 0 {
+                        self.rx_q.clear();
+                        self.req_buf.clear();
+                        self.replied = false;
+                        self.tx_stream.clear();
+                        self.tx_offset = 0;
+                        self.fin_sent = false;
+                        self.exp_cli_seq = seq.wrapping_add(1);
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x12, &[]);
+                    } else if !payload.is_empty() {
+                        if seq == self.exp_cli_seq {
+                            self.req_buf.extend_from_slice(payload);
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(payload.len() as u32);
+                        }
+                        self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                        if !self.replied && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            self.replied = true;
+                            let req_str = core::str::from_utf8(&self.req_buf).unwrap_or("");
+                            self.tx_stream = if req_str.contains("/tampered.lbp") {
+                                Self::build_chunked_http(&self.tampered_lbp)
+                            } else {
+                                Self::build_chunked_http(&self.good_lbp)
+                            };
+                            self.tx_offset = 0;
+                            self.fin_sent = false;
+                            let cur_srv = self.srv_seq;
+                            self.pump_window(smac, dport, cport, cur_srv);
+                        }
+                    } else {
+                        if (flags & 0x01) != 0 {
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(1);
+                            self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                        } else if (flags & 0x10) != 0 && self.replied {
+                            self.pump_window(smac, dport, cport, ack);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let netd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("sys-netd.lbp");
+        let calcpad_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/calc-pad.lbp"
+        ))
+        .expect("calc-pad.lbp");
+        assert!(
+            calcpad_lbp.len() > 24_000,
+            "calc-pad.lbp must exceed single-RPC SHM buffer ({} B)",
+            calcpad_lbp.len()
+        );
+
+        let real_b3 = blake3_hash(&calcpad_lbp);
+        let mut real_b3_prefix = alloc::string::String::new();
+        for &b in &real_b3[..8] {
+            let _ = core::fmt::Write::write_fmt(&mut real_b3_prefix, format_args!("{:02x}", b));
+        }
+
+        let mut tampered_lbp = calcpad_lbp.clone();
+        tampered_lbp[512] ^= 0x40;
+
+        let mut alloc = Step19b1Alloc { next_pa: 0x2800_0000, free: Vec::new(), live: 0 };
+        let mut disk = RamDisk19b1::new(8192);
+        let mut nic = RepoHttpNic {
+            now_ms: 50_000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+            srv_seq: 0x7000_0000,
+            exp_cli_seq: 0,
+            req_buf: Vec::new(),
+            replied: false,
+            tx_stream: Vec::new(),
+            tx_offset: 0,
+            fin_sent: false,
+            good_lbp: calcpad_lbp,
+            tampered_lbp,
+        };
+
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc).expect("boot vfsd");
+        session.boot_user_netd_from_lbp::<MockHal, _>(&netd_lbp, &mut alloc).expect("boot netd");
+
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(session.lbfs_mounted);
+
+        // 1) 錯誤 BLAKE3 指紋必須攔截，不得寫入磁碟
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::PkgFetchTerm,
+                "deadbeefcafebabe",
+                b"http://10.0.2.2:8088/repo/calc-pad.lbp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(
+            {
+                let mut ad = LbfsBlkAdapter(&mut disk);
+                session.dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin/calc-pad.elf")
+            }
+            .is_err(),
+            "mismatched BLAKE3 pin must abort before installing"
+        );
+
+        // 2) 中途位元翻轉之損毀套件必須被 BLAKE2s-256 尾部校驗攔截
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::PkgFetchTerm,
+                "",
+                b"http://10.0.2.2:8088/repo/tampered.lbp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(
+            {
+                let mut ad = LbfsBlkAdapter(&mut disk);
+                session.dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin/calc-pad.elf")
+            }
+            .is_err(),
+            "tampered LBP1 must abort before touching LBFS"
+        );
+
+        // 3) 正確 BLAKE3 指紋 + 27 KiB 多段 chunked 串流下載 + sys-vfsd 落盤安裝 + 熱重載啟動
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::PkgFetchTerm,
+                &real_b3_prefix,
+                b"http://10.0.2.2:8088/repo/calc-pad.lbp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert_eq!(session.net_sup.active_tcp_count(), 0, "streaming fetch must release TCP slot");
+
+        let bin_stat = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin/calc-pad.elf")
+                .expect("/apps/bin/calc-pad.elf installed via remote pkg fetch")
+        };
+        assert!(bin_stat.size_bytes > 20_000);
+
+        let mut elf_buf = alloc::vec![0u8; bin_stat.size_bytes as usize];
+        let rd_n = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_read_file::<MockHal, _, _>(
+                    Some(&mut alloc),
+                    &mut ad,
+                    "/apps/bin/calc-pad.elf",
+                    &mut elf_buf,
+                )
+                .expect("read installed calc-pad.elf")
+        };
+        elf_buf.truncate(rd_n);
+
+        let wid = 9101u32;
+        let pid = session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(&elf_buf),
+                None,
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn remotely fetched calc-pad.elf");
+        assert!(pid > 0);
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc,
+            Some(&mut disk),
+            &mut nic,
+            true,
+        );
+        assert!(
+            session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq >= 1,
+            "remotely fetched CalcPad rendered first frame"
+        );
+
+        let _ = session.force_kill_sandbox_window_with_net::<MockHal, _, _>(wid, &mut alloc, &mut nic);
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak after remote pkg fetch + launch");
+    }
+
+    #[test]
+    fn verify_step19b2_terminal_net_grant_caps_and_live_revoke_blocks_active_sandbox_socket() {
+        use abi::ipc_proto::{
+            AppPersonalityOrigin, BinaryFormatKind, LinuxDistroFlavor, TargetCpuArch,
+            USER_ABI_HEAP_VADDR,
+        };
+        use crate::cspace::{CapHandle, CapRights, NetCapPolicy, NetCapSnapshot, NetProtoMask};
+        use crate::linux_abi::LINUX_EACCES;
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+        use std::collections::VecDeque;
+
+        struct Step19b2Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step19b2Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+        struct Step19b2Disk;
+        impl BlockDeviceIo for Step19b2Disk {
+            fn capacity_sectors(&self) -> u64 {
+                0
+            }
+            fn read_sectors(
+                &mut self,
+                _lba: u64,
+                _dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                _lba: u64,
+                _src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                Ok(())
+            }
+        }
+
+        fn ip_csum_b2(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        fn tcp_csum_b2(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(6u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        struct Step19b2Nic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            srv_seq: u32,
+            exp_cli_seq: u32,
+            rst_received: usize,
+        }
+        impl Step19b2Nic {
+            fn push_tcp(&mut self, dmac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = tcp_csum_b2([10, 0, 2, 2], [10, 0, 2, 15], &seg);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                let total = 20 + seg.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dmac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+                ip[16..20].copy_from_slice(&[10, 0, 2, 15]);
+                let c = ip_csum_b2(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(&seg);
+                self.rx_q.push_back(f);
+            }
+        }
+        impl NetNicBackend for Step19b2Nic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x19, 0xB2, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 1;
+                let smac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&smac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&smac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 54 && frame[23] == 6 {
+                    let l4 = &frame[34..];
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+                    if (flags & 0x04) != 0 {
+                        self.rst_received += 1;
+                    } else if (flags & 0x02) != 0 {
+                        self.exp_cli_seq = seq.wrapping_add(1);
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x12, &[]);
+                    } else if !payload.is_empty() {
+                        if seq == self.exp_cli_seq {
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(payload.len() as u32);
+                        }
+                        let reply = b"19B2-GRANT-OK";
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(reply.len() as u32);
+                        self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x18, reply);
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        fn rv_lui(rd: u32, imm20: u32) -> u32 {
+            (imm20 << 12) | (rd << 7) | 0x37
+        }
+        fn rv_addi(rd: u32, rs1: u32, imm: i32) -> u32 {
+            (((imm as u32) & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+        }
+        fn rv_sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
+            let u = (imm as u32) & 0xFFF;
+            ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((u & 0x1F) << 7) | 0x23
+        }
+        const RV_ECALL: u32 = 0x0000_0073;
+        let heap_hi20 = (USER_ABI_HEAP_VADDR >> 12) as u32;
+
+        // Slice 1 (未授權): socket(2,1,0) -> [heap+0] = -13 -> sched_yield
+        // Slice 2 (終端機 net-grant 10.0.2.0/24 8000-8010 tcp 後):
+        //   socket(2,1,0) -> s1=fd; connect(fd, 10.0.2.2:9999) -> [heap+4] = -13;
+        //   connect(fd, 10.0.2.2:8005) -> [heap+8] = 0; write(fd,"PING",4); read(fd,heap+0x200,32) -> [heap+12]=13 -> sched_yield
+        // Slice 3 (終端機 net-revoke 後):
+        //   write(fd,"MORE",4) -> [heap+16] = -13; socket(2,1,0) -> [heap+20] = -13 -> sched_yield
+        let code: [u32; 54] = [
+            rv_lui(8, heap_hi20),
+            // Slice 1
+            rv_addi(17, 0, 198),
+            rv_addi(10, 0, 2),
+            rv_addi(11, 0, 1),
+            rv_addi(12, 0, 0),
+            RV_ECALL,
+            rv_sw(10, 8, 0),
+            rv_addi(17, 0, 124),
+            RV_ECALL,
+            // Slice 2
+            rv_addi(17, 0, 198),
+            rv_addi(10, 0, 2),
+            rv_addi(11, 0, 1),
+            rv_addi(12, 0, 0),
+            RV_ECALL,
+            rv_addi(9, 10, 0),
+            // connect out-of-policy port 9999 @ heap+0x30
+            rv_addi(17, 0, 203),
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x30),
+            rv_addi(12, 0, 16),
+            RV_ECALL,
+            rv_sw(10, 8, 4),
+            // connect allowed port 8005 @ heap+0x10
+            rv_addi(17, 0, 203),
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x10),
+            rv_addi(12, 0, 16),
+            RV_ECALL,
+            rv_sw(10, 8, 8),
+            // write 4 bytes @ heap+0x100
+            rv_addi(17, 0, 64),
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x100),
+            rv_addi(12, 0, 4),
+            RV_ECALL,
+            // read 32 bytes -> heap+0x200
+            rv_addi(17, 0, 63),
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x200),
+            rv_addi(12, 0, 32),
+            RV_ECALL,
+            rv_sw(10, 8, 12),
+            rv_addi(17, 0, 124),
+            RV_ECALL,
+            // Slice 3 (after net-revoke)
+            rv_addi(17, 0, 64),
+            rv_addi(10, 9, 0),
+            rv_addi(11, 8, 0x100),
+            rv_addi(12, 0, 4),
+            RV_ECALL,
+            rv_sw(10, 8, 16),
+            rv_addi(17, 0, 198),
+            rv_addi(10, 0, 2),
+            rv_addi(11, 0, 1),
+            rv_addi(12, 0, 0),
+            RV_ECALL,
+            rv_sw(10, 8, 20),
+            rv_addi(17, 0, 124),
+            RV_ECALL,
+        ];
+
+        let entry: u64 = 0x0040_6000;
+        let code_len = code.len() * 4;
+        let mut elf = alloc::vec![0u8; 0x1000 + code_len];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&243u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&entry.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = &mut elf[64..120];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph[4..8].copy_from_slice(&5u32.to_le_bytes());
+        ph[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        ph[16..24].copy_from_slice(&entry.to_le_bytes());
+        ph[24..32].copy_from_slice(&entry.to_le_bytes());
+        ph[32..40].copy_from_slice(&(code_len as u64).to_le_bytes());
+        ph[40..48].copy_from_slice(&(code_len as u64).to_le_bytes());
+        ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        for (i, w) in code.iter().enumerate() {
+            elf[0x1000 + i * 4..0x1000 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+        let netd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("sys-netd.lbp");
+
+        let mut alloc = Step19b2Alloc { next_pa: 0x2C00_0000, free: Vec::new(), live: 0 };
+        let mut disk = Step19b2Disk;
+        let mut nic = Step19b2Nic {
+            now_ms: 60_000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+            srv_seq: 0x3300_0000,
+            exp_cli_seq: 0,
+            rst_received: 0,
+        };
+
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.boot_user_netd_from_lbp::<MockHal, _>(&netd_lbp, &mut alloc).expect("boot netd");
+
+        let wid = 9201u32;
+        let pid = session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid,
+                AppPersonalityOrigin::LinuxElf64,
+                Some(&elf),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn RV64 sandbox");
+
+        let heap_pa = session.sandbox_manager().find_by_window(wid).unwrap().heap_frames[0];
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| {
+            // heap+0x10: 10.0.2.2:8005 (allowed)
+            buf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+            buf[0x12..0x14].copy_from_slice(&8005u16.to_be_bytes());
+            buf[0x14..0x18].copy_from_slice(&[10, 0, 2, 2]);
+            // heap+0x30: 10.0.2.2:9999 (denied)
+            buf[0x30..0x32].copy_from_slice(&2u16.to_le_bytes());
+            buf[0x32..0x34].copy_from_slice(&9999u16.to_be_bytes());
+            buf[0x34..0x38].copy_from_slice(&[10, 0, 2, 2]);
+            buf[0x100..0x104].copy_from_slice(b"PING");
+        })
+        .unwrap();
+
+        // 1) 未授權執行 Slice 1 -> Default-Deny (-13)
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc, Some(&mut disk), &mut nic, true,
+        );
+        let mut meta = [0u8; 24];
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| meta.copy_from_slice(&buf[0..24])).unwrap();
+        assert_eq!(i32::from_le_bytes(meta[0..4].try_into().unwrap()) as i64, LINUX_EACCES);
+
+        // 2) 透過桌面終端機派發 `net-grant 9201 10.0.2.2/24 8000-8010 tcp` 與 `net-caps 9201`
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::NetGrantTerm,
+                "9201",
+                b"10.0.2.2/24 8000-8010 tcp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::NetCapsTerm, "9201", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        let dummy_pol = NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap();
+        let mut snaps = [NetCapSnapshot {
+            handle: CapHandle::NULL,
+            slot: 0,
+            rights: CapRights::NONE,
+            policy: dummy_pol,
+        }; 8];
+        assert_eq!(session.sandbox_manager().list_window_net_caps(wid, &mut snaps), Some(1));
+        assert_eq!(snaps[0].policy.policy_prefix_ipv4(), [10, 0, 2, 0]);
+        assert_eq!(snaps[0].policy.policy_prefix_len(), 24);
+        assert_eq!(snaps[0].policy.policy_port_min(), 8000);
+        assert_eq!(snaps[0].policy.policy_port_max(), 8010);
+
+        // 3) 執行 Slice 2：越界埠 9999 被拒 (-13)，範圍內埠 8005 成功收發並保持開啟
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc, Some(&mut disk), &mut nic, true,
+        );
+        let mut reply_buf = [0u8; 13];
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| {
+            meta.copy_from_slice(&buf[0..24]);
+            reply_buf.copy_from_slice(&buf[0x200..0x20D]);
+        })
+        .unwrap();
+        assert_eq!(i32::from_le_bytes(meta[4..8].try_into().unwrap()) as i64, LINUX_EACCES);
+        assert_eq!(i32::from_le_bytes(meta[8..12].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(meta[12..16].try_into().unwrap()), 13);
+        assert_eq!(&reply_buf, b"19B2-GRANT-OK");
+        assert_eq!(session.net_sup.owner_tcp_count(pid), 1);
+
+        // 4) 透過桌面終端機派發 `net-revoke 9201 all`：立即清空 CSpace 網路能力並中止 netd 活躍連線槽位
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::NetRevokeTerm, "9201", b"all"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert_eq!(session.sandbox_manager().list_window_net_caps(wid, &mut snaps), Some(0));
+        assert_eq!(session.net_sup.owner_tcp_count(pid), 0);
+        assert!(nic.rst_received >= 1, "net-revoke all must abort active TCP slot in netd");
+
+        // 5) 執行 Slice 3：既有開啟的 fd=3 寫入與新建 socket() 均立即遭到 LINUX_EACCES 阻斷
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc, Some(&mut disk), &mut nic, true,
+        );
+        MockHal::with_phys_frame_mut(heap_pa, 12, |buf| meta.copy_from_slice(&buf[0..24])).unwrap();
+        assert_eq!(i32::from_le_bytes(meta[16..20].try_into().unwrap()) as i64, LINUX_EACCES);
+        assert_eq!(i32::from_le_bytes(meta[20..24].try_into().unwrap()) as i64, LINUX_EACCES);
+
+        let _ = session.force_kill_sandbox_window_with_net::<MockHal, _, _>(wid, &mut alloc, &mut nic);
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak after net-grant / net-revoke");
+    }
+
+    #[test]
+    fn verify_step19b3_end_to_end_remote_pkg_fetch_netpulse_sdk_net_grant_and_revoke() {
+        use abi::ipc_proto::{
+            AppPersonalityOrigin, BinaryFormatKind, LinuxDistroFlavor, TargetCpuArch,
+            USER_ABI_HEAP_VADDR,
+        };
+        use crate::crypto::blake3_hash;
+        use crate::net_sup::{NetNicBackend, NicBackendInfo};
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+        use std::collections::VecDeque;
+
+        struct Step19b3Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step19b3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+
+        struct RamDisk19b3 {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl RamDisk19b3 {
+            fn new(n_sectors: usize) -> Self {
+                Self {
+                    sectors: alloc::vec![[0u8; 512]; n_sectors],
+                }
+            }
+        }
+        impl BlockDeviceIo for RamDisk19b3 {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = dst.len() / 512;
+                for i in 0..count {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = src.len() / 512;
+                for i in 0..count {
+                    self.sectors[start + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        fn ip_csum_b3(data: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            let mut i = 0usize;
+            while i + 1 < data.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < data.len() {
+                sum = sum.wrapping_add((data[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        fn tcp_csum_b3(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+            let mut sum: u32 = 0;
+            sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+            sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+            sum = sum.wrapping_add(6u32);
+            sum = sum.wrapping_add((seg.len() as u16) as u32);
+            let mut i = 0usize;
+            while i + 1 < seg.len() {
+                sum = sum.wrapping_add(u16::from_be_bytes([seg[i], seg[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < seg.len() {
+                sum = sum.wrapping_add((seg[i] as u32) << 8);
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xFFFF) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+
+        struct Stage19FullNic {
+            now_ms: u64,
+            tx_packets: u64,
+            rx_packets: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            srv_seq: u32,
+            exp_cli_seq: u32,
+            req_buf: Vec<u8>,
+            replied: bool,
+            tx_stream: Vec<u8>,
+            tx_offset: usize,
+            fin_sent: bool,
+            netpulse_lbp: Vec<u8>,
+            status_hits: usize,
+        }
+        impl Stage19FullNic {
+            fn build_chunked_lbp(payload: &[u8]) -> Vec<u8> {
+                let mut out = Vec::from(
+                    &b"HTTP/1.1 200 OK\r\nContent-Type: application/x-liberate-lbp\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                );
+                for ch in payload.chunks(1024) {
+                    let hdr = alloc::format!("{:x}\r\n", ch.len());
+                    out.extend_from_slice(hdr.as_bytes());
+                    out.extend_from_slice(ch);
+                    out.extend_from_slice(b"\r\n");
+                }
+                out.extend_from_slice(b"0\r\n\r\n");
+                out
+            }
+
+            fn pump_window(&mut self, dmac: [u8; 6], sport: u16, cport: u16, cli_ack: u32) {
+                if !self.replied {
+                    return;
+                }
+                loop {
+                    let in_flight = self.srv_seq.wrapping_sub(cli_ack) as usize;
+                    if in_flight >= 3072 {
+                        break;
+                    }
+                    if self.tx_offset < self.tx_stream.len() {
+                        let end = (self.tx_offset + 1024).min(self.tx_stream.len());
+                        let chunk = self.tx_stream[self.tx_offset..end].to_vec();
+                        self.tx_offset = end;
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(chunk.len() as u32);
+                        self.push_tcp(dmac, sport, cport, s, self.exp_cli_seq, 0x18, &chunk);
+                    } else {
+                        if !self.fin_sent {
+                            self.fin_sent = true;
+                            let fin_s = self.srv_seq;
+                            self.srv_seq = fin_s.wrapping_add(1);
+                            self.push_tcp(dmac, sport, cport, fin_s, self.exp_cli_seq, 0x11, &[]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            fn push_tcp(&mut self, dmac: [u8; 6], sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+                let mut seg = alloc::vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 0x50;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&8192u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let tc = tcp_csum_b3([10, 0, 2, 2], [10, 0, 2, 15], &seg);
+                seg[16..18].copy_from_slice(&tc.to_be_bytes());
+                let total = 20 + seg.len();
+                let mut f = alloc::vec![0u8; 14 + total];
+                f[0..6].copy_from_slice(&dmac);
+                f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                let ip = &mut f[14..34];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+                ip[16..20].copy_from_slice(&[10, 0, 2, 15]);
+                let c = ip_csum_b3(ip);
+                ip[10..12].copy_from_slice(&c.to_be_bytes());
+                f[34..].copy_from_slice(&seg);
+                self.rx_q.push_back(f);
+            }
+        }
+        impl NetNicBackend for Stage19FullNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x19, 0xB3, 0x01],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                self.now_ms += 1;
+                let smac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let etype = u16::from_be_bytes([frame[12], frame[13]]);
+                if etype == 0x0806 && frame.len() >= 42 {
+                    let a = &frame[14..42];
+                    if u16::from_be_bytes([a[6], a[7]]) == 1 {
+                        let mut f = alloc::vec![0u8; 42];
+                        f[0..6].copy_from_slice(&smac);
+                        f[6..12].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        f[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                        let r = &mut f[14..42];
+                        r[0..2].copy_from_slice(&1u16.to_be_bytes());
+                        r[2..4].copy_from_slice(&0x0800u16.to_be_bytes());
+                        r[4] = 6; r[5] = 4;
+                        r[6..8].copy_from_slice(&2u16.to_be_bytes());
+                        r[8..14].copy_from_slice(&[0x52, 0x55, 0x0A, 0x00, 0x02, 0x02]);
+                        r[14..18].copy_from_slice(&a[24..28]);
+                        r[18..24].copy_from_slice(&smac);
+                        r[24..28].copy_from_slice(&a[14..18]);
+                        self.rx_q.push_back(f);
+                    }
+                } else if etype == 0x0800 && frame.len() >= 54 && frame[23] == 6 {
+                    let l4 = &frame[34..];
+                    let cport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let ack = u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]);
+                    let hlen = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = &l4[hlen..];
+                    if (flags & 0x04) != 0 {
+                        // RST
+                    } else if (flags & 0x02) != 0 {
+                        self.rx_q.clear();
+                        self.req_buf.clear();
+                        self.replied = false;
+                        self.tx_stream.clear();
+                        self.tx_offset = 0;
+                        self.fin_sent = false;
+                        self.exp_cli_seq = seq.wrapping_add(1);
+                        let s = self.srv_seq;
+                        self.srv_seq = s.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, s, self.exp_cli_seq, 0x12, &[]);
+                    } else if !payload.is_empty() {
+                        if seq == self.exp_cli_seq {
+                            self.req_buf.extend_from_slice(payload);
+                            self.exp_cli_seq = self.exp_cli_seq.wrapping_add(payload.len() as u32);
+                        }
+                        self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                        if !self.replied && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            self.replied = true;
+                            let req_str = core::str::from_utf8(&self.req_buf).unwrap_or("");
+                            if req_str.contains("GET /repo/net-pulse.lbp ") {
+                                self.tx_stream = Self::build_chunked_lbp(&self.netpulse_lbp);
+                            } else {
+                                self.status_hits += 1;
+                                self.tx_stream = Vec::from(
+                                    &b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nSTAGE19-SDK-PULSE-OK"[..],
+                                );
+                            }
+                            self.tx_offset = 0;
+                            self.fin_sent = false;
+                            let cur_srv = self.srv_seq;
+                            self.pump_window(smac, dport, cport, cur_srv);
+                        }
+                    } else if (flags & 0x01) != 0 {
+                        self.exp_cli_seq = self.exp_cli_seq.wrapping_add(1);
+                        self.push_tcp(smac, dport, cport, self.srv_seq, self.exp_cli_seq, 0x10, &[]);
+                    } else if (flags & 0x10) != 0 && self.replied {
+                        self.pump_window(smac, dport, cport, ack);
+                    }
+                }
+                Ok(())
+            }
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                let Some(pkt) = self.rx_q.pop_front() else {
+                    self.now_ms += 1;
+                    return Ok(None);
+                };
+                dst[..pkt.len()].copy_from_slice(&pkt);
+                self.rx_packets += 1;
+                self.now_ms += 1;
+                Ok(Some(pkt.len()))
+            }
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+
+        // 0) 驗證全部 6 大架構打包出之 net-pulse.lbp 皆通過 LBP1 魔數、BLAKE2s-256 尾部校驗與正確架構 ID
+        for (arch_dir, exp_arch_id) in [
+            ("x86_64", services_vfs_server::LBP_ARCH_X86_64),
+            ("aarch64", services_vfs_server::LBP_ARCH_AARCH64),
+            ("riscv64", services_vfs_server::LBP_ARCH_RISCV64),
+            ("riscv32", services_vfs_server::LBP_ARCH_RISCV32),
+            ("loongarch64", services_vfs_server::LBP_ARCH_LOONGARCH64),
+            ("s390x", services_vfs_server::LBP_ARCH_S390X),
+        ] {
+            let p = alloc::format!(
+                "{}/../../build/pkgs/{}/net-pulse.lbp",
+                env!("CARGO_MANIFEST_DIR"),
+                arch_dir
+            );
+            let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("missing {}: {}", p, e));
+            let view = services_vfs_server::pkg::parse_and_verify_lbp(&raw, exp_arch_id)
+                .unwrap_or_else(|e| panic!("invalid LBP1 {}: {:?}", p, e));
+            assert_eq!(view.header.pkg_id_str(), "ext.netpulse");
+            assert_eq!(view.header.arch_id, exp_arch_id);
+            assert!(view.binary.len() > 4096);
+        }
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let netd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("sys-netd.lbp");
+        let rv64_netpulse_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/net-pulse.lbp"
+        ))
+        .expect("riscv64/net-pulse.lbp");
+
+        let b3 = blake3_hash(&rv64_netpulse_lbp);
+        let mut b3_pin = alloc::string::String::new();
+        for &b in &b3[..8] {
+            let _ = core::fmt::Write::write_fmt(&mut b3_pin, format_args!("{:02x}", b));
+        }
+
+        let mut alloc = Step19b3Alloc { next_pa: 0x3000_0000, free: Vec::new(), live: 0 };
+        let mut disk = RamDisk19b3::new(8192);
+        let mut nic = Stage19FullNic {
+            now_ms: 80_000,
+            tx_packets: 0,
+            rx_packets: 0,
+            rx_q: VecDeque::new(),
+            srv_seq: 0x4400_0000,
+            exp_cli_seq: 0,
+            req_buf: Vec::new(),
+            replied: false,
+            tx_stream: Vec::new(),
+            tx_offset: 0,
+            fin_sent: false,
+            netpulse_lbp: rv64_netpulse_lbp,
+            status_hits: 0,
+        };
+
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc).expect("boot vfsd");
+        session.boot_user_netd_from_lbp::<MockHal, _>(&netd_lbp, &mut alloc).expect("boot netd");
+
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(session.lbfs_mounted);
+
+        // 1) 終端機執行 `pkg fetch` 遠端串流下載並雙重校驗安裝 `net-pulse.lbp`
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::PkgFetchTerm,
+                &b3_pin,
+                b"http://10.0.2.2:8080/repo/net-pulse.lbp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        let bin_stat = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin/net-pulse.elf")
+                .expect("/apps/bin/net-pulse.elf installed via pkg fetch")
+        };
+        let mut rv_elf = alloc::vec![0u8; bin_stat.size_bytes as usize];
+        let rd_n = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_read_file::<MockHal, _, _>(
+                    Some(&mut alloc),
+                    &mut ad,
+                    "/apps/bin/net-pulse.elf",
+                    &mut rv_elf,
+                )
+                .expect("read net-pulse.elf")
+        };
+        rv_elf.truncate(rd_n);
+
+        // 2) 啟動剛從遠端安裝之真實 RV64 NetPulse 原生沙盒視窗 (#9301)：未授權下必須觸發 CSpace Default-Deny
+        let wid_rv = 9301u32;
+        session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid_rv,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(&rv_elf),
+                None,
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn RV64 net-pulse");
+
+        for _ in 0..16 {
+            session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+                &mut alloc, Some(&mut disk), &mut nic, true,
+            );
+            if session.sandbox_manager().find_by_window(wid_rv).unwrap().last_frame_seq >= 1 {
+                break;
+            }
+        }
+        let p_rv = session.sandbox_manager().find_by_window(wid_rv).unwrap();
+        assert!(p_rv.last_frame_seq >= 1, "RV64 net-pulse rendered initial frame");
+        assert_eq!(nic.status_hits, 0, "CSpace Default-Deny must block /status HTTP connection");
+        let px_denied = p_rv.host_canvas_cache[(46 * 320 + 18) as usize];
+        assert_eq!(px_denied, 0xFFE1_1D48, "expected rose-red Default-Deny badge pixel");
+        assert_eq!(session.shell.clipboard_str(), "NETPULSE:DENIED(-13)");
+
+        // 3) 終端機派發 `net-grant 9301 10.0.2.0/24 8080 tcp`：下一幀自動透過 liberate-sdk 拉取 HTTP 200 並繪製上畫布
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::NetGrantTerm,
+                "9301",
+                b"10.0.2.0/24 8080 tcp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        let prev_seq = session.sandbox_manager().find_by_window(wid_rv).unwrap().last_frame_seq;
+        for _ in 0..16 {
+            session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+                &mut alloc, Some(&mut disk), &mut nic, true,
+            );
+            if session.sandbox_manager().find_by_window(wid_rv).unwrap().last_frame_seq > prev_seq {
+                break;
+            }
+        }
+        assert_eq!(nic.status_hits, 1, "authorized net-pulse must fetch /status once");
+        assert_eq!(session.net_sup.active_tcp_count(), 0, "TcpStream RAII Drop must close netd slot");
+        let px_ok = session
+            .sandbox_manager()
+            .find_by_window(wid_rv)
+            .unwrap()
+            .host_canvas_cache[(46 * 320 + 18) as usize];
+        assert_eq!(px_ok, 0xFF10_B981, "expected emerald Authorized badge pixel");
+        assert_eq!(session.shell.clipboard_str(), "NETPULSE:200:STAGE19-SDK-PULSE-OK");
+
+        // 4) 終端機派發 `net-revoke 9301 all` 並注入按鍵 'R' 重新探測：立即退回 Default-Deny 紅燈狀態
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::NetRevokeTerm, "9301", b"all"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid_rv, b'R' as u16, 0, true));
+
+        let prev_seq2 = session.sandbox_manager().find_by_window(wid_rv).unwrap().last_frame_seq;
+        for _ in 0..16 {
+            session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+                &mut alloc, Some(&mut disk), &mut nic, true,
+            );
+            if session.sandbox_manager().find_by_window(wid_rv).unwrap().last_frame_seq > prev_seq2 {
+                break;
+            }
+        }
+        let px_revoked = session
+            .sandbox_manager()
+            .find_by_window(wid_rv)
+            .unwrap()
+            .host_canvas_cache[(46 * 320 + 18) as usize];
+        assert_eq!(px_revoked, 0xFFE1_1D48, "revoked window must revert to Default-Deny badge");
+        assert_eq!(session.shell.clipboard_str(), "NETPULSE:DENIED(-13)");
+
+        // 5) x86_64 原生 int 0x80 雙軌 ABI + close_range(436) 端對端驗證 (socket=41, connect=42, sendto=44, recvfrom=45, close_range=436, yield=0)
+        let heap32 = USER_ABI_HEAP_VADDR as u32;
+        let mut x64_code: Vec<u8> = Vec::new();
+        // mov ebx, heap32
+        x64_code.push(0xBB);
+        x64_code.extend_from_slice(&heap32.to_le_bytes());
+        // socket(AF_INET=2, SOCK_STREAM=1, 0): eax=41, edi=2, esi=1, edx=0; int 0x80
+        x64_code.push(0xB8); x64_code.extend_from_slice(&41u32.to_le_bytes());
+        x64_code.push(0xBF); x64_code.extend_from_slice(&2u32.to_le_bytes());
+        x64_code.push(0xBE); x64_code.extend_from_slice(&1u32.to_le_bytes());
+        x64_code.push(0xBA); x64_code.extend_from_slice(&0u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80]);
+        // mov ebp, eax (save fd)
+        x64_code.extend_from_slice(&[0x89, 0xC5]);
+        // connect(fd, heap+0x10, 16): eax=42, edi=ebp, esi=heap+0x10, edx=16; int 0x80
+        x64_code.push(0xB8); x64_code.extend_from_slice(&42u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0x89, 0xEF]);
+        x64_code.push(0xBE); x64_code.extend_from_slice(&(heap32 + 0x10).to_le_bytes());
+        x64_code.push(0xBA); x64_code.extend_from_slice(&16u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80]);
+        x64_code.extend_from_slice(&[0x89, 0x43, 0x00]); // [rbx+0] = connect rc
+        // sendto(fd, heap+0x100, 40, 0, 0, 0): eax=44
+        x64_code.push(0xB8); x64_code.extend_from_slice(&44u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0x89, 0xEF]);
+        x64_code.push(0xBE); x64_code.extend_from_slice(&(heap32 + 0x100).to_le_bytes());
+        x64_code.push(0xBA); x64_code.extend_from_slice(&40u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80]);
+        x64_code.extend_from_slice(&[0x89, 0x43, 0x04]); // [rbx+4] = send rc
+        // recvfrom(fd, heap+0x200, 128, 0, 0, 0): eax=45
+        x64_code.push(0xB8); x64_code.extend_from_slice(&45u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0x89, 0xEF]);
+        x64_code.push(0xBE); x64_code.extend_from_slice(&(heap32 + 0x200).to_le_bytes());
+        x64_code.push(0xBA); x64_code.extend_from_slice(&128u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80]);
+        x64_code.extend_from_slice(&[0x89, 0x43, 0x08]); // [rbx+8] = recv rc
+        // close_range(fd, fd, 0): eax=436, edi=ebp, esi=ebp, edx=0; int 0x80
+        x64_code.push(0xB8); x64_code.extend_from_slice(&436u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0x89, 0xEF, 0x89, 0xEE]);
+        x64_code.push(0xBA); x64_code.extend_from_slice(&0u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80]);
+        x64_code.extend_from_slice(&[0x89, 0x43, 0x0C]); // [rbx+12] = close_range rc
+        // SYS_YIELD (eax=0); int 0x80; jmp $
+        x64_code.push(0xB8); x64_code.extend_from_slice(&0u32.to_le_bytes());
+        x64_code.extend_from_slice(&[0xCD, 0x80, 0xEB, 0xFE]);
+
+        let entry64: u64 = 0x0040_6000;
+        let mut x64_elf = alloc::vec![0u8; 0x1000 + x64_code.len()];
+        x64_elf[0..4].copy_from_slice(b"\x7FELF");
+        x64_elf[4] = 2; x64_elf[5] = 1; x64_elf[6] = 1;
+        x64_elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        x64_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        x64_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        x64_elf[24..32].copy_from_slice(&entry64.to_le_bytes());
+        x64_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        x64_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        x64_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        x64_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = &mut x64_elf[64..120];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph[4..8].copy_from_slice(&5u32.to_le_bytes());
+        ph[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        ph[16..24].copy_from_slice(&entry64.to_le_bytes());
+        ph[24..32].copy_from_slice(&entry64.to_le_bytes());
+        ph[32..40].copy_from_slice(&(x64_code.len() as u64).to_le_bytes());
+        ph[40..48].copy_from_slice(&(x64_code.len() as u64).to_le_bytes());
+        ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        x64_elf[0x1000..0x1000 + x64_code.len()].copy_from_slice(&x64_code);
+
+        let wid_x64 = 9302u32;
+        session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid_x64,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(&x64_elf),
+                Some(BinaryFormatKind::Elf64),
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::X86_64,
+                &mut alloc,
+            )
+            .expect("spawn x86_64 NativeLiberate int80 probe");
+        session
+            .sandbox_manager_mut()
+            .find_by_window_mut(wid_x64)
+            .unwrap()
+            .enable_x86_emulation();
+
+        let x64_heap_pa = session.sandbox_manager().find_by_window(wid_x64).unwrap().heap_frames[0];
+        let req_x64 = b"GET /status HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n";
+        assert_eq!(req_x64.len(), 40);
+        MockHal::with_phys_frame_mut(x64_heap_pa, 12, |buf| {
+            buf[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
+            buf[0x12..0x14].copy_from_slice(&8080u16.to_be_bytes());
+            buf[0x14..0x18].copy_from_slice(&[10, 0, 2, 2]);
+            buf[0x100..0x100 + req_x64.len()].copy_from_slice(req_x64);
+        })
+        .unwrap();
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(
+                VfsShellOp::NetGrantTerm,
+                "9302",
+                b"10.0.2.2:8080 tcp",
+            ),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        session.step_sandbox_processes_with_alloc_dev_and_net::<MockHal, _, _, _>(
+            &mut alloc, Some(&mut disk), &mut nic, true,
+        );
+        let mut x64_meta = [0u8; 16];
+        let mut x64_resp = [0u8; 128];
+        MockHal::with_phys_frame_mut(x64_heap_pa, 12, |buf| {
+            x64_meta.copy_from_slice(&buf[0..16]);
+            x64_resp.copy_from_slice(&buf[0x200..0x280]);
+        })
+        .unwrap();
+        assert_eq!(i32::from_le_bytes(x64_meta[0..4].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(x64_meta[4..8].try_into().unwrap()), 40);
+        let x64_rd = i32::from_le_bytes(x64_meta[8..12].try_into().unwrap()) as usize;
+        assert_eq!(i32::from_le_bytes(x64_meta[12..16].try_into().unwrap()), 0);
+        assert!(
+            core::str::from_utf8(&x64_resp[..x64_rd])
+                .unwrap()
+                .contains("STAGE19-SDK-PULSE-OK")
+        );
+        assert_eq!(nic.status_hits, 2);
+        assert_eq!(session.net_sup.active_tcp_count(), 0, "x86_64 close_range(436) must release netd slot");
+
+        let _ = session.force_kill_sandbox_window_with_net::<MockHal, _, _>(wid_rv, &mut alloc, &mut nic);
+        let _ = session.force_kill_sandbox_window_with_net::<MockHal, _, _>(wid_x64, &mut alloc, &mut nic);
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak across full Stage 19 closed loop");
     }
 }
