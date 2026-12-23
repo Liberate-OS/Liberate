@@ -1084,7 +1084,7 @@ mod rv32_boot {
         let mut pkg_mods = [BootPackageModule {
             name: "",
             bytes: &[],
-        }; 8];
+        }; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES];
         let (font_cnt, pkg_cnt, bp_bytes) = load_rv32_bootpack(&mut font_mods, &mut pkg_mods);
         if font_cnt > 0 || pkg_cnt > 0 {
             Riscv32Hal::debug_write_str("[BOOTPACK] LBPK mounted @ 0xCC00_0000 (PA 0x8C00_0000) | bytes=");
@@ -1327,7 +1327,7 @@ mod s390x_boot {
         let mut pkg_mods = [BootPackageModule {
             name: "",
             bytes: &[],
-        }; 8];
+        }; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES];
         let (font_cnt, pkg_cnt, bp_bytes) =
             load_s390x_bootpack(ram_bytes, &mut font_mods, &mut pkg_mods);
         if font_cnt > 0 || pkg_cnt > 0 {
