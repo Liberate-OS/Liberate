@@ -2240,6 +2240,322 @@ impl NetNicShmHeader {
     }
 }
 
+
+// =============================================================================
+// 階段 20B-1：User-Space 顯示系統服務 (`sys-gpud`) 共享 VMO 與受控 HW IPC 協議
+// =============================================================================
+
+/// `gpud` RPC 請求／回傳共享 VMO（16 KiB：256B Header + 髒矩形 / Backing 區段載荷視窗）
+pub const USER_GPU_RPC_SHM_VADDR: u64 = 0x0000_0000_00E4_0000;
+pub const USER_GPU_RPC_SHM_PAGES: usize = 4;
+pub const USER_GPU_RPC_SHM_SIZE: usize = USER_GPU_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_GPU_RPC_HEADER_BYTES: usize = 256;
+pub const USER_GPU_RPC_MAX_DATA: usize = USER_GPU_RPC_SHM_SIZE - USER_GPU_RPC_HEADER_BYTES;
+pub const USER_GPU_MAX_DIRTY_RECTS: usize = 32;
+
+/// `gpud` 受控底層 VirtIO-GPU 硬體 IPC 共享 VMO（8 KiB：頁 0 為 64B Header，頁 1 為 4096B 零拷貝 ctrlq DMA 頁）
+pub const USER_GPU_HW_SHM_VADDR: u64 = 0x0000_0000_00E5_0000;
+pub const USER_GPU_HW_SHM_PAGES: usize = 2;
+pub const USER_GPU_HW_SHM_SIZE: usize = USER_GPU_HW_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_GPU_HW_HEADER_BYTES: usize = 64;
+pub const USER_GPU_HW_CTRL_PAGE_OFFSET: usize = USER_ABI_PAGE_SIZE as usize;
+
+/// `gpud` 故障注入防護哨兵頁目標位址（共用 Supervisor-only Guard Page，跨 6 大架構觸發硬體異常）
+pub const USER_GPU_FAULT_INJECT_VADDR: u64 = USER_ABI_GUARD_VADDR + 0x84;
+
+/// `gpud` 預設鑄造之專屬 Capability 端點句柄
+pub const GPU_SVC_CAP_RPC_EP: u64 = 0x0003_0001;
+pub const GPU_SVC_CAP_HW_EP: u64 = 0x0003_0002;
+
+pub const GPU_IPC_MODE_READY_WAIT: u64 = 1;
+pub const GPU_IPC_MODE_REPLY_WAIT: u64 = 2;
+
+pub const GPU_RPC_MAGIC: u32 = 0x4752_5043; // "GRPC"
+pub const GPU_HW_SHM_MAGIC: u32 = 0x4748_5731; // "GHW1"
+pub const GPU_IPC_VERSION: u16 = 1;
+
+pub const GPU_RPC_OK: i32 = 0;
+pub const GPU_RPC_ERR_BAD_PROTOCOL: i32 = -1;
+pub const GPU_RPC_ERR_NO_GPU: i32 = -2;
+pub const GPU_RPC_ERR_NOT_INIT: i32 = -3;
+pub const GPU_RPC_ERR_BUSY: i32 = -4;
+pub const GPU_RPC_ERR_TIMEOUT: i32 = -5;
+pub const GPU_RPC_ERR_INVALID_ARG: i32 = -6;
+pub const GPU_RPC_ERR_BUF_TOO_SMALL: i32 = -7;
+pub const GPU_RPC_ERR_BAD_RESP: i32 = -8;
+pub const GPU_RPC_ERR_TRANSPORT: i32 = -9;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuRpcOp {
+    Ping = 1,
+    GetStatus = 2,
+    InitDevice = 3,
+    QueryDisplayInfo = 4,
+    CreateResource2d = 5,
+    AttachBacking = 6,
+    SetScanout = 7,
+    Transfer2D = 8,
+    FlushRects = 9,
+    ResetDevice = 10,
+    DebugCrash = 0xFF,
+}
+
+impl GpuRpcOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::Ping),
+            2 => Some(Self::GetStatus),
+            3 => Some(Self::InitDevice),
+            4 => Some(Self::QueryDisplayInfo),
+            5 => Some(Self::CreateResource2d),
+            6 => Some(Self::AttachBacking),
+            7 => Some(Self::SetScanout),
+            8 => Some(Self::Transfer2D),
+            9 => Some(Self::FlushRects),
+            10 => Some(Self::ResetDevice),
+            0xFF => Some(Self::DebugCrash),
+            _ => None,
+        }
+    }
+}
+
+/// `gpud` 經由 `GPU_SVC_CAP_HW_EP` 呼叫之受控 VirtIO-GPU Transport 原語
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GpuHwOp {
+    QueryInfo = 1,
+    ReadStatus = 2,
+    WriteStatus = 3,
+    ReadFeatures = 4,
+    WriteFeatures = 5,
+    QueueMaxSize = 6,
+    SetupQueue = 7,
+    NotifyQueue = 8,
+    AckIrq = 9,
+    ReadConfigU8 = 10,
+    WriteConfigU8 = 11,
+}
+
+impl GpuHwOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::QueryInfo),
+            2 => Some(Self::ReadStatus),
+            3 => Some(Self::WriteStatus),
+            4 => Some(Self::ReadFeatures),
+            5 => Some(Self::WriteFeatures),
+            6 => Some(Self::QueueMaxSize),
+            7 => Some(Self::SetupQueue),
+            8 => Some(Self::NotifyQueue),
+            9 => Some(Self::AckIrq),
+            10 => Some(Self::ReadConfigU8),
+            11 => Some(Self::WriteConfigU8),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GpuRpcHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub req_seq: u32,
+    pub status: i32,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub scanout_id: u32,
+    pub resource_id: u32,
+    pub rect_x: u32,
+    pub rect_y: u32,
+    pub rect_w: u32,
+    pub rect_h: u32,
+    pub flags: u32,
+    pub data_len: u32,
+    pub flushed_rects: u64,
+    pub ctrl_iova: u64,
+    pub backing_pages: u32,
+    pub backing_extents: u32,
+    pub batch_flushed: u32,
+    pub initialized: bool,
+    pub scanout_ready: bool,
+}
+
+impl GpuRpcHeader {
+    pub const fn new_request(op: GpuRpcOp, req_seq: u32) -> Self {
+        Self {
+            magic: GPU_RPC_MAGIC,
+            version: GPU_IPC_VERSION,
+            op: op as u16,
+            req_seq,
+            status: GPU_RPC_OK,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            scanout_id: 0,
+            resource_id: 1,
+            rect_x: 0,
+            rect_y: 0,
+            rect_w: 0,
+            rect_h: 0,
+            flags: 0,
+            data_len: 0,
+            flushed_rects: 0,
+            ctrl_iova: 0,
+            backing_pages: 0,
+            backing_extents: 0,
+            batch_flushed: 0,
+            initialized: false,
+            scanout_ready: false,
+        }
+    }
+
+    pub fn write_to_shm(&self, dst: &mut [u8]) -> bool {
+        if dst.len() < USER_GPU_RPC_HEADER_BYTES {
+            return false;
+        }
+        dst[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.version.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.op.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.req_seq.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.status.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.width.to_le_bytes());
+        dst[20..24].copy_from_slice(&self.height.to_le_bytes());
+        dst[24..28].copy_from_slice(&self.pitch.to_le_bytes());
+        dst[28..32].copy_from_slice(&self.scanout_id.to_le_bytes());
+        dst[32..36].copy_from_slice(&self.resource_id.to_le_bytes());
+        dst[36..40].copy_from_slice(&self.rect_x.to_le_bytes());
+        dst[40..44].copy_from_slice(&self.rect_y.to_le_bytes());
+        dst[44..48].copy_from_slice(&self.rect_w.to_le_bytes());
+        dst[48..52].copy_from_slice(&self.rect_h.to_le_bytes());
+        dst[52..56].copy_from_slice(&self.flags.to_le_bytes());
+        dst[56..60].copy_from_slice(&self.data_len.to_le_bytes());
+        dst[60..64].copy_from_slice(&self.batch_flushed.to_le_bytes());
+        dst[64..72].copy_from_slice(&self.flushed_rects.to_le_bytes());
+        dst[72..80].copy_from_slice(&self.ctrl_iova.to_le_bytes());
+        dst[80..84].copy_from_slice(&self.backing_pages.to_le_bytes());
+        dst[84..88].copy_from_slice(&self.backing_extents.to_le_bytes());
+        dst[88] = u8::from(self.initialized);
+        dst[89] = u8::from(self.scanout_ready);
+        dst[90..USER_GPU_RPC_HEADER_BYTES].fill(0);
+        true
+    }
+
+    pub fn read_from_shm(src: &[u8]) -> Option<Self> {
+        if src.len() < USER_GPU_RPC_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(src[0..4].try_into().ok()?);
+        let version = u16::from_le_bytes(src[4..6].try_into().ok()?);
+        if magic != GPU_RPC_MAGIC || version != GPU_IPC_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic,
+            version,
+            op: u16::from_le_bytes(src[6..8].try_into().ok()?),
+            req_seq: u32::from_le_bytes(src[8..12].try_into().ok()?),
+            status: i32::from_le_bytes(src[12..16].try_into().ok()?),
+            width: u32::from_le_bytes(src[16..20].try_into().ok()?),
+            height: u32::from_le_bytes(src[20..24].try_into().ok()?),
+            pitch: u32::from_le_bytes(src[24..28].try_into().ok()?),
+            scanout_id: u32::from_le_bytes(src[28..32].try_into().ok()?),
+            resource_id: u32::from_le_bytes(src[32..36].try_into().ok()?),
+            rect_x: u32::from_le_bytes(src[36..40].try_into().ok()?),
+            rect_y: u32::from_le_bytes(src[40..44].try_into().ok()?),
+            rect_w: u32::from_le_bytes(src[44..48].try_into().ok()?),
+            rect_h: u32::from_le_bytes(src[48..52].try_into().ok()?),
+            flags: u32::from_le_bytes(src[52..56].try_into().ok()?),
+            data_len: u32::from_le_bytes(src[56..60].try_into().ok()?),
+            batch_flushed: u32::from_le_bytes(src[60..64].try_into().ok()?),
+            flushed_rects: u64::from_le_bytes(src[64..72].try_into().ok()?),
+            ctrl_iova: u64::from_le_bytes(src[72..80].try_into().ok()?),
+            backing_pages: u32::from_le_bytes(src[80..84].try_into().ok()?),
+            backing_extents: u32::from_le_bytes(src[84..88].try_into().ok()?),
+            initialized: src[88] != 0,
+            scanout_ready: src[89] != 0,
+        })
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GpuHwShmHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub req_seq: u32,
+    pub status: i32,
+    pub arg0: u64,
+    pub arg1: u64,
+    pub ret_val: u64,
+    pub ctrl_iova: u64,
+    pub device_id: u32,
+    pub hw_version: u8,
+}
+
+impl GpuHwShmHeader {
+    pub const fn new_request(op: GpuHwOp, req_seq: u32, arg0: u64, arg1: u64) -> Self {
+        Self {
+            magic: GPU_HW_SHM_MAGIC,
+            version: GPU_IPC_VERSION,
+            op: op as u16,
+            req_seq,
+            status: GPU_RPC_OK,
+            arg0,
+            arg1,
+            ret_val: 0,
+            ctrl_iova: 0,
+            device_id: 0,
+            hw_version: 2,
+        }
+    }
+
+    pub fn write_to_shm(&self, dst: &mut [u8]) -> bool {
+        if dst.len() < USER_GPU_HW_HEADER_BYTES {
+            return false;
+        }
+        dst[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.version.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.op.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.req_seq.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.status.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.arg0.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.arg1.to_le_bytes());
+        dst[32..40].copy_from_slice(&self.ret_val.to_le_bytes());
+        dst[40..48].copy_from_slice(&self.ctrl_iova.to_le_bytes());
+        dst[48..52].copy_from_slice(&self.device_id.to_le_bytes());
+        dst[52] = self.hw_version;
+        dst[53..USER_GPU_HW_HEADER_BYTES].fill(0);
+        true
+    }
+
+    pub fn read_from_shm(src: &[u8]) -> Option<Self> {
+        if src.len() < USER_GPU_HW_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(src[0..4].try_into().ok()?);
+        let version = u16::from_le_bytes(src[4..6].try_into().ok()?);
+        if magic != GPU_HW_SHM_MAGIC || version != GPU_IPC_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic,
+            version,
+            op: u16::from_le_bytes(src[6..8].try_into().ok()?),
+            req_seq: u32::from_le_bytes(src[8..12].try_into().ok()?),
+            status: i32::from_le_bytes(src[12..16].try_into().ok()?),
+            arg0: u64::from_le_bytes(src[16..24].try_into().ok()?),
+            arg1: u64::from_le_bytes(src[24..32].try_into().ok()?),
+            ret_val: u64::from_le_bytes(src[32..40].try_into().ok()?),
+            ctrl_iova: u64::from_le_bytes(src[40..48].try_into().ok()?),
+            device_id: u32::from_le_bytes(src[48..52].try_into().ok()?),
+            hw_version: src[52],
+        })
+    }
+}
+
 #[cfg(test)]
 mod step15b_mailbox_tests {
     use super::*;
@@ -2453,5 +2769,43 @@ mod step15b_mailbox_tests {
         let dec_n = NetNicShmHeader::read_from_shm(&nic_shm).expect("valid NetNicShmHeader");
         assert_eq!(dec_n, nh);
         assert_eq!(NetNicOp::from_u16(dec_n.op), Some(NetNicOp::TxFrame));
+    }
+
+    #[test]
+    fn verify_step20b1_gpu_rpc_and_hw_shm_headers_roundtrip_and_vmar() {
+        assert!(USER_NET_NIC_SHM_VADDR + (USER_NET_NIC_SHM_SIZE as u64) <= USER_GPU_RPC_SHM_VADDR);
+        assert!(USER_GPU_RPC_SHM_VADDR + (USER_GPU_RPC_SHM_SIZE as u64) <= USER_GPU_HW_SHM_VADDR);
+
+        let mut rpc_shm = [0u8; USER_GPU_RPC_HEADER_BYTES + 64];
+        let mut h = GpuRpcHeader::new_request(GpuRpcOp::FlushRects, 77);
+        h.width = 1024;
+        h.height = 768;
+        h.pitch = 4096;
+        h.rect_x = 10;
+        h.rect_y = 20;
+        h.rect_w = 120;
+        h.rect_h = 80;
+        h.batch_flushed = 2;
+        h.flushed_rects = 9;
+        h.ctrl_iova = 0x2000_1000;
+        h.backing_pages = 768;
+        h.backing_extents = 2;
+        h.initialized = true;
+        h.scanout_ready = true;
+        assert!(h.write_to_shm(&mut rpc_shm));
+        let dec = GpuRpcHeader::read_from_shm(&rpc_shm).expect("valid GpuRpcHeader");
+        assert_eq!(dec, h);
+        assert_eq!(GpuRpcOp::from_u16(dec.op), Some(GpuRpcOp::FlushRects));
+
+        let mut hw_shm = [0u8; USER_GPU_HW_HEADER_BYTES + 64];
+        let mut gh = GpuHwShmHeader::new_request(GpuHwOp::SetupQueue, 88, 0, 16);
+        gh.ret_val = 1;
+        gh.ctrl_iova = 0x2000_1000;
+        gh.device_id = 16;
+        gh.hw_version = 2;
+        assert!(gh.write_to_shm(&mut hw_shm));
+        let dec_g = GpuHwShmHeader::read_from_shm(&hw_shm).expect("valid GpuHwShmHeader");
+        assert_eq!(dec_g, gh);
+        assert_eq!(GpuHwOp::from_u16(dec_g.op), Some(GpuHwOp::SetupQueue));
     }
 }
