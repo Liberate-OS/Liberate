@@ -99,6 +99,7 @@ pub enum VfsShellOp {
     PkgListTerm,
     PkgAvailTerm,
     PkgInstallTerm,
+    PkgFetchTerm,
     PkgRemoveTerm,
     VfsStatTerm,
     VfsCrashTerm,
@@ -108,6 +109,9 @@ pub enum VfsShellOp {
     NetCrashTerm,
     NetDhcpTerm,
     NetHttpGetTerm,
+    NetCapsTerm,
+    NetGrantTerm,
+    NetRevokeTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -371,8 +375,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 31] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 34] = [
+    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -1059,6 +1063,18 @@ impl TerminalState {
                 }
                 TerminalKeyOutcome::Redraw
             }
+            "net-caps" => {
+                self.queue_net_caps_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "net-grant" => {
+                self.queue_net_grant_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "net-revoke" => {
+                self.queue_net_revoke_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
             "net-crash" => {
                 self.pending_vfs_req =
                     Some(VfsShellRequest::from_terminal(VfsShellOp::NetCrashTerm, "/", &[]));
@@ -1126,6 +1142,15 @@ impl TerminalState {
                                 url.as_bytes(),
                             ));
                         }
+                    }
+                    "caps" | "cap" | "acl" => {
+                        self.queue_net_caps_cmd(sub_rest);
+                    }
+                    "grant" | "allow" => {
+                        self.queue_net_grant_cmd(sub_rest);
+                    }
+                    "revoke" | "deny" => {
+                        self.queue_net_revoke_cmd(sub_rest);
                     }
                     "crash" | "fault" | "kill" => {
                         self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
@@ -1197,11 +1222,18 @@ impl TerminalState {
                 }
                 false
             }
+            "fetch" | "pull" => self.queue_pkg_fetch(sub_rest, ctx),
             "install" | "add" => {
                 let target = sub_rest.trim();
                 if target.is_empty() {
-                    self.push_text(TermLineTone::Error, "usage: pkg install <path_or_name.lbp>");
+                    self.push_text(
+                        TermLineTone::Error,
+                        "usage: pkg install <path_or_name.lbp | http://host[:port]/pkg.lbp>",
+                    );
                     return false;
+                }
+                if target.len() >= 7 && target.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+                    return self.queue_pkg_fetch(target, ctx);
                 }
                 if !ctx.live_vfs_active {
                     self.push_text(TermLineTone::Error, "pkg install: live LBFS disk not mounted");
@@ -1245,11 +1277,142 @@ impl TerminalState {
             _ => {
                 self.push_text(
                     TermLineTone::Accent,
-                    "Usage: pkg list | pkg avail | pkg install <file.lbp> | pkg remove <pkg_id>",
+                    "Usage: pkg list | pkg avail | pkg install <file.lbp|http://...> | pkg fetch <http://...> [blake3] | pkg remove <pkg_id>",
                 );
                 false
             }
         }
+    }
+
+    fn queue_net_caps_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, extra) = split_first_word(raw_args.trim());
+        if !extra.trim().is_empty() {
+            self.push_text(TermLineTone::Error, "usage: net-caps [window_id]");
+            return;
+        }
+        if !wid_tok.is_empty()
+            && !wid_tok.eq_ignore_ascii_case("all")
+            && wid_tok.parse::<u32>().is_err()
+        {
+            self.push_text(TermLineTone::Error, "net-caps: window_id must be an integer");
+            return;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::NetCapsTerm,
+            wid_tok,
+            &[],
+        ));
+    }
+
+    fn queue_net_grant_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, spec_rest) = split_first_word(raw_args.trim());
+        let spec = spec_rest.trim();
+        if wid_tok.is_empty() || spec.is_empty() {
+            self.push_text(
+                TermLineTone::Error,
+                "usage: net-grant <wid> <ip[/prefix]|any> [port|min-max|any] [tcp,udp,dns,icmp]",
+            );
+            return;
+        }
+        if wid_tok.parse::<u32>().ok().filter(|&w| w > 0).is_none() {
+            self.push_text(
+                TermLineTone::Error,
+                "net-grant: <wid> must be a positive window ID",
+            );
+            return;
+        }
+        if spec.len() > MAX_TERM_PREVIEW_BYTES {
+            self.push_text(TermLineTone::Error, "net-grant: policy string too long");
+            return;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::NetGrantTerm,
+            wid_tok,
+            spec.as_bytes(),
+        ));
+    }
+
+    fn queue_net_revoke_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, rest) = split_first_word(raw_args.trim());
+        let (target_tok, extra) = split_first_word(rest.trim());
+        if wid_tok.is_empty() || !extra.trim().is_empty() {
+            self.push_text(
+                TermLineTone::Error,
+                "usage: net-revoke <wid> [slot_index | 0xHandle | all]",
+            );
+            return;
+        }
+        if wid_tok.parse::<u32>().ok().filter(|&w| w > 0).is_none() {
+            self.push_text(
+                TermLineTone::Error,
+                "net-revoke: <wid> must be a positive window ID",
+            );
+            return;
+        }
+        let target = if target_tok.is_empty() { "all" } else { target_tok };
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::NetRevokeTerm,
+            wid_tok,
+            target.as_bytes(),
+        ));
+    }
+
+    fn queue_pkg_fetch(&mut self, raw_args: &str, ctx: &TerminalRuntimeView) -> bool {
+        let (raw_url, rest) = split_first_word(raw_args.trim());
+        let (arg_hash, _) = split_first_word(rest.trim());
+        if raw_url.is_empty() {
+            self.push_text(
+                TermLineTone::Error,
+                "usage: pkg fetch <http://host[:port]/app.lbp> [expected_blake3_hex]",
+            );
+            return false;
+        }
+        let (clean_url, frag_hash) = match raw_url.find("#blake3=") {
+            Some(idx) => (&raw_url[..idx], &raw_url[idx + 8..]),
+            None => match raw_url.find("#sha=") {
+                Some(idx) => (&raw_url[..idx], &raw_url[idx + 5..]),
+                None => (raw_url, ""),
+            },
+        };
+        if clean_url.len() < 8 || !clean_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+            self.push_text(
+                TermLineTone::Error,
+                "pkg fetch: URL must start with http://",
+            );
+            return false;
+        }
+        if clean_url.len() > MAX_TERM_PREVIEW_BYTES {
+            self.push_text(
+                TermLineTone::Error,
+                "pkg fetch: URL too long (max 512 bytes)",
+            );
+            return false;
+        }
+        let pin_hash = if !arg_hash.is_empty() { arg_hash } else { frag_hash };
+        if !pin_hash.is_empty()
+            && (pin_hash.len() < 8
+                || pin_hash.len() > 64
+                || !pin_hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.push_text(
+                TermLineTone::Error,
+                "pkg fetch: BLAKE3 pin must be 8..64 hex characters",
+            );
+            return false;
+        }
+        if !ctx.live_vfs_active {
+            self.push_text(
+                TermLineTone::Error,
+                "pkg fetch: live LBFS disk not mounted",
+            );
+            return false;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::PkgFetchTerm,
+            pin_hash,
+            clean_url.as_bytes(),
+        ));
+        true
     }
 
     fn cmd_cd(&mut self, args: &str, ctx: &TerminalRuntimeView) {
@@ -1858,5 +2021,72 @@ mod tests {
         let h1 = term.take_pending_vfs_request().expect("http-get request");
         assert_eq!(h1.op, VfsShellOp::NetHttpGetTerm);
         assert_eq!(h1.data_bytes(), url.as_bytes());
+    }
+
+    #[test]
+    fn verify_step19b1_terminal_pkg_fetch_and_http_install_routing() {
+        let mut term = TerminalState::new();
+        let mut ctx = TerminalRuntimeView::default();
+        ctx.live_vfs_active = true;
+
+        assert!(term.cmd_pkg(
+            "fetch http://10.0.2.2:8088/repo/calc-pad.lbp 0123456789abcdef",
+            &ctx,
+        ));
+        let req = term.pending_vfs_req.take().expect("PkgFetchTerm queued");
+        assert_eq!(req.op, VfsShellOp::PkgFetchTerm);
+        assert_eq!(req.path_str(), "0123456789abcdef");
+        assert_eq!(
+            core::str::from_utf8(req.data_bytes()).unwrap(),
+            "http://10.0.2.2:8088/repo/calc-pad.lbp"
+        );
+
+        assert!(term.cmd_pkg(
+            "install http://10.0.2.2:8088/calc-pad.lbp#blake3=fedcba98",
+            &ctx,
+        ));
+        let req2 = term.pending_vfs_req.take().expect("pkg install http:// routed");
+        assert_eq!(req2.op, VfsShellOp::PkgFetchTerm);
+        assert_eq!(req2.path_str(), "fedcba98");
+        assert_eq!(
+            core::str::from_utf8(req2.data_bytes()).unwrap(),
+            "http://10.0.2.2:8088/calc-pad.lbp"
+        );
+    }
+
+    #[test]
+    fn verify_step19b2_terminal_net_caps_grant_and_revoke_commands() {
+        let mut term = TerminalState::new();
+        let mut ctx = TerminalRuntimeView::default();
+
+        let run_line = |t: &mut TerminalState, line: &str| -> TerminalKeyOutcome {
+            let b = line.as_bytes();
+            t.input[..b.len()].copy_from_slice(b);
+            t.input_len = b.len() as usize;
+            t.execute_current_input(&ctx)
+        };
+
+        assert_eq!(run_line(&mut term, "net-caps 9201"), TerminalKeyOutcome::Redraw);
+        let r1 = term.pending_vfs_req.take().expect("NetCapsTerm");
+        assert_eq!(r1.op, VfsShellOp::NetCapsTerm);
+        assert_eq!(r1.path_str(), "9201");
+
+        assert_eq!(
+            run_line(&mut term, "net-grant 9201 10.0.2.0/24 8000-8010 tcp,dns"),
+            TerminalKeyOutcome::Redraw
+        );
+        let r2 = term.pending_vfs_req.take().expect("NetGrantTerm");
+        assert_eq!(r2.op, VfsShellOp::NetGrantTerm);
+        assert_eq!(r2.path_str(), "9201");
+        assert_eq!(
+            core::str::from_utf8(r2.data_bytes()).unwrap(),
+            "10.0.2.0/24 8000-8010 tcp,dns"
+        );
+
+        assert_eq!(run_line(&mut term, "net revoke 9201 0"), TerminalKeyOutcome::Redraw);
+        let r3 = term.pending_vfs_req.take().expect("NetRevokeTerm");
+        assert_eq!(r3.op, VfsShellOp::NetRevokeTerm);
+        assert_eq!(r3.path_str(), "9201");
+        assert_eq!(core::str::from_utf8(r3.data_bytes()).unwrap(), "0");
     }
 }
