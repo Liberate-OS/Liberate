@@ -958,11 +958,14 @@ mod mock_ram {
     }
 }
 
+#[cfg(not(target_os = "none"))]
 static MOCK_TIMER_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+#[cfg(not(target_os = "none"))]
 pub struct MockHal;
 
+#[cfg(not(target_os = "none"))]
 impl ArchHal for MockHal {
     fn arch_name() -> &'static str { "mock_arch" }
     fn early_init() {}
