@@ -112,6 +112,8 @@ pub enum VfsShellOp {
     NetCapsTerm,
     NetGrantTerm,
     NetRevokeTerm,
+    GpuStatTerm,
+    GpuCrashTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -375,8 +377,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 34] = [
-    "help", "uname", "sysinfo", "gpu", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 36] = [
+    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -719,6 +721,10 @@ impl TerminalState {
                 self.push_text(
                     TermLineTone::Normal,
                     "Net   : net-stat | dhcp [renew] | ping <ip> | dns <domain> | http-get <url> | net-crash",
+                );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "GPUd  : gpu-stat | gpu-crash (user-space sys-gpud IPC & #PF self-heal)",
                 );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
@@ -1078,6 +1084,16 @@ impl TerminalState {
             "net-crash" => {
                 self.pending_vfs_req =
                     Some(VfsShellRequest::from_terminal(VfsShellOp::NetCrashTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "gpu-stat" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::GpuStatTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "gpu-crash" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::GpuCrashTerm, "/", &[]));
                 TerminalKeyOutcome::Redraw
             }
             "net" => {
@@ -2088,5 +2104,20 @@ mod tests {
         assert_eq!(r3.op, VfsShellOp::NetRevokeTerm);
         assert_eq!(r3.path_str(), "9201");
         assert_eq!(core::str::from_utf8(r3.data_bytes()).unwrap(), "0");
+    }
+
+    #[test]
+    fn verify_step20b3_terminal_gpu_stat_and_gpu_crash_commands() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+        let _ = term.paste_str("gpu-stat");
+        let _ = term.execute_current_input(&ctx);
+        let r1 = term.take_pending_vfs_request().expect("gpu-stat request");
+        assert_eq!(r1.op, VfsShellOp::GpuStatTerm);
+
+        let _ = term.paste_str("gpu-crash");
+        let _ = term.execute_current_input(&ctx);
+        let r2 = term.take_pending_vfs_request().expect("gpu-crash request");
+        assert_eq!(r2.op, VfsShellOp::GpuCrashTerm);
     }
 }
