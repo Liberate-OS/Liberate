@@ -31,6 +31,7 @@ pub mod x86_exec;
 pub mod win32_abi;
 pub mod service_sup;
 pub mod net_sup;
+pub mod gpu_sup;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};

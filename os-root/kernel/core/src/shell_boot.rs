@@ -324,9 +324,13 @@ pub struct LiveDesktopSession {
     net_sup: crate::net_sup::NetServiceSupervisor,
     net_sup_boot_attempted: bool,
     last_reported_net_restarts: u32,
+    gpu_sup: crate::gpu_sup::GpuServiceSupervisor,
+    gpu_sup_boot_attempted: bool,
+    gpu_sup_scanout_bound: bool,
+    last_reported_gpu_restarts: u32,
 }
 
-pub const MAX_BOOT_LBP_MODULES: usize = 8;
+pub const MAX_BOOT_LBP_MODULES: usize = 12;
 
 #[derive(Copy, Clone)]
 pub struct BootLbpModule {
@@ -1099,6 +1103,86 @@ impl LiveDesktopSession {
         self.net_sup.shutdown_and_free_all::<H, A>(alloc)
     }
 
+    /// 手動自指定 `sys-gpud.lbp` 位元組啟動 User-Space `gpud`（供宿主機與整合測試使用）
+    pub fn boot_user_gpud_from_lbp<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        raw_lbp: &[u8],
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
+        self.gpu_sup_boot_attempted = true;
+        self.gpu_sup_scanout_bound = false;
+        self.gpu_sup.boot_from_lbp_bytes::<H, A>(raw_lbp, alloc)
+    }
+
+    pub fn user_gpud_active_pid(&self) -> Option<u32> {
+        self.gpu_sup.active_pid()
+    }
+
+    pub fn user_gpud_restart_count(&self) -> u32 {
+        self.gpu_sup.restart_count()
+    }
+
+    pub fn user_gpud_flushed_rects(&self) -> u64 {
+        self.gpu_sup.total_flushed_rects()
+    }
+
+    pub fn shutdown_user_gpud<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
+        self.gpu_sup_scanout_bound = false;
+        self.gpu_sup.shutdown_and_free_all::<H, A>(alloc)
+    }
+
+    fn ensure_user_gpud_ready<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+    ) {
+        if self.gpu_sup.is_online() || self.gpu_sup_boot_attempted {
+            return;
+        }
+        if explicit_alloc.is_none() && !has_global_pmm() {
+            return;
+        }
+        if find_boot_lbp_module("sys-gpud.lbp").is_none() {
+            self.gpu_sup_boot_attempted = true;
+            return;
+        }
+        self.gpu_sup_boot_attempted = true;
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.gpu_sup.boot_from_staged_module::<H, _>(&mut rt_alloc) {
+            Ok(pid) => {
+                H::debug_write_str(
+                    "[GPUD] User-Space VirtIO-GPU daemon online (zero-copy ctrlq SHM) | pid=",
+                );
+                vfsd_debug_write_u64::<H>(pid as u64);
+                H::debug_write_str("\n");
+            }
+            Err(e) => {
+                H::debug_write_str("[GPUD] WARN: failed to boot sys-gpud.lbp: ");
+                H::debug_write_str(e);
+                H::debug_write_str("\n");
+            }
+        }
+    }
+
+    fn check_and_announce_gpud_recovery<H: ArchHal>(&mut self) {
+        let cur = self.gpu_sup.restart_count();
+        if cur <= self.last_reported_gpu_restarts {
+            return;
+        }
+        self.last_reported_gpu_restarts = cur;
+        if let Some(rep) = self.gpu_sup.last_crash_report() {
+            H::debug_write_str("[GPUD-SELF-HEAL] Crash isolated & scanout restored | old_pid=");
+            vfsd_debug_write_u64::<H>(rep.crashed_pid as u64);
+            H::debug_write_str(" new_pid=");
+            vfsd_debug_write_u64::<H>(rep.restarted_pid as u64);
+            H::debug_write_str(" freed_pages=");
+            vfsd_debug_write_u64::<H>(rep.reclaimed_frames as u64);
+            H::debug_write_str("\n");
+        }
+    }
+
     fn ensure_user_netd_ready<H: ArchHal, A: FrameAllocator>(
         &mut self,
         explicit_alloc: Option<&mut A>,
@@ -1282,6 +1366,12 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::NetCrashTerm => {
                     self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
+                VfsShellOp::GpuStatTerm => {
+                    self.dispatch_terminal_gpu_stat::<H, A>(alloc.as_deref_mut());
+                }
+                VfsShellOp::GpuCrashTerm => {
+                    self.dispatch_terminal_gpu_crash_live::<H, A>(alloc.as_deref_mut());
                 }
                 _ => {}
             }
@@ -2410,6 +2500,219 @@ impl LiveDesktopSession {
         self.dirty.mark_full();
     }
 
+    fn handle_terminal_gpu_stat<H: ArchHal>(&mut self) {
+        use abi::ipc_proto::TargetCpuArch;
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if self.gpu_sup.is_online() {
+            let st = self.gpu_sup.cached_status();
+            let pid = self.gpu_sup.active_pid().unwrap_or(0);
+            let arch = match self.gpu_sup.active_guest_arch() {
+                Some(TargetCpuArch::X86_64) => "x86_64",
+                Some(TargetCpuArch::Aarch64) => "aarch64",
+                Some(TargetCpuArch::Riscv64) => "riscv64",
+                Some(TargetCpuArch::LoongArch64) => "loongarch64",
+                Some(TargetCpuArch::Riscv32) => "riscv32",
+                Some(TargetCpuArch::S390x) => "s390x",
+                Some(_) => "other",
+                None => "unknown",
+            };
+            let mut l1 = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l1,
+                format_args!(
+                    "[gpud] mode=user-space-ipc pid=#{} arch={} res={}x{}",
+                    pid, arch, st.width, st.height,
+                ),
+            );
+            Self::net_term_log_line::<H>(&l1);
+            self.shell.terminal_mut_push_line(l1);
+
+            let mut l2 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l2,
+                format_args!(
+                    "       ext={} flushed={} crashes={} restarts={}",
+                    st.backing_extents,
+                    self.gpu_sup.total_flushed_rects(),
+                    self.gpu_sup.crash_count(),
+                    self.gpu_sup.restart_count(),
+                ),
+            );
+            Self::net_term_log_line::<H>(&l2);
+            self.shell.terminal_mut_push_line(l2);
+        } else if live_gpu_is_active() {
+            let (gw, gh) = live_gpu_dimensions().unwrap_or((0, 0));
+            let mut l1 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l1,
+                format_args!(
+                    "[gpud] mode=kernel-fallback dim={}x{} ext={} flushed={}",
+                    gw,
+                    gh,
+                    live_gpu_backing_extents(),
+                    live_gpu_flushed_rects(),
+                ),
+            );
+            Self::net_term_log_line::<H>(&l1);
+            self.shell.terminal_mut_push_line(l1);
+
+            let mut l2 = TermLine::with_tone(TermLineTone::Muted);
+            let _ = core::fmt::Write::write_str(
+                &mut l2,
+                "       hint: stage sys-gpud.lbp for user-space GPU",
+            );
+            Self::net_term_log_line::<H>(&l2);
+            self.shell.terminal_mut_push_line(l2);
+        } else {
+            let mut l = TermLine::with_tone(TermLineTone::Muted);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "[gpud] mode=offline (stage sys-gpud.lbp with VirtIO-GPU)",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+        }
+        self.dirty.mark_full();
+    }
+
+    fn dispatch_terminal_gpu_stat<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+    ) {
+        self.ensure_user_gpud_ready::<H, A>(explicit_alloc);
+        self.handle_terminal_gpu_stat::<H>();
+    }
+
+    fn handle_terminal_gpu_crash_with_backend<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::gpu_sup::GpuHwBackend,
+    >(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        gpu_backend: &mut B,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        if !self.gpu_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "gpu-crash: user-space gpud not active (stage sys-gpud.lbp)",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self
+            .gpu_sup
+            .inject_debug_crash::<H, _, _>(&mut rt_alloc, gpu_backend)
+        {
+            Ok(rep) => {
+                let mut l1 = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l1,
+                    format_args!(
+                        "[FAULT] gpud pid=#{} #PF @ 0x{:x} isolated (kernel safe)",
+                        rep.crashed_pid, rep.fault_vaddr
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l1);
+                self.shell.terminal_mut_push_line(l1);
+
+                let mut l2 = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        "[HEAL ] freed {} pages -> restarted gpud pid=#{} [SCANOUT-RESTORED]",
+                        rep.reclaimed_frames, rep.restarted_pid
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l2);
+                self.shell.terminal_mut_push_line(l2);
+                self.check_and_announce_gpud_recovery::<H>();
+            }
+            Err(_) => {
+                let mut l = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_str(&mut l, "gpu-crash: recovery failed");
+                Self::net_term_log_line::<H>(&l);
+                self.shell.terminal_mut_push_line(l);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn dispatch_terminal_gpu_crash_live<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        self.ensure_user_gpud_ready::<H, A>(explicit_alloc.as_deref_mut());
+        if !self.gpu_sup.is_online() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "gpu-crash: user-space gpud not active (stage sys-gpud.lbp)",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+        let ran = crate::virtio_gpu::with_live_virtio_gpu_transport_and_backing(|gpu, _backing| {
+            let mut be = crate::gpu_sup::VirtioTransportGpuBackend::new(&mut gpu.transport);
+            self.handle_terminal_gpu_crash_with_backend::<H, A, _>(explicit_alloc, &mut be);
+        });
+        if ran.is_none() {
+            let mut l = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(
+                &mut l,
+                "gpu-crash: no live VirtIO-GPU hardware bound",
+            );
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+        }
+    }
+
+    /// 供自訂後端與單元測試直接處理終端機 `gpu-stat` / `gpu-crash` 請求
+    pub fn process_gpu_terminal_requests_with_backend<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::gpu_sup::GpuHwBackend,
+    >(
+        &mut self,
+        alloc: &mut A,
+        gpu_backend: &mut B,
+    ) -> usize {
+        use services_desktop_shell::terminal::VfsShellOp;
+        let mut handled = 0usize;
+        while let Some(req) = self.shell.take_pending_vfs_request() {
+            match req.op {
+                VfsShellOp::GpuStatTerm => {
+                    self.handle_terminal_gpu_stat::<H>();
+                    handled += 1;
+                }
+                VfsShellOp::GpuCrashTerm => {
+                    self.handle_terminal_gpu_crash_with_backend::<H, A, B>(
+                        Some(alloc),
+                        gpu_backend,
+                    );
+                    handled += 1;
+                }
+                _ => {
+                    self.shell.submit_vfs_request(req, &mut self.dirty);
+                    break;
+                }
+            }
+        }
+        handled
+    }
+
     fn handle_terminal_vfs_stat<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
         &mut self,
         explicit_alloc: Option<&mut A>,
@@ -2607,6 +2910,19 @@ impl LiveDesktopSession {
     }
 
     fn sync_shell_gpu_telemetry(&mut self) {
+        if self.gpu_sup.is_online() {
+            let st = self.gpu_sup.cached_status();
+            if st.width > 0 && st.height > 0 {
+                self.shell.set_gpu_telemetry(
+                    true,
+                    st.width,
+                    st.height,
+                    st.backing_extents as u16,
+                    self.gpu_sup.total_flushed_rects(),
+                );
+                return;
+            }
+        }
         if self.use_virtio_gpu {
             if let Some((gw, gh)) = live_gpu_dimensions() {
                 self.shell.set_gpu_telemetry(
@@ -2618,6 +2934,60 @@ impl LiveDesktopSession {
                 );
             }
         }
+    }
+
+    /// 零拷貝透過 User-Space `sys-gpud` 渲染並提交本幀髒矩形至指定 `GpuHwBackend`
+    pub fn present_dirty_with_gpud<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::gpu_sup::GpuHwBackend,
+    >(
+        &mut self,
+        alloc: &mut A,
+        backend: &mut B,
+        backing: &GpuBackingStore,
+        preferred_w: u32,
+        preferred_h: u32,
+    ) -> Result<u32, &'static str> {
+        if !self.gpu_sup.is_online() {
+            return Err("user-space gpud not online");
+        }
+        if !self.gpu_sup_scanout_bound || !self.gpu_sup.cached_status().scanout_ready {
+            self.gpu_sup
+                .init_and_setup_scanout::<H, A, B>(
+                    alloc,
+                    backend,
+                    backing,
+                    preferred_w,
+                    preferred_h,
+                )
+                .map_err(|_| "gpud init_and_setup_scanout failed")?;
+            self.gpu_sup_scanout_bound = true;
+        }
+        if self.dirty.is_empty() {
+            return Ok(0);
+        }
+        self.sync_shell_gpu_telemetry();
+        let est_cap = 96 + self.shell.visible_window_count() * 64;
+        let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, est_cap);
+        self.shell.build_scene_dirty(&mut scene, &self.dirty);
+        let flushed = {
+            let mut cache = WALLPAPER_CACHE.lock();
+            self.gpu_sup
+                .present_scene_via_gpud::<H, A, B>(
+                    alloc,
+                    backend,
+                    backing,
+                    &scene,
+                    &self.dirty,
+                    &mut cache,
+                )
+                .map_err(|_| "gpud present_scene_via_gpud failed")?
+        };
+        self.sync_shell_gpu_telemetry();
+        self.check_and_announce_gpud_recovery::<H>();
+        self.dirty.clear();
+        Ok(flushed)
     }
 
     /// 將當前桌面髒矩形渲染並局部刷新至指定 `BoundVirtioGpu`（供無 GOP 單測與自訂管線驗證）
@@ -3513,6 +3883,12 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::NetCrashTerm => {
                     self.handle_terminal_net_crash::<H, A, B>(alloc.as_deref_mut(), net_backend);
+                }
+                VfsShellOp::GpuStatTerm => {
+                    self.dispatch_terminal_gpu_stat::<H, A>(alloc.as_deref_mut());
+                }
+                VfsShellOp::GpuCrashTerm => {
+                    self.dispatch_terminal_gpu_crash_live::<H, A>(alloc.as_deref_mut());
                 }
                 VfsShellOp::None => {}
             }
@@ -4598,15 +4974,70 @@ impl LiveDesktopSession {
         }
 
         if self.use_virtio_gpu && live_gpu_is_active() {
+            struct GlobalOnlyGpuAlloc;
+            impl FrameAllocator for GlobalOnlyGpuAlloc {
+                fn alloc_frame_4k(&mut self) -> Option<kernel_hal::PhysAddr> {
+                    None
+                }
+                fn free_frame_4k(&mut self, _: kernel_hal::PhysAddr) {}
+            }
+            self.ensure_user_gpud_ready::<H, GlobalOnlyGpuAlloc>(None);
             let est_cap = 96 + self.shell.visible_window_count() * 64;
             let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, est_cap);
             self.sync_shell_gpu_telemetry();
             self.shell.build_scene_dirty(&mut scene, &self.dirty);
-            let res = {
+            let gpud_res = if self.gpu_sup.is_online() {
+                let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalOnlyGpuAlloc> {
+                    explicit: None,
+                    _hal: core::marker::PhantomData,
+                };
                 let mut cache = WALLPAPER_CACHE.lock();
-                present_scene_to_live_virtio_gpu::<H>(&scene, &self.dirty, &mut cache)
+                crate::virtio_gpu::with_live_virtio_gpu_transport_and_backing(|gpu, backing| {
+                    let mut be =
+                        crate::gpu_sup::VirtioTransportGpuBackend::new(&mut gpu.transport);
+                    if !self.gpu_sup_scanout_bound || !self.gpu_sup.cached_status().scanout_ready {
+                        if self
+                            .gpu_sup
+                            .init_and_setup_scanout::<H, _, _>(
+                                &mut rt_alloc,
+                                &mut be,
+                                backing,
+                                gpu.width,
+                                gpu.height,
+                            )
+                            .is_ok()
+                        {
+                            self.gpu_sup_scanout_bound = true;
+                        }
+                    }
+                    if self.gpu_sup_scanout_bound {
+                        self.gpu_sup
+                            .present_scene_via_gpud::<H, _, _>(
+                                &mut rt_alloc,
+                                &mut be,
+                                backing,
+                                &scene,
+                                &self.dirty,
+                                &mut cache,
+                            )
+                            .ok()
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+            } else {
+                None
             };
-            let n = res.unwrap_or(0) as usize;
+            let n = if let Some(flushed) = gpud_res {
+                self.check_and_announce_gpud_recovery::<H>();
+                self.sync_shell_gpu_telemetry();
+                flushed as usize
+            } else {
+                let mut cache = WALLPAPER_CACHE.lock();
+                present_scene_to_live_virtio_gpu::<H>(&scene, &self.dirty, &mut cache).unwrap_or(0)
+                    as usize
+            };
             self.dirty.clear();
             return n;
         }
@@ -4822,6 +5253,10 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             net_sup: crate::net_sup::NetServiceSupervisor::new(),
             net_sup_boot_attempted: false,
             last_reported_net_restarts: 0,
+            gpu_sup: crate::gpu_sup::GpuServiceSupervisor::new(),
+            gpu_sup_boot_attempted: false,
+            gpu_sup_scanout_bound: false,
+            last_reported_gpu_restarts: 0,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -4913,6 +5348,10 @@ pub fn start_custom_virtio_gpu_desktop(
             net_sup: crate::net_sup::NetServiceSupervisor::new(),
             net_sup_boot_attempted: false,
             last_reported_net_restarts: 0,
+            gpu_sup: crate::gpu_sup::GpuServiceSupervisor::new(),
+            gpu_sup_boot_attempted: false,
+            gpu_sup_scanout_bound: false,
+            last_reported_gpu_restarts: 0,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -9138,5 +9577,316 @@ mod tests {
         let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
         let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live, 0, "zero physical frame leak across full Stage 19 closed loop");
+    }
+
+    #[test]
+    fn verify_step20b3_three_daemons_full_userspace_gpu_stat_crash_and_zero_leak() {
+        use crate::gpu_sup::GpuHwBackend;
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+        use services_drv_virtio_gpu::{
+            coalesce_page_iovas_to_extents, GpuMemEntry, GpuRect, VIRTIO_GPU_CMD_GET_DISPLAY_INFO,
+            VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, VIRTIO_GPU_CMD_RESOURCE_CREATE_2D,
+            VIRTIO_GPU_CMD_RESOURCE_FLUSH, VIRTIO_GPU_CMD_SET_SCANOUT,
+            VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, VIRTIO_GPU_F_EDID,
+            VIRTIO_GPU_RESP_OK_DISPLAY_INFO, VIRTIO_GPU_RESP_OK_NODATA,
+        };
+        use services_virtio_core::{
+            AVAIL_OFFSET, DESC_OFFSET, QUEUE_SIZE_16, USED_OFFSET, VIRTIO_DEV_GPU,
+            VIRTIO_F_VERSION_1,
+        };
+
+        struct Step20b3Alloc {
+            next_pa: PhysAddr,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step20b3Alloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(p) = self.free.pop() {
+                    Some(p)
+                } else {
+                    let p = self.next_pa;
+                    self.next_pa += PAGE_4K;
+                    Some(p)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live -= 1;
+                self.free.push(paddr);
+            }
+        }
+
+        struct SimGpuHw20b3 {
+            status: u8,
+            ctrl_iova: PhysAddr,
+            last_avail_idx: u16,
+            w: u32,
+            h: u32,
+            extents: Vec<GpuMemEntry>,
+            flushed: Vec<GpuRect>,
+            monitor: Vec<u8>,
+            setup_cnt: u32,
+        }
+        impl SimGpuHw20b3 {
+            fn new(w: u32, h: u32) -> Self {
+                Self {
+                    status: 0,
+                    ctrl_iova: 0,
+                    last_avail_idx: 0,
+                    w,
+                    h,
+                    extents: Vec::new(),
+                    flushed: Vec::new(),
+                    monitor: alloc::vec![0u8; (w as usize) * (h as usize) * 4],
+                    setup_cnt: 0,
+                }
+            }
+            fn read_backing(&self, byte_off: usize, dst: &mut [u8]) {
+                let mut rem = dst.len();
+                let mut dst_off = 0usize;
+                let mut cur = byte_off;
+                let mut ext_start = 0usize;
+                for ext in &self.extents {
+                    let ext_len = ext.length as usize;
+                    let ext_end = ext_start + ext_len;
+                    if cur < ext_end && rem > 0 {
+                        let in_ext = cur - ext_start;
+                        let take = rem.min(ext_len - in_ext);
+                        let mut copied = 0usize;
+                        while copied < take {
+                            let abs_pa = ext.addr + (in_ext + copied) as u64;
+                            let page_pa = abs_pa & !0xFFF;
+                            let page_off = (abs_pa & 0xFFF) as usize;
+                            let n = (take - copied).min(4096 - page_off);
+                            MockHal::with_phys_frame_mut(page_pa, 12, |s| {
+                                dst[dst_off + copied..dst_off + copied + n]
+                                    .copy_from_slice(&s[page_off..page_off + n]);
+                            })
+                            .unwrap();
+                            copied += n;
+                        }
+                        dst_off += take;
+                        cur += take;
+                        rem -= take;
+                    }
+                    ext_start = ext_end;
+                }
+            }
+            fn step_ctrlq(&mut self) {
+                if self.ctrl_iova == 0 {
+                    return;
+                }
+                let mut page = [0u8; 4096];
+                MockHal::with_phys_frame_mut(self.ctrl_iova, 12, |s| page.copy_from_slice(s))
+                    .unwrap();
+                let avail_idx = u16::from_le_bytes([page[AVAIL_OFFSET + 2], page[AVAIL_OFFSET + 3]]);
+                let mut used_idx = u16::from_le_bytes([page[USED_OFFSET + 2], page[USED_OFFSET + 3]]);
+                while self.last_avail_idx != avail_idx {
+                    let slot = (self.last_avail_idx % QUEUE_SIZE_16) as usize;
+                    let head = u16::from_le_bytes([
+                        page[AVAIL_OFFSET + 4 + slot * 2],
+                        page[AVAIL_OFFSET + 5 + slot * 2],
+                    ]);
+                    self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
+                    let d0 = DESC_OFFSET + (head as usize) * 16;
+                    let req_off = (u64::from_le_bytes(page[d0..d0 + 8].try_into().unwrap())
+                        - self.ctrl_iova) as usize;
+                    let next = u16::from_le_bytes([page[d0 + 14], page[d0 + 15]]);
+                    let d1 = DESC_OFFSET + (next as usize) * 16;
+                    let resp_off = (u64::from_le_bytes(page[d1..d1 + 8].try_into().unwrap())
+                        - self.ctrl_iova) as usize;
+
+                    let cmd = u32::from_le_bytes(page[req_off..req_off + 4].try_into().unwrap());
+                    let flags = u32::from_le_bytes(page[req_off + 4..req_off + 8].try_into().unwrap());
+                    let fence = u64::from_le_bytes(page[req_off + 8..req_off + 16].try_into().unwrap());
+                    let mut resp_code = VIRTIO_GPU_RESP_OK_NODATA;
+                    let mut wlen: u32 = 24;
+
+                    match cmd {
+                        VIRTIO_GPU_CMD_GET_DISPLAY_INFO => {
+                            resp_code = VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
+                            wlen = 24 + 16 * 24;
+                            let p0 = resp_off + 24;
+                            page[p0..p0 + 4].copy_from_slice(&0u32.to_le_bytes());
+                            page[p0 + 4..p0 + 8].copy_from_slice(&0u32.to_le_bytes());
+                            page[p0 + 8..p0 + 12].copy_from_slice(&self.w.to_le_bytes());
+                            page[p0 + 12..p0 + 16].copy_from_slice(&self.h.to_le_bytes());
+                            page[p0 + 16..p0 + 20].copy_from_slice(&1u32.to_le_bytes());
+                            page[p0 + 20..p0 + 24].copy_from_slice(&0u32.to_le_bytes());
+                        }
+                        VIRTIO_GPU_CMD_RESOURCE_CREATE_2D | VIRTIO_GPU_CMD_SET_SCANOUT => {}
+                        VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING => {
+                            let nr = u32::from_le_bytes(
+                                page[req_off + 28..req_off + 32].try_into().unwrap(),
+                            ) as usize;
+                            self.extents.clear();
+                            for i in 0..nr {
+                                let eo = req_off + 32 + i * 16;
+                                let addr = u64::from_le_bytes(page[eo..eo + 8].try_into().unwrap());
+                                let len = u32::from_le_bytes(page[eo + 8..eo + 12].try_into().unwrap());
+                                self.extents.push(GpuMemEntry::new(addr, len));
+                            }
+                        }
+                        VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D => {
+                            let rx = u32::from_le_bytes(page[req_off + 24..req_off + 28].try_into().unwrap());
+                            let ry = u32::from_le_bytes(page[req_off + 28..req_off + 32].try_into().unwrap());
+                            let rw = u32::from_le_bytes(page[req_off + 32..req_off + 36].try_into().unwrap());
+                            let rh = u32::from_le_bytes(page[req_off + 36..req_off + 40].try_into().unwrap());
+                            let mut row = alloc::vec![0u8; (rw as usize) * 4];
+                            for dy in 0..rh {
+                                let off = (((ry + dy) * self.w + rx) * 4) as usize;
+                                self.read_backing(off, &mut row);
+                                self.monitor[off..off + row.len()].copy_from_slice(&row);
+                            }
+                        }
+                        VIRTIO_GPU_CMD_RESOURCE_FLUSH => {
+                            let rx = u32::from_le_bytes(page[req_off + 24..req_off + 28].try_into().unwrap());
+                            let ry = u32::from_le_bytes(page[req_off + 28..req_off + 32].try_into().unwrap());
+                            let rw = u32::from_le_bytes(page[req_off + 32..req_off + 36].try_into().unwrap());
+                            let rh = u32::from_le_bytes(page[req_off + 36..req_off + 40].try_into().unwrap());
+                            self.flushed.push(GpuRect::new(rx, ry, rw, rh));
+                        }
+                        _ => {}
+                    }
+
+                    page[resp_off..resp_off + 4].copy_from_slice(&resp_code.to_le_bytes());
+                    page[resp_off + 4..resp_off + 8].copy_from_slice(&flags.to_le_bytes());
+                    page[resp_off + 8..resp_off + 16].copy_from_slice(&fence.to_le_bytes());
+                    let uslot = (used_idx % QUEUE_SIZE_16) as usize;
+                    let u_off = USED_OFFSET + 4 + uslot * 8;
+                    page[u_off..u_off + 4].copy_from_slice(&(head as u32).to_le_bytes());
+                    page[u_off + 4..u_off + 8].copy_from_slice(&wlen.to_le_bytes());
+                    used_idx = used_idx.wrapping_add(1);
+                    page[USED_OFFSET + 2..USED_OFFSET + 4].copy_from_slice(&used_idx.to_le_bytes());
+                }
+                MockHal::with_phys_frame_mut(self.ctrl_iova, 12, |s| s.copy_from_slice(&page))
+                    .unwrap();
+            }
+        }
+        impl GpuHwBackend for SimGpuHw20b3 {
+            fn device_id(&self) -> u32 { VIRTIO_DEV_GPU }
+            fn version(&self) -> u8 { 2 }
+            fn read_status(&self) -> u8 { self.status }
+            fn write_status(&mut self, s: u8) {
+                self.status = s;
+                if s == 0 {
+                    self.last_avail_idx = 0;
+                }
+            }
+            fn read_device_features(&mut self) -> u64 { VIRTIO_F_VERSION_1 | VIRTIO_GPU_F_EDID }
+            fn write_driver_features(&mut self, _: u64) {}
+            fn queue_max_size(&mut self, _: u16) -> u16 { 32 }
+            fn setup_queue(&mut self, _: u16, _: u16, iova: u64) -> Result<(), i32> {
+                self.ctrl_iova = iova;
+                self.last_avail_idx = 0;
+                self.setup_cnt += 1;
+                Ok(())
+            }
+            fn notify_queue(&mut self, q: u16) {
+                if q == 0 {
+                    self.step_ctrlq();
+                }
+            }
+            fn ack_interrupt(&mut self) -> u32 { 1 }
+            fn read_config_u8(&self, offset: usize) -> u8 {
+                if (8..12).contains(&offset) { 1u32.to_le_bytes()[offset - 8] } else { 0 }
+            }
+            fn write_config_u8(&mut self, _: usize, _: u8) {}
+        }
+
+        let _lbp_test_guard = crate::shell_boot::BOOT_LBP_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        clear_boot_lbp_modules();
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let netd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-netd.lbp"
+        ))
+        .expect("sys-netd.lbp");
+        let gpud_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-gpud.lbp"
+        ))
+        .expect("sys-gpud.lbp");
+
+        let mut alloc = Step20b3Alloc { next_pa: 0x4800_0000, free: Vec::new(), live: 0 };
+        let (w, h) = (320u32, 240u32);
+        let pages_needed = ((w as usize) * (h as usize) * 4 + 4095) / 4096;
+        let mut backing = GpuBackingStore::new();
+        for i in 0..pages_needed {
+            let pa = alloc.alloc_frame_4k().unwrap();
+            MockHal::with_phys_frame_mut(pa, 12, |s| s.fill(0)).unwrap();
+            backing.pages[i] = pa;
+        }
+        backing.page_count = pages_needed;
+        backing.sort_pages_ascending();
+        backing.extent_count = coalesce_page_iovas_to_extents(
+            &backing.pages[..backing.page_count],
+            4096,
+            &mut backing.extents,
+        )
+        .unwrap();
+
+        let mut gpu_hw = SimGpuHw20b3::new(w, h);
+        let mut session = start_custom_virtio_gpu_desktop(w, h, 256, 12, 4);
+
+        // 1) 三大外設守護行程同時上線：sys-vfsd + sys-netd + sys-gpud
+        let pid_vfs = session.boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc).expect("boot vfsd");
+        let pid_net = session.boot_user_netd_from_lbp::<MockHal, _>(&netd_lbp, &mut alloc).expect("boot netd");
+        let pid_gpu = session.boot_user_gpud_from_lbp::<MockHal, _>(&gpud_lbp, &mut alloc).expect("boot gpud");
+        assert_eq!((pid_vfs, pid_net, pid_gpu), (1, 1, 1));
+
+        // 2) 透過 User-Space sys-gpud 呈像首幀桌面畫面（零雙重拷貝）
+        let f1 = session
+            .present_dirty_with_gpud::<MockHal, _, _>(&mut alloc, &mut gpu_hw, &backing, w, h)
+            .expect("initial desktop present via sys-gpud");
+        assert!(f1 >= 1);
+        assert!(session.user_gpud_flushed_rects() >= 1);
+        assert!(gpu_hw.monitor.iter().any(|&b| b != 0), "desktop pixels rendered to host monitor");
+
+        // 3) 終端機執行 `gpu-stat`
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::GpuStatTerm, "/", &[]),
+            &mut session.dirty,
+        );
+        assert_eq!(
+            session.process_gpu_terminal_requests_with_backend::<MockHal, _, _>(&mut alloc, &mut gpu_hw),
+            1
+        );
+
+        // 4) 終端機執行 `gpu-crash`：觸發 0x00C0_0084 #PF 並驗證無損自癒與全螢幕重刷
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::GpuCrashTerm, "/", &[]),
+            &mut session.dirty,
+        );
+        assert_eq!(
+            session.process_gpu_terminal_requests_with_backend::<MockHal, _, _>(&mut alloc, &mut gpu_hw),
+            1
+        );
+        assert_eq!(session.user_gpud_restart_count(), 1);
+        assert_eq!(session.user_gpud_active_pid(), Some(2));
+        assert_eq!(gpu_hw.setup_cnt, 2, "restarted sys-gpud must rebind VirtIO-GPU");
+        assert_eq!(gpu_hw.flushed.last().copied(), Some(GpuRect::new(0, 0, w, h)));
+
+        // 5) 自癒後再次呈像新髒矩形
+        let f2 = session
+            .present_dirty_with_gpud::<MockHal, _, _>(&mut alloc, &mut gpu_hw, &backing, w, h)
+            .expect("post-heal desktop present via sys-gpud");
+        assert!(f2 >= 1);
+
+        // 6) 完整關閉三大 User-Space 守護行程並釋放 Backing Store：嚴格驗證 0 頁框洩漏
+        let _ = session.shutdown_user_gpud::<MockHal, _>(&mut alloc);
+        let _ = session.shutdown_user_netd::<MockHal, _>(&mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        for i in 0..backing.page_count {
+            alloc.free_frame_4k(backing.pages[i]);
+        }
+        backing.clear();
+        assert_eq!(alloc.live, 0, "zero physical frame leak across vfsd + netd + gpud");
     }
 }

@@ -898,6 +898,17 @@ pub fn present_scene_to_live_virtio_gpu<H: ArchHal>(
     present_scene_to_bound_gpu::<H, KernelVirtioTransport>(gpu, &mut backing, scene, dirty, cache)
 }
 
+/// 鎖定全域實機 `BoundVirtioGpu` 與 `GpuBackingStore`，供 `GpuServiceSupervisor` 零拷貝驅動 VirtIO-GPU Transport
+pub fn with_live_virtio_gpu_transport_and_backing<R, F>(f: F) -> Option<R>
+where
+    F: FnOnce(&mut BoundVirtioGpu<KernelVirtioTransport>, &mut GpuBackingStore) -> R,
+{
+    let mut gpu_guard = LIVE_VIRTIO_GPU.lock();
+    let gpu = gpu_guard.as_mut()?;
+    let mut backing = LIVE_GPU_BACKING.lock();
+    Some(f(gpu, &mut backing))
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Step14b2VirtioGpuReport {
     pub hw_gpu_active: bool,

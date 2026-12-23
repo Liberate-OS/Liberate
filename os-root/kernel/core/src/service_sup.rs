@@ -25,8 +25,10 @@ use abi::ipc_proto::{
     VFS_RPC_ERR_LBP_NOT_FOUND, VFS_RPC_ERR_LBP_PAYLOAD_TOO_LARGE, VFS_RPC_ERR_LBP_PROTECTED_SYS,
     VFS_RPC_ERR_LBP_TRUNCATED, VFS_RPC_ERR_LBP_UNSUPPORTED_VER, VFS_RPC_ERR_NAME_TOO_LONG,
     VFS_RPC_ERR_NOT_A_DIR, VFS_RPC_ERR_NOT_FOUND, VFS_RPC_ERR_NOT_MOUNTED, VFS_RPC_ERR_NO_SPACE,
+    GPU_IPC_MODE_READY_WAIT, GPU_IPC_MODE_REPLY_WAIT, GPU_SVC_CAP_HW_EP, GPU_SVC_CAP_RPC_EP,
     NET_IPC_MODE_READY_WAIT, NET_IPC_MODE_REPLY_WAIT, NET_SVC_CAP_NIC_EP,
-    NET_SVC_CAP_RPC_EP, VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP,
+    NET_SVC_CAP_RPC_EP, USER_GPU_HW_SHM_SIZE, USER_GPU_HW_SHM_VADDR, USER_GPU_RPC_SHM_SIZE,
+    USER_GPU_RPC_SHM_VADDR, VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP,
     VFS_WIRE_DIR_ENTRY_BYTES,
     VFS_WIRE_INSTALLED_PKG_BYTES,
 };
@@ -74,6 +76,12 @@ pub enum ServiceTrapEvent {
     NicIpcCall {
         op: u16,
         frame_len: u32,
+    },
+    /// `gpud` 透過 `GPU_SVC_CAP_HW_EP` 請求受控底層 VirtIO-GPU Transport 原語
+    GpuHwIpcCall {
+        op: u16,
+        arg0: u64,
+        arg1: u64,
     },
 }
 
@@ -132,15 +140,18 @@ pub fn eval_service_syscall(
         Some(SyscallId::IpcRecv) => {
             let is_vfs_ep = args[0] == VFS_SVC_CAP_RPC_EP;
             let is_net_ep = args[0] == NET_SVC_CAP_RPC_EP;
-            if !is_vfs_ep && !is_net_ep {
+            let is_gpu_ep = args[0] == GPU_SVC_CAP_RPC_EP;
+            if !is_vfs_ep && !is_net_ep && !is_gpu_ep {
                 UserSyscallAction::Resume(E_BADCAP)
             } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_READY_WAIT)
                 || (is_net_ep && args[1] == NET_IPC_MODE_READY_WAIT)
+                || (is_gpu_ep && args[1] == GPU_IPC_MODE_READY_WAIT)
             {
                 *event_out = ServiceTrapEvent::ReadyWait;
                 UserSyscallAction::Yielded(0)
             } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_REPLY_WAIT)
                 || (is_net_ep && args[1] == NET_IPC_MODE_REPLY_WAIT)
+                || (is_gpu_ep && args[1] == GPU_IPC_MODE_REPLY_WAIT)
             {
                 *event_out = ServiceTrapEvent::ReplyWait {
                     status: (args[2] as u32) as i32,
@@ -164,6 +175,13 @@ pub fn eval_service_syscall(
                 *event_out = ServiceTrapEvent::NicIpcCall {
                     op: args[1] as u16,
                     frame_len: args[2] as u32,
+                };
+                UserSyscallAction::Yielded(0)
+            } else if args[0] == GPU_SVC_CAP_HW_EP {
+                *event_out = ServiceTrapEvent::GpuHwIpcCall {
+                    op: args[1] as u16,
+                    arg0: args[2],
+                    arg1: args[3],
                 };
                 UserSyscallAction::Yielded(0)
             } else {
@@ -357,6 +375,18 @@ impl HeadlessShmLayout {
             rpc_ep_id: 1,
             io_ep_id: 2,
             vmo_id_base: 0x8000,
+        }
+    }
+
+    pub const fn gpud() -> Self {
+        Self {
+            rpc_vaddr: USER_GPU_RPC_SHM_VADDR,
+            rpc_size: USER_GPU_RPC_SHM_SIZE,
+            io_vaddr: USER_GPU_HW_SHM_VADDR,
+            io_size: USER_GPU_HW_SHM_SIZE,
+            rpc_ep_id: 5,
+            io_ep_id: 6,
+            vmo_id_base: 0xA000,
         }
     }
 }
