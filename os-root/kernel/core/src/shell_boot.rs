@@ -2104,12 +2104,16 @@ impl LiveDesktopSession {
                 explicit: alloc.as_deref_mut(),
                 _hal: core::marker::PhantomData,
             };
+            const PKG_FETCH_STREAM_POLLS_PER_TRY: u32 =
+                if cfg!(target_os = "none") { 16_384 } else { 1_024 };
+            const PKG_FETCH_STREAM_MAX_RETRIES: u16 =
+                if cfg!(target_os = "none") { 5 } else { 3 };
             self.net_sup.http_get_streaming::<H, _, B>(
                 url,
                 services_vfs_server::MAX_FILE_BYTES,
                 start_ms,
-                1024,
-                3,
+                PKG_FETCH_STREAM_POLLS_PER_TRY,
+                PKG_FETCH_STREAM_MAX_RETRIES,
                 net_backend,
                 &mut rt_alloc,
             )
@@ -2274,17 +2278,28 @@ impl LiveDesktopSession {
                 let _ = core::fmt::Write::write_fmt(
                     &mut l2,
                     format_args!(
-                        "installed {} v{} [{}] -> {} ({} B, gen #{})",
+                        "installed {} v{} [{}] -> {}",
                         info.pkg_id_str(),
                         info.pkg_ver_str(),
                         info.arch_label(),
                         info.bin_path_str(),
-                        info.binary_size,
-                        g
                     ),
                 );
                 Self::net_term_log_line::<H>(&l2);
                 self.shell.terminal_mut_push_line(l2);
+
+                let mut l3 = TermLine::with_tone(TermLineTone::Muted);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l3,
+                    format_args!(
+                        "          binary={} B | lbfs_gen=#{} | staged={}",
+                        info.binary_size,
+                        g,
+                        stage_path,
+                    ),
+                );
+                Self::net_term_log_line::<H>(&l3);
+                self.shell.terminal_mut_push_line(l3);
 
                 if info.is_emulated_on(self.host_arch_id) {
                     let host_lbl =
@@ -3078,7 +3093,8 @@ impl LiveDesktopSession {
         self.sync_shell_storage_telemetry();
     }
 
-    /// 供實機與冷重開機測試使用：從指定區塊裝置還原最新完好加密槽位
+    /// 供宿主機冷重開機單元測試使用：從指定區塊裝置還原最新完好加密槽位
+    #[cfg(not(target_os = "none"))]
     pub fn restore_from_block_device<D: BlockDeviceIo>(
         &mut self,
         dev: &mut D,
@@ -3110,8 +3126,17 @@ impl LiveDesktopSession {
         Ok(loaded.generation)
     }
 
-    /// 供實機與冷重開機測試使用：若狀態有異動則原子寫入非活動槽位並 FLUSH
+    /// 供宿主機冷重開機單元測試使用：若狀態有異動則原子寫入非活動槽位並 FLUSH
+    #[cfg(not(target_os = "none"))]
     pub fn sync_to_block_device<D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<u64, DiskPersistError> {
+        self.sync_to_block_device_with_hal::<kernel_hal::MockHal, D>(dev)
+    }
+
+    /// 跨架構實機持久化同步：原子寫入非活動加密槽位並以當前架構 HAL 刷新 VFS 目錄視圖
+    pub fn sync_to_block_device_with_hal<H: ArchHal, D: BlockDeviceIo>(
         &mut self,
         dev: &mut D,
     ) -> Result<u64, DiskPersistError> {
@@ -3133,13 +3158,9 @@ impl LiveDesktopSession {
         if self.lbfs_mounted && self.shell.take_vfs_disk_dirty() {
             {
                 let mut adapter = LbfsBlkAdapter(dev);
-                let _ = self.dual_stat::<
-                    kernel_hal::MockHal,
-                    GlobalPmmFrameAlloc<kernel_hal::MockHal>,
-                    _,
-                >(None, &mut adapter, "/");
+                let _ = self.dual_stat::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut adapter, "/");
             }
-            self.refresh_current_shell_dir(dev);
+            self.refresh_current_shell_dir_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, dev);
         }
         Ok(new_gen)
     }
@@ -3177,13 +3198,6 @@ impl LiveDesktopSession {
         }
     }
 
-    fn refresh_current_shell_dir<D: BlockDeviceIo>(&mut self, dev: &mut D) {
-        self.refresh_current_shell_dir_inner::<
-            kernel_hal::MockHal,
-            GlobalPmmFrameAlloc<kernel_hal::MockHal>,
-            D,
-        >(None, dev);
-    }
 
     fn refresh_current_shell_dir_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
         &mut self,
@@ -3199,6 +3213,7 @@ impl LiveDesktopSession {
         self.refresh_shell_dir_inner::<H, A, D>(alloc, dev, target);
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn sync_app_registry_from_lbfs<D: BlockDeviceIo>(&mut self, dev: &mut D) {
         self.sync_app_registry_inner::<
             kernel_hal::MockHal,
@@ -3276,6 +3291,7 @@ impl LiveDesktopSession {
         self.shell.finish_app_registry_reload(&mut self.dirty);
     }
 
+    #[cfg(not(target_os = "none"))]
     pub fn process_vfs_requests_with_dev<D: BlockDeviceIo>(&mut self, dev: &mut D) {
         self.process_vfs_requests_inner::<
             kernel_hal::MockHal,

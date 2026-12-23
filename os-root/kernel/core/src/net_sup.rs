@@ -336,10 +336,10 @@ impl NetServiceSupervisor {
                 nic_online: false,
                 link_up: false,
                 mac: [0; 6],
-                ipv4: [10, 0, 2, 15],
-                netmask: [255, 255, 255, 0],
-                gateway: [10, 0, 2, 2],
-                dns_server: [10, 0, 2, 3],
+                ipv4: Self::DEFAULT_FALLBACK_IPV4,
+                netmask: Self::DEFAULT_FALLBACK_NETMASK,
+                gateway: Self::DEFAULT_FALLBACK_GATEWAY,
+                dns_server: Self::DEFAULT_FALLBACK_DNS,
                 arp_entries: 0,
                 tx_packets: 0,
                 rx_packets: 0,
@@ -350,6 +350,11 @@ impl NetServiceSupervisor {
             last_bg_poll_ms: 0,
         }
     }
+
+    pub const DEFAULT_FALLBACK_IPV4: [u8; 4] = [10, 0, 2, 15];
+    pub const DEFAULT_FALLBACK_NETMASK: [u8; 4] = [255, 255, 255, 0];
+    pub const DEFAULT_FALLBACK_GATEWAY: [u8; 4] = [10, 0, 2, 2];
+    pub const DEFAULT_FALLBACK_DNS: [u8; 4] = [10, 0, 2, 3];
 
     pub const fn is_online(&self) -> bool {
         self.proc.is_some()
