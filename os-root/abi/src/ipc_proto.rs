@@ -763,6 +763,73 @@ pub const MAILBOX_KEY_RING_CAP: usize = 32;
 pub const MAILBOX_OFF_MENU_WIRE: usize = 0x80;
 pub const MAILBOX_MENU_WIRE_CAP: usize = 1024;
 
+// 階段 21A：沙盒受控檔案 IPC 區域（位於 LBWM 共享信箱 0x700..0xFA0，跨 6 架構統一小端序）
+pub const USER_IPC_ENDPOINT_VFS: u64 = 0x5646_5331; // "VFS1" -> SyscallId::IpcCall args[0]
+pub const USER_VFS_IPC_MAGIC: u32 = 0x4C42_5646;    // "LBVF"
+
+pub const MAILBOX_OFF_VFS_MAGIC: usize = 0x700;
+pub const MAILBOX_OFF_VFS_OP: usize = 0x704;
+pub const MAILBOX_OFF_VFS_STATUS: usize = 0x708;
+pub const MAILBOX_OFF_VFS_FLAGS: usize = 0x70C;
+pub const MAILBOX_OFF_VFS_OFFSET: usize = 0x710;
+pub const MAILBOX_OFF_VFS_PATH_LEN: usize = 0x714;
+pub const MAILBOX_OFF_VFS_DATA_LEN: usize = 0x718;
+pub const MAILBOX_OFF_VFS_TOTAL_SIZE: usize = 0x71C;
+pub const MAILBOX_OFF_VFS_PATH: usize = 0x720;
+pub const MAILBOX_VFS_PATH_CAP: usize = 128;        // 0x720..0x7A0
+pub const MAILBOX_OFF_VFS_DATA: usize = 0x7A0;
+pub const MAILBOX_VFS_DATA_CAP: usize = 2048;       // 0x7A0..0xFA0
+
+pub const VFS_IPC_OP_LIST: u32 = 1;
+pub const VFS_IPC_OP_READ: u32 = 2;
+pub const VFS_IPC_OP_WRITE: u32 = 3;
+pub const VFS_IPC_OP_STAT: u32 = 4;
+pub const VFS_IPC_OP_MKDIR: u32 = 5;
+pub const VFS_IPC_OP_DELETE: u32 = 6;
+pub const VFS_IPC_OP_RENAME: u32 = 7;
+
+pub const VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END: u32 = 1 << 0;
+
+pub const VFS_IPC_KIND_FILE: u32 = 1;
+pub const VFS_IPC_KIND_DIR: u32 = 2;
+
+pub const VFS_IPC_OK: i32 = 0;
+pub const VFS_IPC_ERR_ENOENT: i32 = -2;
+pub const VFS_IPC_ERR_EIO: i32 = -5;
+pub const VFS_IPC_ERR_EACCES: i32 = -13;
+pub const VFS_IPC_ERR_EINVAL: i32 = -22;
+pub const VFS_IPC_ERR_ENOSPC: i32 = -28;
+pub const VFS_IPC_ERR_EEXIST: i32 = -17;
+pub const VFS_IPC_ERR_ENAMETOOLONG: i32 = -36;
+pub const VFS_IPC_ERR_ENOTEMPTY: i32 = -39;
+
+// 系統字型引擎 IPC（共用 LBWM 共享信箱 0x700..0xF40 同步暫存區，直通 services-font JetBrains Mono / Inter / Noto CJK）
+pub const USER_IPC_ENDPOINT_FONT: u64 = 0x464E_5431; // "FNT1" -> SyscallId::IpcCall args[0]
+pub const USER_FONT_IPC_MAGIC: u32 = 0x4C42_4654;    // "LBFT"
+
+pub const MAILBOX_OFF_FONT_MAGIC: usize = 0x700;     // u32 = USER_FONT_IPC_MAGIC
+pub const MAILBOX_OFF_FONT_OP: usize = 0x704;        // u32 (1=DRAW_TEXT, 2=MEASURE_TEXT)
+pub const MAILBOX_OFF_FONT_STATUS: usize = 0x708;    // i32 (0=OK 或負數 errno)
+pub const MAILBOX_OFF_FONT_FAMILY: usize = 0x70C;    // u32 (0=UiSans/Inter, 1=Mono/JetBrains Mono)
+pub const MAILBOX_OFF_FONT_WEIGHT: usize = 0x710;    // u32 (0=Regular, 1=Bold)
+pub const MAILBOX_OFF_FONT_SIZE_PX: usize = 0x714;   // u32 (8..=32)
+pub const MAILBOX_OFF_FONT_LINE_H: usize = 0x718;    // u32 (8..=48)
+pub const MAILBOX_OFF_FONT_X: usize = 0x71C;         // u32 (畫布 X)
+pub const MAILBOX_OFF_FONT_Y: usize = 0x720;         // u32 (畫布 Y)
+pub const MAILBOX_OFF_FONT_MAX_W: usize = 0x724;     // u32 (最大裁切寬度，0 = 至畫布右緣)
+pub const MAILBOX_OFF_FONT_COLOR: usize = 0x728;     // u32 (ARGB 0xAARRGGBB)
+pub const MAILBOX_OFF_FONT_TEXT_LEN: usize = 0x72C;  // u32 (UTF-8 位元組長度)
+pub const MAILBOX_OFF_FONT_OUT_W: usize = 0x730;     // u32 (量測／繪製像素寬度)
+pub const MAILBOX_OFF_FONT_TEXT: usize = 0x740;      // UTF-8 字串負載
+pub const MAILBOX_FONT_TEXT_CAP: usize = 2048;       // 0x740..0xF40
+
+pub const FONT_IPC_OP_DRAW_TEXT: u32 = 1;
+pub const FONT_IPC_OP_MEASURE_TEXT: u32 = 2;
+pub const FONT_IPC_FAMILY_UI_SANS: u32 = 0;
+pub const FONT_IPC_FAMILY_MONO: u32 = 1;
+pub const FONT_IPC_WEIGHT_REGULAR: u32 = 0;
+pub const FONT_IPC_WEIGHT_BOLD: u32 = 1;
+
 // 標準沙盒選單指令 ID（供 Ring-3 / EL0 / U-Mode 外部程式與頂部全域選單列互動）
 pub const SANDBOX_CMD_THEME_VIOLET: u16 = 101;
 pub const SANDBOX_CMD_THEME_EMERALD: u16 = 102;
@@ -1043,6 +1110,20 @@ pub const USER_ABI_STACK_PAGES: usize = 4; // 16 KiB NX User Stack
 pub const USER_ABI_STACK_SIZE: u64 = (USER_ABI_STACK_PAGES as u64) * USER_ABI_PAGE_SIZE;
 
 pub const USER_ABI_MAILBOX_VADDR: u64 = 0x0000_0000_0090_0000;
+/// 階段 22A：獨立 4 KiB 沙盒擴展控制頁（啟動參數 initial_open_path 與未來 UTF-8 IME 通道）
+pub const USER_ABI_CTRL_VADDR: u64 = 0x0000_0000_0090_1000;
+pub const USER_CTRL_PAGE_MAGIC: u32 = 0x4C42_4354; // "LBCT"
+pub const USER_CTRL_PAGE_VERSION: u32 = 1;
+pub const CTRL_OFF_MAGIC: usize = 0x0000;
+pub const CTRL_OFF_VERSION: usize = 0x0004;
+pub const CTRL_OFF_FLAGS: usize = 0x0008;
+pub const CTRL_OFF_OPEN_PATH_LEN: usize = 0x0010;
+pub const CTRL_OFF_OPEN_PATH: usize = 0x0014;
+pub const CTRL_OPEN_PATH_CAP: usize = 128;         // 0x0014..0x0094
+pub const CTRL_OFF_IME_SEQ: usize = 0x0100;
+pub const CTRL_OFF_IME_LEN: usize = 0x0104;
+pub const CTRL_OFF_IME_TEXT: usize = 0x0108;
+pub const CTRL_IME_TEXT_CAP: usize = 256;          // 0x0108..0x0208
 pub const USER_ABI_CANVAS_VADDR: u64 = 0x0000_0000_00A0_0000;
 pub const USER_ABI_GUARD_VADDR: u64 = 0x0000_0000_00C0_0000;
 
@@ -1056,6 +1137,7 @@ pub const USER_ABI_INSPECT_HEAP_SIZE: u64 = 1;
 pub const USER_ABI_INSPECT_STACK_TOP: u64 = 2;
 pub const USER_ABI_INSPECT_MAILBOX_BASE: u64 = 3;
 pub const USER_ABI_INSPECT_CANVAS_BASE: u64 = 4;
+pub const USER_ABI_INSPECT_CTRL_BASE: u64 = 5;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UserWindowMailboxHeader {
@@ -2808,4 +2890,32 @@ mod step15b_mailbox_tests {
         assert_eq!(dec_g, gh);
         assert_eq!(GpuHwOp::from_u16(dec_g.op), Some(GpuHwOp::SetupQueue));
     }
+}
+
+/// 初始化 4 KiB 沙盒擴展控制頁（`"LBCT"` v1）
+pub fn ctrl_init_page(page: &mut [u8; 4096]) {
+    page.fill(0);
+    mb_write_u32(page, CTRL_OFF_MAGIC, USER_CTRL_PAGE_MAGIC);
+    mb_write_u32(page, CTRL_OFF_VERSION, USER_CTRL_PAGE_VERSION);
+}
+
+/// 寫入啟動目標檔案路徑至擴展控制頁（供 NotePad 等 App 啟動時直開指定檔案）
+pub fn ctrl_write_open_path(page: &mut [u8; 4096], path: &str) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        ctrl_init_page(page);
+    }
+    let bytes = path.as_bytes();
+    let n = bytes.len().min(CTRL_OPEN_PATH_CAP);
+    page[CTRL_OFF_OPEN_PATH..CTRL_OFF_OPEN_PATH + CTRL_OPEN_PATH_CAP].fill(0);
+    page[CTRL_OFF_OPEN_PATH..CTRL_OFF_OPEN_PATH + n].copy_from_slice(&bytes[..n]);
+    mb_write_u32(page, CTRL_OFF_OPEN_PATH_LEN, n as u32);
+}
+
+/// 從擴展控制頁讀取啟動目標檔案路徑
+pub fn ctrl_read_open_path(page: &[u8; 4096]) -> &str {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        return "";
+    }
+    let n = (mb_read_u32(page, CTRL_OFF_OPEN_PATH_LEN) as usize).min(CTRL_OPEN_PATH_CAP);
+    core::str::from_utf8(&page[CTRL_OFF_OPEN_PATH..CTRL_OFF_OPEN_PATH + n]).unwrap_or("")
 }
