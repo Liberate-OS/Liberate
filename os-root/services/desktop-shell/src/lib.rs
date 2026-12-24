@@ -11721,6 +11721,110 @@ mod tests {
     }
 
     #[test]
+    fn verify_ci_rule3_touch_pointer_layout_tree_hash_invariant() {
+        fn mix_u64(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        fn mix_rect(h: &mut u64, r: Rect) {
+            mix_u64(h, r.x as u64);
+            mix_u64(h, r.y as u64);
+            mix_u64(h, r.w as u64);
+            mix_u64(h, r.h as u64);
+        }
+        fn layout_tree_hash(sh: &LiberateDesktopShell) -> u64 {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            mix_u64(&mut h, sh.layout_policy() as u64);
+            mix_u64(&mut h, sh.card_gap_px() as u64);
+            mix_rect(&mut h, sh.workspace_usable_rect());
+            mix_rect(&mut h, sh.top_menubar_rect());
+            mix_rect(&mut h, sh.bottom_taskbar_rect());
+            mix_rect(&mut h, sh.start_button_rect());
+            mix_rect(&mut h, sh.menubar_liberate_logo_rect());
+            mix_rect(&mut h, sh.menubar_input_method_pill_rect());
+            mix_rect(&mut h, sh.menubar_clock_dirty_rect());
+            for col in 0u16..3 {
+                for row in 0u16..3 {
+                    mix_rect(&mut h, sh.desktop_slot_rect(col, row));
+                }
+            }
+            for w in &sh.windows {
+                mix_rect(&mut h, w.current_display_rect());
+                mix_rect(&mut h, LiberateDesktopShell::window_close_rect(w));
+                mix_rect(&mut h, LiberateDesktopShell::window_maximize_rect(w));
+                mix_rect(&mut h, LiberateDesktopShell::window_minimize_rect(w));
+            }
+            h
+        }
+
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER
+                .union(InputModalityMask::HW_KEYBOARD)
+                .union(InputModalityMask::TOUCH),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let baseline = layout_tree_hash(&sh);
+
+        for round in 0..12i32 {
+            let tx = 860 + (round % 4) * 3;
+            let ty = 360 + (round % 3) * 4;
+            sh.handle_input(
+                InputEventMsg::TouchContact {
+                    contact_id: 1,
+                    phase: abi::ipc_proto::TouchPhase::Began,
+                    x: tx,
+                    y: ty,
+                },
+                &mut dirty,
+            );
+            assert_eq!(layout_tree_hash(&sh), baseline);
+            sh.handle_input(
+                InputEventMsg::TouchContact {
+                    contact_id: 1,
+                    phase: abi::ipc_proto::TouchPhase::Moved,
+                    x: tx + 2,
+                    y: ty + 2,
+                },
+                &mut dirty,
+            );
+            sh.handle_input(
+                InputEventMsg::TouchContact {
+                    contact_id: 1,
+                    phase: abi::ipc_proto::TouchPhase::Ended,
+                    x: tx + 2,
+                    y: ty + 2,
+                },
+                &mut dirty,
+            );
+            assert_eq!(layout_tree_hash(&sh), baseline);
+
+            sh.handle_input(InputEventMsg::PointerMove { x: tx - 20, y: ty - 10 }, &mut dirty);
+            sh.handle_input(
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x: tx - 20,
+                    y: ty - 10,
+                },
+                &mut dirty,
+            );
+            sh.handle_input(
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x: tx - 20,
+                    y: ty - 10,
+                },
+                &mut dirty,
+            );
+            sh.step_animations(16, 150, 150, &mut dirty);
+            assert_eq!(layout_tree_hash(&sh), baseline);
+        }
+    }
+
+    #[test]
     fn verify_mdm_trusted_overlay_blocks_input_and_renders_alert_banner() {
         let surf = DisplaySurfaceInfo::desktop_default(160, 120, 32);
         let mut shell = LiberateDesktopShell::new(surf, InputModalityMask::NAV_FOCUS);

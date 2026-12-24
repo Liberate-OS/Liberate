@@ -1,0 +1,25 @@
+# Rust 編譯產物
+**/target/
+
+# 實機建置、啟動包、磁碟映像、套件、截圖與日誌
+**/build/*
+!**/build/verify-*-report.json
+*.img
+*.iso
+*.bin
+*.lbp
+*.elf
+*.ppm
+*.png
+*.log
+
+# 大型第三方字型二進制資產（可由 build-tools/fetch-fonts.sh 重抓）
+**/assets/fonts/*.ttc
+**/assets/fonts/*.ttf
+**/assets/fonts/*.otf
+
+# Python 與 macOS 系統雜檔
+**/__pycache__/
+*.pyc
+.DS_Store
+._*

@@ -1,0 +1,15 @@
+# OS / Editor junk
+.DS_Store
+._*
+*~
+*.swp
+*.bak
+
+# Cargo & build outputs
+/target/
+/userspace/target/
+/build/
+
+# Stray runtime logs & screendumps
+*.log
+*.ppm
