@@ -320,10 +320,67 @@ pub trait UserMemAccess {
 }
 
 /// 受 Capability 約束之 VFS 後端抽象（與 LBFS v2 實體磁碟對接）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SandboxDirEntry {
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub name: [u8; 64],
+    pub name_len: usize,
+}
+
+impl SandboxDirEntry {
+    pub fn from_name(is_dir: bool, size_bytes: u64, name_str: &str) -> Self {
+        let mut name = [0u8; 64];
+        let b = name_str.as_bytes();
+        let n = b.len().min(name.len());
+        name[..n].copy_from_slice(&b[..n]);
+        Self {
+            is_dir,
+            size_bytes,
+            name,
+            name_len: n,
+        }
+    }
+
+    pub fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+    }
+}
+
 pub trait SandboxVfsBackend {
     fn vfs_read_file(&mut self, canonical_path: &str) -> Result<Vec<u8>, i64>;
     fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64>;
     fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64>;
+
+    fn vfs_list_dir(&mut self, _canonical_path: &str) -> Result<Vec<SandboxDirEntry>, i64> {
+        Err(LINUX_ENOSYS)
+    }
+
+    fn vfs_stat_meta(&mut self, canonical_path: &str) -> Result<(bool, u64), i64> {
+        self.vfs_stat_size(canonical_path).map(|sz| (false, sz))
+    }
+
+    fn vfs_mkdir(&mut self, _canonical_path: &str) -> Result<(), i64> {
+        Err(LINUX_ENOSYS)
+    }
+
+    fn vfs_remove(&mut self, _canonical_path: &str) -> Result<(), i64> {
+        Err(LINUX_ENOSYS)
+    }
+
+    fn vfs_rename(&mut self, old_canonical: &str, new_canonical: &str) -> Result<(), i64> {
+        if old_canonical == new_canonical {
+            return Ok(());
+        }
+        let (is_dir, _) = self.vfs_stat_meta(old_canonical)?;
+        if is_dir {
+            return Err(LINUX_EINVAL);
+        }
+        let bytes = self.vfs_read_file(old_canonical)?;
+        self.vfs_write_file(new_canonical, &bytes)?;
+        self.vfs_remove(old_canonical)?;
+        Ok(())
+    }
 }
 
 /// 無磁碟時之空後端（供純記憶體測試或唯讀階段回退）

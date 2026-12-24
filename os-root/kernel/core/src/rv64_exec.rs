@@ -1251,9 +1251,57 @@ fn step_rv64_slice_inner<
                                     USER_ABI_INSPECT_STACK_TOP => cpu.stack_top,
                                     USER_ABI_INSPECT_MAILBOX_BASE => USER_ABI_MAILBOX_VADDR,
                                     USER_ABI_INSPECT_CANVAS_BASE => USER_ABI_CANVAS_VADDR,
+                                    abi::ipc_proto::USER_ABI_INSPECT_CTRL_BASE => abi::ipc_proto::USER_ABI_CTRL_VADDR,
                                     _ => 0,
                                 };
                                 cpu.x[10] = val;
+                                continue;
+                            }
+                            Some(SyscallId::IpcCall)
+                                if args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_VFS =>
+                            {
+                                let ret = match (cspace, vfs.as_deref_mut()) {
+                                    (Some(cs), Some(vfs_ref)) => match PageTableWalker::translate::<H>(
+                                        space.pt_root(),
+                                        H::mmu_mode(),
+                                        USER_ABI_MAILBOX_VADDR,
+                                    ) {
+                                        Ok(tr) => crate::sandbox_win::dispatch_vfs_ipc_on_mailbox::<H, V>(
+                                            tr.paddr,
+                                            cs,
+                                            vfs_ref,
+                                        ),
+                                        Err(_) => abi::ipc_proto::VFS_IPC_ERR_EIO as i64,
+                                    },
+                                    _ => abi::ipc_proto::VFS_IPC_ERR_EACCES as i64,
+                                };
+                                cpu.x[10] = ret as u64;
+                                continue;
+                            }
+                            Some(SyscallId::IpcCall)
+                                if args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_FONT =>
+                            {
+                                let ret = match PageTableWalker::translate::<H>(
+                                    space.pt_root(),
+                                    H::mmu_mode(),
+                                    USER_ABI_MAILBOX_VADDR,
+                                ) {
+                                    Ok(tr) => crate::sandbox_win::dispatch_font_ipc_with_lookup::<H, _>(
+                                        tr.paddr,
+                                        |pg| {
+                                            let va = USER_ABI_CANVAS_VADDR + (pg as u64) * 4096;
+                                            PageTableWalker::translate::<H>(
+                                                space.pt_root(),
+                                                H::mmu_mode(),
+                                                va,
+                                            )
+                                            .ok()
+                                            .map(|t| t.paddr)
+                                        },
+                                    ),
+                                    Err(_) => abi::ipc_proto::VFS_IPC_ERR_EIO as i64,
+                                };
+                                cpu.x[10] = ret as u64;
                                 continue;
                             }
                             Some(SyscallId::DebugPing) => {

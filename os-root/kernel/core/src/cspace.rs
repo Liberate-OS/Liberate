@@ -282,6 +282,10 @@ pub enum CapObject {
         epoch: u32,
     },
     NetAccess(NetCapPolicy),
+    VfsDirScope {
+        root_prefix: [u8; 20],
+        prefix_len: u8,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -309,6 +313,33 @@ impl CapEntry {
 pub struct CSpace {
     cspace_id: u16,
     entries: [CapEntry; MAX_CAPS_PER_CSPACE],
+}
+
+/// 沙盒目錄能力快照（供 `vfs-caps` 查詢與能力稽核）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct VfsCapSnapshot {
+    pub handle: CapHandle,
+    pub slot: u16,
+    pub rights: CapRights,
+    pub root_prefix: [u8; 20],
+    pub prefix_len: u8,
+}
+
+impl VfsCapSnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            handle: CapHandle::NULL,
+            slot: 0,
+            rights: CapRights::NONE,
+            root_prefix: [0u8; 20],
+            prefix_len: 0,
+        }
+    }
+
+    pub fn prefix_str(&self) -> &str {
+        let len = (self.prefix_len as usize).min(self.root_prefix.len());
+        core::str::from_utf8(&self.root_prefix[..len]).unwrap_or("")
+    }
 }
 
 impl CSpace {
@@ -427,6 +458,112 @@ impl CSpace {
 
     pub fn active_count(&self) -> usize {
         self.entries.iter().filter(|e| e.active).count()
+    }
+
+    /// 鑄造受控目錄能力根（例如 `"/home"` 或 `"/tmp"`），限定沙盒僅能存取該子樹
+    pub fn mint_vfs_dir_scope(
+        &mut self,
+        root_prefix: &str,
+        rights: CapRights,
+    ) -> Result<CapHandle, CapError> {
+        let trimmed = if root_prefix.len() > 1 {
+            root_prefix.trim_end_matches('/')
+        } else {
+            root_prefix
+        };
+        let bytes = trimmed.as_bytes();
+        if bytes.is_empty()
+            || bytes[0] != b'/'
+            || bytes.len() > 20
+            || trimmed.split('/').any(|seg| seg == "..")
+        {
+            return Err(CapError::PermissionDenied);
+        }
+        let mut buf = [0u8; 20];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        self.mint(
+            CapObject::VfsDirScope {
+                root_prefix: buf,
+                prefix_len: bytes.len() as u8,
+            },
+            rights,
+        )
+    }
+
+    /// 驗證已正規化路徑是否落於本 CSpace 有效 `VfsDirScope` 能力子樹內且具備所需讀寫權
+    pub fn check_vfs_dir_access(&self, canonical_path: &str, required: CapRights) -> bool {
+        let pb = canonical_path.as_bytes();
+        if pb.is_empty() || pb[0] != b'/' {
+            return false;
+        }
+        for entry in &self.entries {
+            if !entry.active || !entry.rights.contains(required) {
+                continue;
+            }
+            if let CapObject::VfsDirScope {
+                root_prefix,
+                prefix_len,
+            } = entry.object
+            {
+                let plen = (prefix_len as usize).min(root_prefix.len());
+                if plen == 0 {
+                    continue;
+                }
+                let prefix = &root_prefix[..plen];
+                if prefix == b"/" {
+                    return true;
+                }
+                if pb == prefix {
+                    return true;
+                }
+                if pb.len() > plen && &pb[..plen] == prefix && pb[plen] == b'/' {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 撤銷指定目錄前綴對應的 `VfsDirScope` 能力（含派生子能力）
+    pub fn revoke_vfs_dir_scope(&mut self, root_prefix: &str) -> usize {
+        let trimmed = if root_prefix.len() > 1 {
+            root_prefix.trim_end_matches('/')
+        } else {
+            root_prefix
+        };
+        let target = trimmed.as_bytes();
+        let mut to_revoke = [None; 8];
+        let mut n = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.active {
+                continue;
+            }
+            if let CapObject::VfsDirScope {
+                root_prefix: rp,
+                prefix_len,
+            } = entry.object
+            {
+                let plen = (prefix_len as usize).min(rp.len());
+                if &rp[..plen] == target && n < to_revoke.len() {
+                    to_revoke[n] = Some((
+                        idx,
+                        CapHandle::pack(self.cspace_id, idx as u16, entry.generation),
+                    ));
+                    n += 1;
+                }
+            }
+        }
+        let mut total = 0usize;
+        for item in to_revoke.into_iter().flatten() {
+            let (idx, h) = item;
+            if self.entries[idx].active {
+                self.entries[idx].rights = self.entries[idx].rights.union(CapRights::REVOKE);
+                if let Ok(cnt) = self.revoke(h) {
+                    total = total.saturating_add(cnt);
+                }
+            }
+        }
+        total
     }
 
     /// 於本 CSpace 鑄造根網路能力（自動正規化並驗證 `NetCapPolicy`）
@@ -782,6 +919,71 @@ pub fn parse_net_cap_spec(spec: &str) -> Result<NetCapPolicy, &'static str> {
 }
 
 impl CSpace {
+    /// 列出此 `CSpace` 內所有有效 `CapObject::VfsDirScope` 能力快照，回傳有效總數
+    pub fn list_vfs_dir_scopes(&self, out: &mut [VfsCapSnapshot]) -> usize {
+        let mut written = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.active {
+                continue;
+            }
+            if let CapObject::VfsDirScope {
+                root_prefix,
+                prefix_len,
+            } = entry.object
+            {
+                if written < out.len() {
+                    out[written] = VfsCapSnapshot {
+                        handle: CapHandle::pack(self.cspace_id, idx as u16, entry.generation),
+                        slot: idx as u16,
+                        rights: entry.rights,
+                        root_prefix,
+                        prefix_len,
+                    };
+                }
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// 撤銷此 `CSpace` 內所有 `CapObject::VfsDirScope` 目錄能力
+    pub fn revoke_all_vfs_dir_scopes(&mut self) -> usize {
+        let mut prefixes = [([0u8; 20], 0u8); MAX_CAPS_PER_CSPACE];
+        let mut n = 0usize;
+        for entry in &self.entries {
+            if !entry.active {
+                continue;
+            }
+            if let CapObject::VfsDirScope {
+                root_prefix,
+                prefix_len,
+            } = entry.object
+            {
+                let exists = prefixes[..n]
+                    .iter()
+                    .any(|&(rp, pl)| pl == prefix_len && rp == root_prefix);
+                if !exists && n < prefixes.len() {
+                    prefixes[n] = (root_prefix, prefix_len);
+                    n += 1;
+                }
+            }
+        }
+        let mut revoked = 0usize;
+        for &(rp, plen) in &prefixes[..n] {
+            let len = (plen as usize).min(rp.len());
+            if let Ok(s) = core::str::from_utf8(&rp[..len]) {
+                loop {
+                    let cnt = self.revoke_vfs_dir_scope(s);
+                    if cnt == 0 {
+                        break;
+                    }
+                    revoked = revoked.saturating_add(cnt);
+                }
+            }
+        }
+        revoked
+    }
+
     /// 列出此 `CSpace` 內所有有效 `CapObject::NetAccess` 能力快照，回傳有效總數
     pub fn list_net_caps(&self, out: &mut [NetCapSnapshot]) -> usize {
         let mut total = 0usize;

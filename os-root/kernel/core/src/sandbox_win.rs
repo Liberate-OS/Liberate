@@ -68,6 +68,7 @@ pub const SANDBOX_STACK_TOP: u64 = SANDBOX_STACK_VADDR + SANDBOX_STACK_SIZE;
 /// 初始 SP 預留頂部 16B 已清零空間（16-byte 對齊，同時滿足 x86_64 / AArch64 / RISC-V `_start` ABI 與 `[sp]` 安全讀取）
 pub const SANDBOX_STACK_INIT_SP: u64 = SANDBOX_STACK_TOP - 16;
 pub const SANDBOX_MAILBOX_VADDR: u64 = USER_ABI_MAILBOX_VADDR;
+pub const SANDBOX_CTRL_VADDR: u64 = abi::ipc_proto::USER_ABI_CTRL_VADDR;
 pub const SANDBOX_CANVAS_VADDR: u64 = USER_ABI_CANVAS_VADDR;
 pub const SANDBOX_GUARD_VADDR: u64 = USER_ABI_GUARD_VADDR;
 pub const SANDBOX_FAULT_TARGET: u64 = SANDBOX_GUARD_VADDR + 0x42;
@@ -158,6 +159,8 @@ struct ActiveForeignSyscallState {
     arch_id: u8,
     pending_nr: u64,
     pending_args: [u64; 6],
+    pending_is_vfs_ipc: bool,
+    pending_is_font_ipc: bool,
     has_pending: bool,
 }
 
@@ -168,6 +171,8 @@ impl ActiveForeignSyscallState {
             arch_id: 0,
             pending_nr: 0,
             pending_args: [0; 6],
+            pending_is_vfs_ipc: false,
+            pending_is_font_ipc: false,
             has_pending: false,
         }
     }
@@ -183,6 +188,18 @@ pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallActi
     }
     {
         let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
+        if st.abi_mode != SyscallAbiMode::StrictLinuxPosix
+            && nr == SyscallId::IpcCall as u64
+            && (args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_VFS
+                || args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_FONT)
+        {
+            st.pending_nr = nr;
+            st.pending_args = args;
+            st.pending_is_vfs_ipc = args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_VFS;
+            st.pending_is_font_ipc = args[0] == abi::ipc_proto::USER_IPC_ENDPOINT_FONT;
+            st.has_pending = true;
+            return UserSyscallAction::Yielded(0);
+        }
         let route_to_linux = match st.abi_mode {
             SyscallAbiMode::LiberateNative | SyscallAbiMode::HybridLinux => {
                 matches!(st.arch_id, 1 | 2 | 3 | 6 | 9 | 10) && nr >= 17
@@ -192,6 +209,8 @@ pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallActi
         if route_to_linux {
             st.pending_nr = nr;
             st.pending_args = args;
+            st.pending_is_vfs_ipc = false;
+            st.pending_is_font_ipc = false;
             st.has_pending = true;
             return UserSyscallAction::Yielded(0);
         }
@@ -206,12 +225,448 @@ pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallActi
                 USER_ABI_INSPECT_STACK_TOP => SANDBOX_STACK_INIT_SP,
                 USER_ABI_INSPECT_MAILBOX_BASE => USER_ABI_MAILBOX_VADDR,
                 USER_ABI_INSPECT_CANVAS_BASE => USER_ABI_CANVAS_VADDR,
+                abi::ipc_proto::USER_ABI_INSPECT_CTRL_BASE => abi::ipc_proto::USER_ABI_CTRL_VADDR,
                 _ => 0,
             };
             UserSyscallAction::Resume(val as i64)
         }
         Some(SyscallId::DebugPing) => UserSyscallAction::Resume(args[1].wrapping_add(0x15B) as i64),
         _ => UserSyscallAction::Resume(0),
+    }
+}
+
+
+/// 嚴格正規化沙盒檔案 IPC 路徑：拒絕空路徑、反斜線、控制字元與任何 `..` 穿越段
+pub fn canonicalize_vfs_ipc_path(raw: &str) -> Result<alloc::string::String, i32> {
+    use abi::ipc_proto::{MAILBOX_VFS_PATH_CAP, VFS_IPC_ERR_EACCES, VFS_IPC_ERR_EINVAL, VFS_IPC_ERR_ENAMETOOLONG};
+    if raw.is_empty() {
+        return Err(VFS_IPC_ERR_EINVAL);
+    }
+    if raw.len() > MAILBOX_VFS_PATH_CAP {
+        return Err(VFS_IPC_ERR_ENAMETOOLONG);
+    }
+    if !raw.starts_with('/') {
+        return Err(VFS_IPC_ERR_EINVAL);
+    }
+    for b in raw.bytes() {
+        if b < 0x20 || b == 0x7F || b == b'\\' {
+            return Err(VFS_IPC_ERR_EINVAL);
+        }
+    }
+    let mut out = alloc::string::String::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(VFS_IPC_ERR_EACCES);
+        }
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
+}
+
+/// 階段 21A：於核心態執行受 `CSpace` 目錄能力管控的檔案 IPC（跨 6 大架構原生與 `rv64_exec` 共用）
+/// 系統字型引擎 IPC 分發器（`"FNT1"`）：
+/// 直接呼叫核心唯一掛載的 `services_font`（JetBrains Mono / Inter + Noto Sans CJK Fallback），
+/// 將反鋸齒字形混色寫入沙盒視窗畫布頁框，消除 User-Space 重複點陣字型表。
+pub(crate) fn dispatch_font_ipc_with_lookup<H: ArchHal, F: FnMut(usize) -> Option<PhysAddr>>(
+    mailbox_frame: PhysAddr,
+    mut lookup_canvas_frame: F,
+) -> i64 {
+    use abi::ipc_proto::{
+        FONT_IPC_FAMILY_UI_SANS, FONT_IPC_OP_DRAW_TEXT, FONT_IPC_OP_MEASURE_TEXT,
+        FONT_IPC_WEIGHT_BOLD, MAILBOX_FONT_TEXT_CAP, MAILBOX_OFF_FONT_COLOR,
+        MAILBOX_OFF_FONT_FAMILY, MAILBOX_OFF_FONT_LINE_H, MAILBOX_OFF_FONT_MAGIC,
+        MAILBOX_OFF_FONT_MAX_W, MAILBOX_OFF_FONT_OP, MAILBOX_OFF_FONT_OUT_W,
+        MAILBOX_OFF_FONT_SIZE_PX, MAILBOX_OFF_FONT_STATUS, MAILBOX_OFF_FONT_TEXT,
+        MAILBOX_OFF_FONT_TEXT_LEN, MAILBOX_OFF_FONT_WEIGHT, MAILBOX_OFF_FONT_X,
+        MAILBOX_OFF_FONT_Y, USER_FONT_IPC_MAGIC, VFS_IPC_ERR_EINVAL, VFS_IPC_ERR_EIO,
+        VFS_IPC_OK,
+    };
+
+    let mut hdr_words = [0u32; 16];
+    let mut text_bytes: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let rd_ok = H::with_phys_frame_mut(mailbox_frame, 12, |mb| {
+        for (i, slot) in hdr_words.iter_mut().enumerate() {
+            let off = MAILBOX_OFF_FONT_MAGIC + i * 4;
+            *slot = u32::from_le_bytes([mb[off], mb[off + 1], mb[off + 2], mb[off + 3]]);
+        }
+        let tlen = (hdr_words[(MAILBOX_OFF_FONT_TEXT_LEN - MAILBOX_OFF_FONT_MAGIC) / 4] as usize)
+            .min(MAILBOX_FONT_TEXT_CAP);
+        text_bytes.extend_from_slice(&mb[MAILBOX_OFF_FONT_TEXT..MAILBOX_OFF_FONT_TEXT + tlen]);
+    });
+    if rd_ok.is_err() {
+        return VFS_IPC_ERR_EIO as i64;
+    }
+
+    let write_reply = |status: i32, out_w: u32| {
+        let _ = H::with_phys_frame_mut(mailbox_frame, 12, |mb| {
+            mb[MAILBOX_OFF_FONT_STATUS..MAILBOX_OFF_FONT_STATUS + 4]
+                .copy_from_slice(&(status as u32).to_le_bytes());
+            mb[MAILBOX_OFF_FONT_OUT_W..MAILBOX_OFF_FONT_OUT_W + 4]
+                .copy_from_slice(&out_w.to_le_bytes());
+        });
+    };
+
+    let idx = |off: usize| (off - MAILBOX_OFF_FONT_MAGIC) / 4;
+    if hdr_words[idx(MAILBOX_OFF_FONT_MAGIC)] != USER_FONT_IPC_MAGIC {
+        write_reply(VFS_IPC_ERR_EINVAL, 0);
+        return VFS_IPC_ERR_EINVAL as i64;
+    }
+
+    let op = hdr_words[idx(MAILBOX_OFF_FONT_OP)];
+    let family = if hdr_words[idx(MAILBOX_OFF_FONT_FAMILY)] == FONT_IPC_FAMILY_UI_SANS {
+        services_font::FontFamily::UiSans
+    } else {
+        services_font::FontFamily::Mono
+    };
+    let weight = if hdr_words[idx(MAILBOX_OFF_FONT_WEIGHT)] == FONT_IPC_WEIGHT_BOLD {
+        services_font::FontWeight::Bold
+    } else {
+        services_font::FontWeight::Regular
+    };
+    let size_px = hdr_words[idx(MAILBOX_OFF_FONT_SIZE_PX)].clamp(8, 32) as u8;
+    let raw_lh = hdr_words[idx(MAILBOX_OFF_FONT_LINE_H)];
+    let line_height = if raw_lh == 0 {
+        size_px.saturating_add(2)
+    } else {
+        raw_lh.clamp(size_px as u32, 48) as u8
+    };
+    let style = services_font::TextStyle {
+        family,
+        weight,
+        size_px,
+        line_height,
+    };
+
+    let Ok(text) = core::str::from_utf8(&text_bytes) else {
+        write_reply(VFS_IPC_ERR_EINVAL, 0);
+        return VFS_IPC_ERR_EINVAL as i64;
+    };
+
+    let measured_w = services_font::measure_global_text(style, text);
+    if op == FONT_IPC_OP_MEASURE_TEXT {
+        write_reply(VFS_IPC_OK, measured_w);
+        return measured_w as i64;
+    }
+    if op != FONT_IPC_OP_DRAW_TEXT {
+        write_reply(VFS_IPC_ERR_EINVAL, 0);
+        return VFS_IPC_ERR_EINVAL as i64;
+    }
+
+    let tx = hdr_words[idx(MAILBOX_OFF_FONT_X)];
+    let ty = hdr_words[idx(MAILBOX_OFF_FONT_Y)];
+    let max_w = hdr_words[idx(MAILBOX_OFF_FONT_MAX_W)];
+    let fg = hdr_words[idx(MAILBOX_OFF_FONT_COLOR)];
+    let fg_a = (fg >> 24) & 0xFF;
+    let fg_r = (fg >> 16) & 0xFF;
+    let fg_g = (fg >> 8) & 0xFF;
+    let fg_b = fg & 0xFF;
+
+    let sx = tx.min(USER_WIN_CANVAS_WIDTH);
+    let sx_end = if max_w == 0 {
+        USER_WIN_CANVAS_WIDTH
+    } else {
+        tx.saturating_add(max_w).min(USER_WIN_CANVAS_WIDTH)
+    };
+
+    if sx < sx_end && ty < USER_WIN_CANVAS_HEIGHT && fg_a > 0 && !text.is_empty() {
+        let mut cached_pg: usize = usize::MAX;
+        let mut cached_pa: Option<PhysAddr> = None;
+
+        for rel_y in 0..(line_height as u32) {
+            let py = ty.saturating_add(rel_y);
+            if py >= USER_WIN_CANVAS_HEIGHT {
+                break;
+            }
+            let mut alpha_row = [0u8; USER_WIN_CANVAS_WIDTH as usize];
+            let mut min_px = USER_WIN_CANVAS_WIDTH;
+            let mut max_px = 0u32;
+            services_font::rasterize_global_text_scanline(
+                style,
+                text,
+                tx,
+                rel_y,
+                sx,
+                sx_end,
+                |px, a| {
+                    if a > 0 && px < USER_WIN_CANVAS_WIDTH {
+                        let slot = &mut alpha_row[px as usize];
+                        if a > *slot {
+                            *slot = a;
+                        }
+                        if px < min_px {
+                            min_px = px;
+                        }
+                        if px > max_px {
+                            max_px = px;
+                        }
+                    }
+                },
+            );
+            if min_px > max_px {
+                continue;
+            }
+
+            let row_base_bytes = (py as usize) * (USER_WIN_CANVAS_WIDTH as usize) * 4;
+            let mut cur_x = min_px as usize;
+            let end_x = (max_px as usize) + 1;
+            while cur_x < end_x {
+                let byte_off = row_base_bytes + cur_x * 4;
+                let pg = byte_off / 4096;
+                let off_in_pg = byte_off % 4096;
+                let rem_px_in_pg = (4096 - off_in_pg) / 4;
+                let chunk_px = rem_px_in_pg.min(end_x - cur_x);
+
+                if pg != cached_pg {
+                    cached_pg = pg;
+                    cached_pa = lookup_canvas_frame(pg);
+                }
+                if let Some(pa) = cached_pa {
+                    let _ = H::with_phys_frame_mut(pa, 12, |frame| {
+                        for k in 0..chunk_px {
+                            let a = alpha_row[cur_x + k] as u32;
+                            if a == 0 {
+                                continue;
+                            }
+                            let eff_a = (a * fg_a + 127) / 255;
+                            if eff_a == 0 {
+                                continue;
+                            }
+                            let fo = off_in_pg + k * 4;
+                            let out_argb = if eff_a >= 255 {
+                                0xFF00_0000 | (fg & 0x00FF_FFFF)
+                            } else {
+                                let bg = u32::from_le_bytes([
+                                    frame[fo],
+                                    frame[fo + 1],
+                                    frame[fo + 2],
+                                    frame[fo + 3],
+                                ]);
+                                let inv = 255 - eff_a;
+                                let r = (fg_r * eff_a + ((bg >> 16) & 0xFF) * inv + 127) / 255;
+                                let g = (fg_g * eff_a + ((bg >> 8) & 0xFF) * inv + 127) / 255;
+                                let b = (fg_b * eff_a + (bg & 0xFF) * inv + 127) / 255;
+                                0xFF00_0000 | (r << 16) | (g << 8) | b
+                            };
+                            frame[fo..fo + 4].copy_from_slice(&out_argb.to_le_bytes());
+                        }
+                    });
+                }
+                cur_x += chunk_px;
+            }
+        }
+    }
+
+    write_reply(VFS_IPC_OK, measured_w);
+    measured_w as i64
+}
+
+pub(crate) fn dispatch_vfs_ipc_on_mailbox<H: ArchHal, V: SandboxVfsBackend>(
+    mailbox_frame: PhysAddr,
+    cspace: &CSpace,
+    vfs: &mut V,
+) -> i64 {
+    use abi::ipc_proto::{
+        mb_read_u32, mb_write_i32, mb_write_u32, MAILBOX_OFF_VFS_DATA, MAILBOX_OFF_VFS_DATA_LEN,
+        MAILBOX_OFF_VFS_FLAGS, MAILBOX_OFF_VFS_MAGIC, MAILBOX_OFF_VFS_OFFSET, MAILBOX_OFF_VFS_OP,
+        MAILBOX_OFF_VFS_PATH, MAILBOX_OFF_VFS_PATH_LEN, MAILBOX_OFF_VFS_STATUS,
+        MAILBOX_OFF_VFS_TOTAL_SIZE, MAILBOX_VFS_DATA_CAP, MAILBOX_VFS_PATH_CAP,
+        USER_VFS_IPC_MAGIC, VFS_IPC_ERR_EACCES, VFS_IPC_ERR_EIO, VFS_IPC_ERR_EINVAL,
+        VFS_IPC_ERR_ENOENT, VFS_IPC_ERR_ENOSPC, VFS_IPC_KIND_DIR, VFS_IPC_KIND_FILE, VFS_IPC_OK,
+        VFS_IPC_OP_DELETE, VFS_IPC_OP_LIST, VFS_IPC_OP_MKDIR, VFS_IPC_OP_READ,
+        VFS_IPC_OP_RENAME, VFS_IPC_OP_STAT, VFS_IPC_OP_WRITE,
+        VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END,
+    };
+
+    let mut page = [0u8; 4096];
+    if H::with_phys_frame_mut(mailbox_frame, 12, |b| page.copy_from_slice(b)).is_err() {
+        return VFS_IPC_ERR_EIO as i64;
+    }
+
+    let finish = |page: &mut [u8; 4096], status: i32, data_len: u32, total_size: u32, flags: u32| -> i64 {
+        mb_write_i32(page, MAILBOX_OFF_VFS_STATUS, status);
+        mb_write_u32(page, MAILBOX_OFF_VFS_DATA_LEN, data_len);
+        mb_write_u32(page, MAILBOX_OFF_VFS_TOTAL_SIZE, total_size);
+        mb_write_u32(page, MAILBOX_OFF_VFS_FLAGS, flags);
+        let _ = H::with_phys_frame_mut(mailbox_frame, 12, |b| b.copy_from_slice(page));
+        if status < 0 {
+            status as i64
+        } else {
+            data_len as i64
+        }
+    };
+
+    if mb_read_u32(&page, MAILBOX_OFF_VFS_MAGIC) != USER_VFS_IPC_MAGIC {
+        return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+    }
+
+    let op = mb_read_u32(&page, MAILBOX_OFF_VFS_OP);
+    let flags = mb_read_u32(&page, MAILBOX_OFF_VFS_FLAGS);
+    let offset = mb_read_u32(&page, MAILBOX_OFF_VFS_OFFSET) as usize;
+    let path_len = mb_read_u32(&page, MAILBOX_OFF_VFS_PATH_LEN) as usize;
+    let in_data_len = mb_read_u32(&page, MAILBOX_OFF_VFS_DATA_LEN) as usize;
+
+    if path_len == 0 || path_len > MAILBOX_VFS_PATH_CAP {
+        return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+    }
+    let Ok(raw_path) = core::str::from_utf8(&page[MAILBOX_OFF_VFS_PATH..MAILBOX_OFF_VFS_PATH + path_len]) else {
+        return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+    };
+    let canon = match canonicalize_vfs_ipc_path(raw_path) {
+        Ok(p) => p,
+        Err(e) => return finish(&mut page, e, 0, 0, 0),
+    };
+
+    let req_rights = match op {
+        VFS_IPC_OP_LIST | VFS_IPC_OP_READ | VFS_IPC_OP_STAT => CapRights::READ,
+        VFS_IPC_OP_WRITE | VFS_IPC_OP_MKDIR | VFS_IPC_OP_DELETE => CapRights::WRITE,
+        VFS_IPC_OP_RENAME => CapRights::READ.union(CapRights::WRITE),
+        _ => return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0),
+    };
+    if !cspace.check_vfs_dir_access(&canon, req_rights) {
+        return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+    }
+
+    let map_err = |e: i64| -> i32 {
+        match e {
+            crate::linux_abi::LINUX_ENOENT => VFS_IPC_ERR_ENOENT,
+            crate::linux_abi::LINUX_EACCES => VFS_IPC_ERR_EACCES,
+            crate::linux_abi::LINUX_EINVAL => VFS_IPC_ERR_EINVAL,
+            _ => VFS_IPC_ERR_EIO,
+        }
+    };
+
+    match op {
+        VFS_IPC_OP_LIST => {
+            let entries = match vfs.vfs_list_dir(&canon) {
+                Ok(v) => v,
+                Err(e) => return finish(&mut page, map_err(e), 0, 0, 0),
+            };
+            let mut out = alloc::string::String::new();
+            let mut emitted = 0u32;
+            for ent in &entries {
+                let kind_ch = if ent.is_dir { 'D' } else { 'F' };
+                let line = alloc::format!("{} {} {}\n", kind_ch, ent.size_bytes, ent.name_str());
+                if out.len() + line.len() > MAILBOX_VFS_DATA_CAP {
+                    break;
+                }
+                out.push_str(&line);
+                emitted = emitted.saturating_add(1);
+            }
+            let b = out.as_bytes();
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + MAILBOX_VFS_DATA_CAP].fill(0);
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + b.len()].copy_from_slice(b);
+            finish(&mut page, VFS_IPC_OK, b.len() as u32, emitted, VFS_IPC_KIND_DIR)
+        }
+        VFS_IPC_OP_READ => {
+            let bytes = match vfs.vfs_read_file(&canon) {
+                Ok(v) => v,
+                Err(e) => return finish(&mut page, map_err(e), 0, 0, 0),
+            };
+            let total = bytes.len();
+            let slice = if offset >= total {
+                &[][..]
+            } else {
+                let end = (offset + MAILBOX_VFS_DATA_CAP).min(total);
+                &bytes[offset..end]
+            };
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + MAILBOX_VFS_DATA_CAP].fill(0);
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + slice.len()].copy_from_slice(slice);
+            finish(&mut page, VFS_IPC_OK, slice.len() as u32, total as u32, VFS_IPC_KIND_FILE)
+        }
+        VFS_IPC_OP_WRITE => {
+            if in_data_len > MAILBOX_VFS_DATA_CAP {
+                return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+            }
+            let Some(end_off) = offset.checked_add(in_data_len) else {
+                return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+            };
+            if end_off > crate::linux_abi::MAX_LINUX_FILE_BYTES {
+                return finish(&mut page, VFS_IPC_ERR_ENOSPC, 0, 0, 0);
+            }
+            let chunk = &page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + in_data_len];
+            let final_len = if offset == 0 {
+                if let Err(e) = vfs.vfs_write_file(&canon, chunk) {
+                    return finish(&mut page, map_err(e), 0, 0, 0);
+                }
+                chunk.len()
+            } else {
+                let mut existing = vfs.vfs_read_file(&canon).unwrap_or_default();
+                if existing.len() < end_off {
+                    existing.resize(end_off, 0);
+                }
+                existing[offset..end_off].copy_from_slice(chunk);
+                if (flags & VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END) != 0 {
+                    existing.truncate(end_off);
+                }
+                if let Err(e) = vfs.vfs_write_file(&canon, &existing) {
+                    return finish(&mut page, map_err(e), 0, 0, 0);
+                }
+                existing.len()
+            };
+            finish(&mut page, VFS_IPC_OK, in_data_len as u32, final_len as u32, VFS_IPC_KIND_FILE)
+        }
+        VFS_IPC_OP_STAT => {
+            let (is_dir, size_bytes) = match vfs.vfs_stat_meta(&canon) {
+                Ok(v) => v,
+                Err(e) => return finish(&mut page, map_err(e), 0, 0, 0),
+            };
+            let kind = if is_dir { VFS_IPC_KIND_DIR } else { VFS_IPC_KIND_FILE };
+            let sz32 = size_bytes.min(u32::MAX as u64) as u32;
+            finish(&mut page, VFS_IPC_OK, sz32, sz32, kind)
+        }
+        VFS_IPC_OP_MKDIR => {
+            if canon == "/" || canon == "/home" || canon == "/tmp" {
+                return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+            }
+            if let Err(e) = vfs.vfs_mkdir(&canon) {
+                return finish(&mut page, map_err(e), 0, 0, 0);
+            }
+            finish(&mut page, VFS_IPC_OK, 0, 0, VFS_IPC_KIND_DIR)
+        }
+        VFS_IPC_OP_DELETE => {
+            if canon == "/" || canon == "/home" || canon == "/tmp" {
+                return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+            }
+            if let Err(e) = vfs.vfs_remove(&canon) {
+                return finish(&mut page, map_err(e), 0, 0, 0);
+            }
+            finish(&mut page, VFS_IPC_OK, 0, 0, 0)
+        }
+        VFS_IPC_OP_RENAME => {
+            if canon == "/" || canon == "/home" || canon == "/tmp" {
+                return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+            }
+            if in_data_len == 0 || in_data_len > MAILBOX_VFS_PATH_CAP {
+                return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+            }
+            let Ok(raw_dst) = core::str::from_utf8(
+                &page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + in_data_len],
+            ) else {
+                return finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0);
+            };
+            let dst_canon = match canonicalize_vfs_ipc_path(raw_dst) {
+                Ok(p) => p,
+                Err(e) => return finish(&mut page, e, 0, 0, 0),
+            };
+            if dst_canon == "/" || dst_canon == "/home" || dst_canon == "/tmp" {
+                return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+            }
+            if !cspace.check_vfs_dir_access(&dst_canon, CapRights::WRITE) {
+                return finish(&mut page, VFS_IPC_ERR_EACCES, 0, 0, 0);
+            }
+            if let Err(e) = vfs.vfs_rename(&canon, &dst_canon) {
+                return finish(&mut page, map_err(e), 0, 0, 0);
+            }
+            finish(&mut page, VFS_IPC_OK, 0, 0, VFS_IPC_KIND_FILE)
+        }
+        _ => finish(&mut page, VFS_IPC_ERR_EINVAL, 0, 0, 0),
     }
 }
 
@@ -1842,6 +2297,7 @@ pub struct SandboxWindowProcess {
     pub heap_frames: [PhysAddr; SANDBOX_HEAP_PAGES],
     pub guard_frame: PhysAddr,
     pub mailbox_frame: PhysAddr,
+    pub ctrl_frame: PhysAddr,
     pub canvas_frames: [PhysAddr; USER_WIN_CANVAS_PAGES],
     pub host_canvas_cache: Box<[u32; CANVAS_PIXELS_LEN]>,
     pub last_frame_seq: u32,
@@ -1929,6 +2385,9 @@ impl SandboxWindowProcess {
         if vaddr >= SANDBOX_MAILBOX_VADDR && vaddr < SANDBOX_MAILBOX_VADDR + PAGE_4K {
             return Some(user_rw);
         }
+        if vaddr >= SANDBOX_CTRL_VADDR && vaddr < SANDBOX_CTRL_VADDR + PAGE_4K {
+            return Some(user_rw);
+        }
         if vaddr >= SANDBOX_CANVAS_VADDR
             && vaddr < SANDBOX_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K
         {
@@ -1952,6 +2411,7 @@ impl SandboxWindowProcess {
         if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
             || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
             || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= abi::ipc_proto::USER_ABI_CTRL_VADDR && vaddr < abi::ipc_proto::USER_ABI_CTRL_VADDR + PAGE_4K)
             || (vaddr >= USER_ABI_CANVAS_VADDR
                 && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
         {
@@ -2070,6 +2530,7 @@ impl SandboxWindowProcess {
                     if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
                         || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
                         || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= abi::ipc_proto::USER_ABI_CTRL_VADDR && vaddr < abi::ipc_proto::USER_ABI_CTRL_VADDR + PAGE_4K)
                         || (vaddr >= USER_ABI_CANVAS_VADDR
                             && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
                     {
@@ -2179,6 +2640,7 @@ impl SandboxWindowProcess {
                     if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
                         || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
                         || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= abi::ipc_proto::USER_ABI_CTRL_VADDR && vaddr < abi::ipc_proto::USER_ABI_CTRL_VADDR + PAGE_4K)
                         || (vaddr >= USER_ABI_CANVAS_VADDR && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
                     {
                         perms = Some(rw);
@@ -2231,6 +2693,16 @@ impl SandboxWindowProcess {
             _hal: core::marker::PhantomData,
         };
         Some(dispatch_win32_thunk(&mut self.win32_ctx, api, args, host_tick, &view, vfs))
+    }
+
+    pub fn handle_vfs_ipc_call<H: ArchHal, V: SandboxVfsBackend>(&self, vfs: &mut V) -> i64 {
+        dispatch_vfs_ipc_on_mailbox::<H, V>(self.mailbox_frame, &self.cspace, vfs)
+    }
+
+    pub fn handle_font_ipc_call<H: ArchHal>(&self) -> i64 {
+        dispatch_font_ipc_with_lookup::<H, _>(self.mailbox_frame, |pg| {
+            self.canvas_frames.get(pg).copied()
+        })
     }
 
     pub fn invoke_linux_syscall<H: ArchHal, V: SandboxVfsBackend>(
@@ -2286,6 +2758,7 @@ impl SandboxWindowProcess {
                     if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
                         || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
                         || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= abi::ipc_proto::USER_ABI_CTRL_VADDR && vaddr < abi::ipc_proto::USER_ABI_CTRL_VADDR + PAGE_4K)
                         || (vaddr >= USER_ABI_CANVAS_VADDR
                             && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
                     {
@@ -2781,6 +3254,12 @@ impl UserWindowProcessManager {
             }
             let guard_frame = alloc_zero(alloc)?;
             let mailbox_frame = alloc_zero(alloc)?;
+            let ctrl_frame = alloc_zero(alloc)?;
+            {
+                let mut ctrl_page = [0u8; 4096];
+                abi::ipc_proto::ctrl_init_page(&mut ctrl_page);
+                let _ = H::with_phys_frame_mut(ctrl_frame, 12, |b| b.copy_from_slice(&ctrl_page));
+            }
             let mut canvas_frames = [0 as PhysAddr; USER_WIN_CANVAS_PAGES];
             for cf in &mut canvas_frames {
                 *cf = alloc_zero(alloc)?;
@@ -3151,6 +3630,8 @@ impl UserWindowProcessManager {
                 .map_err(|_| "map stack_frames")?;
             vmar.map_frame_slice::<H, A>(&[mailbox_frame], SANDBOX_MAILBOX_VADDR, user_rw, pt_root, mode, alloc)
                 .map_err(|_| "map mailbox_frame")?;
+            vmar.map_frame_slice::<H, A>(&[ctrl_frame], SANDBOX_CTRL_VADDR, user_rw, pt_root, mode, alloc)
+                .map_err(|_| "map ctrl_frame")?;
             vmar.map_frame_slice::<H, A>(&canvas_frames, SANDBOX_CANVAS_VADDR, user_rw, pt_root, mode, alloc)
                 .map_err(|_| "map canvas_frames")?;
             vmar.map_frame_slice::<H, A>(&[guard_frame], SANDBOX_GUARD_VADDR, sup_ro, pt_root, mode, alloc)
@@ -3160,6 +3641,11 @@ impl UserWindowProcessManager {
 
             // 為行程鑄造專屬 CSpace 權限表（畫布 VMO、信箱 VMO 與 32KiB User Heap VMO）
             let mut cspace = CSpace::new(pid as u16);
+        let default_vfs_rights = CapRights::READ
+            .union(CapRights::WRITE)
+            .union(CapRights::DERIVE);
+        let _ = cspace.mint_vfs_dir_scope("/home", default_vfs_rights);
+        let _ = cspace.mint_vfs_dir_scope("/tmp", default_vfs_rights);
             let _ = cspace.mint(
                 CapObject::Vmo {
                     vmo_id: pid * 3,
@@ -3218,6 +3704,7 @@ impl UserWindowProcessManager {
                 heap_frames,
                 guard_frame,
                 mailbox_frame,
+                ctrl_frame,
                 canvas_frames,
                 host_canvas_cache,
                 last_frame_seq: 0,
@@ -3286,6 +3773,28 @@ impl UserWindowProcessManager {
     }
 
     /// 推送鍵盤事件至指定沙盒行程的共享信箱 32 格環形緩衝
+    /// 寫入啟動檔案路徑至指定沙盒行程之 4 KiB 擴展控制頁（`USER_ABI_CTRL_VADDR`）
+    pub fn set_launch_open_path<H: ArchHal>(&mut self, window_id: u32, path: &str) -> bool {
+        let Some(p) = self.find_by_window(window_id) else {
+            return false;
+        };
+        let mut page = [0u8; 4096];
+        if H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).is_err() {
+            return false;
+        }
+        abi::ipc_proto::ctrl_write_open_path(&mut page, path);
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| b.copy_from_slice(&page)).is_ok()
+    }
+
+    /// 讀取指定沙盒行程擴展控制頁中的啟動檔案路徑
+    pub fn read_launch_open_path<H: ArchHal>(&self, window_id: u32) -> Option<alloc::string::String> {
+        let p = self.find_by_window(window_id)?;
+        let mut page = [0u8; 4096];
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).ok()?;
+        let s = abi::ipc_proto::ctrl_read_open_path(&page);
+        Some(alloc::string::String::from(s))
+    }
+
     pub fn push_key_event<H: ArchHal>(
         &mut self,
         window_id: u32,
@@ -3437,7 +3946,7 @@ impl UserWindowProcessManager {
                 data_freed += 1;
             }
         }
-        for pa in [p.guard_frame, p.mailbox_frame] {
+        for pa in [p.guard_frame, p.mailbox_frame, p.ctrl_frame] {
             if pa != 0 {
                 alloc.free_frame_4k(pa);
                 data_freed += 1;
@@ -3556,6 +4065,7 @@ impl UserWindowProcessManager {
                             if (vaddr >= USER_ABI_STACK_VADDR && vaddr < USER_ABI_STACK_VADDR + USER_ABI_STACK_SIZE)
                                 || (vaddr >= USER_ABI_HEAP_VADDR && vaddr < USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE)
                                 || (vaddr >= USER_ABI_MAILBOX_VADDR && vaddr < USER_ABI_MAILBOX_VADDR + PAGE_4K)
+            || (vaddr >= abi::ipc_proto::USER_ABI_CTRL_VADDR && vaddr < abi::ipc_proto::USER_ABI_CTRL_VADDR + PAGE_4K)
                                 || (vaddr >= USER_ABI_CANVAS_VADDR && vaddr < USER_ABI_CANVAS_VADDR + (USER_WIN_CANVAS_PAGES as u64) * PAGE_4K)
                             {
                                 return Some(rw);
@@ -3588,7 +4098,7 @@ impl UserWindowProcessManager {
                     p.ctx.sp = rv_cpu.x[2];
                     p.rv64_cpu = Some(rv_cpu);
                 } else {
-                for _step_budget in 0..32usize {
+                for _step_budget in 0..64usize {
                     if host_arch != 0 {
                         let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
                         *st = ActiveForeignSyscallState {
@@ -3596,6 +4106,8 @@ impl UserWindowProcessManager {
                             arch_id: host_arch,
                             pending_nr: 0,
                             pending_args: [0; 6],
+                            pending_is_vfs_ipc: false,
+                            pending_is_font_ipc: false,
                             has_pending: false,
                         };
                     }
@@ -3617,11 +4129,15 @@ impl UserWindowProcessManager {
                         },
                     };
 
-                    let pending_linux = if host_arch != 0 {
+                    let pending_call = if host_arch != 0 {
                         let mut st = ACTIVE_SANDBOX_SYSCALL_CTX.lock();
                         if st.has_pending {
                             st.has_pending = false;
-                            Some((st.pending_nr, st.pending_args))
+                            let is_vfs = st.pending_is_vfs_ipc;
+                            let is_font = st.pending_is_font_ipc;
+                            st.pending_is_vfs_ipc = false;
+                            st.pending_is_font_ipc = false;
+                            Some((st.pending_nr, st.pending_args, is_vfs, is_font))
                         } else {
                             None
                         }
@@ -3629,7 +4145,21 @@ impl UserWindowProcessManager {
                         None
                     };
 
-                    if let Some((nr, args)) = pending_linux {
+                    if let Some((nr, args, is_vfs_ipc, is_font_ipc)) = pending_call {
+                        if is_vfs_ipc || is_font_ipc {
+                            let ret = if is_font_ipc {
+                                p.handle_font_ipc_call::<H>()
+                            } else {
+                                p.handle_vfs_ipc_call::<H, V>(vfs)
+                            };
+                            match host_arch {
+                                3 | 6 => p.ctx.gpr[10] = ret as u64,
+                                9 => p.ctx.gpr[4] = ret as u64,
+                                10 => p.ctx.gpr[2] = ret as u64,
+                                _ => p.ctx.gpr[0] = ret as u64,
+                            }
+                            continue;
+                        }
                         match p.invoke_linux_syscall_with_net::<H, V, N>(host_arch, nr, args, host_tick, vfs, net) {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 match host_arch {
@@ -4944,6 +5474,379 @@ mod tests {
                 assert_ne!(f3, 0x3, "RV32 sandbox must not emit LD/SD: 0x{:08x}", w);
             }
         }
+    }
+
+
+    #[test]
+    fn verify_step21a_capability_scoped_vfs_ipc_and_traversal_defense() {
+        use abi::ipc_proto::{
+            mb_read_i32, mb_read_u32, mb_write_u32, MAILBOX_OFF_VFS_DATA,
+            MAILBOX_OFF_VFS_DATA_LEN, MAILBOX_OFF_VFS_FLAGS, MAILBOX_OFF_VFS_MAGIC,
+            MAILBOX_OFF_VFS_OFFSET, MAILBOX_OFF_VFS_OP, MAILBOX_OFF_VFS_PATH,
+            MAILBOX_OFF_VFS_PATH_LEN, MAILBOX_OFF_VFS_STATUS, MAILBOX_OFF_VFS_TOTAL_SIZE,
+            USER_VFS_IPC_MAGIC, VFS_IPC_ERR_EACCES, VFS_IPC_KIND_DIR, VFS_IPC_KIND_FILE,
+            VFS_IPC_OK, VFS_IPC_OP_LIST, VFS_IPC_OP_READ, VFS_IPC_OP_STAT, VFS_IPC_OP_WRITE,
+            VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END,
+        };
+        use crate::linux_abi::{SandboxDirEntry, SandboxVfsBackend, LINUX_ENOENT};
+
+        struct MemScopedVfs {
+            files: alloc::collections::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>,
+        }
+        impl MemScopedVfs {
+            fn new() -> Self {
+                Self {
+                    files: alloc::collections::BTreeMap::new(),
+                }
+            }
+        }
+        impl SandboxVfsBackend for MemScopedVfs {
+            fn vfs_read_file(&mut self, canonical_path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+                self.files.get(canonical_path).cloned().ok_or(LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64> {
+                self.files.insert(alloc::string::String::from(canonical_path), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64> {
+                self.files.get(canonical_path).map(|v| v.len() as u64).ok_or(LINUX_ENOENT)
+            }
+            fn vfs_list_dir(&mut self, canonical_path: &str) -> Result<alloc::vec::Vec<SandboxDirEntry>, i64> {
+                let prefix = if canonical_path == "/" {
+                    alloc::string::String::from("/")
+                } else {
+                    alloc::format!("{}/", canonical_path)
+                };
+                let mut out = alloc::vec::Vec::new();
+                for (k, v) in &self.files {
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        if !rest.contains('/') && !rest.is_empty() {
+                            out.push(SandboxDirEntry::from_name(false, v.len() as u64, rest));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn vfs_stat_meta(&mut self, canonical_path: &str) -> Result<(bool, u64), i64> {
+                if canonical_path == "/home" || canonical_path == "/tmp" {
+                    return Ok((true, 0));
+                }
+                self.vfs_stat_size(canonical_path).map(|sz| (false, sz))
+            }
+        }
+
+        struct Step21aAlloc(u64);
+        impl FrameAllocator for Step21aAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let p = self.0;
+                self.0 += 4096;
+                Some(p)
+            }
+            fn free_frame_4k(&mut self, _paddr: PhysAddr) {}
+        }
+        let mut alloc = Step21aAlloc(0x0250_0000);
+        let mb_frame = alloc.alloc_frame_4k().expect("mailbox frame");
+        let _ = kernel_hal::MockHal::with_phys_frame_mut(mb_frame, 12, |b| b.fill(0));
+
+        let mut cspace = CSpace::new(21);
+        let rw = CapRights::READ.union(CapRights::WRITE).union(CapRights::DERIVE);
+        cspace.mint_vfs_dir_scope("/home", rw).expect("mint /home");
+        cspace.mint_vfs_dir_scope("/tmp", rw).expect("mint /tmp");
+
+        let mut vfs = MemScopedVfs::new();
+        vfs.files.insert(alloc::string::String::from("/sys/mdm.state"), b"SECRET".to_vec());
+        vfs.files.insert(alloc::string::String::from("/apps/bin/calc-pad.elf"), b"ELF".to_vec());
+        vfs.files.insert(alloc::string::String::from("/home2/trap.txt"), b"NOPE".to_vec());
+
+        let call_vfs = |cspace: &CSpace,
+                        vfs: &mut MemScopedVfs,
+                        op: u32,
+                        path: &str,
+                        offset: u32,
+                        flags: u32,
+                        payload: &[u8]|
+         -> (i64, i32, u32, u32, u32, alloc::vec::Vec<u8>) {
+            let mut page = [0u8; 4096];
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_MAGIC, USER_VFS_IPC_MAGIC);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_OP, op);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_FLAGS, flags);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_OFFSET, offset);
+            let pb = path.as_bytes();
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_PATH_LEN, pb.len() as u32);
+            page[MAILBOX_OFF_VFS_PATH..MAILBOX_OFF_VFS_PATH + pb.len()].copy_from_slice(pb);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_DATA_LEN, payload.len() as u32);
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + payload.len()].copy_from_slice(payload);
+            let _ = kernel_hal::MockHal::with_phys_frame_mut(mb_frame, 12, |b| b.copy_from_slice(&page));
+
+            let ret = dispatch_vfs_ipc_on_mailbox::<kernel_hal::MockHal, _>(mb_frame, cspace, vfs);
+
+            let _ = kernel_hal::MockHal::with_phys_frame_mut(mb_frame, 12, |b| page.copy_from_slice(b));
+            let st = mb_read_i32(&page, MAILBOX_OFF_VFS_STATUS);
+            let dlen = mb_read_u32(&page, MAILBOX_OFF_VFS_DATA_LEN);
+            let tsz = mb_read_u32(&page, MAILBOX_OFF_VFS_TOTAL_SIZE);
+            let out_flg = mb_read_u32(&page, MAILBOX_OFF_VFS_FLAGS);
+            let take = if op == VFS_IPC_OP_READ || op == VFS_IPC_OP_LIST {
+                (dlen as usize).min(2048)
+            } else {
+                0
+            };
+            (ret, st, dlen, tsz, out_flg, page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + take].to_vec())
+        };
+
+        // 1) 允許寫入與分塊追加 /home/notes.txt
+        let (ret, st, dlen, tsz, _, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_WRITE, "/home/notes.txt", 0, 0, b"Hello ");
+        assert_eq!((ret, st, dlen, tsz), (6, VFS_IPC_OK, 6, 6));
+        let (ret, st, dlen, tsz, _, _) = call_vfs(
+            &cspace,
+            &mut vfs,
+            VFS_IPC_OP_WRITE,
+            "/home/notes.txt",
+            6,
+            VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END,
+            b"Liberate!",
+        );
+        assert_eq!((ret, st, dlen, tsz), (9, VFS_IPC_OK, 9, 15));
+
+        // 2) FileStat + FileRead (全讀與偏移讀) + FileList
+        let (ret, st, _, tsz, kind, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_STAT, "/home/notes.txt", 0, 0, &[]);
+        assert_eq!((ret, st, tsz, kind), (15, VFS_IPC_OK, 15, VFS_IPC_KIND_FILE));
+
+        let (_, st, _, _, kind, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_STAT, "/home/", 0, 0, &[]);
+        assert_eq!((st, kind), (VFS_IPC_OK, VFS_IPC_KIND_DIR));
+
+        let (ret, st, _, tsz, _, data) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_READ, "/home/notes.txt", 6, 0, &[]);
+        assert_eq!((ret, st, tsz), (9, VFS_IPC_OK, 15));
+        assert_eq!(data.as_slice(), b"Liberate!");
+
+        let (_, st, _, cnt, _, list_data) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_LIST, "/home", 0, 0, &[]);
+        assert_eq!((st, cnt), (VFS_IPC_OK, 1));
+        assert_eq!(core::str::from_utf8(&list_data).unwrap(), "F 15 notes.txt\n");
+
+        // 3) 嚴格封鎖未授權路徑、前綴碰撞與路徑穿越
+        for forbidden in [
+            "/sys/mdm.state",
+            "/apps/bin/calc-pad.elf",
+            "/home/../sys/mdm.state",
+            "/home2/trap.txt",
+            "/",
+        ] {
+            let (ret, st, _, _, _, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_READ, forbidden, 0, 0, &[]);
+            assert_eq!((ret, st), (VFS_IPC_ERR_EACCES as i64, VFS_IPC_ERR_EACCES), "must deny {forbidden}");
+        }
+
+        // 4) 撤銷 /home 能力後立即失效，且不影響 /tmp
+        assert_eq!(cspace.revoke_vfs_dir_scope("/home"), 1);
+        let (_, st, _, _, _, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_READ, "/home/notes.txt", 0, 0, &[]);
+        assert_eq!(st, VFS_IPC_ERR_EACCES);
+
+        let (_, st, _, _, _, _) = call_vfs(&cspace, &mut vfs, VFS_IPC_OP_WRITE, "/tmp/ok.txt", 0, 0, b"tmp");
+        assert_eq!(st, VFS_IPC_OK);
+
+        alloc.free_frame_4k(mb_frame);
+    }
+
+
+    #[test]
+    fn verify_step21d_sandbox_fnt1_ipc_uses_system_font_engine() {
+        use abi::ipc_proto::{
+            FONT_IPC_FAMILY_MONO, FONT_IPC_OP_DRAW_TEXT, FONT_IPC_OP_MEASURE_TEXT,
+            FONT_IPC_WEIGHT_REGULAR, MAILBOX_OFF_FONT_COLOR, MAILBOX_OFF_FONT_FAMILY,
+            MAILBOX_OFF_FONT_LINE_H, MAILBOX_OFF_FONT_MAGIC, MAILBOX_OFF_FONT_MAX_W,
+            MAILBOX_OFF_FONT_OP, MAILBOX_OFF_FONT_SIZE_PX, MAILBOX_OFF_FONT_TEXT,
+            MAILBOX_OFF_FONT_TEXT_LEN, MAILBOX_OFF_FONT_WEIGHT, MAILBOX_OFF_FONT_X,
+            MAILBOX_OFF_FONT_Y, USER_FONT_IPC_MAGIC,
+        };
+
+        // 若開發機已備妥 build/fonts/JetBrainsMono-Regular.ttf，直接以真實 JetBrains Mono 驗證
+        let font_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/fonts/JetBrainsMono-Regular.ttf"
+        );
+        if services_font::global_registered_face_count() == 0 {
+            if let Ok(bytes) = std::fs::read(font_path) {
+                let leaked: &'static [u8] = alloc::boxed::Box::leak(bytes.into_boxed_slice());
+                let _ = services_font::register_global_font_bytes(
+                    leaked,
+                    0,
+                    services_font::FontFamily::Mono,
+                    services_font::FontWeight::Regular,
+                    false,
+                );
+            }
+        }
+
+        let mb_pa: PhysAddr = 0x5E00_0000;
+        let mut canvas = [0 as PhysAddr; USER_WIN_CANVAS_PAGES];
+        for (i, slot) in canvas.iter_mut().enumerate() {
+            let pa = 0x5E01_0000 + (i as u64) * 4096;
+            *slot = pa;
+            kernel_hal::MockHal::with_phys_frame_mut(pa, 12, |s| s.fill(0)).unwrap();
+        }
+
+        let prep = |op: u32, text: &str| {
+            kernel_hal::MockHal::with_phys_frame_mut(mb_pa, 12, |mb| {
+                mb.fill(0);
+                let mut w = |off: usize, v: u32| {
+                    mb[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                };
+                w(MAILBOX_OFF_FONT_MAGIC, USER_FONT_IPC_MAGIC);
+                w(MAILBOX_OFF_FONT_OP, op);
+                w(MAILBOX_OFF_FONT_FAMILY, FONT_IPC_FAMILY_MONO);
+                w(MAILBOX_OFF_FONT_WEIGHT, FONT_IPC_WEIGHT_REGULAR);
+                w(MAILBOX_OFF_FONT_SIZE_PX, 10);
+                w(MAILBOX_OFF_FONT_LINE_H, 12);
+                w(MAILBOX_OFF_FONT_X, 8);
+                w(MAILBOX_OFF_FONT_Y, 4);
+                w(MAILBOX_OFF_FONT_MAX_W, 200);
+                w(MAILBOX_OFF_FONT_COLOR, 0xFFFF_FFFF);
+                w(MAILBOX_OFF_FONT_TEXT_LEN, text.len() as u32);
+                mb[MAILBOX_OFF_FONT_TEXT..MAILBOX_OFF_FONT_TEXT + text.len()]
+                    .copy_from_slice(text.as_bytes());
+            })
+            .unwrap();
+        };
+
+        prep(FONT_IPC_OP_MEASURE_TEXT, "JetBrains Mono!");
+        let w_meas = dispatch_font_ipc_with_lookup::<kernel_hal::MockHal, _>(mb_pa, |pg| {
+            canvas.get(pg).copied()
+        });
+        assert!(w_meas >= 60, "expected positive monospace text width, got {}", w_meas);
+
+        prep(FONT_IPC_OP_DRAW_TEXT, "JetBrains Mono!");
+        let w_draw = dispatch_font_ipc_with_lookup::<kernel_hal::MockHal, _>(mb_pa, |pg| {
+            canvas.get(pg).copied()
+        });
+        assert_eq!(w_draw, w_meas);
+
+        let mut lit_pixels = 0usize;
+        for py in 4u32..16 {
+            for px in 8u32..140 {
+                let off = ((py * USER_WIN_CANVAS_WIDTH + px) as usize) * 4;
+                let pa = canvas[off / 4096];
+                let fo = off % 4096;
+                let mut pix = 0u32;
+                kernel_hal::MockHal::with_phys_frame_mut(pa, 12, |fr| {
+                    pix = u32::from_le_bytes([fr[fo], fr[fo + 1], fr[fo + 2], fr[fo + 3]]);
+                })
+                .unwrap();
+                if (pix & 0x00FF_FFFF) != 0 {
+                    lit_pixels += 1;
+                }
+            }
+        }
+        assert!(lit_pixels > 20, "FNT1 IPC must rasterize glyph pixels onto sandbox canvas");
+    }
+
+
+    #[test]
+    fn verify_step22a_ctrl_page_and_vfs_mkdir_delete_rename_cspace() {
+        use abi::ipc_proto::{
+            mb_write_u32, MAILBOX_OFF_VFS_DATA, MAILBOX_OFF_VFS_DATA_LEN, MAILBOX_OFF_VFS_MAGIC,
+            MAILBOX_OFF_VFS_OP, MAILBOX_OFF_VFS_PATH, MAILBOX_OFF_VFS_PATH_LEN,
+            USER_VFS_IPC_MAGIC, VFS_IPC_ERR_EACCES, VFS_IPC_OP_DELETE, VFS_IPC_OP_MKDIR,
+            VFS_IPC_OP_RENAME, VFS_IPC_OP_WRITE,
+        };
+        use alloc::collections::BTreeMap;
+
+        struct MemVfs22a {
+            dirs: alloc::vec::Vec<alloc::string::String>,
+            files: BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>,
+        }
+        impl SandboxVfsBackend for MemVfs22a {
+            fn vfs_read_file(&mut self, p: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+                self.files.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.files.insert(alloc::string::String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.files
+                    .get(p)
+                    .map(|v| v.len() as u64)
+                    .ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_stat_meta(&mut self, p: &str) -> Result<(bool, u64), i64> {
+                if self.dirs.iter().any(|d| d == p) {
+                    return Ok((true, 0));
+                }
+                self.vfs_stat_size(p).map(|s| (false, s))
+            }
+            fn vfs_mkdir(&mut self, p: &str) -> Result<(), i64> {
+                if !self.dirs.iter().any(|d| d == p) {
+                    self.dirs.push(alloc::string::String::from(p));
+                }
+                Ok(())
+            }
+            fn vfs_remove(&mut self, p: &str) -> Result<(), i64> {
+                if self.files.remove(p).is_some() {
+                    return Ok(());
+                }
+                if let Some(pos) = self.dirs.iter().position(|d| d == p) {
+                    self.dirs.remove(pos);
+                    return Ok(());
+                }
+                Err(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mb_pa: PhysAddr = 0x5F10_0000;
+        let mut cspace = CSpace::new(42);
+        let rw = CapRights::READ.union(CapRights::WRITE);
+        cspace.mint_vfs_dir_scope("/home", rw).unwrap();
+        let mut vfs = MemVfs22a {
+            dirs: alloc::vec![alloc::string::String::from("/home")],
+            files: BTreeMap::new(),
+        };
+
+        let call = |op: u32, path: &str, data: &[u8], cs: &CSpace, v: &mut MemVfs22a| -> i64 {
+            let mut page = [0u8; 4096];
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_MAGIC, USER_VFS_IPC_MAGIC);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_OP, op);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_PATH_LEN, path.len() as u32);
+            mb_write_u32(&mut page, MAILBOX_OFF_VFS_DATA_LEN, data.len() as u32);
+            page[MAILBOX_OFF_VFS_PATH..MAILBOX_OFF_VFS_PATH + path.len()]
+                .copy_from_slice(path.as_bytes());
+            page[MAILBOX_OFF_VFS_DATA..MAILBOX_OFF_VFS_DATA + data.len()].copy_from_slice(data);
+            kernel_hal::MockHal::with_phys_frame_mut(mb_pa, 12, |b| b.copy_from_slice(&page))
+                .unwrap();
+            dispatch_vfs_ipc_on_mailbox::<kernel_hal::MockHal, _>(mb_pa, cs, v)
+        };
+
+        assert_eq!(call(VFS_IPC_OP_MKDIR, "/home/docs", &[], &cspace, &mut vfs), 0);
+        assert!(vfs.dirs.iter().any(|d| d == "/home/docs"));
+        assert_eq!(
+            call(VFS_IPC_OP_DELETE, "/home", &[], &cspace, &mut vfs),
+            VFS_IPC_ERR_EACCES as i64
+        );
+        assert_eq!(
+            call(VFS_IPC_OP_MKDIR, "/sys/evil", &[], &cspace, &mut vfs),
+            VFS_IPC_ERR_EACCES as i64
+        );
+
+        assert_eq!(
+            call(VFS_IPC_OP_WRITE, "/home/docs/a.txt", b"HELLO22A", &cspace, &mut vfs),
+            8
+        );
+        assert_eq!(
+            call(VFS_IPC_OP_RENAME, "/home/docs/a.txt", b"/home/docs/../../sys/pwn", &cspace, &mut vfs),
+            VFS_IPC_ERR_EACCES as i64
+        );
+        assert_eq!(
+            call(VFS_IPC_OP_RENAME, "/home/docs/a.txt", b"/home/docs/b.txt", &cspace, &mut vfs),
+            0
+        );
+        assert!(vfs.files.get("/home/docs/a.txt").is_none());
+        assert_eq!(vfs.files.get("/home/docs/b.txt").map(|v| v.as_slice()), Some(b"HELLO22A".as_slice()));
+
+        assert_eq!(call(VFS_IPC_OP_DELETE, "/home/docs/b.txt", &[], &cspace, &mut vfs), 0);
+        assert!(vfs.files.get("/home/docs/b.txt").is_none());
+
+        let mut snaps = [crate::cspace::VfsCapSnapshot::empty(); 4];
+        assert_eq!(cspace.list_vfs_dir_scopes(&mut snaps), 1);
+        assert_eq!(snaps[0].prefix_str(), "/home");
+        assert!(cspace.revoke_all_vfs_dir_scopes() >= 1);
+        assert_eq!(cspace.list_vfs_dir_scopes(&mut snaps), 0);
     }
 
 }

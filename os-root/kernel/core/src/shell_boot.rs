@@ -330,7 +330,7 @@ pub struct LiveDesktopSession {
     last_reported_gpu_restarts: u32,
 }
 
-pub const MAX_BOOT_LBP_MODULES: usize = 12;
+pub const MAX_BOOT_LBP_MODULES: usize = 16;
 
 #[derive(Copy, Clone)]
 pub struct BootLbpModule {
@@ -1725,6 +1725,269 @@ impl LiveDesktopSession {
             s.push_str("none");
         }
         s
+    }
+
+    fn handle_terminal_vfs_caps<H: ArchHal>(&mut self, wid_arg: &str) {
+        use crate::cspace::{CapRights, VfsCapSnapshot, MAX_CAPS_PER_CSPACE};
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let trimmed = wid_arg.trim();
+        let filter_wid: Option<u32> = if trimmed.is_empty()
+            || trimmed == "/"
+            || trimmed.eq_ignore_ascii_case("all")
+        {
+            None
+        } else {
+            match trimmed.parse::<u32>() {
+                Ok(w) => Some(w),
+                Err(_) => {
+                    let mut err = TermLine::with_tone(TermLineTone::Error);
+                    let _ = core::fmt::Write::write_str(&mut err, "vfs-caps: window_id must be a positive integer");
+                    Self::net_term_log_line::<H>(&err);
+                    self.shell.terminal_mut_push_line(err);
+                    self.dirty.mark_full();
+                    return;
+                }
+            }
+        };
+
+        let mut rows: alloc::vec::Vec<(u32, u32, &'static str, alloc::vec::Vec<VfsCapSnapshot>)> =
+            alloc::vec::Vec::new();
+        for p in self.sandbox_mgr.iter_active() {
+            if let Some(tw) = filter_wid {
+                if p.window_id != tw {
+                    continue;
+                }
+            }
+            let mut buf = [VfsCapSnapshot::empty(); MAX_CAPS_PER_CSPACE];
+            let n = p.cspace.list_vfs_dir_scopes(&mut buf).min(MAX_CAPS_PER_CSPACE);
+            let mut caps = alloc::vec::Vec::with_capacity(n);
+            caps.extend_from_slice(&buf[..n]);
+            rows.push((p.window_id, p.pid, p.guest_arch.label(), caps));
+        }
+
+        if rows.is_empty() {
+            let mut l = TermLine::with_tone(if filter_wid.is_some() {
+                TermLineTone::Error
+            } else {
+                TermLineTone::Muted
+            });
+            if let Some(w) = filter_wid {
+                let _ = core::fmt::Write::write_fmt(&mut l, format_args!("vfs-caps: sandbox window #{} not found", w));
+            } else {
+                let _ = core::fmt::Write::write_str(&mut l, "vfs-caps: no active sandbox windows");
+            }
+            Self::net_term_log_line::<H>(&l);
+            self.shell.terminal_mut_push_line(l);
+            self.dirty.mark_full();
+            return;
+        }
+
+        for (wid, pid, arch_lbl, caps) in rows {
+            let mut hdr = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut hdr,
+                format_args!("vfs-caps wid #{} (pid={}, {}) scopes={}", wid, pid, arch_lbl, caps.len()),
+            );
+            Self::net_term_log_line::<H>(&hdr);
+            self.shell.terminal_mut_push_line(hdr);
+            if caps.is_empty() {
+                let mut m = TermLine::with_tone(TermLineTone::Muted);
+                let _ = core::fmt::Write::write_str(&mut m, "  (default-deny: no VfsDirScope granted)");
+                Self::net_term_log_line::<H>(&m);
+                self.shell.terminal_mut_push_line(m);
+            } else {
+                for cap in caps {
+                    let mode = if cap.rights.contains(CapRights::WRITE) {
+                        "RW"
+                    } else if cap.rights.contains(CapRights::READ) {
+                        "RO"
+                    } else {
+                        "NONE"
+                    };
+                    let mut row = TermLine::with_tone(TermLineTone::Normal);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut row,
+                        format_args!("  slot={} {} [{}]", cap.slot, cap.prefix_str(), mode),
+                    );
+                    Self::net_term_log_line::<H>(&row);
+                    self.shell.terminal_mut_push_line(row);
+                }
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_vfs_grant<H: ArchHal>(&mut self, wid_str: &str, spec: &str) {
+        use crate::cspace::CapRights;
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let Ok(wid) = wid_str.trim().parse::<u32>() else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "vfs-grant: invalid window id");
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+        let mut parts = spec.split_whitespace();
+        let Some(dir_prefix) = parts.next() else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "usage: vfs-grant <wid> <dir_prefix> [ro|rw]");
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+        let mode_tok = parts.next().unwrap_or("rw");
+        let (rights, mode_lbl) = if mode_tok.eq_ignore_ascii_case("ro") {
+            (CapRights::READ, "RO")
+        } else if mode_tok.eq_ignore_ascii_case("rw") {
+            (CapRights::READ.union(CapRights::WRITE).union(CapRights::DERIVE), "RW")
+        } else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "vfs-grant: mode must be 'ro' or 'rw'");
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+
+        let Some(p) = self.sandbox_mgr.find_by_window_mut(wid) else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(&mut err, format_args!("vfs-grant: sandbox window #{} not found", wid));
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+        let _ = p.cspace.revoke_vfs_dir_scope(dir_prefix);
+        match p.cspace.mint_vfs_dir_scope(dir_prefix, rights) {
+            Ok(_) => {
+                let mut ok = TermLine::with_tone(TermLineTone::Accent);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut ok,
+                    format_args!("vfs-grant ok: wid #{} {} [{}]", wid, dir_prefix, mode_lbl),
+                );
+                Self::net_term_log_line::<H>(&ok);
+                self.shell.terminal_mut_push_line(ok);
+            }
+            Err(_) => {
+                let mut err = TermLine::with_tone(TermLineTone::Error);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut err,
+                    format_args!("vfs-grant denied: invalid prefix '{}' (max 20B, must start with '/')", dir_prefix),
+                );
+                Self::net_term_log_line::<H>(&err);
+                self.shell.terminal_mut_push_line(err);
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_vfs_revoke<H: ArchHal>(&mut self, wid_str: &str, target: &str) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let Ok(wid) = wid_str.trim().parse::<u32>() else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_str(&mut err, "vfs-revoke: invalid window id");
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+        let Some(p) = self.sandbox_mgr.find_by_window_mut(wid) else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(&mut err, format_args!("vfs-revoke: sandbox window #{} not found", wid));
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        };
+        let t = target.trim();
+        let revoked = if t.is_empty() || t.eq_ignore_ascii_case("all") {
+            p.cspace.revoke_all_vfs_dir_scopes()
+        } else {
+            p.cspace.revoke_vfs_dir_scope(t)
+        };
+        let mut ok = TermLine::with_tone(TermLineTone::Accent);
+        let _ = core::fmt::Write::write_fmt(
+            &mut ok,
+            format_args!("vfs-revoke ok: wid #{} target='{}' revoked={}", wid, t, revoked),
+        );
+        Self::net_term_log_line::<H>(&ok);
+        self.shell.terminal_mut_push_line(ok);
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_open_app<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+        app_spec: &str,
+        target_path: &str,
+        host_arch_id: u16,
+    ) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+
+        let spec = app_spec.trim();
+        let exec_path = if spec.starts_with('/') {
+            alloc::string::String::from(spec)
+        } else if spec.ends_with(".elf") {
+            alloc::format!("/apps/bin/{}", spec)
+        } else {
+            alloc::format!("/apps/bin/{}.elf", spec)
+        };
+        let exists = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &exec_path)
+                .is_ok()
+        };
+        if !exists {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(
+                &mut err,
+                format_args!("open/run: executable '{}' not found in LBFS", exec_path),
+            );
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+            self.dirty.mark_full();
+            return;
+        }
+        let title = if exec_path.contains("note-pad") {
+            "NotePad"
+        } else if exec_path.contains("calc-pad") {
+            "CalcPad"
+        } else if exec_path.contains("net-pulse") {
+            "NetPulse"
+        } else {
+            exec_path.rsplit('/').next().unwrap_or("App")
+        };
+        let wid = self.shell.launch_external_sandbox_with_arg(
+            title,
+            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+            &exec_path,
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Ubuntu,
+            abi::ipc_proto::TargetCpuArch::from_id(host_arch_id),
+            target_path,
+            &mut self.dirty,
+        );
+        let mut ok = TermLine::with_tone(TermLineTone::Accent);
+        if target_path.is_empty() {
+            let _ = core::fmt::Write::write_fmt(
+                &mut ok,
+                format_args!("launched {} wid #{} ({})", title, wid, exec_path),
+            );
+        } else {
+            let _ = core::fmt::Write::write_fmt(
+                &mut ok,
+                format_args!("launched {} wid #{} ({}) arg={}", title, wid, exec_path, target_path),
+            );
+        }
+        Self::net_term_log_line::<H>(&ok);
+        self.shell.terminal_mut_push_line(ok);
+        self.dirty.mark_full();
     }
 
     fn handle_terminal_net_caps<H: ArchHal>(&mut self, wid_arg: &str) {
@@ -3457,20 +3720,50 @@ impl LiveDesktopSession {
                     }
                 }
                 VfsShellOp::OpenFileViewer => {
-                    // 檔案管理員雙擊開啟：以獨立「文字檢視器」視窗呈現完整內容，絕不污染終端機
-                    let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
-                    let rd = {
+                    // 階段 22A：檔案總管雙擊文字檔時優先以原生 NotePad 沙盒直開並傳入路徑，否則回退唯讀檢視器
+                    let should_open_in_notepad = matches!(
+                        p.rsplit('.').next().unwrap_or(""),
+                        "txt" | "md" | "log" | "rs" | "toml" | "json" | "cfg" | "ini" | "sh"
+                    );
+                    let has_notepad_elf = should_open_in_notepad && {
                         let mut adapter = LbfsBlkAdapter(dev);
-                        self.dual_read_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, &mut buf)
+                        self.dual_stat::<H, A, _>(alloc.as_deref_mut(), &mut adapter, "/apps/bin/note-pad.elf")
+                            .is_ok()
                     };
-                    match rd {
-                        Ok(n) => {
-                            let g = self.active_vfs_generation();
-                            self.shell.open_text_viewer_with_content(p, &buf[..n], g, &mut self.dirty);
-                        }
-                        Err(_) => {
-                            let g = self.active_vfs_generation();
-                            self.shell.apply_vfs_op_feedback_scoped("open failed", g, false, false, &mut self.dirty);
+                    if has_notepad_elf {
+                        let wid = self.shell.launch_external_sandbox_with_arg(
+                            "NotePad",
+                            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+                            "/apps/bin/note-pad.elf",
+                            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+                            abi::ipc_proto::LinuxDistroFlavor::Ubuntu,
+                            abi::ipc_proto::TargetCpuArch::from_id(host_arch_id),
+                            p,
+                            &mut self.dirty,
+                        );
+                        let mut log_l = services_desktop_shell::terminal::TermLine::with_tone(
+                            services_desktop_shell::terminal::TermLineTone::Accent,
+                        );
+                        let _ = core::fmt::Write::write_fmt(
+                            &mut log_l,
+                            format_args!("open -> NotePad wid #{} ({})", wid, p),
+                        );
+                        Self::net_term_log_line::<H>(&log_l);
+                    } else {
+                        let mut buf = [0u8; MAX_TERM_PREVIEW_BYTES];
+                        let rd = {
+                            let mut adapter = LbfsBlkAdapter(dev);
+                            self.dual_read_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, p, &mut buf)
+                        };
+                        match rd {
+                            Ok(n) => {
+                                let g = self.active_vfs_generation();
+                                self.shell.open_text_viewer_with_content(p, &buf[..n], g, &mut self.dirty);
+                            }
+                            Err(_) => {
+                                let g = self.active_vfs_generation();
+                                self.shell.apply_vfs_op_feedback_scoped("open failed", g, false, false, &mut self.dirty);
+                            }
                         }
                     }
                 }
@@ -3905,6 +4198,28 @@ impl LiveDesktopSession {
                 }
                 VfsShellOp::GpuCrashTerm => {
                     self.dispatch_terminal_gpu_crash_live::<H, A>(alloc.as_deref_mut());
+                }
+                VfsShellOp::VfsCapsTerm => {
+                    self.handle_terminal_vfs_caps::<H>(req.path_str());
+                }
+                VfsShellOp::VfsGrantTerm => {
+                    let spec = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_vfs_grant::<H>(req.path_str(), spec);
+                }
+                VfsShellOp::VfsRevokeTerm => {
+                    let target = core::str::from_utf8(req.data_bytes()).unwrap_or("all");
+                    self.handle_terminal_vfs_revoke::<H>(req.path_str(), target);
+                }
+                VfsShellOp::OpenAppTerm => {
+                    let app_spec = core::str::from_utf8(req.data_bytes()).unwrap_or("note-pad");
+                    let target_path = if req.path_len == 0 { "" } else { req.path_str() };
+                    self.handle_terminal_open_app::<H, A, D>(
+                        alloc.as_deref_mut(),
+                        dev,
+                        app_spec,
+                        target_path,
+                        host_arch_id,
+                    );
                 }
                 VfsShellOp::None => {}
             }
@@ -4590,6 +4905,10 @@ impl LiveDesktopSession {
                 )
             {
                 Ok(pid) => {
+                    let launch_arg = req.launch_arg_str();
+                    if !launch_arg.is_empty() {
+                        let _ = self.sandbox_mgr.set_launch_open_path::<H>(wid, launch_arg);
+                    }
                     if let Some(p) = self.sandbox_mgr.find_by_window(wid) {
                         let menu = p.cached_menu;
                         let fmt = p.exec_format;
@@ -4738,6 +5057,79 @@ impl LiveDesktopSession {
                     .map(|st| st.size_bytes as u64)
                     .map_err(|_| crate::linux_abi::LINUX_ENOENT)
             }
+            fn vfs_stat_meta(&mut self, canonical_path: &str) -> Result<(bool, u64), i64> {
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                if (canonical_path == "/home" || canonical_path == "/tmp")
+                    && vfs.stat(&mut adapter, canonical_path).is_err()
+                {
+                    let _ = vfs.mkdir(&mut adapter, canonical_path, self.now_s);
+                }
+                vfs.stat(&mut adapter, canonical_path)
+                    .map(|st| (st.kind == services_vfs_server::NodeKind::Dir, st.size_bytes as u64))
+                    .map_err(|_| crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_list_dir(
+                &mut self,
+                canonical_path: &str,
+            ) -> Result<alloc::vec::Vec<crate::linux_abi::SandboxDirEntry>, i64> {
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                if (canonical_path == "/home" || canonical_path == "/tmp")
+                    && vfs.stat(&mut adapter, canonical_path).is_err()
+                {
+                    let _ = vfs.mkdir(&mut adapter, canonical_path, self.now_s);
+                }
+                let mut raw = [services_vfs_server::DirEntry::empty(); 32];
+                let cnt = vfs
+                    .list_dir(&mut adapter, canonical_path, &mut raw)
+                    .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+                let mut out = alloc::vec::Vec::with_capacity(cnt);
+                for entry in &raw[..cnt] {
+                    out.push(crate::linux_abi::SandboxDirEntry::from_name(
+                        entry.kind == services_vfs_server::NodeKind::Dir,
+                        entry.size_bytes as u64,
+                        entry.name_str(),
+                    ));
+                }
+                Ok(out)
+            }
+            fn vfs_mkdir(&mut self, canonical_path: &str) -> Result<(), i64> {
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                vfs.mkdir(&mut adapter, canonical_path, self.now_s)
+                    .map_err(|_| crate::linux_abi::LINUX_EACCES)?;
+                self.wrote_any = true;
+                Ok(())
+            }
+            fn vfs_remove(&mut self, canonical_path: &str) -> Result<(), i64> {
+                let mut adapter = LbfsBlkAdapter(self.dev);
+                let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
+                    self.lbfs,
+                    self.vfs_sup,
+                    None,
+                    self.now_s,
+                );
+                vfs.remove(&mut adapter, canonical_path)
+                    .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+                self.wrote_any = true;
+                Ok(())
+            }
         }
 
         self.sandbox_mgr.prepare_live_preemption::<H, A>(alloc);
@@ -4803,6 +5195,9 @@ impl LiveDesktopSession {
             let latest_gen = self.active_vfs_generation();
             self.shell
                 .set_live_vfs_state(true, latest_gen, &mut self.dirty);
+            if let Some(dev) = disk_dev.as_deref_mut() {
+                self.refresh_current_shell_dir_inner::<H, A, D>(Some(alloc), dev);
+            }
         }
         let ev_count = events.len();
         for ev in events {
@@ -9905,4 +10300,690 @@ mod tests {
         backing.clear();
         assert_eq!(alloc.live, 0, "zero physical frame leak across vfsd + netd + gpud");
     }
+
+    #[test]
+    fn verify_step21c_notepad_lbp_vfsd_save_explorer_refresh_and_clipboard() {
+        use abi::ipc_proto::{AppPersonalityOrigin, LinuxDistroFlavor, TargetCpuArch};
+        use alloc::vec::Vec;
+        use crate::cspace::CapRights;
+        use services_desktop_shell::terminal::VfsShellRequest;
+
+        struct Step21cAlloc {
+            next_pa: u64,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step21cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(pa) = self.free.pop() {
+                    Some(pa)
+                } else {
+                    let pa = self.next_pa;
+                    self.next_pa += 4096;
+                    Some(pa)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+                self.free.push(paddr);
+            }
+        }
+
+        struct RamDisk21c {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl RamDisk21c {
+            fn new(n_sectors: usize) -> Self {
+                Self {
+                    sectors: alloc::vec![[0u8; 512]; n_sectors],
+                }
+            }
+        }
+        impl BlockDeviceIo for RamDisk21c {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = dst.len() / 512;
+                for i in 0..count {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = src.len() / 512;
+                for i in 0..count {
+                    self.sectors[start + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        // 0) 驗證全部 6 大架構 note-pad.lbp 與 5 個跨架構 note-pad-rv64.lbp 皆通過 LBP1 + BLAKE2s 校驗
+        for (arch_dir, exp_arch_id) in [
+            ("x86_64", services_vfs_server::LBP_ARCH_X86_64),
+            ("aarch64", services_vfs_server::LBP_ARCH_AARCH64),
+            ("riscv64", services_vfs_server::LBP_ARCH_RISCV64),
+            ("riscv32", services_vfs_server::LBP_ARCH_RISCV32),
+            ("loongarch64", services_vfs_server::LBP_ARCH_LOONGARCH64),
+            ("s390x", services_vfs_server::LBP_ARCH_S390X),
+        ] {
+            let p = alloc::format!(
+                "{}/../../build/pkgs/{}/note-pad.lbp",
+                env!("CARGO_MANIFEST_DIR"),
+                arch_dir
+            );
+            let raw = std::fs::read(&p).unwrap_or_else(|e| panic!("missing {}: {}", p, e));
+            let view = services_vfs_server::pkg::parse_and_verify_lbp(&raw, exp_arch_id)
+                .unwrap_or_else(|e| panic!("invalid LBP1 {}: {:?}", p, e));
+            assert_eq!(view.header.pkg_id_str(), "ext.notepad");
+            assert_eq!(view.header.arch_id, exp_arch_id);
+            assert!(view.binary.len() > 4096);
+
+            if arch_dir != "riscv64" {
+                let p_rv = alloc::format!(
+                    "{}/../../build/pkgs/{}/note-pad-rv64.lbp",
+                    env!("CARGO_MANIFEST_DIR"),
+                    arch_dir
+                );
+                let raw_rv = std::fs::read(&p_rv).unwrap_or_else(|e| panic!("missing {}: {}", p_rv, e));
+                let view_rv = services_vfs_server::pkg::parse_and_verify_lbp(
+                    &raw_rv,
+                    services_vfs_server::LBP_ARCH_RISCV64,
+                )
+                .unwrap_or_else(|e| panic!("invalid cross-arch LBP1 {}: {:?}", p_rv, e));
+                assert_eq!(view_rv.header.pkg_id_str(), "ext.notepad-rv64");
+            }
+        }
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let notepad_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/note-pad.lbp"
+        ))
+        .expect("riscv64/note-pad.lbp");
+        let np_view = services_vfs_server::pkg::parse_and_verify_lbp(
+            &notepad_lbp,
+            services_vfs_server::LBP_ARCH_RISCV64,
+        )
+        .expect("verify rv64 note-pad.lbp");
+        let np_elf = np_view.binary.to_vec();
+
+        let mut alloc = Step21cAlloc {
+            next_pa: 0x5200_0000,
+            free: Vec::new(),
+            live: 0,
+        };
+        let mut disk = RamDisk21c::new(8192);
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session
+            .boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc)
+            .expect("boot user-space sys-vfsd");
+
+        // 掛載 LBFS（由 User-Space sys-vfsd 承載）
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(session.lbfs_mounted, "LBFS must mount through sys-vfsd");
+
+        // 1) 啟動真實編譯之 RV64 NotePad 原生沙盒視窗 (#9401)
+        let wid = 9401u32;
+        session
+            .sandbox_manager_mut()
+            .spawn_sandbox_window_from_image_with_arch::<MockHal, _>(
+                wid,
+                AppPersonalityOrigin::NativeLiberate,
+                Some(&np_elf),
+                None,
+                LinuxDistroFlavor::Ubuntu,
+                TargetCpuArch::Riscv64,
+                &mut alloc,
+            )
+            .expect("spawn RV64 note-pad");
+
+        // 驗證 CSpace 能力圍欄：允許 /home 與 /tmp，封鎖 /sys 與 /apps/bin
+        {
+            let p = session.sandbox_manager().find_by_window(wid).unwrap();
+            assert!(p.cspace.check_vfs_dir_access("/home/notes.txt", CapRights::READ.union(CapRights::WRITE)));
+            assert!(p.cspace.check_vfs_dir_access("/tmp/scratch.txt", CapRights::WRITE));
+            assert!(!p.cspace.check_vfs_dir_access("/sys/mdm.state", CapRights::READ));
+            assert!(!p.cspace.check_vfs_dir_access("/apps/bin/note-pad.elf", CapRights::WRITE));
+        }
+
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq >= 1 {
+                break;
+            }
+        }
+        assert!(
+            session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq >= 1,
+            "NotePad must render initial frame"
+        );
+
+        // 讓桌面檔案總管瀏覽 /home，應看到 NotePad 首幀經 sys-vfsd 建立的 notes.txt
+        session.shell.submit_vfs_request(
+            VfsShellRequest::new(VfsShellOp::ListDir, "/home", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        let initial_sz = session
+            .shell
+            .vfs_entries_slice()
+            .iter()
+            .find(|e| e.name_str() == "notes.txt")
+            .map(|e| e.size_bytes)
+            .expect("Desktop explorer must list notes.txt created by NotePad");
+        assert!(initial_sz > 0 && initial_sz != 10, "initial notes.txt must exist with non-10B seeded content");
+
+        // 2) 注入鍵盤：Ctrl+A 全選 + 輸入 "LIBERATE21" + Ctrl+S 透過 sys-vfsd 落盤
+        let keys_edit: &[(u16, u8)] = &[
+            (30, 0x02), // Ctrl+A
+            (38, 0x01), // L
+            (23, 0x01), // I
+            (48, 0x01), // B
+            (18, 0x01), // E
+            (19, 0x01), // R
+            (30, 0x01), // A
+            (20, 0x01), // T
+            (18, 0x01), // E
+            (3, 0x00),  // 2
+            (2, 0x00),  // 1
+            (31, 0x02), // Ctrl+S
+        ];
+        for &(kc, mods) in keys_edit {
+            assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid, kc, mods, true));
+        }
+        let prev_seq = session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq;
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq > prev_seq {
+                break;
+            }
+        }
+
+        // 驗證綠燈存檔徽章、sys-vfsd 真實落盤內容，以及檔案總管無須手動重整即自動同步為 10B
+        let px_saved = session
+            .sandbox_manager()
+            .find_by_window(wid)
+            .unwrap()
+            .host_canvas_cache[(189 * 320 + 3) as usize];
+        assert_eq!(px_saved, 0xFF10_B981, "NotePad status badge must turn emerald after Ctrl+S");
+
+        let mut read_buf = [0u8; 64];
+        let n1 = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_read_file::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/home/notes.txt", &mut read_buf)
+                .expect("read /home/notes.txt via sys-vfsd")
+        };
+        assert_eq!(&read_buf[..n1], b"LIBERATE21");
+        assert!(
+            session
+                .shell
+                .vfs_entries_slice()
+                .iter()
+                .any(|e| e.name_str() == "notes.txt" && e.size_bytes == 10),
+            "Desktop file explorer must auto-refresh to 10-byte notes.txt without manual reload"
+        );
+
+        // 3) 驗證雙向剪貼簿閉環：Ctrl+C (NotePad -> Desktop) 與 Desktop -> Enter + Ctrl+V + Ctrl+S
+        assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid, 46, 0x02, true)); // Ctrl+C
+        let prev_seq2 = session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq;
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq > prev_seq2 {
+                break;
+            }
+        }
+        assert_eq!(
+            session.shell.clipboard_str(),
+            "LIBERATE21",
+            "Ctrl+C must sync NotePad line to host desktop clipboard"
+        );
+
+        session.shell.set_clipboard("CLIP-OK");
+        for &(kc, mods) in &[(28u16, 0x00u8), (47, 0x02), (31, 0x02)] {
+            assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid, kc, mods, true));
+        }
+        let prev_seq3 = session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq;
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq > prev_seq3 {
+                break;
+            }
+        }
+        let n2 = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_read_file::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/home/notes.txt", &mut read_buf)
+                .expect("read pasted /home/notes.txt via sys-vfsd")
+        };
+        assert_eq!(&read_buf[..n2], b"LIBERATE21\nCLIP-OK");
+
+        // 4) 釋放沙盒視窗與 sys-vfsd：嚴格驗證 0 物理頁框洩漏
+        let _ = session.sandbox_manager_mut().force_kill_with_report::<MockHal, _>(wid, &mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak across NotePad + sys-vfsd lifecycle");
+    }
+
+
+    #[test]
+    fn verify_step22a_terminal_vfs_caps_grant_revoke_and_open_notepad() {
+        use alloc::vec::Vec;
+        use crate::cspace::CapRights;
+        use services_desktop_shell::terminal::VfsShellRequest;
+
+        struct Step22aAlloc {
+            next_pa: u64,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step22aAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(pa) = self.free.pop() {
+                    Some(pa)
+                } else {
+                    let pa = self.next_pa;
+                    self.next_pa += 4096;
+                    Some(pa)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+                self.free.push(paddr);
+            }
+        }
+
+        struct RamDisk22a {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl RamDisk22a {
+            fn new(n_sectors: usize) -> Self {
+                Self {
+                    sectors: alloc::vec![[0u8; 512]; n_sectors],
+                }
+            }
+        }
+        impl BlockDeviceIo for RamDisk22a {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = dst.len() / 512;
+                for i in 0..count {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = src.len() / 512;
+                for i in 0..count {
+                    self.sectors[start + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let notepad_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/note-pad.lbp"
+        ))
+        .expect("riscv64/note-pad.lbp");
+        let np_view = services_vfs_server::pkg::parse_and_verify_lbp(
+            &notepad_lbp,
+            services_vfs_server::LBP_ARCH_RISCV64,
+        )
+        .expect("verify rv64 note-pad.lbp");
+
+        let mut alloc = Step22aAlloc {
+            next_pa: 0x5A00_0000,
+            free: Vec::new(),
+            live: 0,
+        };
+        let mut disk = RamDisk22a::new(8192);
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.host_arch_id = services_vfs_server::LBP_ARCH_RISCV64;
+        session
+            .boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc)
+            .expect("boot sys-vfsd");
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(session.lbfs_mounted);
+
+        {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            let _ = session.dual_mkdir::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps", 1_797_200_100);
+            let _ = session.dual_mkdir::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin", 1_797_200_100);
+            session
+                .dual_write_file::<MockHal, _, _>(
+                    Some(&mut alloc),
+                    &mut ad,
+                    "/apps/bin/note-pad.elf",
+                    np_view.binary,
+                    1_797_200_100,
+                )
+                .expect("stage note-pad.elf");
+        }
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::OpenAppTerm, "/home/notes.txt", b"note-pad"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+
+        let wid = session
+            .sandbox_manager()
+            .iter_active()
+            .next()
+            .map(|p| p.window_id)
+            .expect("NotePad sandbox window must be spawned by open command");
+        assert_eq!(
+            session.sandbox_manager().read_launch_open_path::<MockHal>(wid).as_deref(),
+            Some("/home/notes.txt"),
+            "4 KiB ctrl_frame must receive initial_open_path"
+        );
+
+        let wid_s = alloc::format!("{}", wid);
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::VfsCapsTerm, &wid_s, &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(
+            session
+                .sandbox_manager()
+                .find_by_window(wid)
+                .unwrap()
+                .cspace
+                .check_vfs_dir_access("/home/notes.txt", CapRights::WRITE)
+        );
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::VfsRevokeTerm, &wid_s, b"/home"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(
+            !session
+                .sandbox_manager()
+                .find_by_window(wid)
+                .unwrap()
+                .cspace
+                .check_vfs_dir_access("/home/notes.txt", CapRights::READ),
+            "vfs-revoke /home must immediately block /home access"
+        );
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::VfsGrantTerm, &wid_s, b"/home ro"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        {
+            let cs = &session.sandbox_manager().find_by_window(wid).unwrap().cspace;
+            assert!(cs.check_vfs_dir_access("/home/notes.txt", CapRights::READ));
+            assert!(!cs.check_vfs_dir_access("/home/notes.txt", CapRights::WRITE));
+        }
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::new(VfsShellOp::OpenFileViewer, "/home/README.txt", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+        let wid2 = session
+            .sandbox_manager()
+            .iter_active()
+            .find(|p| p.window_id != wid)
+            .map(|p| p.window_id)
+            .expect("Double-clicking .txt in explorer must launch NotePad sandbox window");
+        assert_eq!(
+            session.sandbox_manager().read_launch_open_path::<MockHal>(wid2).as_deref(),
+            Some("/home/README.txt")
+        );
+
+        let _ = session.sandbox_manager_mut().force_kill_with_report::<MockHal, _>(wid, &mut alloc);
+        let _ = session.sandbox_manager_mut().force_kill_with_report::<MockHal, _>(wid2, &mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak including ctrl_frame across Step 22A");
+    }
+
+
+    #[test]
+    fn verify_step22b_notepad_v11_ctrl_open_undo_and_eacces_banner_live() {
+        use alloc::vec::Vec;
+        use services_desktop_shell::terminal::VfsShellRequest;
+
+        struct Step22bAlloc {
+            next_pa: u64,
+            free: Vec<PhysAddr>,
+            live: usize,
+        }
+        impl FrameAllocator for Step22bAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                self.live += 1;
+                if let Some(pa) = self.free.pop() {
+                    Some(pa)
+                } else {
+                    let pa = self.next_pa;
+                    self.next_pa += 4096;
+                    Some(pa)
+                }
+            }
+            fn free_frame_4k(&mut self, paddr: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+                self.free.push(paddr);
+            }
+        }
+
+        struct RamDisk22b {
+            sectors: Vec<[u8; 512]>,
+        }
+        impl RamDisk22b {
+            fn new(n_sectors: usize) -> Self {
+                Self {
+                    sectors: alloc::vec![[0u8; 512]; n_sectors],
+                }
+            }
+        }
+        impl BlockDeviceIo for RamDisk22b {
+            fn capacity_sectors(&self) -> u64 {
+                self.sectors.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = dst.len() / 512;
+                for i in 0..count {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.sectors[start + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let start = lba as usize;
+                let count = src.len() / 512;
+                for i in 0..count {
+                    self.sectors[start + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        let vfsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-vfsd.lbp"
+        ))
+        .expect("sys-vfsd.lbp");
+        let notepad_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/note-pad.lbp"
+        ))
+        .expect("riscv64/note-pad.lbp");
+        let np_view = services_vfs_server::pkg::parse_and_verify_lbp(
+            &notepad_lbp,
+            services_vfs_server::LBP_ARCH_RISCV64,
+        )
+        .expect("verify rv64 note-pad.lbp");
+
+        let mut alloc = Step22bAlloc {
+            next_pa: 0x5B00_0000,
+            free: Vec::new(),
+            live: 0,
+        };
+        let mut disk = RamDisk22b::new(8192);
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+        session.host_arch_id = services_vfs_server::LBP_ARCH_RISCV64;
+        session
+            .boot_user_vfsd_from_lbp::<MockHal, _>(&vfsd_lbp, &mut alloc)
+            .expect("boot sys-vfsd");
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(session.lbfs_mounted);
+
+        // 預先建立 /apps/bin/note-pad.elf 與 /home/target.txt
+        {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            let _ = session.dual_mkdir::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps", 1_797_300_000);
+            let _ = session.dual_mkdir::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/apps/bin", 1_797_300_000);
+            let _ = session.dual_mkdir::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/home", 1_797_300_000);
+            session
+                .dual_write_file::<MockHal, _, _>(
+                    Some(&mut alloc),
+                    &mut ad,
+                    "/apps/bin/note-pad.elf",
+                    np_view.binary,
+                    1_797_300_000,
+                )
+                .expect("stage note-pad.elf");
+            session
+                .dual_write_file::<MockHal, _, _>(
+                    Some(&mut alloc),
+                    &mut ad,
+                    "/home/target.txt",
+                    b"STEP22B",
+                    1_797_300_000,
+                )
+                .expect("seed /home/target.txt");
+        }
+
+        // 1) 終端機 `open /home/target.txt` 啟動真實編譯 NotePad v1.1 並寫入擴展控制頁
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::OpenAppTerm, "/home/target.txt", b"note-pad"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if let Some(p) = session.sandbox_manager().iter_active().next() {
+                if p.last_frame_seq >= 1 {
+                    break;
+                }
+            }
+        }
+        let wid = session
+            .sandbox_manager()
+            .iter_active()
+            .next()
+            .map(|p| p.window_id)
+            .expect("NotePad v1.1 window must be active");
+
+        // 2) 驗證直開 /home/target.txt 後：輸入 'X' -> Ctrl+Z Undo 復原 -> 輸入 '!' -> Ctrl+S 存檔
+        let keys_undo_save: &[(u16, u8)] = &[
+            (45, 0x01), // 'X'
+            (44, 0x02), // Ctrl+Z (Undo -> 還原為 "STEP22B")
+            (2, 0x01),  // '!'
+            (31, 0x02), // Ctrl+S
+        ];
+        for &(kc, mods) in keys_undo_save {
+            assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid, kc, mods, true));
+        }
+        let prev_seq = session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq;
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq > prev_seq {
+                break;
+            }
+        }
+        let mut rbuf = [0u8; 64];
+        let n = {
+            let mut ad = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_read_file::<MockHal, _, _>(Some(&mut alloc), &mut ad, "/home/target.txt", &mut rbuf)
+                .expect("read /home/target.txt after Ctrl+Z & Ctrl+S")
+        };
+        assert_eq!(
+            &rbuf[..n],
+            b"STEP22B!",
+            "NotePad v1.1 must open initial_open_path, undo 'X' via Ctrl+Z, and save 'STEP22B!'"
+        );
+
+        // 3) 動態 `vfs-revoke <wid> /home` 後再按 Ctrl+S -> NotePad v1.1 必須顯示 EACCES 紅燈與頂部權限橫幅且不崩潰
+        let wid_s = alloc::format!("{}", wid);
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::VfsRevokeTerm, &wid_s, b"/home"),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        assert!(session.sandbox_manager_mut().push_key_event::<MockHal>(wid, 31, 0x02, true)); // Ctrl+S
+        let prev_seq2 = session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq;
+        for _ in 0..24 {
+            session.step_sandbox_processes_with_alloc_and_dev::<MockHal, _, _>(&mut alloc, Some(&mut disk), true);
+            if session.sandbox_manager().find_by_window(wid).unwrap().last_frame_seq > prev_seq2 {
+                break;
+            }
+        }
+        let cache = &session.sandbox_manager().find_by_window(wid).unwrap().host_canvas_cache;
+        assert_eq!(
+            cache[(189 * 320 + 3) as usize],
+            0xFFE1_1D48,
+            "Status badge must turn crimson STATUS_COLOR_ERR after EACCES (-13)"
+        );
+        assert_eq!(
+            cache[(17 * 320 + 90) as usize],
+            0xFF9F_1239,
+            "Editor top must render EACCES (-13) alert banner after vfs-revoke"
+        );
+
+        // 4) 全量回收零物理頁框洩漏
+        let _ = session.sandbox_manager_mut().force_kill_with_report::<MockHal, _>(wid, &mut alloc);
+        let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak across Step 22B");
+    }
+
 }
