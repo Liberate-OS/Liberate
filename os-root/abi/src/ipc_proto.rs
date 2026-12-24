@@ -1124,6 +1124,12 @@ pub const CTRL_OFF_IME_SEQ: usize = 0x0100;
 pub const CTRL_OFF_IME_LEN: usize = 0x0104;
 pub const CTRL_OFF_IME_TEXT: usize = 0x0108;
 pub const CTRL_IME_TEXT_CAP: usize = 256;          // 0x0108..0x0208
+pub const CTRL_OFF_IME_ACK_SEQ: usize = 0x0208;
+pub const CTRL_OFF_IME_PREEDIT_LEN: usize = 0x020C;
+pub const CTRL_OFF_IME_PREEDIT: usize = 0x0210;
+pub const CTRL_IME_PREEDIT_CAP: usize = 64;        // 0x0210..0x0250
+pub const CTRL_OFF_IME_SPOT_X: usize = 0x0250;
+pub const CTRL_OFF_IME_SPOT_Y: usize = 0x0254;
 pub const USER_ABI_CANVAS_VADDR: u64 = 0x0000_0000_00A0_0000;
 pub const USER_ABI_GUARD_VADDR: u64 = 0x0000_0000_00C0_0000;
 
@@ -1516,8 +1522,8 @@ pub const fn assess_hardware_visual_tier(
 // =============================================================================
 
 /// 無頭系統服務專用共享 VMO 虛擬位址（低於 16 MiB，相容 32-bit Sv32 與 Big-Endian s390x Segment 0）
-pub const USER_VFS_RPC_SHM_VADDR: u64 = 0x0000_0000_00E0_0000;
-pub const USER_VFS_RPC_SHM_PAGES: usize = 16; // 64 KiB = 256B Header + 65,280B Data Window
+pub const USER_VFS_RPC_SHM_VADDR: u64 = 0x0000_0000_00F0_0000;
+pub const USER_VFS_RPC_SHM_PAGES: usize = 32; // 128 KiB = 256B Header + 130,816B Data Window
 pub const USER_VFS_RPC_SHM_SIZE: usize = USER_VFS_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
 pub const USER_VFS_RPC_HEADER_BYTES: usize = 256;
 pub const USER_VFS_RPC_MAX_DATA: usize = USER_VFS_RPC_SHM_SIZE - USER_VFS_RPC_HEADER_BYTES;
@@ -2918,4 +2924,155 @@ pub fn ctrl_read_open_path(page: &[u8; 4096]) -> &str {
     }
     let n = (mb_read_u32(page, CTRL_OFF_OPEN_PATH_LEN) as usize).min(CTRL_OPEN_PATH_CAP);
     core::str::from_utf8(&page[CTRL_OFF_OPEN_PATH..CTRL_OFF_OPEN_PATH + n]).unwrap_or("")
+}
+
+#[inline]
+fn ctrl_truncate_utf8_len(bytes: &[u8], max_bytes: usize) -> usize {
+    if bytes.len() <= max_bytes {
+        return bytes.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    end
+}
+
+/// 免鎖追加已確認提交之 UTF-8 IME 字串至擴展控制頁（若尚未消費且空間足夠則追加，否則回傳 `false`）
+pub fn ctrl_push_ime_commit(page: &mut [u8; 4096], text: &str) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        ctrl_init_page(page);
+    }
+    let seq = mb_read_u32(page, CTRL_OFF_IME_SEQ);
+    let ack = mb_read_u32(page, CTRL_OFF_IME_ACK_SEQ);
+    let cur_len = if seq == ack {
+        page[CTRL_OFF_IME_TEXT..CTRL_OFF_IME_TEXT + CTRL_IME_TEXT_CAP].fill(0);
+        0usize
+    } else {
+        (mb_read_u32(page, CTRL_OFF_IME_LEN) as usize).min(CTRL_IME_TEXT_CAP)
+    };
+    let tb = text.as_bytes();
+    if cur_len.saturating_add(tb.len()) > CTRL_IME_TEXT_CAP {
+        return false;
+    }
+    page[CTRL_OFF_IME_TEXT + cur_len..CTRL_OFF_IME_TEXT + cur_len + tb.len()].copy_from_slice(tb);
+    mb_write_u32(page, CTRL_OFF_IME_LEN, (cur_len + tb.len()) as u32);
+    let mut next_seq = seq.wrapping_add(1);
+    if next_seq == 0 {
+        next_seq = 1;
+    }
+    if next_seq == ack {
+        next_seq = next_seq.wrapping_add(1);
+        if next_seq == 0 {
+            next_seq = 1;
+        }
+    }
+    mb_write_u32(page, CTRL_OFF_IME_SEQ, next_seq);
+    true
+}
+
+/// 讀取待消費之 UTF-8 IME 提交字串（若 `seq == ack_seq` 則回傳空字串）
+pub fn ctrl_read_ime_commit(page: &[u8; 4096]) -> (u32, &str) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        return (0, "");
+    }
+    let seq = mb_read_u32(page, CTRL_OFF_IME_SEQ);
+    let ack = mb_read_u32(page, CTRL_OFF_IME_ACK_SEQ);
+    if seq == ack {
+        return (seq, "");
+    }
+    let len = (mb_read_u32(page, CTRL_OFF_IME_LEN) as usize).min(CTRL_IME_TEXT_CAP);
+    let s = core::str::from_utf8(&page[CTRL_OFF_IME_TEXT..CTRL_OFF_IME_TEXT + len]).unwrap_or("");
+    (seq, s)
+}
+
+/// 沙盒消費完 UTF-8 提交字串後寫回確認序號
+pub fn ctrl_ack_ime_commit(page: &mut [u8; 4096], ack_seq: u32) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        return;
+    }
+    mb_write_u32(page, CTRL_OFF_IME_ACK_SEQ, ack_seq);
+}
+
+/// 更新擴展控制頁內之 IME 預組字字串（自動按 UTF-8 字元邊界截斷至 64 B）
+pub fn ctrl_set_ime_preedit(page: &mut [u8; 4096], preedit: &str) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        ctrl_init_page(page);
+    }
+    let bytes = preedit.as_bytes();
+    let n = ctrl_truncate_utf8_len(bytes, CTRL_IME_PREEDIT_CAP);
+    page[CTRL_OFF_IME_PREEDIT..CTRL_OFF_IME_PREEDIT + CTRL_IME_PREEDIT_CAP].fill(0);
+    if n > 0 {
+        page[CTRL_OFF_IME_PREEDIT..CTRL_OFF_IME_PREEDIT + n].copy_from_slice(&bytes[..n]);
+    }
+    mb_write_u32(page, CTRL_OFF_IME_PREEDIT_LEN, n as u32);
+}
+
+/// 讀取擴展控制頁內之 IME 預組字字串
+pub fn ctrl_read_ime_preedit(page: &[u8; 4096]) -> &str {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        return "";
+    }
+    let n = (mb_read_u32(page, CTRL_OFF_IME_PREEDIT_LEN) as usize).min(CTRL_IME_PREEDIT_CAP);
+    core::str::from_utf8(&page[CTRL_OFF_IME_PREEDIT..CTRL_OFF_IME_PREEDIT + n]).unwrap_or("")
+}
+
+/// 回報沙盒游標於畫布內之相對座標（供桌面殼浮動候選窗貼齊游標）
+pub fn ctrl_set_ime_spot(page: &mut [u8; 4096], x: u32, y: u32) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        ctrl_init_page(page);
+    }
+    mb_write_u32(page, CTRL_OFF_IME_SPOT_X, x);
+    mb_write_u32(page, CTRL_OFF_IME_SPOT_Y, y);
+}
+
+/// 讀取沙盒最後回報之游標相對座標
+pub fn ctrl_read_ime_spot(page: &[u8; 4096]) -> (u32, u32) {
+    if mb_read_u32(page, CTRL_OFF_MAGIC) != USER_CTRL_PAGE_MAGIC {
+        return (0, 0);
+    }
+    (
+        mb_read_u32(page, CTRL_OFF_IME_SPOT_X),
+        mb_read_u32(page, CTRL_OFF_IME_SPOT_Y),
+    )
+}
+
+#[cfg(test)]
+mod step23a_ctrl_ime_tests {
+    use super::*;
+
+    #[test]
+    fn verify_step23a_ctrl_page_ime_commit_ack_preedit_and_spot() {
+        let mut page = [0u8; 4096];
+        ctrl_init_page(&mut page);
+        ctrl_write_open_path(&mut page, "/home/q23.txt");
+        assert_eq!(ctrl_read_open_path(&page), "/home/q23.txt");
+
+        assert!(ctrl_push_ime_commit(&mut page, "你好"));
+        assert!(ctrl_push_ime_commit(&mut page, "香港"));
+        let (seq, text) = ctrl_read_ime_commit(&page);
+        assert!(seq >= 2);
+        assert_eq!(text, "你好香港");
+
+        ctrl_ack_ime_commit(&mut page, seq);
+        assert_eq!(ctrl_read_ime_commit(&page).1, "");
+
+        assert!(ctrl_push_ime_commit(&mut page, "한글日本語"));
+        let (seq2, text2) = ctrl_read_ime_commit(&page);
+        assert_ne!(seq2, seq);
+        assert_eq!(text2, "한글日本語");
+
+        let long_cjk = "你好世界香港繁體中文粵拼輸入法測試組字緩衝區上限驗證";
+        ctrl_set_ime_preedit(&mut page, long_cjk);
+        let pre = ctrl_read_ime_preedit(&page);
+        assert!(pre.len() <= CTRL_IME_PREEDIT_CAP);
+        assert!(long_cjk.starts_with(pre));
+
+        ctrl_set_ime_spot(&mut page, 142, 76);
+        assert_eq!(ctrl_read_ime_spot(&page), (142, 76));
+        assert_eq!(ctrl_read_open_path(&page), "/home/q23.txt");
+    }
 }

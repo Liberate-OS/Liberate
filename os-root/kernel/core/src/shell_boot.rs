@@ -1920,6 +1920,148 @@ impl LiveDesktopSession {
         self.dirty.mark_full();
     }
 
+    fn handle_terminal_ime<H: ArchHal>(&mut self, arg: &str) {
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        use services_i18n::{InputMethodId, JaScript, ZhScript};
+
+        let t = arg.trim();
+        if t.is_empty() {
+            let cur = self.shell.input_method();
+            let cur_name = match cur {
+                InputMethodId::Abc => "abc",
+                InputMethodId::Quick => "quick",
+                InputMethodId::Cangjie => "cangjie",
+                InputMethodId::Jyutping => "jyutping",
+                InputMethodId::Pinyin => "pinyin",
+                InputMethodId::Zhuyin => "zhuyin",
+                InputMethodId::Korean2Set => "ko",
+                InputMethodId::Korean3Set => "ko3",
+                InputMethodId::KoreanRomaja => "ko-romaji",
+                InputMethodId::JapaneseKana => "ja",
+                InputMethodId::JapaneseJisKana => "ja-kana",
+            };
+            let z_s = match self.shell.zh_script() {
+                ZhScript::Trad => "trad",
+                ZhScript::Simp => "simp",
+            };
+            let j_s = match self.shell.ja_script() {
+                JaScript::Hiragana => "hira",
+                JaScript::Katakana => "kata",
+            };
+            let mut l1 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l1,
+                format_args!("ime={} ({}) script={} ja={}", cur_name, cur.menubar_badge(), z_s, j_s),
+            );
+            let mut l2 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l2,
+                format_args!("zh/en: abc quick cangjie jyutping pinyin zhuyin"),
+            );
+            let mut l3 = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(
+                &mut l3,
+                format_args!("kr/jp: ko ko3 ko-romaji ja ja-kana"),
+            );
+            for line in [l1, l2, l3] {
+                Self::net_term_log_line::<H>(&line);
+                self.shell.terminal_mut_push_line(line);
+            }
+            self.dirty.mark_full();
+            return;
+        }
+        if let Some(sub) = t.strip_prefix("script ").map(str::trim) {
+            let (next_s, label) = match sub {
+                "trad" | "tc" | "zh-hk" | "zh-tw" => (ZhScript::Trad, "trad"),
+                "simp" | "sc" | "zh-cn" => (ZhScript::Simp, "simp"),
+                _ => {
+                    let mut err = TermLine::with_tone(TermLineTone::Error);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut err,
+                        format_args!("unknown ime script '{}' (use: trad|simp)", sub),
+                    );
+                    Self::net_term_log_line::<H>(&err);
+                    self.shell.terminal_mut_push_line(err);
+                    self.dirty.mark_full();
+                    return;
+                }
+            };
+            self.shell.set_zh_script(next_s, &mut self.dirty);
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut ok,
+                format_args!("ime script -> {} ({})", label, next_s.badge()),
+            );
+            Self::net_term_log_line::<H>(&ok);
+            self.shell.terminal_mut_push_line(ok);
+            self.dirty.mark_full();
+            return;
+        }
+        if let Some(sub) = t.strip_prefix("ja-script ").map(str::trim) {
+            let (next_j, label) = match sub {
+                "hira" | "hiragana" => (JaScript::Hiragana, "hira"),
+                "kata" | "katakana" => (JaScript::Katakana, "kata"),
+                _ => {
+                    let mut err = TermLine::with_tone(TermLineTone::Error);
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut err,
+                        format_args!("unknown ja-script '{}' (use: hira|kata)", sub),
+                    );
+                    Self::net_term_log_line::<H>(&err);
+                    self.shell.terminal_mut_push_line(err);
+                    self.dirty.mark_full();
+                    return;
+                }
+            };
+            self.shell.set_ja_script(next_j, &mut self.dirty);
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut ok,
+                format_args!("ime ja-script -> {} ({})", label, next_j.badge()),
+            );
+            Self::net_term_log_line::<H>(&ok);
+            self.shell.terminal_mut_push_line(ok);
+            self.dirty.mark_full();
+            return;
+        }
+        let parsed = match t {
+            "abc" | "en" | "english" | "ABC" => Some((InputMethodId::Abc, "abc")),
+            "quick" | "sucheng" | "q" => Some((InputMethodId::Quick, "quick")),
+            "cangjie" | "cj" => Some((InputMethodId::Cangjie, "cangjie")),
+            "jyutping" | "yue" | "jp_yue" => Some((InputMethodId::Jyutping, "jyutping")),
+            "pinyin" | "py" | "hanyu" => Some((InputMethodId::Pinyin, "pinyin")),
+            "zhuyin" | "bopomofo" | "bpmf" => Some((InputMethodId::Zhuyin, "zhuyin")),
+            "ko" | "korean" | "kr" | "2set" => Some((InputMethodId::Korean2Set, "ko")),
+            "ko3" | "3set" | "sebeol" | "sebeol390" => Some((InputMethodId::Korean3Set, "ko3")),
+            "ko-romaji" | "korom" | "romaja-kr" => Some((InputMethodId::KoreanRomaja, "ko-romaji")),
+            "ja" | "japanese" | "jp" | "romaji" => Some((InputMethodId::JapaneseKana, "ja")),
+            "ja-kana" | "kana" | "jis" => Some((InputMethodId::JapaneseJisKana, "ja-kana")),
+            _ => None,
+        };
+        if let Some((next, canonical)) = parsed {
+            self.shell.set_input_method(next, &mut self.dirty);
+            let mut ok = TermLine::with_tone(TermLineTone::Accent);
+            let _ = core::fmt::Write::write_fmt(
+                &mut ok,
+                format_args!("ime switched -> {} (badge={})", canonical, next.menubar_badge()),
+            );
+            Self::net_term_log_line::<H>(&ok);
+            self.shell.terminal_mut_push_line(ok);
+        } else {
+            let mut err = TermLine::with_tone(TermLineTone::Error);
+            let _ = core::fmt::Write::write_fmt(
+                &mut err,
+                format_args!(
+                    "unknown ime '{}' (use: abc|quick|cangjie|jyutping|pinyin|zhuyin|ko|ko3|ko-romaji|ja|ja-kana|script|ja-script)",
+                    t
+                ),
+            );
+            Self::net_term_log_line::<H>(&err);
+            self.shell.terminal_mut_push_line(err);
+        }
+        self.dirty.mark_full();
+    }
+
     fn handle_terminal_open_app<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
         &mut self,
         mut alloc: Option<&mut A>,
@@ -2493,6 +2635,7 @@ impl LiveDesktopSession {
                 &mut l,
                 "pkg fetch failed: unable to stage .lbp to LBFS",
             );
+            Self::net_term_log_line::<H>(&l);
             self.shell.terminal_mut_push_line(l);
             self.dirty.mark_full();
             return;
@@ -4221,6 +4364,10 @@ impl LiveDesktopSession {
                         host_arch_id,
                     );
                 }
+                VfsShellOp::ImeTerm => {
+                    let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_ime::<H>(arg);
+                }
                 VfsShellOp::None => {}
             }
             self.check_and_announce_vfsd_recovery::<H>();
@@ -4960,6 +5107,29 @@ impl LiveDesktopSession {
             }
         }
 
+        for (wid, text) in self.shell.take_pending_sandbox_ime() {
+            if self.sandbox_mgr.push_ime_commit::<H>(wid, &text) {
+                had_activity = true;
+            }
+        }
+
+        for (wid, pre) in self.shell.take_pending_sandbox_preedit() {
+            if self.sandbox_mgr.set_ime_preedit::<H>(wid, &pre) {
+                had_activity = true;
+            }
+        }
+
+        if let Some(fw_id) = self
+            .shell
+            .focused_window()
+            .filter(|w| w.app == SystemAppId::Sandbox)
+            .map(|w| w.window_id)
+        {
+            if let Some((sx, sy)) = self.sandbox_mgr.read_ime_spot::<H>(fw_id) {
+                self.shell.set_sandbox_ime_spot(fw_id, sx, sy);
+            }
+        }
+
         let host_clip_seq = self.shell.clipboard_seq();
         if host_clip_seq > self.last_synced_clipboard_seq && self.sandbox_mgr.active_count() > 0 {
             let clip_copy = alloc::string::String::from(self.shell.clipboard_str());
@@ -5238,7 +5408,27 @@ impl LiveDesktopSession {
                         &mut self.dirty,
                     );
                 }
-                SandboxStepEvent::GracefulExit { window_id, .. } => {
+                SandboxStepEvent::GracefulExit {
+                    window_id,
+                    pid,
+                    exit_code,
+                    reclaimed_frames,
+                } => {
+                    let mut line = services_desktop_shell::terminal::TermLine::with_tone(
+                        if exit_code == 0 {
+                            services_desktop_shell::terminal::TermLineTone::Normal
+                        } else {
+                            services_desktop_shell::terminal::TermLineTone::Error
+                        },
+                    );
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut line,
+                        format_args!(
+                            "sandbox exit wid={} pid={} code={} pages={}",
+                            window_id, pid, exit_code, reclaimed_frames
+                        ),
+                    );
+                    Self::net_term_log_line::<H>(&line);
                     self.shell
                         .handle_sandbox_terminated(window_id, None, &mut self.dirty);
                 }

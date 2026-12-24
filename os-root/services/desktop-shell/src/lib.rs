@@ -1225,6 +1225,10 @@ pub struct LiberateDesktopShell {
     pending_sandbox_kills: Vec<u32>,
     pending_sandbox_pointers: Vec<(u32, i32, i32, u32)>,
     pending_sandbox_keys: Vec<(u32, u16, u8, bool)>,
+    ime_engine: services_i18n::ImeEngine,
+    pending_sandbox_ime: Vec<(u32, alloc::string::String)>,
+    pending_sandbox_preedit: Vec<(u32, alloc::string::String)>,
+    sandbox_ime_spots: Vec<(u32, u32, u32)>,
     kbd_mod_bits: u8,
     sandbox_painting_wid: Option<u32>,
     sandbox_toast_buf: [u8; 192],
@@ -1373,6 +1377,16 @@ impl LiberateDesktopShell {
             pending_sandbox_kills: Vec::new(),
             pending_sandbox_pointers: Vec::new(),
             pending_sandbox_keys: Vec::new(),
+            ime_engine: {
+                let mut eng = services_i18n::ImeEngine::new(input_method);
+                if lang_profile.written == LocaleId::ZhCn {
+                    eng.set_zh_script(services_i18n::ZhScript::Simp);
+                }
+                eng
+            },
+            pending_sandbox_ime: Vec::new(),
+            pending_sandbox_preedit: Vec::new(),
+            sandbox_ime_spots: Vec::new(),
             kbd_mod_bits: 0,
             sandbox_painting_wid: None,
             sandbox_toast_buf: [0u8; 192],
@@ -2100,7 +2114,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::ImeTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }
@@ -2744,6 +2758,8 @@ impl LiberateDesktopShell {
         self.enabled_ime_mask |= ime.bit_mask();
         if self.input_method != ime {
             self.input_method = ime;
+            self.clear_focused_sandbox_preedit(dirty);
+            self.ime_engine.set_mode(ime);
             if self.is_top_menubar_visible() {
                 dirty.mark_dirty(self.top_menubar_rect());
             }
@@ -2758,6 +2774,11 @@ impl LiberateDesktopShell {
     pub fn set_locale(&mut self, locale: LocaleId, dirty: &mut DirtyRegionSet) {
         if self.lang_profile.written != locale {
             self.lang_profile.set_written_locale(locale);
+            if locale == LocaleId::ZhCn {
+                self.ime_engine.set_zh_script(services_i18n::ZhScript::Simp);
+            } else if locale == LocaleId::ZhHk {
+                self.ime_engine.set_zh_script(services_i18n::ZhScript::Trad);
+            }
             dirty.mark_full();
         }
     
@@ -2791,8 +2812,8 @@ impl LiberateDesktopShell {
         (self.enabled_ime_mask & ime.bit_mask()) != 0
     }
 
-    pub fn enabled_input_methods(&self) -> ([InputMethodId; 6], usize) {
-        let mut out = [InputMethodId::Quick; 6];
+    pub fn enabled_input_methods(&self) -> ([InputMethodId; 11], usize) {
+        let mut out = [InputMethodId::Quick; 11];
         let mut n = 0usize;
         for &ime in &services_i18n::ALL_INPUT_METHODS {
             if self.is_ime_enabled(ime) {
@@ -2854,6 +2875,8 @@ impl LiberateDesktopShell {
             .unwrap_or(0);
         let next = list[(cur_pos + 1) % n];
         self.input_method = next;
+        self.clear_focused_sandbox_preedit(dirty);
+        self.ime_engine.set_mode(next);
         if self.is_top_menubar_visible() {
             dirty.mark_dirty(self.top_menubar_rect());
         }
@@ -4152,10 +4175,15 @@ impl LiberateDesktopShell {
     }
 
     #[inline]
+    fn settings_ime_row_stride() -> u32 {
+        if services_i18n::ALL_INPUT_METHODS.len() > 8 { 22 } else { 26 }
+    }
+
     fn settings_ime_dropdown_rect_for(r: Rect) -> Rect {
         let ibtn = Self::settings_ime_button_rect_for(r);
-        let h = (services_i18n::ALL_INPUT_METHODS.len() as u32) * 26 + 8;
-        // 向上彈出（若下方空間不足）確保 6 項完整顯示於視窗內不裁切
+        let stride = Self::settings_ime_row_stride();
+        let h = (services_i18n::ALL_INPUT_METHODS.len() as u32) * stride + 8;
+        // 向上彈出（若下方空間不足）並緊湊排版確保 11 項完整顯示於視窗內不裁切
         let max_bottom = r.bottom().saturating_sub(8);
         let y = if ibtn.bottom() + 4 + h <= max_bottom {
             ibtn.bottom() + 4
@@ -4170,8 +4198,9 @@ impl LiberateDesktopShell {
         if idx >= services_i18n::ALL_INPUT_METHODS.len() {
             return Rect::EMPTY;
         }
+        let stride = Self::settings_ime_row_stride();
         let dd = Self::settings_ime_dropdown_rect_for(r);
-        Rect::new(dd.x + 4, dd.y + 4 + (idx as u32) * 26, dd.w.saturating_sub(8), 24)
+        Rect::new(dd.x + 4, dd.y + 4 + (idx as u32) * stride, dd.w.saturating_sub(8), stride.saturating_sub(2))
     }
 
     pub fn settings_dialect_dropdown_item_rect(&self, win: &ManagedWindow, idx: usize) -> Rect {
@@ -4197,8 +4226,9 @@ impl LiberateDesktopShell {
             return Rect::EMPTY;
         }
         let (_, n) = self.enabled_input_methods();
-        let w: u32 = 232;
-        let h: u32 = 8 + (n as u32) * 28 + 11 + 28 + 6;
+        let stride: u32 = if n > 6 { 24 } else { 28 };
+        let w: u32 = 248;
+        let h: u32 = 8 + (n as u32) * stride + 11 + 26 + 6;
         let (ux, _, uw, _) = self.surface.usable_rect();
         let right_lim = ux + uw.saturating_sub(8);
         let x = pill.right().saturating_sub(w).max(ux + 8).min(right_lim.saturating_sub(w));
@@ -4211,7 +4241,8 @@ impl LiberateDesktopShell {
         if m.is_empty() || idx >= n {
             return Rect::EMPTY;
         }
-        Rect::new(m.x + 6, m.y + 6 + (idx as u32) * 28, m.w.saturating_sub(12), 26)
+        let stride: u32 = if n > 6 { 24 } else { 28 };
+        Rect::new(m.x + 6, m.y + 6 + (idx as u32) * stride, m.w.saturating_sub(12), stride.saturating_sub(2))
     }
 
     pub fn ime_menu_settings_item_rect(&self) -> Rect {
@@ -4220,8 +4251,9 @@ impl LiberateDesktopShell {
         if m.is_empty() {
             return Rect::EMPTY;
         }
-        let y = m.y + 6 + (n as u32) * 28 + 11;
-        Rect::new(m.x + 6, y, m.w.saturating_sub(12), 26)
+        let stride: u32 = if n > 6 { 24 } else { 28 };
+        let y = m.y + 6 + (n as u32) * stride + 11;
+        Rect::new(m.x + 6, y, m.w.saturating_sub(12), 24)
     }
 
     #[inline]
@@ -6184,6 +6216,95 @@ impl LiberateDesktopShell {
         core::mem::take(&mut self.pending_sandbox_keys)
     }
 
+    pub fn take_pending_sandbox_ime(&mut self) -> Vec<(u32, alloc::string::String)> {
+        core::mem::take(&mut self.pending_sandbox_ime)
+    }
+
+    pub fn take_pending_sandbox_preedit(&mut self) -> Vec<(u32, alloc::string::String)> {
+        core::mem::take(&mut self.pending_sandbox_preedit)
+    }
+
+    pub fn set_sandbox_ime_spot(&mut self, window_id: u32, x: u32, y: u32) {
+        if let Some(slot) = self.sandbox_ime_spots.iter_mut().find(|e| e.0 == window_id) {
+            slot.1 = x;
+            slot.2 = y;
+        } else {
+            if self.sandbox_ime_spots.len() >= 16 {
+                self.sandbox_ime_spots.remove(0);
+            }
+            self.sandbox_ime_spots.push((window_id, x, y));
+        }
+    }
+
+    pub fn set_zh_script(&mut self, script: services_i18n::ZhScript, dirty: &mut DirtyRegionSet) {
+        self.ime_engine.set_zh_script(script);
+        dirty.mark_full();
+    }
+
+    pub fn zh_script(&self) -> services_i18n::ZhScript {
+        self.ime_engine.zh_script()
+    }
+
+    pub fn set_ja_script(&mut self, script: services_i18n::JaScript, dirty: &mut DirtyRegionSet) {
+        self.ime_engine.set_ja_script(script);
+        dirty.mark_full();
+    }
+
+    pub fn ja_script(&self) -> services_i18n::JaScript {
+        self.ime_engine.ja_script()
+    }
+
+    pub fn ime_engine(&self) -> &services_i18n::ImeEngine {
+        &self.ime_engine
+    }
+
+    fn clear_focused_sandbox_preedit(&mut self, dirty: &mut DirtyRegionSet) {
+        self.ime_engine.clear();
+        if let Some(fw) = self.focused_window().copied() {
+            if fw.app == SystemAppId::Sandbox {
+                self.pending_sandbox_preedit
+                    .push((fw.window_id, alloc::string::String::new()));
+                dirty.mark_dirty(fw.current_display_rect());
+                dirty.mark_full();
+            }
+        }
+    }
+
+    pub fn ime_candidate_popup_rect(&self) -> Rect {
+        if self.all_apps_open || !self.ime_engine.is_composing() {
+            return Rect::EMPTY;
+        }
+        let Some(fw) = self.focused_window() else {
+            return Rect::EMPTY;
+        };
+        if fw.app != SystemAppId::Sandbox || fw.minimized {
+            return Rect::EMPTY;
+        }
+        let wr = fw.current_display_rect();
+        let (sx, sy) = self
+            .sandbox_ime_spots
+            .iter()
+            .find(|e| e.0 == fw.window_id)
+            .map(|e| (e.1, e.2))
+            .unwrap_or((12, 24));
+        let est_w = |s: &str| -> u32 {
+            s.chars().map(|c| if c.is_ascii() { 7u32 } else { 14u32 }).sum()
+        };
+        let pre_w = 42u32.saturating_add(est_w(self.ime_engine.preedit_str()));
+        let mut row_w = 16u32;
+        let cc = self.ime_engine.candidate_count();
+        for i in 0..cc {
+            if let Some(c) = self.ime_engine.candidate_at(i) {
+                row_w = row_w.saturating_add(26 + est_w(c) + 4);
+            }
+        }
+        let pw = pre_w.max(row_w).clamp(120, 480);
+        let ph = if cc > 0 { 52u32 } else { 26u32 };
+        let px = wr.x.saturating_add(8 + sx.min(wr.w.saturating_sub(24)));
+        let py = wr.y.saturating_add(30 + sy.min(wr.h.saturating_sub(24)).saturating_add(14));
+        Rect::new(px, py, pw, ph)
+    }
+
     pub fn drain_pending_menu_commands(&mut self) -> Vec<GlobalMenuCommandInvoke> {
         core::mem::take(&mut self.pending_menu_commands)
     }
@@ -7229,6 +7350,10 @@ impl LiberateDesktopShell {
                     | (if (self.kbd_mod_bits & 0x03) != 0 { 0x01 } else { 0 })
                     | (if (self.kbd_mod_bits & 0x0C) != 0 { 0x02 } else { 0 })
                     | (if (self.kbd_mod_bits & 0x30) != 0 { 0x04 } else { 0 });
+                if pressed && keycode == 57 && (modifiers & 0x02) != 0 && (modifiers & 0x04) == 0 {
+                    self.cycle_input_method(dirty);
+                    return true;
+                }
                 if pressed && keycode == terminal::KEY_ESC {
                     if self.about_dialog_open {
                         self.close_about_dialog(dirty);
@@ -7262,30 +7387,50 @@ impl LiberateDesktopShell {
                                 .handle_key_input(keycode, modifiers, pressed, &ctx);
                             self.apply_terminal_outcome(fw.current_display_rect(), out, dirty);
                         } else if fw.app == SystemAppId::Sandbox {
-                            self.pending_sandbox_keys
-                                .push((fw.window_id, keycode, modifiers, pressed));
-                            if pressed && (modifiers & 0x02) == 0 {
-                                match keycode {
-                                    2 => self.enqueue_menu_command(
-                                        fw.window_id,
-                                        SANDBOX_CMD_THEME_VIOLET,
-                                    ),
-                                    3 => self.enqueue_menu_command(
-                                        fw.window_id,
-                                        SANDBOX_CMD_THEME_EMERALD,
-                                    ),
-                                    4 => self.enqueue_menu_command(
-                                        fw.window_id,
-                                        SANDBOX_CMD_THEME_AMBER,
-                                    ),
-                                    46 => self.enqueue_menu_command(
-                                        fw.window_id,
-                                        SANDBOX_CMD_CLEAR_CANVAS,
-                                    ),
-                                    _ => {}
-                                }
+                            if self.ime_engine.mode() != self.input_method {
+                                self.ime_engine.set_mode(self.input_method);
                             }
-                            dirty.mark_dirty(fw.current_display_rect());
+                            let ime_res = self.ime_engine.process_key(keycode, modifiers, pressed);
+                            if ime_res.consumed {
+                                let committed = ime_res.commit_str();
+                                if !committed.is_empty() {
+                                    self.pending_sandbox_ime.push((
+                                        fw.window_id,
+                                        alloc::string::String::from(committed),
+                                    ));
+                                }
+                                self.pending_sandbox_preedit.push((
+                                    fw.window_id,
+                                    alloc::string::String::from(self.ime_engine.preedit_str()),
+                                ));
+                                dirty.mark_dirty(fw.current_display_rect());
+                                dirty.mark_full();
+                            } else {
+                                self.pending_sandbox_keys
+                                    .push((fw.window_id, keycode, modifiers, pressed));
+                                if pressed && (modifiers & 0x02) == 0 {
+                                    match keycode {
+                                        2 => self.enqueue_menu_command(
+                                            fw.window_id,
+                                            SANDBOX_CMD_THEME_VIOLET,
+                                        ),
+                                        3 => self.enqueue_menu_command(
+                                            fw.window_id,
+                                            SANDBOX_CMD_THEME_EMERALD,
+                                        ),
+                                        4 => self.enqueue_menu_command(
+                                            fw.window_id,
+                                            SANDBOX_CMD_THEME_AMBER,
+                                        ),
+                                        46 => self.enqueue_menu_command(
+                                            fw.window_id,
+                                            SANDBOX_CMD_CLEAR_CANVAS,
+                                        ),
+                                        _ => {}
+                                    }
+                                }
+                                dirty.mark_dirty(fw.current_display_rect());
+                            }
                         }
                     }
                 }
@@ -7584,6 +7729,7 @@ impl LiberateDesktopShell {
         self.build_top_menu_dropdown(scene);
         self.build_ime_menu_dropdown(scene);
         self.build_about_dialog(scene);
+        self.build_ime_candidate_popup(scene, ux, uy + self.menubar_height(), uw, bot_bar.y);
 
         if self.modalities.contains(InputModalityMask::POINTER) && uw >= 240 && uh >= 160 {
             scene.icon(
@@ -8118,6 +8264,104 @@ impl LiberateDesktopShell {
         }
     }
 
+
+    fn build_ime_candidate_popup<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        min_x: u32,
+        min_y: u32,
+        max_w: u32,
+        max_y: u32,
+    ) {
+        const NUM_PREFIXES: [&str; 9] = ["1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9."];
+        let mut r = self.ime_candidate_popup_rect();
+        if r.is_empty() {
+            return;
+        }
+        let max_x = min_x.saturating_add(max_w);
+        if r.x.saturating_add(r.w) > max_x {
+            r.x = max_x.saturating_sub(r.w + 4).max(min_x);
+        }
+        if r.y.saturating_add(r.h) > max_y {
+            r.y = r.y.saturating_sub(r.h + 24).max(min_y);
+        }
+        scene.rounded_rect(
+            r,
+            8,
+            RgbaColor::rgba(0x18, 0x16, 0x2E, self.surface_alpha(244, 255)),
+        );
+        scene.rounded_border(
+            r,
+            8,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 205),
+        );
+        let lh = line_height_for_scale(1);
+        let badge = if self.input_method.is_chinese() && self.ime_engine.zh_script() == services_i18n::ZhScript::Simp {
+            "简"
+        } else if self.input_method.is_japanese() {
+            self.ime_engine.ja_script().badge()
+        } else {
+            self.input_method.menubar_badge()
+        };
+        let badge_r = Rect::new(r.x + 6, r.y + 4, 24, 18);
+        scene.rounded_rect(
+            badge_r,
+            4,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 220),
+        );
+        scene.text_rgba(
+            badge_r.x + 5,
+            badge_r.y + badge_r.h.saturating_sub(lh) / 2,
+            1,
+            badge,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
+        scene.text_rgba(
+            r.x + 36,
+            r.y + 4 + 18u32.saturating_sub(lh) / 2,
+            1,
+            self.ime_engine.preedit_str(),
+            RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 255),
+        );
+        let cc = self.ime_engine.candidate_count();
+        if cc > 0 {
+            let mut cx = r.x + 6;
+            let cy = r.y + 26;
+            let sel = self.ime_engine.selected_index();
+            for i in 0..cc.min(NUM_PREFIXES.len()) {
+                let Some(cand) = self.ime_engine.candidate_at(i) else {
+                    break;
+                };
+                let cand_w: u32 = cand
+                    .chars()
+                    .map(|c| if c.is_ascii() { 7u32 } else { 14u32 })
+                    .sum();
+                let pw = 14u32.saturating_add(cand_w).saturating_add(12);
+                if cx.saturating_add(pw) > r.x.saturating_add(r.w).saturating_sub(4) {
+                    break;
+                }
+                let pr = Rect::new(cx, cy, pw, 20);
+                if i == sel {
+                    scene.rounded_rect(
+                        pr,
+                        5,
+                        RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 225),
+                    );
+                }
+                let fg = if i == sel {
+                    LiberatePalette::PURE_WHITE
+                } else {
+                    LiberatePalette::SOFT_CREAM
+                };
+                let ty = pr.y + pr.h.saturating_sub(lh) / 2;
+                scene.text_rgba(pr.x + 6, ty, 1, NUM_PREFIXES[i], RgbaColor::from_rgb(fg, 255));
+                scene.text_rgba(pr.x + 20, ty, 1, cand, RgbaColor::from_rgb(fg, 255));
+                cx = cx.saturating_add(pw + 4);
+            }
+        }
+    }
+
     fn handle_ime_menu_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
         if self.is_top_menubar_visible() && self.menubar_input_method_pill_rect().contains_point(x, y) {
             self.set_ime_menu_open(!self.ime_menu_open, dirty);
@@ -8132,6 +8376,8 @@ impl LiberateDesktopShell {
             for idx in 0..n {
                 if self.ime_menu_item_rect(idx).contains_point(x, y) {
                     self.input_method = list[idx];
+                    self.clear_focused_sandbox_preedit(dirty);
+                    self.ime_engine.set_mode(list[idx]);
                     self.close_ime_menu(dirty);
                     if self.is_top_menubar_visible() {
                         dirty.mark_dirty(self.top_menubar_rect());
@@ -9375,7 +9621,7 @@ impl LiberateDesktopShell {
                                                     );
                                                 }
                                                 // 多選核取方塊 [✓] / [ ]
-                                                let cbox = Rect::new(ir.x + 8, ir.y + 5, 14, 14);
+                                                let cbox = Rect::new(ir.x + 8, ir.y + ir.h.saturating_sub(14) / 2, 14, 14);
                                                 scene.rounded_rect(
                                                     cbox,
                                                     4,
@@ -13162,4 +13408,101 @@ name.en-US=Arch Paint
         shell.set_clipboard("Hello Sandbox");
         assert!(shell.clipboard_seq() > seq_before);
     }
+
+    #[test]
+    fn verify_step23a_desktop_ime_compose_ctrl_space_and_popup() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let wid = shell.launch_external_sandbox_with_manifest(
+            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+            "/apps/bin/note-pad.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Ubuntu,
+            &mut dirty,
+        );
+        let _ = shell.take_pending_sandbox_spawns();
+
+        shell.set_input_method(InputMethodId::Quick, &mut dirty);
+        shell.set_sandbox_ime_spot(wid, 48, 36);
+        for kc in [35u16, 23u16] {
+            shell.handle_input(InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }, &mut dirty);
+        }
+        assert_eq!(shell.ime_engine().preedit_str(), "竹戈");
+        assert_eq!(shell.ime_engine().candidate_at(0), Some("我"));
+        assert!(!shell.ime_candidate_popup_rect().is_empty());
+        assert!(shell.take_pending_sandbox_keys().is_empty());
+        let pre_msgs = shell.take_pending_sandbox_preedit();
+        assert_eq!(pre_msgs.last().map(|p| p.1.as_str()), Some("竹戈"));
+
+        shell.handle_input(InputEventMsg::KeyInput { keycode: 2, modifiers: 0, pressed: true }, &mut dirty);
+        let ime_commits = shell.take_pending_sandbox_ime();
+        assert_eq!(ime_commits, alloc::vec![(wid, alloc::string::String::from("我"))]);
+        assert!(!shell.ime_engine().is_composing());
+        assert!(shell.ime_candidate_popup_rect().is_empty());
+        assert!(shell.drain_pending_menu_commands().is_empty());
+
+        shell.handle_input(InputEventMsg::KeyInput { keycode: 57, modifiers: 0x02, pressed: true }, &mut dirty);
+        assert_eq!(shell.input_method(), InputMethodId::Cangjie);
+
+        shell.set_input_method(InputMethodId::Korean2Set, &mut dirty);
+        for kc in [34u16, 37, 31, 19, 50, 33, 57] {
+            shell.handle_input(InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }, &mut dirty);
+        }
+        let ko_joined: alloc::string::String = shell
+            .take_pending_sandbox_ime()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(ko_joined, "한글");
+
+        shell.set_input_method(InputMethodId::Abc, &mut dirty);
+        shell.handle_input(InputEventMsg::KeyInput { keycode: 30, modifiers: 0, pressed: true }, &mut dirty);
+        assert_eq!(shell.take_pending_sandbox_keys(), alloc::vec![(wid, 30, 0, true)]);
+    }
+
+
+    #[test]
+    fn verify_step24_desktop_11_ime_modes_and_script_switches() {
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut shell = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let wid = shell.launch_external_sandbox_with_manifest(
+            abi::ipc_proto::AppPersonalityOrigin::NativeLiberate,
+            "/apps/bin/note-pad.elf",
+            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+            abi::ipc_proto::LinuxDistroFlavor::Ubuntu,
+            &mut dirty,
+        );
+        let _ = shell.take_pending_sandbox_spawns();
+
+        // 全部 11 套輸入法均可同時啟用且下拉選單唔會溢出 1024x768 畫面
+        shell.set_enabled_ime_mask(InputMethodId::all_valid_mask(), &mut dirty);
+        assert_eq!(shell.enabled_input_methods().1, 11);
+        let dd = shell.ime_menu_dropdown_rect();
+        assert!(dd.bottom() < 768, "11-item IME dropdown must fit vertically");
+
+        // 切簡體語系自動切 ZhScript::Simp，漢語拼音輸入 zhongguo -> 中国
+        shell.set_locale(LocaleId::ZhCn, &mut dirty);
+        assert_eq!(shell.zh_script(), services_i18n::ZhScript::Simp);
+        shell.set_input_method(InputMethodId::Pinyin, &mut dirty);
+        for kc in [44u16, 35, 24, 49, 34, 34, 22, 24, 57] {
+            shell.handle_input(InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }, &mut dirty);
+        }
+        assert_eq!(shell.take_pending_sandbox_ime(), alloc::vec![(wid, alloc::string::String::from("中国"))]);
+
+        // 大千注音 su3 + Space -> 你
+        shell.set_input_method(InputMethodId::Zhuyin, &mut dirty);
+        for kc in [31u16, 22, 4, 57] {
+            shell.handle_input(InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }, &mut dirty);
+        }
+        assert_eq!(shell.take_pending_sandbox_ime(), alloc::vec![(wid, alloc::string::String::from("你"))]);
+    }
+
 }

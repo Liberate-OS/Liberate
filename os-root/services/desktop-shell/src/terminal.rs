@@ -118,6 +118,7 @@ pub enum VfsShellOp {
     VfsGrantTerm,
     VfsRevokeTerm,
     OpenAppTerm,
+    ImeTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -381,8 +382,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 41] = [
-    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 42] = [
+    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -1110,6 +1111,14 @@ impl TerminalState {
             }
             "vfs-revoke" => {
                 self.queue_vfs_revoke_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "ime" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::ImeTerm,
+                    "",
+                    rest.trim().as_bytes(),
+                ));
                 TerminalKeyOutcome::Redraw
             }
             "open" => {

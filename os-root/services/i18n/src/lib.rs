@@ -4,6 +4,9 @@
 
 use abi::ipc_proto::{HardwarePerfTier, LanguageProfilePayload};
 
+pub mod ime;
+pub use ime::{to_simplified_zh, ImeEngine, ImeEventResult, JaScript, ZhScript, MAX_IME_CANDIDATES};
+
 /// 第 1 層：書面顯示語言（控制整個 OS 介面與第三方 App 標準語系，維持標準書面寫法）
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -404,21 +407,31 @@ impl LanguageProfile {
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InputMethodId {
-    Quick = 0,        // 速成
-    Cangjie = 1,      // 倉頡
-    Jyutping = 2,     // 香港粵拼
-    Abc = 3,          // English (ABC)
-    Korean2Set = 4,   // 한국어 (두벌식)
-    JapaneseKana = 5, // 日本語 (ローマ字)
+    Quick = 0,           // 速成（支援繁／簡輸出切換）
+    Cangjie = 1,         // 倉頡（支援繁／簡輸出切換）
+    Jyutping = 2,        // 香港粵拼／廣東話拼音（支援繁／簡輸出切換）
+    Abc = 3,             // English (ABC)
+    Korean2Set = 4,      // 한국어 (두벌식 兩套式)
+    JapaneseKana = 5,    // 日本語 (ローマ字)
+    Pinyin = 6,          // 漢語拼音（支援繁／簡輸出切換、v→ü）
+    Zhuyin = 7,          // 注音（台灣大千 ㄅㄆㄇㄈ，支援繁／簡輸出切換）
+    Korean3Set = 8,      // 한국어 (세벌식 390 三套式)
+    KoreanRomaja = 9,    // 한국어 (Romaja 羅馬字轉寫)
+    JapaneseJisKana = 10,// 日本語 (かな入力 JIS 鍵位)
 }
 
-pub const ALL_INPUT_METHODS: [InputMethodId; 6] = [
+pub const ALL_INPUT_METHODS: [InputMethodId; 11] = [
     InputMethodId::Quick,
     InputMethodId::Cangjie,
     InputMethodId::Jyutping,
     InputMethodId::Abc,
     InputMethodId::Korean2Set,
     InputMethodId::JapaneseKana,
+    InputMethodId::Pinyin,
+    InputMethodId::Zhuyin,
+    InputMethodId::Korean3Set,
+    InputMethodId::KoreanRomaja,
+    InputMethodId::JapaneseJisKana,
 ];
 
 impl InputMethodId {
@@ -430,7 +443,7 @@ impl InputMethodId {
         (1u16 << ALL_INPUT_METHODS.len()) - 1
     }
 
-    /// 預設啟用清爽組合（速成、倉頡、ABC English），其餘語言輸入法由使用者按需於系統設定勾選啟用
+    /// 預設啟用清爽組合（速成、倉頡、ABC），其餘輸入法按語系自動帶入或於系統設定勾選啟用
     pub const fn default_enabled_mask_for_locale(locale: LocaleId) -> u16 {
         let base = Self::Quick.bit_mask() | Self::Cangjie.bit_mask() | Self::Abc.bit_mask();
         base | Self::default_for_locale(locale).bit_mask()
@@ -454,7 +467,7 @@ impl InputMethodId {
             LocaleId::EnUs => Self::Abc,
             LocaleId::KoKr => Self::Korean2Set,
             LocaleId::JaJp => Self::JapaneseKana,
-            LocaleId::ZhCn => Self::Quick,
+            LocaleId::ZhCn => Self::Pinyin,
         }
     }
 
@@ -465,8 +478,24 @@ impl InputMethodId {
             Self::Jyutping => Self::Abc,
             Self::Abc => Self::Korean2Set,
             Self::Korean2Set => Self::JapaneseKana,
-            Self::JapaneseKana => Self::Quick,
+            Self::JapaneseKana => Self::Pinyin,
+            Self::Pinyin => Self::Zhuyin,
+            Self::Zhuyin => Self::Korean3Set,
+            Self::Korean3Set => Self::KoreanRomaja,
+            Self::KoreanRomaja => Self::JapaneseJisKana,
+            Self::JapaneseJisKana => Self::Quick,
         }
+    }
+
+    pub const fn is_chinese(self) -> bool {
+        matches!(
+            self,
+            Self::Quick | Self::Cangjie | Self::Jyutping | Self::Pinyin | Self::Zhuyin
+        )
+    }
+
+    pub const fn is_japanese(self) -> bool {
+        matches!(self, Self::JapaneseKana | Self::JapaneseJisKana)
     }
 
     /// 頂部選單列右側輸入法圖示字樣（仿效 macOS 輸入法選單）
@@ -478,6 +507,11 @@ impl InputMethodId {
             Self::Abc => "ABC",
             Self::Korean2Set => "한",
             Self::JapaneseKana => "あ",
+            Self::Pinyin => "拼",
+            Self::Zhuyin => "ㄅ",
+            Self::Korean3Set => "세",
+            Self::KoreanRomaja => "KR",
+            Self::JapaneseJisKana => "か",
         }
     }
 
@@ -486,10 +520,15 @@ impl InputMethodId {
         match self {
             Self::Quick => "速成 (Quick)",
             Self::Cangjie => "倉頡 (Cangjie)",
-            Self::Jyutping => "香港粵拼 (Jyutping)",
+            Self::Jyutping => "粵拼 (Jyutping)",
             Self::Abc => "ABC (English)",
             Self::Korean2Set => "한국어 (두벌식)",
-            Self::JapaneseKana => "日本語 (ローマ字 · あ)",
+            Self::JapaneseKana => "日本語 (ローマ字)",
+            Self::Pinyin => "漢語拼音 (Pinyin)",
+            Self::Zhuyin => "注音 (ㄅㄆㄇㄈ)",
+            Self::Korean3Set => "한국어 (세벌식 390)",
+            Self::KoreanRomaja => "한국어 (Romaja)",
+            Self::JapaneseJisKana => "日本語 (かな入力)",
         }
     }
 }

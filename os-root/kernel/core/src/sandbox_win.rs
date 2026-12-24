@@ -3786,6 +3786,51 @@ impl UserWindowProcessManager {
         H::with_phys_frame_mut(p.ctrl_frame, 12, |b| b.copy_from_slice(&page)).is_ok()
     }
 
+    /// 寫入已確認之 UTF-8 IME 提交字串至指定沙盒 4 KiB 擴展控制頁
+    pub fn push_ime_commit<H: ArchHal>(&mut self, window_id: u32, text: &str) -> bool {
+        let Some(p) = self.find_by_window(window_id) else {
+            return false;
+        };
+        let mut page = [0u8; 4096];
+        if H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).is_err() {
+            return false;
+        }
+        if !abi::ipc_proto::ctrl_push_ime_commit(&mut page, text) {
+            return false;
+        }
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| b.copy_from_slice(&page)).is_ok()
+    }
+
+    /// 更新指定沙盒 4 KiB 擴展控制頁之 IME 預組字字串
+    pub fn set_ime_preedit<H: ArchHal>(&mut self, window_id: u32, preedit: &str) -> bool {
+        let Some(p) = self.find_by_window(window_id) else {
+            return false;
+        };
+        let mut page = [0u8; 4096];
+        if H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).is_err() {
+            return false;
+        }
+        abi::ipc_proto::ctrl_set_ime_preedit(&mut page, preedit);
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| b.copy_from_slice(&page)).is_ok()
+    }
+
+    /// 讀取指定沙盒回報之游標相對座標（供桌面殼浮動候選窗貼齊游標）
+    pub fn read_ime_spot<H: ArchHal>(&self, window_id: u32) -> Option<(u32, u32)> {
+        let p = self.find_by_window(window_id)?;
+        let mut page = [0u8; 4096];
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).ok()?;
+        Some(abi::ipc_proto::ctrl_read_ime_spot(&page))
+    }
+
+    /// 讀取指定沙盒擴展控制頁目前尚未消費之 UTF-8 IME 提交字串
+    pub fn read_ime_commit<H: ArchHal>(&self, window_id: u32) -> Option<(u32, alloc::string::String)> {
+        let p = self.find_by_window(window_id)?;
+        let mut page = [0u8; 4096];
+        H::with_phys_frame_mut(p.ctrl_frame, 12, |b| page.copy_from_slice(b)).ok()?;
+        let (seq, s) = abi::ipc_proto::ctrl_read_ime_commit(&page);
+        Some((seq, alloc::string::String::from(s)))
+    }
+
     /// 讀取指定沙盒行程擴展控制頁中的啟動檔案路徑
     pub fn read_launch_open_path<H: ArchHal>(&self, window_id: u32) -> Option<alloc::string::String> {
         let p = self.find_by_window(window_id)?;
