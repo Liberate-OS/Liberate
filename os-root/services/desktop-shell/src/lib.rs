@@ -104,6 +104,8 @@ pub struct SandboxSpawnRequest {
     pub format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
     pub distro: abi::ipc_proto::LinuxDistroFlavor,
     pub target_arch: abi::ipc_proto::TargetCpuArch,
+    pub launch_arg: [u8; 128],
+    pub launch_arg_len: u8,
 }
 
 impl SandboxSpawnRequest {
@@ -123,7 +125,22 @@ impl SandboxSpawnRequest {
             format_hint,
             distro,
             target_arch: abi::ipc_proto::TargetCpuArch::Any,
+            launch_arg: [0u8; 128],
+            launch_arg_len: 0,
         }
+    }
+
+    pub fn with_launch_arg(mut self, arg: &str) -> Self {
+        let bytes = arg.as_bytes();
+        let n = bytes.len().min(128);
+        self.launch_arg[..n].copy_from_slice(&bytes[..n]);
+        self.launch_arg_len = n as u8;
+        self
+    }
+
+    pub fn launch_arg_str(&self) -> &str {
+        let n = (self.launch_arg_len as usize).min(128);
+        core::str::from_utf8(&self.launch_arg[..n]).unwrap_or("")
     }
 
     pub const fn with_target_arch(mut self, target_arch: abi::ipc_proto::TargetCpuArch) -> Self {
@@ -2083,7 +2100,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }
@@ -6117,6 +6134,35 @@ impl LiberateDesktopShell {
             if last.window_id == wid {
                 *last = SandboxSpawnRequest::new(wid, origin, exec_path, format_hint, distro)
                     .with_target_arch(target_arch);
+            }
+        }
+        wid
+    }
+
+    pub fn launch_external_sandbox_with_arg(
+        &mut self,
+        _title: &str,
+        origin: AppPersonalityOrigin,
+        exec_path: &str,
+        format_hint: Option<abi::ipc_proto::BinaryFormatKind>,
+        distro: abi::ipc_proto::LinuxDistroFlavor,
+        target_arch: abi::ipc_proto::TargetCpuArch,
+        launch_arg: &str,
+        dirty: &mut DirtyRegionSet,
+    ) -> u32 {
+        let wid = self.launch_external_sandbox_full(
+            origin,
+            exec_path,
+            format_hint,
+            distro,
+            target_arch,
+            dirty,
+        );
+        if !launch_arg.is_empty() {
+            if let Some(last) = self.pending_sandbox_spawns.last_mut() {
+                if last.window_id == wid {
+                    *last = (*last).with_launch_arg(launch_arg);
+                }
             }
         }
         wid

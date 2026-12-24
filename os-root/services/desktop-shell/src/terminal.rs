@@ -114,6 +114,10 @@ pub enum VfsShellOp {
     NetRevokeTerm,
     GpuStatTerm,
     GpuCrashTerm,
+    VfsCapsTerm,
+    VfsGrantTerm,
+    VfsRevokeTerm,
+    OpenAppTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -377,8 +381,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 36] = [
-    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 41] = [
+    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -1096,6 +1100,31 @@ impl TerminalState {
                     Some(VfsShellRequest::from_terminal(VfsShellOp::GpuCrashTerm, "/", &[]));
                 TerminalKeyOutcome::Redraw
             }
+            "vfs-caps" => {
+                self.queue_vfs_caps_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "vfs-grant" => {
+                self.queue_vfs_grant_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "vfs-revoke" => {
+                self.queue_vfs_revoke_cmd(rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "open" => {
+                self.queue_open_app_cmd("note-pad", rest);
+                TerminalKeyOutcome::Redraw
+            }
+            "run" => {
+                let (app_tok, arg_rest) = split_first_word(rest.trim());
+                if app_tok.is_empty() {
+                    self.push_text(TermLineTone::Error, "usage: run <app_name|/apps/bin/*.elf> [file_path]");
+                } else {
+                    self.queue_open_app_cmd(app_tok, arg_rest);
+                }
+                TerminalKeyOutcome::Redraw
+            }
             "net" => {
                 let (sub, sub_rest) = split_first_word(rest.trim());
                 match sub {
@@ -1297,6 +1326,94 @@ impl TerminalState {
                 );
                 false
             }
+        }
+    }
+
+    fn queue_vfs_caps_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, extra) = split_first_word(raw_args.trim());
+        if !extra.trim().is_empty() {
+            self.push_text(TermLineTone::Error, "usage: vfs-caps [window_id]");
+            return;
+        }
+        if !wid_tok.is_empty()
+            && !wid_tok.eq_ignore_ascii_case("all")
+            && wid_tok.parse::<u32>().is_err()
+        {
+            self.push_text(TermLineTone::Error, "vfs-caps: window_id must be an integer");
+            return;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::VfsCapsTerm,
+            wid_tok,
+            &[],
+        ));
+    }
+
+    fn queue_vfs_grant_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, spec_rest) = split_first_word(raw_args.trim());
+        let spec = spec_rest.trim();
+        if wid_tok.is_empty() || spec.is_empty() {
+            self.push_text(
+                TermLineTone::Error,
+                "usage: vfs-grant <wid> <dir_prefix> [ro|rw]",
+            );
+            return;
+        }
+        if wid_tok.parse::<u32>().ok().filter(|&w| w > 0).is_none() {
+            self.push_text(
+                TermLineTone::Error,
+                "vfs-grant: <wid> must be a positive window ID",
+            );
+            return;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::VfsGrantTerm,
+            wid_tok,
+            spec.as_bytes(),
+        ));
+    }
+
+    fn queue_vfs_revoke_cmd(&mut self, raw_args: &str) {
+        let (wid_tok, target_rest) = split_first_word(raw_args.trim());
+        let target = target_rest.trim();
+        if wid_tok.is_empty() || target.is_empty() {
+            self.push_text(
+                TermLineTone::Error,
+                "usage: vfs-revoke <wid> <dir_prefix|all>",
+            );
+            return;
+        }
+        if wid_tok.parse::<u32>().ok().filter(|&w| w > 0).is_none() {
+            self.push_text(
+                TermLineTone::Error,
+                "vfs-revoke: <wid> must be a positive window ID",
+            );
+            return;
+        }
+        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+            VfsShellOp::VfsRevokeTerm,
+            wid_tok,
+            target.as_bytes(),
+        ));
+    }
+
+    fn queue_open_app_cmd(&mut self, app_name: &str, raw_path: &str) {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                VfsShellOp::OpenAppTerm,
+                "",
+                app_name.as_bytes(),
+            ));
+        } else {
+            let mut norm = [0u8; MAX_TERM_VFS_PATH];
+            let n = self.resolve_cmd_path(trimmed, &mut norm);
+            let pstr = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+            self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                VfsShellOp::OpenAppTerm,
+                pstr,
+                app_name.as_bytes(),
+            ));
         }
     }
 
@@ -2073,7 +2190,7 @@ mod tests {
     #[test]
     fn verify_step19b2_terminal_net_caps_grant_and_revoke_commands() {
         let mut term = TerminalState::new();
-        let mut ctx = TerminalRuntimeView::default();
+        let ctx = TerminalRuntimeView::default();
 
         let run_line = |t: &mut TerminalState, line: &str| -> TerminalKeyOutcome {
             let b = line.as_bytes();
