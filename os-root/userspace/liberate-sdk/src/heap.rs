@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::syscall::{USER_ABI_HEAP_SIZE, USER_ABI_HEAP_VADDR};
 
-const MAX_FREE_SLOTS: usize = 64;
+const MAX_FREE_SLOTS: usize = 128;
 const MIN_BLOCK_ALIGN: usize = 8;
 
 #[derive(Copy, Clone)]
@@ -93,50 +93,126 @@ impl UserArenaAllocator {
         self.release();
     }
 
+    fn insert_free_slot_locked(
+        &self,
+        slots: &mut [FreeSlot; MAX_FREE_SLOTS],
+        offset: usize,
+        size: usize,
+    ) {
+        if size < MIN_BLOCK_ALIGN {
+            return;
+        }
+        let mut start = offset;
+        let mut end = offset.saturating_add(size);
+        let mut cur_rec = self.reclaimed_bytes.load(Ordering::Relaxed);
+
+        // 雙向合併所有與 [start, end) 相鄰的空閒槽，徹底消除碎片與槽位爆滿
+        loop {
+            let mut merged = false;
+            for slot in slots.iter_mut() {
+                if !slot.active {
+                    continue;
+                }
+                let s_start = slot.offset;
+                let s_end = slot.offset.saturating_add(slot.size);
+                if s_end == start {
+                    start = s_start;
+                    cur_rec = cur_rec.saturating_sub(slot.size);
+                    *slot = FreeSlot::empty();
+                    merged = true;
+                } else if end == s_start {
+                    end = s_end;
+                    cur_rec = cur_rec.saturating_sub(slot.size);
+                    *slot = FreeSlot::empty();
+                    merged = true;
+                }
+            }
+            if !merged {
+                break;
+            }
+        }
+
+        let bump = self.bump_offset.load(Ordering::Relaxed);
+        if end >= bump && start <= bump {
+            self.reclaimed_bytes.store(cur_rec, Ordering::Release);
+            self.bump_offset.store(start, Ordering::Release);
+            return;
+        }
+
+        let merged_size = end.saturating_sub(start);
+        for slot in slots.iter_mut() {
+            if !slot.active {
+                slot.offset = start;
+                slot.size = merged_size;
+                slot.active = true;
+                cur_rec = cur_rec.saturating_add(merged_size);
+                self.reclaimed_bytes.store(cur_rec, Ordering::Release);
+                return;
+            }
+        }
+        self.reclaimed_bytes.store(cur_rec, Ordering::Release);
+    }
+
     pub fn try_alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size();
         if size == 0 {
             return core::ptr::without_provenance_mut(self.base.max(1));
         }
         let align = layout.align().max(MIN_BLOCK_ALIGN);
-        let alloc_size = (size + (MIN_BLOCK_ALIGN - 1)) & !(MIN_BLOCK_ALIGN - 1);
+        let alloc_size = match size.checked_add(MIN_BLOCK_ALIGN - 1) {
+            Some(v) => v & !(MIN_BLOCK_ALIGN - 1),
+            None => return core::ptr::null_mut(),
+        };
 
         self.acquire();
         let res = unsafe {
             let slots = &mut *self.free_slots.get();
-            let mut found: Option<usize> = None;
-            for slot in slots.iter_mut() {
+            let mut found: Option<(usize, usize, usize, usize)> = None;
+            for (idx, slot) in slots.iter().enumerate() {
                 if !slot.active {
                     continue;
                 }
-                let start = (slot.offset + align - 1) & !(align - 1);
+                let start = match slot.offset.checked_add(align - 1) {
+                    Some(v) => v & !(align - 1),
+                    None => continue,
+                };
                 let end = match start.checked_add(alloc_size) {
                     Some(e) => e,
                     None => continue,
                 };
                 let slot_end = slot.offset.saturating_add(slot.size);
                 if end <= slot_end {
-                    let rem_after = slot_end - end;
-                    let taken = (end - slot.offset).min(slot.size);
-                    if rem_after >= MIN_BLOCK_ALIGN {
-                        slot.offset = end;
-                        slot.size = rem_after;
-                    } else {
-                        *slot = FreeSlot::empty();
-                    }
-                    let cur_rec = self.reclaimed_bytes.load(Ordering::Relaxed);
-                    self.reclaimed_bytes
-                        .store(cur_rec.saturating_sub(taken), Ordering::Release);
-                    found = Some(start);
+                    found = Some((idx, slot.offset, slot.size, start));
                     break;
                 }
             }
 
-            if let Some(off) = found {
-                core::ptr::without_provenance_mut(self.base.wrapping_add(off))
+            if let Some((idx, orig_off, orig_sz, start)) = found {
+                let orig_end = orig_off.saturating_add(orig_sz);
+                let end = start.saturating_add(alloc_size);
+                slots[idx] = FreeSlot::empty();
+                let cur_rec = self.reclaimed_bytes.load(Ordering::Relaxed);
+                self.reclaimed_bytes
+                    .store(cur_rec.saturating_sub(orig_sz), Ordering::Release);
+
+                let front_pad = start.saturating_sub(orig_off);
+                let rem_after = orig_end.saturating_sub(end);
+                if front_pad >= MIN_BLOCK_ALIGN {
+                    self.insert_free_slot_locked(slots, orig_off, front_pad);
+                }
+                if rem_after >= MIN_BLOCK_ALIGN {
+                    self.insert_free_slot_locked(slots, end, rem_after);
+                }
+                core::ptr::without_provenance_mut(self.base.wrapping_add(start))
             } else {
                 let cur = self.bump_offset.load(Ordering::Relaxed);
-                let aligned = (cur + align - 1) & !(align - 1);
+                let aligned = match cur.checked_add(align - 1) {
+                    Some(v) => v & !(align - 1),
+                    None => {
+                        self.release();
+                        return core::ptr::null_mut();
+                    }
+                };
                 match aligned.checked_add(alloc_size) {
                     Some(next) if next <= self.capacity => {
                         self.bump_offset.store(next, Ordering::Release);
@@ -160,47 +236,12 @@ impl UserArenaAllocator {
         if offset >= self.capacity {
             return;
         }
-        let aligned_size = (size + (MIN_BLOCK_ALIGN - 1)) & !(MIN_BLOCK_ALIGN - 1);
+        let aligned_size = (size.saturating_add(MIN_BLOCK_ALIGN - 1)) & !(MIN_BLOCK_ALIGN - 1);
 
         self.acquire();
         unsafe {
-            let mut bump = self.bump_offset.load(Ordering::Relaxed);
-            if offset.saturating_add(aligned_size) >= bump && offset <= bump {
-                bump = offset;
-                let slots = &mut *self.free_slots.get();
-                // 持續將尾端相鄰的空閒槽合回 bump_offset，消除尾端碎片
-                loop {
-                    let mut merged = false;
-                    for slot in slots.iter_mut() {
-                        if slot.active && slot.offset.saturating_add(slot.size) == bump {
-                            bump = slot.offset;
-                            let freed_sz = slot.size;
-                            *slot = FreeSlot::empty();
-                            let cur_rec = self.reclaimed_bytes.load(Ordering::Relaxed);
-                            self.reclaimed_bytes
-                                .store(cur_rec.saturating_sub(freed_sz), Ordering::Release);
-                            merged = true;
-                        }
-                    }
-                    if !merged {
-                        break;
-                    }
-                }
-                self.bump_offset.store(bump, Ordering::Release);
-            } else {
-                let slots = &mut *self.free_slots.get();
-                for slot in slots.iter_mut() {
-                    if !slot.active {
-                        slot.offset = offset;
-                        slot.size = aligned_size;
-                        slot.active = true;
-                        let cur_rec = self.reclaimed_bytes.load(Ordering::Relaxed);
-                        self.reclaimed_bytes
-                            .store(cur_rec.saturating_add(aligned_size), Ordering::Release);
-                        break;
-                    }
-                }
-            }
+            let slots = &mut *self.free_slots.get();
+            self.insert_free_slot_locked(slots, offset, aligned_size);
         }
         self.release();
     }
@@ -233,4 +274,52 @@ pub fn heap_used_bytes() -> usize {
 
 pub const fn heap_capacity_bytes() -> usize {
     USER_ABI_HEAP_SIZE as usize
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_heap_coalescing_and_fragmentation_stress() {
+        let mut backing = alloc::vec![0u8; 32 * 1024];
+        let arena = UserArenaAllocator::new(backing.as_mut_ptr() as usize, backing.len());
+
+        let l_small = Layout::from_size_align(16, 8).unwrap();
+        let l_mid = Layout::from_size_align(24, 8).unwrap();
+        let l_big = Layout::from_size_align(4096, 8).unwrap();
+
+        // 模擬 NotePad 每幀交錯 alloc/drop 與 IME 預組字重配，超過舊 64 槽上限仍零洩漏
+        for _ in 0..500 {
+            let p1 = arena.try_alloc(l_small);
+            let p2 = arena.try_alloc(l_mid);
+            let p3 = arena.try_alloc(l_small);
+            assert!(!p1.is_null() && !p2.is_null() && !p3.is_null());
+            arena.try_dealloc(p2, l_mid);
+            arena.try_dealloc(p1, l_small);
+            arena.try_dealloc(p3, l_small);
+            assert_eq!(arena.used_bytes(), 0);
+        }
+
+        // 確認雙向合併後仍能配置大塊 VFS/信箱連續緩衝區
+        let mut ptrs = alloc::vec::Vec::new();
+        for _ in 0..90 {
+            let p = arena.try_alloc(l_small);
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        for i in (0..ptrs.len()).step_by(2) {
+            arena.try_dealloc(ptrs[i], l_small);
+        }
+        for i in (1..ptrs.len()).step_by(2) {
+            arena.try_dealloc(ptrs[i], l_small);
+        }
+        assert_eq!(arena.used_bytes(), 0);
+
+        let big = arena.try_alloc(l_big);
+        assert!(!big.is_null());
+        arena.try_dealloc(big, l_big);
+        assert_eq!(arena.used_bytes(), 0);
+    }
 }

@@ -343,6 +343,38 @@ pub struct ScrollableTextView {
     pub cursor_col: usize,
 }
 
+
+/// 計算單一 Unicode 字元於等寬格網中之視覺欄寬（ASCII 為 1 格，CJK／諺文／假名／全形為 2 格）
+pub const fn char_display_cols(ch: char) -> usize {
+    if ch.is_ascii() {
+        return 1;
+    }
+    match ch as u32 {
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3040..=0x30FF
+        | 0x3130..=0x318F
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x2FFFF => 2,
+        _ => 1,
+    }
+}
+
+/// 計算字串於等寬格網中之總視覺欄寬
+pub fn str_display_cols(s: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        cols = cols.saturating_add(char_display_cols(ch));
+    }
+    cols
+}
+
 fn slice_from_char_col(line: &str, start_col: usize) -> &str {
     if start_col == 0 {
         return line;
@@ -373,6 +405,36 @@ impl ScrollableTextView {
         }
     }
 
+    /// 依據真實視覺格寬（CJK 雙寬 2 格、ASCII 1 格）自動調整捲動視窗，確保游標可見
+    pub fn ensure_cursor_visible_for_text(&mut self, vp: &TextViewport, text: &str) {
+        let rows = vp.visible_rows();
+        let vis_cols = vp.visible_cols().max(2);
+        if self.cursor_line < self.scroll_y {
+            self.scroll_y = self.cursor_line;
+        } else if self.cursor_line >= self.scroll_y.saturating_add(rows) {
+            self.scroll_y = self.cursor_line.saturating_sub(rows - 1);
+        }
+        if self.cursor_col < self.scroll_x {
+            self.scroll_x = self.cursor_col;
+            return;
+        }
+        let line = text
+            .split('\n')
+            .nth(self.cursor_line)
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .unwrap_or("");
+        let target_limit = vis_cols.saturating_sub(2);
+        loop {
+            let tail = slice_from_char_col(line, self.scroll_x);
+            let before = slice_char_prefix(tail, self.cursor_col.saturating_sub(self.scroll_x));
+            let rel_cols = str_display_cols(before);
+            if rel_cols <= target_limit || self.scroll_x >= self.cursor_col {
+                break;
+            }
+            self.scroll_x += 1;
+        }
+    }
+
     pub fn ensure_cursor_visible(&mut self, vp: &TextViewport) {
         let rows = vp.visible_rows();
         let cols = vp.visible_cols();
@@ -398,17 +460,20 @@ impl ScrollableTextView {
         }
     }
 
-    /// 以系統 JetBrains Mono 繪製多行文字視口、行號槽、作用中行高亮、游標與捲軸，回傳總行數
-    pub fn render(
+    /// 以系統 JetBrains Mono（自動銜接 Noto Sans CJK）繪製多行文字視口、內聯 IME 預組字、游標與捲軸
+    ///
+    /// 回傳 `(總行數, 畫布內游標像素座標)`，供呼叫端透過 `report_ime_spot` 讓浮動候選窗貼齊游標。
+    pub fn render_with_preedit(
         &self,
         win: &mut SandboxWindow,
         vp: &TextViewport,
         palette: &TextPalette,
         text: &str,
         show_cursor: bool,
-    ) -> usize {
+        preedit: &str,
+    ) -> (usize, Option<(u32, u32)>) {
         if vp.width < 8 || vp.height < CELL_H {
-            return 0;
+            return (0, None);
         }
         win.fill_rect(vp.x, vp.y, vp.width, vp.height, palette.bg);
         if vp.show_line_numbers && vp.gutter_width < vp.width {
@@ -467,22 +532,58 @@ impl ScrollableTextView {
             let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let visible_tail = slice_from_char_col(clean_line, self.scroll_x);
             let visible_chunk = slice_char_prefix(visible_tail, vis_cols.saturating_add(4));
-            if !visible_chunk.is_empty() {
-                draw_text_styled(win, text_x, row_y, text_w, visible_chunk, palette.text_fg, style);
-            }
+            let is_active_preedit = !preedit.is_empty()
+                && line_idx == self.cursor_line
+                && self.cursor_col >= self.scroll_x;
 
-            if show_cursor && line_idx == self.cursor_line && self.cursor_col >= self.scroll_x {
+            if is_active_preedit {
                 let rel_col = self.cursor_col - self.scroll_x;
                 let before_cur = slice_char_prefix(visible_tail, rel_col);
-                cursor_pixel_offset = Some(measure_text(style, before_cur));
+                let after_cur = slice_from_char_col(visible_tail, rel_col);
+                let before_w = if before_cur.is_empty() {
+                    0
+                } else {
+                    draw_text_styled(win, text_x, row_y, text_w, before_cur, palette.text_fg, style)
+                };
+                let pre_x = text_x.saturating_add(before_w);
+                let pre_avail = text_x.saturating_add(text_w).saturating_sub(pre_x);
+                let pre_w = if pre_avail > 0 {
+                    let mw = measure_text(style, preedit).min(pre_avail);
+                    if mw > 0 {
+                        win.fill_rect(pre_x, row_y, mw, CELL_H.saturating_sub(1), 0xFF33_2B5C);
+                        win.fill_rect(pre_x, row_y + CELL_H.saturating_sub(1), mw, 1, palette.cursor_fg);
+                    }
+                    draw_text_styled(win, pre_x, row_y, pre_avail, preedit, 0xFFFF_F3B0, style)
+                } else {
+                    0
+                };
+                let after_x = pre_x.saturating_add(pre_w);
+                let after_avail = text_x.saturating_add(text_w).saturating_sub(after_x);
+                if after_avail > 0 && !after_cur.is_empty() {
+                    let after_chunk = slice_char_prefix(after_cur, vis_cols.saturating_add(4));
+                    draw_text_styled(win, after_x, row_y, after_avail, after_chunk, palette.text_fg, style);
+                }
+                if show_cursor {
+                    cursor_pixel_offset = Some(before_w.saturating_add(pre_w));
+                }
+            } else {
+                if !visible_chunk.is_empty() {
+                    draw_text_styled(win, text_x, row_y, text_w, visible_chunk, palette.text_fg, style);
+                }
+                if show_cursor && line_idx == self.cursor_line && self.cursor_col >= self.scroll_x {
+                    let rel_col = self.cursor_col - self.scroll_x;
+                    let before_cur = slice_char_prefix(visible_tail, rel_col);
+                    cursor_pixel_offset = Some(measure_text(style, before_cur));
+                }
             }
         }
 
+        let mut cursor_spot: Option<(u32, u32)> = None;
         if show_cursor
             && self.cursor_line >= self.scroll_y
             && self.cursor_line < self.scroll_y.saturating_add(vis_rows)
             && self.cursor_col >= self.scroll_x
-            && self.cursor_col <= self.scroll_x.saturating_add(vis_cols)
+            && self.cursor_col <= self.scroll_x.saturating_add(vis_cols.saturating_add(4))
         {
             let cur_row = self.cursor_line - self.scroll_y;
             let px_off = cursor_pixel_offset
@@ -492,6 +593,7 @@ impl ScrollableTextView {
                 .min(text_x.saturating_add(text_w));
             let cur_y = vp.y + 2 + (cur_row as u32) * CELL_H;
             win.fill_rect(cur_x, cur_y, 2, CELL_H.saturating_sub(1), palette.cursor_fg);
+            cursor_spot = Some((cur_x, cur_y));
         }
 
         // 右側比例捲軸
@@ -507,6 +609,19 @@ impl ScrollableTextView {
             win.fill_rect(sb_x, thumb_y, 2, thumb_h, palette.scrollbar_thumb);
         }
 
-        total_lines
+        (total_lines, cursor_spot)
+    }
+
+    /// 以系統 JetBrains Mono 繪製多行文字視口、行號槽、作用中行高亮、游標與捲軸，回傳總行數
+    #[inline]
+    pub fn render(
+        &self,
+        win: &mut SandboxWindow,
+        vp: &TextViewport,
+        palette: &TextPalette,
+        text: &str,
+        show_cursor: bool,
+    ) -> usize {
+        self.render_with_preedit(win, vp, palette, text, show_cursor, "").0
     }
 }

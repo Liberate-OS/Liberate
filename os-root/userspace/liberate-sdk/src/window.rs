@@ -109,6 +109,7 @@ pub struct SandboxWindow {
     canvas: CanvasBacking,
     live_hardware_mmio: bool,
     test_open_path: Option<String>,
+    test_ctrl_page: Option<Box<[u8; 4096]>>,
 }
 
 impl SandboxWindow {
@@ -118,6 +119,7 @@ impl SandboxWindow {
             canvas: CanvasBacking::new_default(),
             live_hardware_mmio: cfg!(target_os = "none"),
             test_open_path: None,
+            test_ctrl_page: None,
         };
         win.pull_mailbox();
         win
@@ -129,6 +131,7 @@ impl SandboxWindow {
             canvas: CanvasBacking::new_default(),
             live_hardware_mmio: false,
             test_open_path: None,
+            test_ctrl_page: None,
         }
     }
 
@@ -248,6 +251,112 @@ impl SandboxWindow {
     pub fn read_clipboard(&self) -> (u32, String) {
         let (seq, s) = mb_read_clipboard(&self.mailbox_shadow);
         (seq, String::from(s))
+    }
+
+    /// 從 4 KiB 擴展控制頁免鎖消費待處理之 UTF-8 IME 提交字串（無則回傳空字串）
+    pub fn poll_ime_commit(&mut self) -> String {
+        if let Some(ref mut page) = self.test_ctrl_page {
+            let (seq, text) = abi::ipc_proto::ctrl_read_ime_commit(page);
+            if text.is_empty() {
+                return String::new();
+            }
+            let out = String::from(text);
+            abi::ipc_proto::ctrl_ack_ime_commit(page, seq);
+            return out;
+        }
+        if self.live_hardware_mmio {
+            let mut buf = [0u8; abi::ipc_proto::CTRL_IME_TEXT_CAP];
+            let n = crate::syscall::poll_ctrl_ime_commit(&mut buf);
+            if n > 0 {
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    return String::from(s);
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// 讀取擴展控制頁內之 IME 預組字 UTF-8 字串（供編輯器內聯底線顯示）
+    pub fn ime_preedit(&self) -> String {
+        if let Some(ref page) = self.test_ctrl_page {
+            return String::from(abi::ipc_proto::ctrl_read_ime_preedit(page));
+        }
+        if self.live_hardware_mmio {
+            let mut buf = [0u8; abi::ipc_proto::CTRL_IME_PREEDIT_CAP];
+            let n = crate::syscall::read_ctrl_ime_preedit(&mut buf);
+            if n > 0 {
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    return String::from(s);
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// 原地同步擴展控制頁內之 IME 預組字至既有緩衝區（若內容未變則零堆積配置）
+    pub fn sync_ime_preedit(&self, target: &mut String) {
+        let mut buf = [0u8; abi::ipc_proto::CTRL_IME_PREEDIT_CAP];
+        let n = if let Some(ref page) = self.test_ctrl_page {
+            let s = abi::ipc_proto::ctrl_read_ime_preedit(page);
+            let b = s.as_bytes();
+            let take = b.len().min(buf.len());
+            buf[..take].copy_from_slice(&b[..take]);
+            take
+        } else if self.live_hardware_mmio {
+            crate::syscall::read_ctrl_ime_preedit(&mut buf)
+        } else {
+            0
+        };
+        let next = if n > 0 {
+            core::str::from_utf8(&buf[..n]).unwrap_or("")
+        } else {
+            ""
+        };
+        if target.as_str() != next {
+            target.clear();
+            if !next.is_empty() {
+                target.push_str(next);
+            }
+        }
+    }
+
+    /// 向擴展控制頁回報目前游標於畫布內之像素座標（供桌面殼浮動候選窗貼齊游標）
+    pub fn report_ime_spot(&mut self, x: u32, y: u32) {
+        if let Some(ref mut page) = self.test_ctrl_page {
+            abi::ipc_proto::ctrl_set_ime_spot(page, x, y);
+            return;
+        }
+        if self.live_hardware_mmio {
+            crate::syscall::write_ctrl_ime_spot(x, y);
+        }
+    }
+
+    /// 供宿主單元測試注入已確認之 UTF-8 IME 提交字串至模擬控制頁
+    pub fn push_test_ime_commit(&mut self, text: &str) -> bool {
+        let page = self.test_ctrl_page.get_or_insert_with(|| {
+            let mut p = alloc_boxed_mailbox_page();
+            abi::ipc_proto::ctrl_init_page(&mut p);
+            p
+        });
+        abi::ipc_proto::ctrl_push_ime_commit(page, text)
+    }
+
+    /// 供宿主單元測試注入進行中 IME 預組字字串至模擬控制頁
+    pub fn set_test_ime_preedit(&mut self, preedit: &str) {
+        let page = self.test_ctrl_page.get_or_insert_with(|| {
+            let mut p = alloc_boxed_mailbox_page();
+            abi::ipc_proto::ctrl_init_page(&mut p);
+            p
+        });
+        abi::ipc_proto::ctrl_set_ime_preedit(page, preedit);
+    }
+
+    /// 供宿主單元測試讀回編輯器最後上報之游標相對座標
+    pub fn test_ime_spot(&self) -> (u32, u32) {
+        match self.test_ctrl_page {
+            Some(ref page) => abi::ipc_proto::ctrl_read_ime_spot(page),
+            None => (0, 0),
+        }
     }
 
     pub fn write_clipboard(&mut self, seq: u32, text: &str) {

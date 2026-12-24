@@ -34,7 +34,7 @@ use services_vfs_server::{
     MAX_INODES, SECTOR_SIZE,
 };
 
-const LBP_INSTALL_SCRATCH_BYTES: usize = 65_536;
+const LBP_INSTALL_SCRATCH_BYTES: usize = 131_072;
 const MAX_PKG_LIST_SCRATCH: usize = 32;
 const DEFAULT_FALLBACK_UNIX_SECS: u64 = 1_797_200_000;
 

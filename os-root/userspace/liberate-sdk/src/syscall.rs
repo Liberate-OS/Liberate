@@ -276,3 +276,128 @@ pub fn read_ctrl_open_path(out: &mut [u8; abi::ipc_proto::CTRL_OPEN_PATH_CAP]) -
         0
     }
 }
+
+/// 從 4 KiB 擴展控制頁免鎖消費待處理之 UTF-8 IME 提交字串並寫回 `ACK_SEQ`
+pub fn poll_ctrl_ime_commit(out: &mut [u8; abi::ipc_proto::CTRL_IME_TEXT_CAP]) -> usize {
+    #[cfg(target_os = "none")]
+    {
+        use abi::ipc_proto::{
+            CTRL_IME_TEXT_CAP, CTRL_OFF_IME_ACK_SEQ, CTRL_OFF_IME_LEN, CTRL_OFF_IME_SEQ,
+            CTRL_OFF_IME_TEXT, CTRL_OFF_MAGIC, USER_CTRL_PAGE_MAGIC,
+        };
+        use core::sync::atomic::{compiler_fence, Ordering};
+
+        compiler_fence(Ordering::Acquire);
+        let base = USER_ABI_CTRL_VADDR as usize;
+        let magic = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_MAGIC);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        };
+        if magic != USER_CTRL_PAGE_MAGIC {
+            return 0;
+        }
+        let seq = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_IME_SEQ);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        };
+        let ack = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_IME_ACK_SEQ);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        };
+        if seq == ack {
+            return 0;
+        }
+        let raw_len = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_IME_LEN);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        } as usize;
+        let n = raw_len.min(CTRL_IME_TEXT_CAP);
+        if n > 0 {
+            unsafe {
+                let src: *const u8 = core::ptr::without_provenance(base + CTRL_OFF_IME_TEXT);
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
+            }
+        }
+        compiler_fence(Ordering::Release);
+        unsafe {
+            let p: *mut [u8; 4] = core::ptr::without_provenance_mut(base + CTRL_OFF_IME_ACK_SEQ);
+            core::ptr::write_volatile(p, seq.to_le_bytes());
+        }
+        n
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = out;
+        0
+    }
+}
+
+/// 從 4 KiB 擴展控制頁讀取組字中 UTF-8 預覽字串（無則回傳 0）
+pub fn read_ctrl_ime_preedit(out: &mut [u8; abi::ipc_proto::CTRL_IME_PREEDIT_CAP]) -> usize {
+    #[cfg(target_os = "none")]
+    {
+        use abi::ipc_proto::{
+            CTRL_IME_PREEDIT_CAP, CTRL_OFF_IME_PREEDIT, CTRL_OFF_IME_PREEDIT_LEN, CTRL_OFF_MAGIC,
+            USER_CTRL_PAGE_MAGIC,
+        };
+        use core::sync::atomic::{compiler_fence, Ordering};
+
+        compiler_fence(Ordering::Acquire);
+        let base = USER_ABI_CTRL_VADDR as usize;
+        let magic = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_MAGIC);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        };
+        if magic != USER_CTRL_PAGE_MAGIC {
+            return 0;
+        }
+        let raw_len = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_IME_PREEDIT_LEN);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        } as usize;
+        let n = raw_len.min(CTRL_IME_PREEDIT_CAP);
+        if n > 0 {
+            unsafe {
+                let src: *const u8 = core::ptr::without_provenance(base + CTRL_OFF_IME_PREEDIT);
+                core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
+            }
+        }
+        n
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = out;
+        0
+    }
+}
+
+/// 向 4 KiB 擴展控制頁回報沙盒游標於畫布內之相對座標（供桌面殼浮動候選窗貼齊游標）
+pub fn write_ctrl_ime_spot(x: u32, y: u32) {
+    #[cfg(target_os = "none")]
+    {
+        use abi::ipc_proto::{
+            CTRL_OFF_IME_SPOT_X, CTRL_OFF_IME_SPOT_Y, CTRL_OFF_MAGIC, USER_CTRL_PAGE_MAGIC,
+        };
+        use core::sync::atomic::{compiler_fence, Ordering};
+
+        let base = USER_ABI_CTRL_VADDR as usize;
+        let magic = unsafe {
+            let p: *const [u8; 4] = core::ptr::without_provenance(base + CTRL_OFF_MAGIC);
+            u32::from_le_bytes(core::ptr::read_volatile(p))
+        };
+        if magic != USER_CTRL_PAGE_MAGIC {
+            return;
+        }
+        unsafe {
+            let px: *mut [u8; 4] = core::ptr::without_provenance_mut(base + CTRL_OFF_IME_SPOT_X);
+            let py: *mut [u8; 4] = core::ptr::without_provenance_mut(base + CTRL_OFF_IME_SPOT_Y);
+            core::ptr::write_volatile(px, x.to_le_bytes());
+            core::ptr::write_volatile(py, y.to_le_bytes());
+        }
+        compiler_fence(Ordering::Release);
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        let _ = (x, y);
+    }
+}

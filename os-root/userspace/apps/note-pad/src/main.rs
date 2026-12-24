@@ -136,6 +136,37 @@ const THEMES: [ThemeColors; 3] = [
     },
 ];
 
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let rem = N.saturating_sub(self.len);
+        let mut take = b.len().min(rem);
+        while take > 0 && take < b.len() && (b[take] & 0xC0) == 0x80 {
+            take -= 1;
+        }
+        if take > 0 {
+            self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+            self.len += take;
+        }
+        Ok(())
+    }
+}
+
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     if i == 0 {
@@ -223,6 +254,7 @@ struct NotePadApp {
     eacces_banner: Option<String>,
     view: ScrollableTextView,
     decoder: KeyDecoder,
+    preedit: String,
     theme_idx: usize,
     prev_mouse_down: bool,
     last_clip_seq: u32,
@@ -246,6 +278,7 @@ impl NotePadApp {
             eacces_banner: None,
             view: ScrollableTextView::new(),
             decoder: KeyDecoder::new(),
+            preedit: String::new(),
             theme_idx: 0,
             prev_mouse_down: false,
             last_clip_seq: 0,
@@ -319,7 +352,7 @@ impl NotePadApp {
         let (l, c) = byte_to_line_col(&self.content, self.cursor_byte);
         self.view.cursor_line = l;
         self.view.cursor_col = c;
-        self.view.ensure_cursor_visible(&EDITOR_VP);
+        self.view.ensure_cursor_visible_for_text(&EDITOR_VP, &self.content);
     }
 
     fn refresh_dir_list<T: VfsIpcTransport>(&mut self, transport: &mut T) {
@@ -560,7 +593,7 @@ impl NotePadApp {
                 continue;
             }
             let out_ch = if ch == '\t' { ' ' } else { ch };
-            if out_ch != '\n' && !(out_ch.is_ascii() && (0x20..=0x7E).contains(&(out_ch as u32))) {
+            if out_ch != '\n' && out_ch.is_control() {
                 continue;
             }
             if self.content.len() + out_ch.len_utf8() > MAX_EDITOR_BYTES {
@@ -574,6 +607,49 @@ impl NotePadApp {
             self.dirty = true;
             self.sync_cursor_view();
             self.set_status(StatusTone::Clipboard, "PASTED");
+        }
+    }
+
+    fn insert_utf8_text(&mut self, text: &str, tone: StatusTone, label: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut has_valid = false;
+        for ch in text.chars() {
+            if ch != '\r' && (ch == '\n' || ch == '\t' || !ch.is_control()) {
+                has_valid = true;
+                break;
+            }
+        }
+        if !has_valid {
+            return;
+        }
+        self.push_undo_snapshot();
+        if self.select_all {
+            self.content.clear();
+            self.cursor_byte = 0;
+            self.select_all = false;
+        }
+        let mut inserted = 0usize;
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            let out_ch = if ch == '\t' { ' ' } else { ch };
+            if out_ch != '\n' && out_ch.is_control() {
+                continue;
+            }
+            if self.content.len() + out_ch.len_utf8() > MAX_EDITOR_BYTES {
+                break;
+            }
+            self.content.insert(self.cursor_byte, out_ch);
+            self.cursor_byte += out_ch.len_utf8();
+            inserted += 1;
+        }
+        if inserted > 0 {
+            self.dirty = true;
+            self.sync_cursor_view();
+            self.set_status(tone, label);
         }
     }
 
@@ -848,6 +924,13 @@ impl NotePadApp {
             _ => {}
         }
 
+        // 先消費擴展控制頁內已提交的 UTF-8 IME 字串，確保與同幀的 Ctrl+S / Enter 保持時序一致
+        let committed = win.poll_ime_commit();
+        if !committed.is_empty() {
+            self.insert_utf8_text(&committed, StatusTone::Dirty, "IME");
+        }
+        win.sync_ime_preedit(&mut self.preedit);
+
         while let Some(kev) = win.pop_key() {
             if let Some(decoded) = self.decoder.feed(kev) {
                 self.handle_decoded_key(win, transport, decoded);
@@ -861,10 +944,12 @@ impl NotePadApp {
         }
         self.prev_mouse_down = down;
 
-        self.render(win);
+        if let Some((sx, sy)) = self.render(win) {
+            win.report_ime_spot(sx, sy);
+        }
     }
 
-    fn render(&self, win: &mut SandboxWindow) {
+    fn render(&self, win: &mut SandboxWindow) -> Option<(u32, u32)> {
         let th = THEMES[self.theme_idx % THEMES.len()];
         win.fill_canvas(th.chrome_bg);
 
@@ -873,17 +958,17 @@ impl NotePadApp {
         win.fill_rect(0, HEADER_H - 1, CANVAS_WIDTH, 1, th.border);
         draw_text_clipped(win, 4, 4, 46, "NOTEPAD", th.accent);
 
-        let dir_prefix = format!("{}/", self.active_dir);
-        let short_name = self
+        let cur_in_active_dir = self
             .current_path
-            .strip_prefix(&dir_prefix)
-            .unwrap_or(&self.current_path);
-        let title_str = if self.dirty {
-            format!("{}*", short_name)
-        } else {
-            String::from(short_name)
-        };
-        draw_text_clipped(win, 54, 4, 156, &title_str, 0xFFF8_FAFC);
+            .strip_prefix(self.active_dir)
+            .and_then(|rest| rest.strip_prefix('/'));
+        let short_name = cur_in_active_dir.unwrap_or(&self.current_path);
+        let mut title_buf = StackBuf::<64>::new();
+        let _ = core::fmt::Write::write_str(&mut title_buf, short_name);
+        if self.dirty {
+            let _ = core::fmt::Write::write_str(&mut title_buf, "*");
+        }
+        draw_text_clipped(win, 54, 4, 156, title_buf.as_str(), 0xFFF8_FAFC);
 
         // [SAVE] [CPY] [PST]
         win.fill_rect(214, 2, 34, 12, th.accent);
@@ -910,11 +995,7 @@ impl NotePadApp {
         let max_rows = ((STATUS_Y - list_top) / 12) as usize;
         for (idx, ent) in self.files.iter().take(max_rows).enumerate() {
             let ry = list_top + (idx as u32) * 12;
-            let is_cur = self
-                .current_path
-                .strip_prefix(&dir_prefix)
-                .map(|n| n == ent.name)
-                .unwrap_or(false);
+            let is_cur = cur_in_active_dir == Some(ent.name.as_str());
             if is_cur {
                 win.fill_rect(2, ry, SIDEBAR_W - 4, 11, th.sidebar_active);
                 win.fill_rect(2, ry, 2, 11, th.accent);
@@ -939,9 +1020,9 @@ impl NotePadApp {
             active_vp.y = EDITOR_VP.y + banner_h;
             active_vp.height = EDITOR_VP.height.saturating_sub(banner_h);
         }
-        let _ = self
+        let (_, spot) = self
             .view
-            .render(win, &active_vp, &th.text, &self.content, true);
+            .render_with_preedit(win, &active_vp, &th.text, &self.content, true, &self.preedit);
 
         // 4) 底部狀態列與彩色徽章
         win.fill_rect(0, STATUS_Y, CANVAS_WIDTH, CANVAS_HEIGHT - STATUS_Y, th.chrome_bg);
@@ -949,15 +1030,20 @@ impl NotePadApp {
         win.fill_rect(2, STATUS_Y + 2, 84, 10, self.status_tone.color());
         draw_text_clipped(win, 6, STATUS_Y + 3, 76, &self.status_text, 0xFF0B_1020);
 
-        let pos_info = format!(
-            "L{}:C{} {}B U{}",
-            self.view.cursor_line + 1,
-            self.view.cursor_col + 1,
-            self.content.len(),
-            self.undo_stack.len()
+        let mut pos_buf = StackBuf::<64>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut pos_buf,
+            format_args!(
+                "L{}:C{} {}B U{}",
+                self.view.cursor_line + 1,
+                self.view.cursor_col + 1,
+                self.content.len(),
+                self.undo_stack.len()
+            ),
         );
-        draw_text_clipped(win, 92, STATUS_Y + 3, 148, &pos_info, 0xFFCB_D5E1);
+        draw_text_clipped(win, 92, STATUS_Y + 3, 148, pos_buf.as_str(), 0xFFCB_D5E1);
         draw_text_clipped(win, 244, STATUS_Y + 3, 74, "^S ^Z ^C", th.accent);
+        spot
     }
 }
 
@@ -966,7 +1052,7 @@ impl LiberateWindowApp for NotePadApp {
         let mut menu = GlobalMenuBarExport::new(
             win.window_id(),
             AppPersonalityOrigin::NativeLiberate,
-            "NotePad v1.1",
+            "NotePad v1.2",
             &[("File", 10), ("Edit", 20), ("Theme", 30)],
         );
 
@@ -1211,4 +1297,55 @@ mod tests {
         assert_eq!(win.pixel_at(4, STATUS_Y + 4), Some(STATUS_COLOR_ERR));
         assert_eq!(win.pixel_at(EDITOR_VP.x + 2, EDITOR_VP.y + 2), Some(BANNER_EACCES_BG));
     }
+
+    #[test]
+    fn verify_step23b_notepad_v12_utf8_ime_preedit_undo_and_clipboard() {
+        let mut win = SandboxWindow::new_test_instance();
+        let mut vfs = HostMockVfs::new();
+        let mut app = NotePadApp::new();
+        app.step_with_transport(&mut win, &mut vfs);
+
+        // 1) 注入開頭 UTF-8 預組字與游標 spot 回報檢查
+        win.set_test_ime_preedit("竹戈");
+        app.step_with_transport(&mut win, &mut vfs);
+        assert_eq!(app.preedit, "竹戈");
+        let (sx0, sy0) = win.test_ime_spot();
+        assert!(sx0 > EDITOR_VP.text_origin_x() && sy0 >= EDITOR_VP.y);
+
+        // 2) 全選後經控制頁提交繁中、韓文與日文 UTF-8 字串並清空預組字
+        app.select_all = true;
+        win.set_test_ime_preedit("");
+        assert!(win.push_test_ime_commit("香港"));
+        app.step_with_transport(&mut win, &mut vfs);
+        assert_eq!(app.content, "香港");
+        assert_eq!(app.view.cursor_col, 2);
+
+        assert!(win.push_test_ime_commit("한글日本語"));
+        app.step_with_transport(&mut win, &mut vfs);
+        assert_eq!(app.content, "香港한글日本語");
+        assert_eq!(app.view.cursor_col, 7);
+
+        // 3) 單次 Ctrl+Z Undo 必須完整復原整段提交詞「한글日本語」
+        app.apply_undo();
+        assert_eq!(app.content, "香港");
+
+        // 4) UTF-8 剪貼簿貼上不再過濾非 ASCII CJK 字元
+        win.write_clipboard(10, "世界!");
+        app.paste_from_clipboard(&win);
+        assert_eq!(app.content, "香港世界!");
+
+        // 5) 存檔並驗證 sys-vfsd 落盤為完整 UTF-8 位元組
+        app.save_current_file(&mut vfs);
+        assert_eq!(app.status_tone, StatusTone::Saved);
+        assert_eq!(
+            vfs.files.get(&app.current_path).map(|v| v.as_slice()),
+            Some("香港世界!".as_bytes())
+        );
+
+        // 6) 確認 CJK 雙倍格距計算正確
+        assert_eq!(liberate_sdk::text::char_display_cols('A'), 1);
+        assert_eq!(liberate_sdk::text::char_display_cols('香'), 2);
+        assert_eq!(liberate_sdk::text::str_display_cols("A香한あ"), 7);
+    }
+
 }
