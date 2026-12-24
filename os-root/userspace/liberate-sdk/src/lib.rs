@@ -4,20 +4,32 @@
 
 extern crate alloc;
 
+pub mod fs;
 pub mod heap;
+pub mod input;
 pub mod gpu_service;
 pub mod net_service;
 pub mod service;
 pub mod socket;
 pub mod syscall;
+pub mod text;
 pub mod window;
 
 pub use heap::{heap_capacity_bytes, heap_used_bytes, UserArenaAllocator};
+pub use input::{
+    decode_key_stateless, DecodedKey, KeyDecoder, ShortcutAction, KEY_BACKSPACE, KEY_DELETE,
+    KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP,
+    KEY_RIGHT, KEY_TAB, KEY_UP, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+};
 pub use gpu_service::*;
 pub use net_service::*;
 pub use service::*;
 pub use socket::*;
 pub use syscall::*;
+pub use text::{
+    draw_text, draw_text_clipped, draw_text_styled, measure_text, FontFamily, FontWeight,
+    ScrollableTextView, TextPalette, TextStyle, TextViewport, CELL_H, CELL_W, GLYPH_H, GLYPH_W,
+};
 pub use window::*;
 
 #[cfg(test)]
@@ -124,4 +136,334 @@ mod tests {
         assert_eq!(hw_buf[USER_GPU_HW_CTRL_PAGE_OFFSET], 0x5A);
         assert_eq!(hw_buf[USER_GPU_HW_CTRL_PAGE_OFFSET + 4095], 0xA5);
     }
+
+    #[test]
+    fn verify_step21b_sdk_fs_multichunk_and_error_mapping() {
+        use abi::ipc_proto::{
+            MAILBOX_OFF_VFS_DATA, MAILBOX_OFF_VFS_DATA_LEN, MAILBOX_OFF_VFS_FLAGS,
+            MAILBOX_OFF_VFS_MAGIC, MAILBOX_OFF_VFS_OFFSET, MAILBOX_OFF_VFS_OP,
+            MAILBOX_OFF_VFS_PATH, MAILBOX_OFF_VFS_PATH_LEN, MAILBOX_OFF_VFS_STATUS,
+            MAILBOX_OFF_VFS_TOTAL_SIZE, MAILBOX_VFS_DATA_CAP, USER_VFS_IPC_MAGIC,
+            VFS_IPC_ERR_EACCES, VFS_IPC_ERR_ENOENT, VFS_IPC_KIND_DIR, VFS_IPC_KIND_FILE,
+            VFS_IPC_OK, VFS_IPC_OP_LIST, VFS_IPC_OP_READ, VFS_IPC_OP_STAT, VFS_IPC_OP_WRITE,
+            VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END,
+        };
+        use alloc::collections::BTreeMap;
+        use alloc::string::String;
+        use crate::fs::{
+            list_dir_with, read_to_string_with, stat_with, write_file_with, FsEntryKind, FsError,
+            VfsIpcTransport,
+        };
+
+        struct MockVfsIpc {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl VfsIpcTransport for MockVfsIpc {
+            fn transact(&mut self, region: &mut [u8]) -> i64 {
+                let rd = |off: usize| -> u32 {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    u32::from_le_bytes([region[r], region[r + 1], region[r + 2], region[r + 3]])
+                };
+                let wr = |buf: &mut [u8], off: usize, v: u32| {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    buf[r..r + 4].copy_from_slice(&v.to_le_bytes());
+                };
+                assert_eq!(rd(MAILBOX_OFF_VFS_MAGIC), USER_VFS_IPC_MAGIC);
+                let op = rd(MAILBOX_OFF_VFS_OP);
+                let flags = rd(MAILBOX_OFF_VFS_FLAGS);
+                let offset = rd(MAILBOX_OFF_VFS_OFFSET) as usize;
+                let plen = rd(MAILBOX_OFF_VFS_PATH_LEN) as usize;
+                let dlen = rd(MAILBOX_OFF_VFS_DATA_LEN) as usize;
+                let pbase = MAILBOX_OFF_VFS_PATH - VFS_IPC_REGION_OFFSET;
+                let dbase = MAILBOX_OFF_VFS_DATA - VFS_IPC_REGION_OFFSET;
+                let path = String::from(core::str::from_utf8(&region[pbase..pbase + plen]).unwrap());
+
+                if !path.starts_with("/home") && !path.starts_with("/tmp") {
+                    wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_ERR_EACCES as u32);
+                    return VFS_IPC_ERR_EACCES as i64;
+                }
+                match op {
+                    VFS_IPC_OP_WRITE => {
+                        let chunk = region[dbase..dbase + dlen].to_vec();
+                        let entry = self.files.entry(path).or_default();
+                        if offset == 0 {
+                            *entry = chunk;
+                        } else {
+                            if entry.len() < offset + dlen {
+                                entry.resize(offset + dlen, 0);
+                            }
+                            entry[offset..offset + dlen].copy_from_slice(&chunk);
+                            if (flags & VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END) != 0 {
+                                entry.truncate(offset + dlen);
+                            }
+                        }
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, dlen as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, entry.len() as u32);
+                        dlen as i64
+                    }
+                    VFS_IPC_OP_READ => {
+                        let Some(data) = self.files.get(&path) else {
+                            wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_ERR_ENOENT as u32);
+                            return VFS_IPC_ERR_ENOENT as i64;
+                        };
+                        let slice = if offset >= data.len() {
+                            &[][..]
+                        } else {
+                            &data[offset..(offset + MAILBOX_VFS_DATA_CAP).min(data.len())]
+                        };
+                        region[dbase..dbase + slice.len()].copy_from_slice(slice);
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, slice.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, data.len() as u32);
+                        slice.len() as i64
+                    }
+                    VFS_IPC_OP_LIST => {
+                        let mut listing = String::new();
+                        let prefix = format!("{}/", path.trim_end_matches('/'));
+                        for (k, v) in &self.files {
+                            if let Some(name) = k.strip_prefix(&prefix) {
+                                listing.push_str(&format!("F {} {}\n", v.len(), name));
+                            }
+                        }
+                        let b = listing.as_bytes();
+                        region[dbase..dbase + b.len()].copy_from_slice(b);
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, b.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_FLAGS, VFS_IPC_KIND_DIR);
+                        b.len() as i64
+                    }
+                    VFS_IPC_OP_STAT => {
+                        if path == "/home" {
+                            wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                            wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, 0);
+                            wr(region, MAILBOX_OFF_VFS_FLAGS, VFS_IPC_KIND_DIR);
+                            return 0;
+                        }
+                        let Some(data) = self.files.get(&path) else {
+                            wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_ERR_ENOENT as u32);
+                            return VFS_IPC_ERR_ENOENT as i64;
+                        };
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, data.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_FLAGS, VFS_IPC_KIND_FILE);
+                        data.len() as i64
+                    }
+                    _ => -22,
+                }
+            }
+        }
+
+        let mut mock = MockVfsIpc { files: BTreeMap::new() };
+        // 測試跨越 3 個 2048B 區塊之 5000B 檔案寫入與完整讀回
+        let mut big = String::new();
+        for i in 0..500 {
+            big.push_str(&format!("line {:04}\n", i));
+        }
+        assert!(big.len() > MAILBOX_VFS_DATA_CAP * 2);
+
+        let written = write_file_with(&mut mock, "/home/journal.txt", big.as_bytes()).unwrap();
+        assert_eq!(written, big.len());
+
+        let meta = stat_with(&mut mock, "/home/journal.txt").unwrap();
+        assert_eq!(meta.kind, FsEntryKind::File);
+        assert_eq!(meta.size_bytes as usize, big.len());
+
+        let back = read_to_string_with(&mut mock, "/home/journal.txt").unwrap();
+        assert_eq!(back, big);
+
+        let list = list_dir_with(&mut mock, "/home").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "journal.txt");
+        assert_eq!(list[0].kind, FsEntryKind::File);
+
+        // 確認越權路徑映射為 PermissionDenied
+        assert_eq!(read_to_string_with(&mut mock, "/sys/mdm.state"), Err(FsError::PermissionDenied));
+    }
+
+    #[test]
+    fn verify_step21b_sdk_keyboard_decoder_and_scrollable_text_renderer() {
+        let mut dec = KeyDecoder::new();
+        // Shift + '1' -> '!'，CapsLock + 'a' -> 'A'
+        assert_eq!(dec.feed(KeyPressEvent { keycode: 42, modifiers: 0, pressed: true }), None);
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: 2, modifiers: 0, pressed: true }),
+            Some(DecodedKey::Char('!'))
+        );
+        assert_eq!(dec.feed(KeyPressEvent { keycode: 42, modifiers: 0, pressed: false }), None);
+        assert_eq!(dec.feed(KeyPressEvent { keycode: 58, modifiers: 0, pressed: true }), None);
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: 30, modifiers: 0, pressed: true }),
+            Some(DecodedKey::Char('A'))
+        );
+        // Ctrl+S / Ctrl+C / Ctrl+V / Backspace / ArrowDown
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: 31, modifiers: MOD_CTRL, pressed: true }),
+            Some(DecodedKey::Shortcut(ShortcutAction::Save))
+        );
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: 46, modifiers: MOD_CTRL, pressed: true }),
+            Some(DecodedKey::Shortcut(ShortcutAction::Copy))
+        );
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: 47, modifiers: MOD_CTRL, pressed: true }),
+            Some(DecodedKey::Shortcut(ShortcutAction::Paste))
+        );
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: KEY_BACKSPACE, modifiers: 0, pressed: true }),
+            Some(DecodedKey::Backspace)
+        );
+        assert_eq!(
+            dec.feed(KeyPressEvent { keycode: KEY_DOWN, modifiers: 0, pressed: true }),
+            Some(DecodedKey::ArrowDown)
+        );
+
+        // 驗證可捲動文字視口、游標自動跟隨捲動與捲軸像素繪製
+        let mut win = SandboxWindow::new_test_instance();
+        let vp = TextViewport::new(96, 18, 220, 150);
+        let pal = TextPalette::dark_violet();
+        let mut view = ScrollableTextView::new();
+        let mut doc = alloc::string::String::new();
+        for i in 0..30 {
+            if i > 0 {
+                doc.push('\n');
+            }
+            doc.push_str(&format!("Note line #{:02} hello_world!", i + 1));
+        }
+        view.cursor_line = 25;
+        view.cursor_col = 4;
+        view.ensure_cursor_visible(&vp);
+        assert!(view.scroll_y > 0, "viewport must scroll down to keep cursor_line=25 visible");
+
+        let total = view.render(&mut win, &vp, &pal, &doc, true);
+        assert_eq!(total, 30);
+        // 驗證右側捲軸有繪出滑塊或軌道像素，且字元區有前景色像素
+        let mut found_text_px = false;
+        let mut found_cursor_px = false;
+        for py in vp.y..vp.y + vp.height {
+            for px in vp.text_origin_x()..vp.x + vp.width {
+                if let Some(c) = win.pixel_at(px, py) {
+                    if c == pal.text_fg {
+                        found_text_px = true;
+                    }
+                    if c == pal.cursor_fg {
+                        found_cursor_px = true;
+                    }
+                }
+            }
+        }
+        assert!(found_text_px, "scrollable renderer must draw ASCII text glyphs");
+        assert!(found_cursor_px, "scrollable renderer must draw active cursor");
+    }
+
+
+    #[test]
+    fn verify_step22b_sdk_fs_mkdir_remove_rename_and_ctrl_path() {
+        use crate::fs::{
+            create_dir_with, read_to_string_with, remove_with, rename_with, write_file_with,
+            FsError, VfsIpcTransport,
+        };
+        use alloc::collections::BTreeMap;
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        struct MockVfs22b {
+            dirs: Vec<String>,
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl VfsIpcTransport for MockVfs22b {
+            fn transact(&mut self, region: &mut [u8]) -> i64 {
+                let rd = |off: usize| -> u32 {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    u32::from_le_bytes([region[r], region[r + 1], region[r + 2], region[r + 3]])
+                };
+                let wr = |buf: &mut [u8], off: usize, v: u32| {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    buf[r..r + 4].copy_from_slice(&v.to_le_bytes());
+                };
+                let op = rd(0x704);
+                let plen = rd(0x714) as usize;
+                let dlen = rd(0x718) as usize;
+                let pbase = 0x720 - VFS_IPC_REGION_OFFSET;
+                let dbase = 0x7A0 - VFS_IPC_REGION_OFFSET;
+                let path = String::from(core::str::from_utf8(&region[pbase..pbase + plen]).unwrap());
+                if !path.starts_with("/home") && !path.starts_with("/tmp") {
+                    wr(region, 0x708, (-13i32) as u32);
+                    return -13;
+                }
+                match op {
+                    2 => {
+                        let Some(v) = self.files.get(&path) else {
+                            wr(region, 0x708, (-2i32) as u32);
+                            return -2;
+                        };
+                        region[dbase..dbase + v.len()].copy_from_slice(v);
+                        wr(region, 0x708, 0);
+                        wr(region, 0x718, v.len() as u32);
+                        wr(region, 0x71C, v.len() as u32);
+                        v.len() as i64
+                    }
+                    3 => {
+                        self.files.insert(path, region[dbase..dbase + dlen].to_vec());
+                        wr(region, 0x708, 0);
+                        wr(region, 0x718, dlen as u32);
+                        wr(region, 0x71C, dlen as u32);
+                        dlen as i64
+                    }
+                    5 => {
+                        if self.dirs.iter().any(|d| d == &path) {
+                            wr(region, 0x708, (-17i32) as u32);
+                            return -17;
+                        }
+                        self.dirs.push(path);
+                        wr(region, 0x708, 0);
+                        0
+                    }
+                    6 => {
+                        if self.files.remove(&path).is_some() {
+                            wr(region, 0x708, 0);
+                            0
+                        } else {
+                            wr(region, 0x708, (-2i32) as u32);
+                            -2
+                        }
+                    }
+                    7 => {
+                        let dst = String::from(core::str::from_utf8(&region[dbase..dbase + dlen]).unwrap());
+                        if !dst.starts_with("/home") && !dst.starts_with("/tmp") {
+                            wr(region, 0x708, (-13i32) as u32);
+                            return -13;
+                        }
+                        let Some(data) = self.files.remove(&path) else {
+                            wr(region, 0x708, (-2i32) as u32);
+                            return -2;
+                        };
+                        self.files.insert(dst, data);
+                        wr(region, 0x708, 0);
+                        0
+                    }
+                    _ => -22,
+                }
+            }
+        }
+
+        let mut vfs = MockVfs22b {
+            dirs: Vec::new(),
+            files: BTreeMap::new(),
+        };
+        create_dir_with(&mut vfs, "/home/sub").unwrap();
+        assert_eq!(create_dir_with(&mut vfs, "/home/sub"), Err(FsError::AlreadyExists));
+        write_file_with(&mut vfs, "/home/sub/a.txt", b"hello").unwrap();
+        rename_with(&mut vfs, "/home/sub/a.txt", "/home/sub/b.txt").unwrap();
+        assert_eq!(read_to_string_with(&mut vfs, "/home/sub/b.txt").unwrap(), "hello");
+        assert_eq!(rename_with(&mut vfs, "/home/sub/b.txt", "/sys/evil"), Err(FsError::PermissionDenied));
+        remove_with(&mut vfs, "/home/sub/b.txt").unwrap();
+        assert_eq!(read_to_string_with(&mut vfs, "/home/sub/b.txt"), Err(FsError::NotFound));
+
+        let mut win = SandboxWindow::new_test_instance();
+        assert_eq!(win.initial_open_path(), "");
+        win.set_test_initial_open_path("/home/target.txt");
+        assert_eq!(win.initial_open_path(), "/home/target.txt");
+    }
+
 }

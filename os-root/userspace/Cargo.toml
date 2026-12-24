@@ -4,6 +4,7 @@ members = [
     "liberate-sdk",
     "apps/calc-pad",
     "apps/net-pulse",
+    "apps/note-pad",
     "services/vfsd",
     "services/netd",
     "services/gpud",

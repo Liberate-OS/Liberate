@@ -8,7 +8,7 @@ use alloc::format;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use liberate_sdk::{
-    heap_used_bytes, http_get_ipv4, liberate_app_main, AppPersonalityOrigin, GlobalMenuBarExport,
+    draw_text_clipped, heap_used_bytes, http_get_ipv4, liberate_app_main, AppPersonalityOrigin, GlobalMenuBarExport,
     LiberateWindowApp, MenuSubItem, SandboxWindow, SdkNetError, SocketAddrV4, CANVAS_HEIGHT,
     CANVAS_WIDTH, SANDBOX_CMD_CLEAR_CANVAS, SANDBOX_CMD_GRACEFUL_EXIT, SANDBOX_CMD_THEME_AMBER,
     SANDBOX_CMD_THEME_EMERALD, SANDBOX_CMD_THEME_VIOLET, SANDBOX_CMD_TRIGGER_FAULT,
@@ -86,73 +86,6 @@ fn load_http_body(out: &mut [u8; 120]) -> usize {
     out.iter().position(|&b| b == 0).unwrap_or(120)
 }
 
-fn glyph_5x7(ch: u8) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        b'2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        b'5' => [0x1F, 0x10, 0x10, 0x1E, 0x01, 0x01, 0x1E],
-        b'6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        b':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
-        b'/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        b'#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        b' ' => [0; 7],
-        _ => [0x0E, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0E],
-    }
-}
-
-fn draw_text_5x7(win: &mut SandboxWindow, mut x: u32, y: u32, text: &str, color: u32) {
-    for b in text.bytes() {
-        if x + 6 >= CANVAS_WIDTH {
-            break;
-        }
-        let rows = glyph_5x7(b);
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5u32 {
-                if (bits & (1 << (4 - rx))) != 0 {
-                    win.set_pixel(x + rx, y + (ry as u32), color);
-                }
-            }
-        }
-        x += 6;
-    }
-}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ProbeState {
@@ -321,10 +254,10 @@ impl LiberateWindowApp for NetPulseApp {
         win.fill_rect(12, 10, CANVAS_WIDTH - 24, 26, card);
         win.stroke_rect(12, 10, CANVAS_WIDTH - 24, 26, border);
         let hdr = format!("NETPULSE #{} PID:{}", win.window_id(), win.pid());
-        draw_text_5x7(win, 20, 19, &hdr, 0xFFF8_FAFC);
+        let _ = draw_text_clipped(win, 20, 19, CANVAS_WIDTH.saturating_sub(20), &hdr, 0xFFF8_FAFC);
 
         win.fill_rect(236, 14, 64, 18, accent);
-        draw_text_5x7(win, 250, 19, "PROBE", 0xFF0F_172A);
+        let _ = draw_text_clipped(win, 250, 19, CANVAS_WIDTH.saturating_sub(250), "PROBE", 0xFF0F_172A);
 
         let badge_color = match self.state {
             ProbeState::Denied => BADGE_COLOR_DENIED,
@@ -334,21 +267,21 @@ impl LiberateWindowApp for NetPulseApp {
         win.fill_rect(16, 44, CANVAS_WIDTH - 32, 22, badge_color);
         match self.state {
             ProbeState::Denied => {
-                draw_text_5x7(win, 24, 52, "CSPACE DEFAULT-DENY (-13 EACCES)", 0xFFFF_FFFF);
+                let _ = draw_text_clipped(win, 24, 52, CANVAS_WIDTH.saturating_sub(24), "CSPACE DEFAULT-DENY (-13 EACCES)", 0xFFFF_FFFF);
             }
             ProbeState::HttpOk(code) => {
                 let ok_txt = format!("CSPACE AUTHORIZED - HTTP {} OK", code);
-                draw_text_5x7(win, 24, 52, &ok_txt, 0xFF06_281E);
+                let _ = draw_text_clipped(win, 24, 52, CANVAS_WIDTH.saturating_sub(24), &ok_txt, 0xFF06_281E);
             }
             ProbeState::NetErr(e) => {
-                draw_text_5x7(win, 24, 52, e.short_label(), 0xFF0F_172A);
+                let _ = draw_text_clipped(win, 24, 52, CANVAS_WIDTH.saturating_sub(24), e.short_label(), 0xFF0F_172A);
             }
         }
 
         win.fill_rect(16, 74, CANVAS_WIDTH - 32, 86, card);
         win.stroke_rect(16, 74, CANVAS_WIDTH - 32, 86, border);
         let ep_line = format!("GET HTTP://10.0.2.2:{}/STATUS", self.target_port);
-        draw_text_5x7(win, 24, 84, &ep_line, accent);
+        let _ = draw_text_clipped(win, 24, 84, CANVAS_WIDTH.saturating_sub(24), &ep_line, accent);
 
         match self.state {
             ProbeState::Denied => {
@@ -357,23 +290,23 @@ impl LiberateWindowApp for NetPulseApp {
                     win.window_id(),
                     self.target_port
                 );
-                draw_text_5x7(win, 24, 104, "RUN IN DESKTOP TERMINAL:", 0xFFCB_D5E1);
-                draw_text_5x7(win, 24, 120, &hint, 0xFFFD_E047);
+                let _ = draw_text_clipped(win, 24, 104, CANVAS_WIDTH.saturating_sub(24), "RUN IN DESKTOP TERMINAL:", 0xFFCB_D5E1);
+                let _ = draw_text_clipped(win, 24, 120, CANVAS_WIDTH.saturating_sub(24), &hint, 0xFFFD_E047);
             }
             ProbeState::HttpOk(_) => {
                 let mut raw = [0u8; 120];
                 let n = load_http_body(&mut raw).min(self.body_len);
                 let body_s = core::str::from_utf8(&raw[..n]).unwrap_or("");
-                draw_text_5x7(win, 24, 104, "REMOTE PAYLOAD:", 0xFF94_A3B8);
-                draw_text_5x7(win, 24, 120, body_s, 0xFFF8_FAFC);
+                let _ = draw_text_clipped(win, 24, 104, CANVAS_WIDTH.saturating_sub(24), "REMOTE PAYLOAD:", 0xFF94_A3B8);
+                let _ = draw_text_clipped(win, 24, 120, CANVAS_WIDTH.saturating_sub(24), body_s, 0xFFF8_FAFC);
             }
             ProbeState::NetErr(e) => {
-                draw_text_5x7(win, 24, 108, e.short_label(), 0xFFFD_E047);
+                let _ = draw_text_clipped(win, 24, 108, CANVAS_WIDTH.saturating_sub(24), e.short_label(), 0xFFFD_E047);
             }
         }
 
         let foot = format!("HEAP:{}B SEQ:{}", heap_used_bytes(), self.probe_seq);
-        draw_text_5x7(win, 24, 144, &foot, 0xFF94_A3B8);
+        let _ = draw_text_clipped(win, 24, 144, CANVAS_WIDTH.saturating_sub(24), &foot, 0xFF94_A3B8);
 
         let chart_y = CANVAS_HEIGHT.saturating_sub(48);
         win.fill_rect(16, chart_y, CANVAS_WIDTH - 32, 36, card);

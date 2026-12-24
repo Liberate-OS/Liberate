@@ -213,7 +213,8 @@ impl GpudState {
         tr: &mut ShmGpuTransport<'_, '_>,
         ctrl_page: &[u8; 4096],
     ) -> Result<u32, GpuError> {
-        for _ in 0..2_000_000u32 {
+        const GPU_CTRLQ_SYNC_POLL_LIMIT: u32 = 2_000_000;
+        for _ in 0..GPU_CTRLQ_SYNC_POLL_LIMIT {
             core::sync::atomic::compiler_fence(Ordering::Acquire);
             match driver.poll_ctrl_response(tr, ctrl_page)? {
                 PollStatus::Ready(code) => return Ok(code),

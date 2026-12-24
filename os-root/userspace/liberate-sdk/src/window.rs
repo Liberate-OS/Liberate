@@ -108,6 +108,7 @@ pub struct SandboxWindow {
     mailbox_shadow: Box<[u8; 4096]>,
     canvas: CanvasBacking,
     live_hardware_mmio: bool,
+    test_open_path: Option<String>,
 }
 
 impl SandboxWindow {
@@ -116,6 +117,7 @@ impl SandboxWindow {
             mailbox_shadow: alloc_boxed_mailbox_page(),
             canvas: CanvasBacking::new_default(),
             live_hardware_mmio: cfg!(target_os = "none"),
+            test_open_path: None,
         };
         win.pull_mailbox();
         win
@@ -126,6 +128,7 @@ impl SandboxWindow {
             mailbox_shadow: alloc_boxed_mailbox_page(),
             canvas: CanvasBacking::new_default(),
             live_hardware_mmio: false,
+            test_open_path: None,
         }
     }
 
@@ -133,11 +136,41 @@ impl SandboxWindow {
         &mut self.mailbox_shadow
     }
 
+    /// 讀取微核心於 4 KiB 擴展控制頁寫入之啟動目標檔案路徑（無則回傳空字串）
+    pub fn initial_open_path(&self) -> String {
+        if let Some(ref p) = self.test_open_path {
+            return p.clone();
+        }
+        if self.live_hardware_mmio {
+            let mut buf = [0u8; abi::ipc_proto::CTRL_OPEN_PATH_CAP];
+            let n = crate::syscall::read_ctrl_open_path(&mut buf);
+            if n > 0 {
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    return String::from(s);
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// 供宿主單元測試注入啟動目標檔案路徑
+    pub fn set_test_initial_open_path(&mut self, path: &str) {
+        if path.is_empty() {
+            self.test_open_path = None;
+        } else {
+            self.test_open_path = Some(String::from(path));
+        }
+    }
+
     pub fn pull_mailbox(&mut self) {
         if self.live_hardware_mmio {
             let src: *const u8 = core::ptr::without_provenance(USER_ABI_MAILBOX_VADDR as usize);
             unsafe {
-                core::ptr::copy_nonoverlapping(src, self.mailbox_shadow.as_mut_ptr(), 4096);
+                core::ptr::copy_nonoverlapping(
+                    src,
+                    self.mailbox_shadow.as_mut_ptr(),
+                    abi::ipc_proto::MAILBOX_OFF_VFS_MAGIC,
+                );
             }
         }
     }
@@ -146,7 +179,11 @@ impl SandboxWindow {
         if self.live_hardware_mmio {
             let dst: *mut u8 = core::ptr::without_provenance_mut(USER_ABI_MAILBOX_VADDR as usize);
             unsafe {
-                core::ptr::copy_nonoverlapping(self.mailbox_shadow.as_ptr(), dst, 4096);
+                core::ptr::copy_nonoverlapping(
+                    self.mailbox_shadow.as_ptr(),
+                    dst,
+                    abi::ipc_proto::MAILBOX_OFF_VFS_MAGIC,
+                );
             }
         }
     }
