@@ -827,7 +827,7 @@ impl NetServiceSupervisor {
                             p.set_syscall_return(host_arch_id, rc);
                         }
                     }
-                    ServiceTrapEvent::BlockIpcCall { .. } | ServiceTrapEvent::GpuHwIpcCall { .. } => {
+                    ServiceTrapEvent::BlockIpcCall { .. } | ServiceTrapEvent::GpuHwIpcCall { .. } | ServiceTrapEvent::KmsTeeIpcCall { .. } => {
                         // 跨服務端點越權呼叫立即拒絕
                         if let Some(ref mut p) = self.proc {
                             p.set_syscall_return(host_arch_id, E_BADCAP);

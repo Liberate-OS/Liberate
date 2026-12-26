@@ -33,6 +33,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmsd"
+version = "1.0.0"
+dependencies = [
+ "abi",
+ "liberate-sdk",
+ "services-crypto-kms",
+]
+
+[[package]]
 name = "liberate-sdk"
 version = "0.1.0"
 dependencies = [
@@ -60,6 +69,13 @@ name = "note-pad"
 version = "1.0.0"
 dependencies = [
  "liberate-sdk",
+]
+
+[[package]]
+name = "services-crypto-kms"
+version = "0.1.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]

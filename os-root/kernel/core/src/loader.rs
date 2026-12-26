@@ -31,6 +31,7 @@ pub enum ExecArch {
     S390x,
     Ppc64,
     Sparc64,
+    Hexagon,
     M68k,
 }
 
@@ -46,13 +47,14 @@ impl ExecArch {
             10 => Self::S390x,
             12 => Self::Ppc64,
             14 => Self::Sparc64,
+            15 => Self::Hexagon,
             _ => Self::Aarch64,
         }
     }
 
     pub const fn accepts_elf_endian(self, endian: abi::endian::DataEndian) -> bool {
         match self {
-            Self::X86_64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 => {
+            Self::X86_64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 | Self::Hexagon => {
                 matches!(endian, abi::endian::DataEndian::Little)
             }
             Self::S390x | Self::Sparc64 | Self::M68k => {
@@ -65,7 +67,13 @@ impl ExecArch {
     pub const fn default_elf_endian(self) -> abi::endian::DataEndian {
         match self {
             Self::S390x | Self::Ppc64 | Self::Sparc64 | Self::M68k => abi::endian::DataEndian::Big,
-            Self::X86_64 | Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::Mips64 | Self::LoongArch64 => {
+            Self::X86_64
+            | Self::Aarch64
+            | Self::Riscv64
+            | Self::Riscv32
+            | Self::Mips64
+            | Self::LoongArch64
+            | Self::Hexagon => {
                 abi::endian::DataEndian::Little
             }
         }
@@ -467,6 +475,7 @@ fn parse_elf64_open_stream<H: ArchHal>(
         22 => ExecArch::S390x,
         21 => ExecArch::Ppc64,
         43 => ExecArch::Sparc64,
+        164 => ExecArch::Hexagon,
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
     if !arch.accepts_elf_endian(endian) {
@@ -677,6 +686,7 @@ fn parse_pe32plus_open_stream<H: ArchHal>(
         0x5032 => ExecArch::Riscv32,
         0x6264 => ExecArch::LoongArch64,
         0x5390 => ExecArch::S390x, // Liberate internal PE32+ tag (COFF has no official s390x machine id)
+        0x4858 => ExecArch::Hexagon, // Liberate internal PE32+ tag ("HX")
         other => return Err(LoaderError::UnsupportedMachine(other)),
     };
     if arch != policy.expected_host_arch {
@@ -1193,6 +1203,7 @@ pub fn write_elf64_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::S390x => 22,
         ExecArch::Ppc64 => 21,
         ExecArch::Sparc64 => 43,
+        ExecArch::Hexagon => 164,
         ExecArch::M68k => 4,
     };
     let endian = arch.default_elf_endian();
@@ -1334,6 +1345,7 @@ pub fn write_pe32plus_image_to_vfs<H: ArchHal, A: FrameAllocator>(
         ExecArch::Riscv32 => 0x5032,
         ExecArch::LoongArch64 => 0x6264,
         ExecArch::S390x => 0x5390,
+        ExecArch::Hexagon => 0x4858,
         ExecArch::M68k
         | ExecArch::Mips64
         | ExecArch::Ppc64
@@ -1779,8 +1791,8 @@ fn hw_pte_respects_wx<H: ArchHal>(raw_pte: u64) -> bool {
             let executable = (raw_pte & (1u64 << 54)) == 0;
             valid && !(writable && executable)
         }
-        3 | 6 => {
-            // RISC-V Sv32/Sv39/Sv48: V(bit 0)=1，不可同時具備 W(bit 2)=1 與 X(bit 3)=1
+        3 | 6 | 15 => {
+            // RISC-V Sv32/Sv39/Sv48 & Hexagon SwTLB: V(bit 0)=1，不可同時具備 W(bit 2)=1 與 X(bit 3)=1
             let valid = (raw_pte & 1) != 0;
             let writable = (raw_pte & (1u64 << 2)) != 0;
             let executable = (raw_pte & (1u64 << 3)) != 0;
@@ -2117,7 +2129,7 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
                     }
                     ExecArch::Riscv64
                     | ExecArch::Riscv32
-                    | ExecArch::LoongArch64
+                    | ExecArch::LoongArch64 | ExecArch::Hexagon
                     | ExecArch::Ppc64
                     | ExecArch::Mips64 => {
                         // ELF TLS Variant I (TP 指向靜態 TLS 區起點，前 16 Bytes [tp-16..tp) 為客體端序 TCB 標頭)
@@ -2671,6 +2683,12 @@ const S390X_PE32_DUAL_TLS_CODE: &[u8] = &[
     0x0A, 0x00,                         // svc   0
 ];
 
+/// Qualcomm Hexagon V68 Linux ELF64 Dual-TLS（r26=Variant-I tp, r27=SystemTcb, trap0(#1)）
+const HEXAGON_ELF64_DUAL_TLS_WORDS: &[u32] = &[0x913AC008, 0x913AC109, 0xF308C908, 0x913BC609, 0xF308C908, 0x00044100, 0x7800C00A, 0x912AC009, 0xF308C908, 0x912AC109, 0xF308C908, 0xA10AC808, 0x04547118, 0x7800C000, 0xF120C800, 0x7800C046, 0x5400C004, 0x5800C000];
+
+/// Qualcomm Hexagon V68 Windows PE32+ Dual-TLS（r26=SystemTcb, r27=TEB, trap0(#1)）
+const HEXAGON_PE32_DUAL_TLS_WORDS: &[u32] = &[0x919BC188, 0x9188C309, 0x9189C089, 0x8C09D029, 0x00044080, 0x7800C00A, 0x918AC20B, 0x8C0BC34B, 0x9188C2CC, 0xF30CCB0C, 0x918CC00C, 0x912CC00B, 0xF309CB09, 0x912CC10B, 0xF309CB09, 0x912AC00B, 0xF309CB09, 0x913AC10B, 0xF309CB09, 0xA10AC908, 0x05045400, 0x7800C000, 0xF120C900, 0x7800C046, 0x5400C004, 0x5800C000];
+
 /// Classic Mac Big-Endian Motorola 68000 `CODE#1`（讀取 -(A5) DATA#128 與 A5+0x20 跳躍表並寫回 A5+8）
 const CLASSIC_MAC_M68K_CODE1: &[u8] = &[
     0x10, 0x38, 0x03, 0xC0, // MOVE.B ($03C0).W, D0  (DATA#128[0] = 0x60)
@@ -2715,6 +2733,7 @@ fn encode_step9c_elf_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         | ExecArch::Mips64
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_ELF64_DUAL_TLS_WORDS, out),
+        ExecArch::Hexagon => encode_u32_le_words(HEXAGON_ELF64_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 | ExecArch::Riscv32 => encode_u32_le_words(RISCV64_ELF64_DUAL_TLS_WORDS, out),
         ExecArch::LoongArch64 => encode_u32_le_words(LOONGARCH64_ELF64_DUAL_TLS_WORDS, out),
     }
@@ -2744,6 +2763,7 @@ fn encode_step9c_pe32_code(arch: ExecArch, out: &mut [u8; 128]) -> usize {
         | ExecArch::Mips64
         | ExecArch::Ppc64
         | ExecArch::Sparc64 => encode_u32_le_words(AARCH64_PE32_DUAL_TLS_WORDS, out),
+        ExecArch::Hexagon => encode_u32_le_words(HEXAGON_PE32_DUAL_TLS_WORDS, out),
         ExecArch::Riscv64 => encode_u32_le_words(RISCV64_PE32_DUAL_TLS_WORDS, out),
         ExecArch::Riscv32 => encode_u32_le_words(RISCV32_PE32_DUAL_TLS_WORDS, out),
         ExecArch::LoongArch64 => encode_u32_le_words(LOONGARCH64_PE32_DUAL_TLS_WORDS, out),

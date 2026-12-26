@@ -17,3 +17,4 @@ abi = { workspace = true }
 kernel-hal = { workspace = true }
 services-vfs-server = { path = "../../services/vfs-server" }
 services-font = { path = "../../services/font" }
+services-crypto-kms = { path = "../../services/crypto-kms" }

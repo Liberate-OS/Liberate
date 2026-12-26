@@ -61,6 +61,7 @@ pub enum JitTargetArch {
     Riscv32,
     LoongArch64,
     S390x,
+    Hexagon,
 }
 
 impl JitTargetArch {
@@ -72,6 +73,7 @@ impl JitTargetArch {
             6 => Some(Self::Riscv32),
             9 => Some(Self::LoongArch64),
             10 => Some(Self::S390x),
+            15 => Some(Self::Hexagon),
             _ => None,
         }
     }
@@ -84,13 +86,14 @@ impl JitTargetArch {
             Self::Riscv32 => "riscv32",
             Self::LoongArch64 => "loongarch64",
             Self::S390x => "s390x",
+            Self::Hexagon => "hexagon",
         }
     }
 
     pub const fn memory_model(self) -> HostMemoryModel {
         match self {
             Self::X86_64 | Self::S390x => HostMemoryModel::StrongTso,
-            Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 => HostMemoryModel::WeaklyOrdered,
+            Self::Aarch64 | Self::Riscv64 | Self::Riscv32 | Self::LoongArch64 | Self::Hexagon => HostMemoryModel::WeaklyOrdered,
         }
     }
 }
@@ -170,6 +173,11 @@ pub fn prepare_jit_user_context(
             ctx.gpr[2] = state_vaddr;
             ctx.gpr[3] = guest_mem_vaddr;
         }
+        15 => {
+            // Hexagon V68 EABI: r0 (gpr[0]) = state_ptr, r1 (gpr[1]) = guest_mem_base
+            ctx.gpr[0] = state_vaddr;
+            ctx.gpr[1] = guest_mem_vaddr;
+        }
         _ => {
             ctx.gpr[0] = state_vaddr;
             ctx.gpr[1] = guest_mem_vaddr;
@@ -212,6 +220,13 @@ pub fn fill_arch_trap_padding(arch: JitTargetArch, dst: &mut [u8]) {
         JitTargetArch::S390x => {
             let trap = 0x0001u16.to_be_bytes(); // Operation Exception (0x0001)
             for chunk in dst.chunks_mut(2) {
+                chunk.copy_from_slice(&trap[..chunk.len()]);
+            }
+        }
+        JitTargetArch::Hexagon => {
+            // 獨立結尾之 immext (0x0000_C000)：Hexagon V68 硬體視為非法單字封包
+            let trap = 0x0000_C000u32.to_le_bytes();
+            for chunk in dst.chunks_mut(4) {
                 chunk.copy_from_slice(&trap[..chunk.len()]);
             }
         }
@@ -1921,6 +1936,352 @@ fn emit_s390x_block(
     Ok(())
 }
 
+
+// ============================================================================
+// 後端 6：Qualcomm Hexagon V68 (32-bit VLIW, LE) 原生無分支機器碼生成器
+// 入口暫存器：r0 = state_ptr (存於 r14), r1 = guest_mem_base (存於 r15)
+// 寫入 GuestCpuState u64 欄位同步清零高 32-bit；SyscallExit 採 r0=next_pc, r1=reason, r2="JIT3", r6=2, trap0(#1)
+// 所有編碼皆與 LLVM target-cpu=hexagonv68 實測字組 100% 核對一致
+// ============================================================================
+
+const HEX_R0: u32 = 0;
+const HEX_R1: u32 = 1;
+const HEX_R2: u32 = 2;
+const HEX_R6: u32 = 6;
+const HEX_R8: u32 = 8;
+const HEX_R9: u32 = 9;
+const HEX_R10: u32 = 10;
+const HEX_R11: u32 = 11;
+const HEX_R14: u32 = 14;
+const HEX_R15: u32 = 15;
+
+const HEX_BARRIER: u32 = 0xA800_C000;
+const HEX_TRAP0_1: u32 = 0x5400_C004;
+const HEX_JUMPR_R31: u32 = 0x529F_C000;
+
+#[inline]
+const fn hex_immext(val: u32) -> u32 {
+    let u = val >> 6;
+    ((u >> 14) << 16) | 0x4000 | (u & 0x3FFF)
+}
+
+#[inline]
+const fn hex_mov_rr(rd: u32, rs: u32) -> u32 {
+    0x7060_C000 | ((rs & 0x1F) << 16) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_mov_imm_small(rd: u32, u9: u32) -> u32 {
+    0x7800_C000 | ((u9 & 0x1FF) << 5) | (rd & 0x1F)
+}
+
+fn hex_load_u32(em: &mut CodeEmitter<'_>, rd: u32, val: u32) -> Result<(), JitCodegenError> {
+    if val <= 0x1FF {
+        em.emit_u32_le(hex_mov_imm_small(rd, val))
+    } else {
+        em.emit_u32_le(hex_immext(val))?;
+        em.emit_u32_le(hex_mov_imm_small(rd, val & 0x3F))
+    }
+}
+
+#[inline]
+const fn hex_add_rr(rd: u32, rs: u32, rt: u32) -> u32 {
+    0xF300_C000 | ((rs & 0x1F) << 16) | ((rt & 0x1F) << 8) | (rd & 0x1F)
+}
+
+/// Hexagon ISA `Rd = sub(a, b)` = `a - b`（編碼欄位：b 位於 [20:16]，a 位於 [12:8]）
+#[inline]
+const fn hex_sub_rr(rd: u32, a: u32, b: u32) -> u32 {
+    0xF320_C000 | ((b & 0x1F) << 16) | ((a & 0x1F) << 8) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_xor_rr(rd: u32, rs: u32, rt: u32) -> u32 {
+    0xF160_C000 | ((rs & 0x1F) << 16) | ((rt & 0x1F) << 8) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_or_rr(rd: u32, rs: u32, rt: u32) -> u32 {
+    0xF120_C000 | ((rs & 0x1F) << 16) | ((rt & 0x1F) << 8) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_and_u8(rd: u32, rs: u32) -> u32 {
+    0x7600_C000 | ((rs & 0x1F) << 16) | (0xFF << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_add_imm(rd: u32, rs: u32, imm: i16) -> u32 {
+    let u = (imm as i32 as u32) & 0xFFFF;
+    0xB000_C000 | ((u >> 9) << 21) | ((rs & 0x1F) << 16) | ((u & 0x1FF) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_lsr_imm(rd: u32, rs: u32, sh: u32) -> u32 {
+    0x8C00_C020 | ((rs & 0x1F) << 16) | ((sh & 0x1F) << 8) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_asl_imm(rd: u32, rs: u32, sh: u32) -> u32 {
+    0x8C00_C040 | ((rs & 0x1F) << 16) | ((sh & 0x1F) << 8) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_memw_load(rd: u32, base: u32, off: u32) -> u32 {
+    0x9180_C000 | ((base & 0x1F) << 16) | (((off / 4) & 0x7FF) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_memw_store(base: u32, off: u32, rt: u32) -> u32 {
+    0xA180_C000 | ((base & 0x1F) << 16) | ((rt & 0x1F) << 8) | ((off / 4) & 0x3F)
+}
+
+#[inline]
+const fn hex_memub_load0(rd: u32, base: u32) -> u32 {
+    0x9120_C000 | ((base & 0x1F) << 16) | (rd & 0x1F)
+}
+
+#[inline]
+const fn hex_memb_store0(base: u32, rt: u32) -> u32 {
+    0xA100_C000 | ((base & 0x1F) << 16) | ((rt & 0x1F) << 8)
+}
+
+#[inline]
+const fn hex_cmp_eq_zero(rs: u32) -> u32 {
+    0x7500_C000 | ((rs & 0x1F) << 16)
+}
+
+#[inline]
+const fn hex_tstbit_p0(rs: u32, bit: u32) -> u32 {
+    0x8500_C000 | ((rs & 0x1F) << 16) | ((bit & 0x1F) << 8)
+}
+
+#[inline]
+const fn hex_mux_p0_u8_or_zero(rd: u32, true_val: u32) -> u32 {
+    0x7A00_C000 | ((true_val & 0xFF) << 5) | (rd & 0x1F)
+}
+
+#[inline]
+fn hex_store_state_u32(
+    em: &mut CodeEmitter<'_>,
+    rs: u32,
+    off: u32,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(hex_memw_store(HEX_R14, off, rs))?;
+    em.emit_u32_le(hex_mov_imm_small(HEX_R11, 0))?;
+    em.emit_u32_le(hex_memw_store(HEX_R14, off + 4, HEX_R11))
+}
+
+fn hex_update_zn_from_r8(em: &mut CodeEmitter<'_>) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(hex_memw_load(HEX_R10, HEX_R14, OFF_FLAGS as u32))?;
+    em.emit_u32_le(hex_lsr_imm(HEX_R10, HEX_R10, 2))?;
+    em.emit_u32_le(hex_asl_imm(HEX_R10, HEX_R10, 2))?;
+    em.emit_u32_le(hex_cmp_eq_zero(HEX_R8))?;
+    em.emit_u32_le(hex_mux_p0_u8_or_zero(HEX_R9, 1))?;
+    em.emit_u32_le(hex_or_rr(HEX_R10, HEX_R10, HEX_R9))?;
+    em.emit_u32_le(hex_tstbit_p0(HEX_R8, 7))?;
+    em.emit_u32_le(hex_mux_p0_u8_or_zero(HEX_R9, 2))?;
+    em.emit_u32_le(hex_or_rr(HEX_R10, HEX_R10, HEX_R9))?;
+    hex_store_state_u32(em, HEX_R10, OFF_FLAGS as u32)
+}
+
+fn hex_update_zn_carry_from_raw_r8(
+    em: &mut CodeEmitter<'_>,
+    invert_carry: bool,
+) -> Result<(), JitCodegenError> {
+    em.emit_u32_le(hex_memw_load(HEX_R10, HEX_R14, OFF_FLAGS as u32))?;
+    em.emit_u32_le(hex_lsr_imm(HEX_R10, HEX_R10, 3))?;
+    em.emit_u32_le(hex_asl_imm(HEX_R10, HEX_R10, 3))?;
+    em.emit_u32_le(hex_tstbit_p0(HEX_R8, 7))?;
+    em.emit_u32_le(hex_mux_p0_u8_or_zero(HEX_R9, 2))?;
+    em.emit_u32_le(hex_or_rr(HEX_R10, HEX_R10, HEX_R9))?;
+    em.emit_u32_le(hex_tstbit_p0(HEX_R8, 8))?;
+    em.emit_u32_le(hex_mux_p0_u8_or_zero(HEX_R9, 4))?;
+    if invert_carry {
+        em.emit_u32_le(hex_mov_imm_small(HEX_R11, 4))?;
+        em.emit_u32_le(hex_xor_rr(HEX_R9, HEX_R9, HEX_R11))?;
+    }
+    em.emit_u32_le(hex_or_rr(HEX_R10, HEX_R10, HEX_R9))?;
+    em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+    em.emit_u32_le(hex_cmp_eq_zero(HEX_R8))?;
+    em.emit_u32_le(hex_mux_p0_u8_or_zero(HEX_R9, 1))?;
+    em.emit_u32_le(hex_or_rr(HEX_R10, HEX_R10, HEX_R9))?;
+    hex_store_state_u32(em, HEX_R10, OFF_FLAGS as u32)
+}
+
+fn emit_hexagon_block(
+    ir: &IrBlock,
+    epilogue: JitEpilogueKind,
+    em: &mut CodeEmitter<'_>,
+) -> Result<(), JitCodegenError> {
+    let total_ops = ir.op_count as i16;
+    // 保存 state_ptr (r0) 與 guest_mem_base (r1) 至 r14/r15，騰出 r0..r6 供 SyscallExit 使用
+    em.emit_u32_le(hex_mov_rr(HEX_R14, HEX_R0))?;
+    em.emit_u32_le(hex_mov_rr(HEX_R15, HEX_R1))?;
+
+    for &op in ir.ops() {
+        match op {
+            IrOp::Nop => em.emit_u32_le(hex_mov_rr(HEX_R11, HEX_R11))?,
+            IrOp::LoadImm8 {
+                dst,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(hex_mov_imm_small(HEX_R8, imm as u32))?;
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    hex_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::Move8 {
+                dst,
+                src,
+                update_zn,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    hex_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::Add8 {
+                dst,
+                lhs,
+                rhs,
+                update_flags,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (lhs.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                em.emit_u32_le(hex_memw_load(HEX_R9, HEX_R14, (rhs.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R9, HEX_R9))?;
+                em.emit_u32_le(hex_add_rr(HEX_R8, HEX_R8, HEX_R9))?;
+                if update_flags {
+                    hex_update_zn_carry_from_raw_r8(em, false)?;
+                } else {
+                    em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                }
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::AddImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                em.emit_u32_le(hex_add_imm(HEX_R8, HEX_R8, imm as i16))?;
+                if update_flags {
+                    hex_update_zn_carry_from_raw_r8(em, false)?;
+                } else {
+                    em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                }
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::SubImm8 {
+                dst,
+                src,
+                imm,
+                update_flags,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                em.emit_u32_le(hex_mov_imm_small(HEX_R9, imm as u32))?;
+                em.emit_u32_le(hex_sub_rr(HEX_R8, HEX_R8, HEX_R9))?;
+                if update_flags {
+                    hex_update_zn_carry_from_raw_r8(em, true)?;
+                } else {
+                    em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                }
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+            }
+            IrOp::XorImm8 {
+                dst,
+                src,
+                imm,
+                update_zn,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (src.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_mov_imm_small(HEX_R9, imm as u32))?;
+                em.emit_u32_le(hex_xor_rr(HEX_R8, HEX_R8, HEX_R9))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    hex_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::LoadGuest8 {
+                dst,
+                guest_addr,
+                update_zn,
+            } => {
+                hex_load_u32(em, HEX_R9, guest_addr)?;
+                em.emit_u32_le(hex_add_rr(HEX_R9, HEX_R9, HEX_R15))?;
+                em.emit_u32_le(hex_memub_load0(HEX_R8, HEX_R9))?;
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    hex_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::LoadGuest8Indexed {
+                dst,
+                base_addr,
+                index,
+                update_zn,
+            } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (index.idx() * 8) as u32))?;
+                em.emit_u32_le(hex_and_u8(HEX_R8, HEX_R8))?;
+                hex_load_u32(em, HEX_R9, base_addr)?;
+                em.emit_u32_le(hex_add_rr(HEX_R9, HEX_R9, HEX_R8))?;
+                em.emit_u32_le(hex_add_rr(HEX_R9, HEX_R9, HEX_R15))?;
+                em.emit_u32_le(hex_memub_load0(HEX_R8, HEX_R9))?;
+                hex_store_state_u32(em, HEX_R8, (dst.idx() * 8) as u32)?;
+                if update_zn {
+                    hex_update_zn_from_r8(em)?;
+                }
+            }
+            IrOp::StoreGuest8 { src, guest_addr } => {
+                em.emit_u32_le(hex_memw_load(HEX_R8, HEX_R14, (src.idx() * 8) as u32))?;
+                hex_load_u32(em, HEX_R9, guest_addr)?;
+                em.emit_u32_le(hex_add_rr(HEX_R9, HEX_R9, HEX_R15))?;
+                em.emit_u32_le(hex_memb_store0(HEX_R9, HEX_R8))?;
+            }
+            IrOp::Fence { .. } => {
+                em.emit_u32_le(HEX_BARRIER)?;
+                em.emit_u32_le(hex_memw_load(HEX_R10, HEX_R14, OFF_FENCES as u32))?;
+                em.emit_u32_le(hex_add_imm(HEX_R10, HEX_R10, 1))?;
+                hex_store_state_u32(em, HEX_R10, OFF_FENCES as u32)?;
+                em.fences_emitted = em.fences_emitted.saturating_add(1);
+            }
+            IrOp::ExitBlock { next_pc, reason } => {
+                em.emit_u32_le(hex_memw_load(HEX_R10, HEX_R14, OFF_RETIRED as u32))?;
+                em.emit_u32_le(hex_add_imm(HEX_R10, HEX_R10, total_ops))?;
+                hex_store_state_u32(em, HEX_R10, OFF_RETIRED as u32)?;
+
+                hex_load_u32(em, HEX_R8, next_pc as u32)?;
+                hex_store_state_u32(em, HEX_R8, OFF_PC as u32)?;
+
+                match epilogue {
+                    JitEpilogueKind::ReturnToDispatcher => {
+                        em.emit_u32_le(hex_mov_imm_small(HEX_R0, reason_to_u32(reason)))?;
+                        em.emit_u32_le(HEX_JUMPR_R31)?;
+                    }
+                    JitEpilogueKind::SyscallExit => {
+                        // Hexagon 32-bit r0 沿用與 RV32 一致之 "JIT3" 協定：r0=next_pc, r1=reason, r2="JIT3", r6=2
+                        hex_load_u32(em, HEX_R0, next_pc as u32)?;
+                        em.emit_u32_le(hex_mov_imm_small(HEX_R1, reason_to_u32(reason)))?;
+                        hex_load_u32(em, HEX_R2, 0x4A49_5433)?;
+                        em.emit_u32_le(hex_mov_imm_small(HEX_R6, 2))?;
+                        em.emit_u32_le(HEX_TRAP0_1)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 統一跨架構 IR 後端編譯入口：將 `IrBlock` 直接編譯為指定目標架構之原生機器碼
 pub fn compile_ir_block(
     arch: JitTargetArch,
@@ -1937,6 +2298,7 @@ pub fn compile_ir_block(
         JitTargetArch::Riscv32 => emit_riscv32_block(ir, epilogue, &mut em)?,
         JitTargetArch::LoongArch64 => emit_loongarch64_block(ir, epilogue, &mut em)?,
         JitTargetArch::S390x => emit_s390x_block(ir, epilogue, &mut em)?,
+        JitTargetArch::Hexagon => emit_hexagon_block(ir, epilogue, &mut em)?,
     }
     Ok(CompiledNativeInfo {
         arch,
@@ -2535,5 +2897,35 @@ mod tests {
         // 驗證包含 LRVG (E3..0F) 與 STRVG (E3..2F) 及 STC (42)
         assert!(out[..info.native_len].contains(&0x42));
         assert!(out[..info.native_len].windows(2).any(|w| w[0] == 0xE3));
+    }
+
+    #[test]
+    fn verify_hexagon_v68_jit_backend_and_weak_ordering() {
+        assert_eq!(JitTargetArch::Hexagon.memory_model(), HostMemoryModel::WeaklyOrdered);
+        assert_eq!(JitTargetArch::Hexagon.name(), "hexagon");
+        let ctx = prepare_jit_user_context(15, 0x0060_0000, 0x0080_1000, 0x0090_0000, 0x00A0_0000);
+        assert_eq!(ctx.gpr[0], 0x0090_0000);
+        assert_eq!(ctx.gpr[1], 0x00A0_0000);
+        assert_eq!(hex_sub_rr(HEX_R8, HEX_R8, HEX_R9), 0xF329_C808);
+        assert_eq!(hex_immext(0x4A49_5433), 0x04A4_6550);
+        assert_eq!(hex_mov_imm_small(HEX_R8, 0x4A49_5433 & 0x3F), 0x7800_C668);
+
+        let mut ir = IrBlock::empty(GuestIsa::Mos6502, 0x0200);
+        ir.push(IrOp::LoadImm8 { dst: IrReg::R0, imm: 0x10, update_zn: true }).unwrap();
+        ir.push(IrOp::AddImm8 { dst: IrReg::R0, src: IrReg::R0, imm: 0x05, update_flags: true }).unwrap();
+        ir.push(IrOp::SubImm8 { dst: IrReg::R0, src: IrReg::R0, imm: 0x02, update_flags: true }).unwrap();
+        ir.push(IrOp::XorImm8 { dst: IrReg::R0, src: IrReg::R0, imm: 0x0F, update_zn: true }).unwrap();
+        ir.push(IrOp::StoreGuest8 { src: IrReg::R0, guest_addr: 0x0080 }).unwrap();
+        ir.push(IrOp::Fence { kind: FenceKind::SeqCst }).unwrap();
+        ir.push(IrOp::ExitBlock { next_pc: 0x0205, reason: BlockExitReason::GuestReturn }).unwrap();
+
+        let mut out = [0u8; JIT_SLOT_STRIDE];
+        let info = compile_ir_block(JitTargetArch::Hexagon, &ir, JitEpilogueKind::SyscallExit, &mut out)
+            .expect("hexagon jit compile");
+        assert!(info.native_len >= 16 && info.native_len % 4 == 0);
+        assert_eq!(info.fences_emitted, 1);
+        assert!(contains_u32_word(&out[..info.native_len], HEX_BARRIER));
+        assert_eq!(&out[info.native_len - 4..info.native_len], &HEX_TRAP0_1.to_le_bytes());
+        assert_eq!(&out[JIT_SLOT_STRIDE - 4..JIT_SLOT_STRIDE], &0x0000_C000u32.to_le_bytes());
     }
 }

@@ -21,6 +21,7 @@ ARCH_MAP = {
     "ppc64": 12,
     "sparc32": 13,
     "sparc64": 14,
+    "hexagon": 15,
 }
 
 def inspect_elf_segments(elf_bytes: bytes) -> tuple[list[tuple[int, int, int, int]], str]:

@@ -32,6 +32,7 @@ dependencies = [
  "abi",
  "kernel-hal",
  "services-compositor",
+ "services-crypto-kms",
  "services-desktop-shell",
  "services-drv-virtio-blk",
  "services-drv-virtio-gpu",
@@ -62,6 +63,13 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "services-font",
+]
+
+[[package]]
+name = "services-crypto-kms"
+version = "0.1.0"
+dependencies = [
+ "abi",
 ]
 
 [[package]]

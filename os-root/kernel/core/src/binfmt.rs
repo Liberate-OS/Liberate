@@ -45,6 +45,7 @@ pub enum BinaryExecArch {
     Ppc64,
     Sparc32,
     Sparc64,
+    Hexagon,
     M68k,
     Wasm32,
     Custom(u16),
@@ -67,6 +68,7 @@ impl BinaryExecArch {
             12 => Self::Ppc64,
             13 => Self::Sparc32,
             14 => Self::Sparc64,
+            15 => Self::Hexagon,
             _ => Self::X86_64,
         }
     }
@@ -87,6 +89,7 @@ impl BinaryExecArch {
             Self::Ppc64 => abi::ipc_proto::TargetCpuArch::Ppc64,
             Self::Sparc32 => abi::ipc_proto::TargetCpuArch::Sparc32,
             Self::Sparc64 => abi::ipc_proto::TargetCpuArch::Sparc64,
+            Self::Hexagon => abi::ipc_proto::TargetCpuArch::Hexagon,
             Self::M68k | Self::Wasm32 | Self::Custom(_) => abi::ipc_proto::TargetCpuArch::Any,
         }
     }
@@ -100,6 +103,7 @@ impl BinaryExecArch {
             | Self::Riscv64
             | Self::Riscv32
             | Self::LoongArch64
+            | Self::Hexagon
             | Self::Wasm32 => matches!(endian, abi::endian::DataEndian::Little),
             // 固定大端序架構（IBM Z s390x、SPARC 32/64、Motorola 68k）
             Self::S390x | Self::Sparc32 | Self::Sparc64 | Self::M68k => {
@@ -160,6 +164,7 @@ impl BinaryExecArch {
                 (Self::Sparc64, Self::Sparc32) | (Self::Sparc32, Self::Sparc32) => {
                     (GuestExecutionMode::Compat32, false)
                 }
+                (Self::Hexagon, Self::Hexagon) => (GuestExecutionMode::Compat32, false),
                 _ => (GuestExecutionMode::TranslatedJit, true),
             },
             BinaryFormatKind::Elf64 | BinaryFormatKind::Pe32Plus => {
@@ -711,6 +716,7 @@ impl BinaryFormatProbe for Elf32Probe {
             8 | 10 => BinaryExecArch::Mips32,
             20 => BinaryExecArch::Ppc32,
             2 | 18 => BinaryExecArch::Sparc32,
+            164 => BinaryExecArch::Hexagon,
             4 => BinaryExecArch::M68k,
             other => return Err(BinFmtError::UnsupportedMachine(other)),
         };
@@ -1848,6 +1854,70 @@ mod tests {
         );
         assert_eq!(
             reg.parse_auto(&build_be_elf64(62, 2, 0x0040_0000), 1, LinuxDistroFlavor::Generic),
+            Err(BinFmtError::MalformedHeader)
+        );
+    }
+
+    #[test]
+    fn verify_step17x1_hexagon_elf32_le_parsing_and_endian_guard() {
+        use abi::endian::DataEndian;
+        let reg = BinaryFormatRegistry::with_defaults();
+
+        let build_elf32 = |e_machine: u16, ei_data: u8, entry: u32| -> [u8; 96] {
+            let mut buf = [0u8; 96];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 1; // ELF32
+            buf[5] = ei_data;
+            buf[6] = 1;
+            let w16 = |b: &mut [u8], off: usize, v: u16| {
+                let bytes = if ei_data == 2 { v.to_be_bytes() } else { v.to_le_bytes() };
+                b[off..off + 2].copy_from_slice(&bytes);
+            };
+            let w32 = |b: &mut [u8], off: usize, v: u32| {
+                let bytes = if ei_data == 2 { v.to_be_bytes() } else { v.to_le_bytes() };
+                b[off..off + 4].copy_from_slice(&bytes);
+            };
+            w16(&mut buf, 16, 2); // ET_EXEC
+            w16(&mut buf, 18, e_machine);
+            w32(&mut buf, 20, 1);
+            w32(&mut buf, 24, entry);
+            w32(&mut buf, 28, 52); // e_phoff
+            w16(&mut buf, 40, 52); // e_ehsize
+            w16(&mut buf, 42, 32); // e_phentsize
+            w16(&mut buf, 44, 1);  // e_phnum
+            // PT_LOAD (RX)
+            w32(&mut buf, 52, 1);
+            w32(&mut buf, 56, 0);
+            w32(&mut buf, 60, entry & !0xFFF);
+            w32(&mut buf, 64, entry & !0xFFF);
+            w32(&mut buf, 68, 96);
+            w32(&mut buf, 72, 4096);
+            w32(&mut buf, 76, 5); // PF_R | PF_X
+            w32(&mut buf, 80, 4096);
+            buf
+        };
+
+        // 1. Qualcomm Hexagon (EM_HEXAGON=164, ELF32 LE) on Hexagon host (id=15) -> native
+        let hex_le = build_elf32(164, 1, 0x0040_6000);
+        let native_plan = reg
+            .parse_auto(&hex_le, 15, LinuxDistroFlavor::Generic)
+            .expect("hexagon ELF32 LE native");
+        assert_eq!(native_plan.guest_arch, BinaryExecArch::Hexagon);
+        assert_eq!(native_plan.guest_arch.to_target_arch(), abi::ipc_proto::TargetCpuArch::Hexagon);
+        assert_eq!(native_plan.image_endian, DataEndian::Little);
+        assert_eq!(native_plan.entry_pc, 0x0040_6000);
+        assert!(!native_plan.requires_jit, "Hexagon ELF32 on Hexagon host must not require JIT");
+
+        // 2. Hexagon ELF32 on x86_64 host (id=1) -> cross-arch JIT
+        let x86_plan = reg
+            .parse_auto(&hex_le, 1, LinuxDistroFlavor::Generic)
+            .expect("hexagon ELF32 on x86_64");
+        assert!(x86_plan.requires_jit);
+
+        // 3. Reject Big-Endian Hexagon ELF32
+        let hex_be = build_elf32(164, 2, 0x0040_6000);
+        assert_eq!(
+            reg.parse_auto(&hex_be, 15, LinuxDistroFlavor::Generic),
             Err(BinFmtError::MalformedHeader)
         );
     }

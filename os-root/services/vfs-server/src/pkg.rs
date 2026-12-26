@@ -37,6 +37,7 @@ pub const LBP_ARCH_PPC32: u16 = 11;
 pub const LBP_ARCH_PPC64: u16 = 12;
 pub const LBP_ARCH_SPARC32: u16 = 13;
 pub const LBP_ARCH_SPARC64: u16 = 14;
+pub const LBP_ARCH_HEXAGON: u16 = 15;
 
 pub const fn lbp_arch_label(arch_id: u16) -> &'static str {
     match arch_id {
@@ -55,6 +56,7 @@ pub const fn lbp_arch_label(arch_id: u16) -> &'static str {
         LBP_ARCH_PPC64 => "ppc64",
         LBP_ARCH_SPARC32 => "sparc32",
         LBP_ARCH_SPARC64 => "sparc64",
+        LBP_ARCH_HEXAGON => "hexagon",
         _ => "custom",
     }
 }
@@ -1105,6 +1107,7 @@ mod tests {
             (LBP_ARCH_PPC64, "ppc64"),
             (LBP_ARCH_SPARC32, "sparc32"),
             (LBP_ARCH_SPARC64, "sparc64"),
+            (LBP_ARCH_HEXAGON, "hexagon"),
         ];
         let mut buf = [0u8; 1024];
         for &(arch_id, expected_label) in &matrix {

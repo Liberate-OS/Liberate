@@ -528,6 +528,18 @@ macro_rules! liberate_app_main {
                 "2: j 2b",
             );
 
+            #[cfg(target_arch = "hexagon")]
+            core::arch::global_asm!(
+                ".section .text.boot, \"ax\"",
+                ".balign 4",
+                ".global _start",
+                "_start:",
+                "r29 = and(r29, #-16)",
+                "r30 = #0",
+                "call __liberate_app_entry",
+                "2: jump 2b",
+            );
+
             #[unsafe(no_mangle)]
             pub extern "C" fn __liberate_app_entry() -> ! {
                 let mut win = $crate::window::SandboxWindow::attach_live_process();

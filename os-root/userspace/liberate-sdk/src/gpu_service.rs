@@ -265,6 +265,18 @@ macro_rules! liberate_gpu_service_main {
                 "2: j 2b",
             );
 
+            #[cfg(target_arch = "hexagon")]
+            core::arch::global_asm!(
+                ".section .text.boot, \"ax\"",
+                ".balign 4",
+                ".global _start",
+                "_start:",
+                "r29 = and(r29, #-16)",
+                "r30 = #0",
+                "call __liberate_gpu_service_entry",
+                "2: jump 2b",
+            );
+
             #[unsafe(no_mangle)]
             pub extern "C" fn __liberate_gpu_service_entry() -> ! {
                 // SAFETY: 單執行緒服務唯一入口，狀態位於 .bss 靜態區段

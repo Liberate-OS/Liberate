@@ -1,15 +1,16 @@
 // kernel/boot-limine/src/main.rs
 #![no_std]
 #![no_main]
+#![cfg_attr(target_arch = "hexagon", feature(asm_experimental_arch))]
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x", target_arch = "hexagon")))]
 use core::hint::black_box;
 use core::panic::PanicInfo;
 use kernel_hal::ArchHal;
-#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x", target_arch = "hexagon")))]
 use kernel_hal::{
     BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint, BootProtocolKind,
     FramebufferInfo, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
@@ -27,8 +28,10 @@ type SelectedHal = kernel_hal::LoongArch64Hal;
 type SelectedHal = kernel_hal::Riscv32Hal;
 #[cfg(target_arch = "s390x")]
 type SelectedHal = kernel_hal::S390xHal;
+#[cfg(target_arch = "hexagon")]
+type SelectedHal = kernel_hal::HexagonHal;
 
-#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x", target_arch = "hexagon")))]
 const MAX_BOOT_MEM_REGIONS: usize = 128;
 const EARLY_FALLBACK_HEAP_BYTES: usize = 64 * 1024;
 
@@ -237,7 +240,7 @@ impl Write for HalDebugWriter {
 }
 
 
-#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))]
+#[cfg(not(any(target_arch = "riscv32", target_arch = "s390x", target_arch = "hexagon")))]
 mod limine_entry {
     use super::*;
 use limine::memmap;
@@ -1393,5 +1396,304 @@ mod s390x_boot {
         };
 
         kernel_core::kernel_main::<S390xHal>(&handoff)
+    }
+}
+
+#[cfg(all(target_arch = "hexagon", target_os = "none"))]
+mod hexagon_boot {
+    use super::GLOBAL_HEAP_ALLOCATOR;
+    use core::arch::global_asm;
+    use kernel_hal::arch::hexagon::HexagonHal;
+    use kernel_hal::{
+        ArchHal, BootFontModule, BootFontRoleHint, BootHandOff, BootIoBusHint,
+        BootPackageModule, BootProtocolKind, PhysAccessStrategy, PhysMemRegion, PhysRegionKind,
+    };
+
+    const HEX_HEAP_VADDR: usize = 0xC180_0000;
+    const HEX_HEAP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (PA 0x0180_0000..0x0380_0000)
+
+    unsafe extern "C" {
+        static _kernel_virt_end: u8;
+    }
+
+    global_asm!(
+        ".section .text.boot, \"ax\"",
+        ".balign 4",
+        ".global _start",
+        "_start:",
+        "    r0 = #0",
+        "    ssr = r0",
+        "    imask = r0",
+        "    r0 = #0x40",
+        "    syscfg = r0",
+        "    isync",
+        "    r0 = ##0x10000000",
+        // PL011 標準早期初始化：停用 -> 遮蔽/清中斷 -> 設除數與 8N1+FIFO -> 啟用 UARTEN|TXE|RXE
+        "    r1 = #0",
+        "    memw(r0 + #0x30) = r1",
+        "    memw(r0 + #0x38) = r1",
+        "    r1 = ##0x07FF",
+        "    memw(r0 + #0x44) = r1",
+        "    r1 = #1",
+        "    memw(r0 + #0x24) = r1",
+        "    r1 = #0",
+        "    memw(r0 + #0x28) = r1",
+        "    r1 = #0x70",
+        "    memw(r0 + #0x2C) = r1",
+        "    r1 = ##0x0301",
+        "    memw(r0 + #0x30) = r1",
+        "    r1 = #0x48",
+        "    memw(r0 + #0) = r1",
+        "    r2 = ##__bss_start_pa",
+        "    r3 = ##__bss_end_pa",
+        "    r4 = #0",
+        "1:",
+        "    p0 = cmp.gtu(r3, r2)",
+        "    if (!p0) jump 2f",
+        "    memw(r2 + #0) = r4",
+        "    r2 = add(r2, #4)",
+        "    jump 1b",
+        "2:",
+        // Wired TLB[0..15]: 16 x 16 MiB 高半核視窗 VA 0xC000_0000..0xCFFF_FFFF -> PA 0x0000_0000..0x0FFF_FFFF
+        "    r0 = ##0xE7000040",
+        "    r1 = ##0xC00C0000",
+        "    r2 = #0",
+        "    r3 = ##0x00002000",
+        "    r4 = ##0x00001000",
+        "3:",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    r0 = add(r0, r3)",
+        "    r1 = add(r1, r4)",
+        "    r2 = add(r2, #1)",
+        "    p0 = cmp.gtu(r2, #15)",
+        "    if (!p0) jump 3b",
+        // Wired TLB[16..19]: PL011, QTimer-AC, L2VIC, QTimer-View0 @ 0xFF70_0000..0xFF70_3FFF
+        "    r0 = ##0x64020001",
+        "    r1 = ##0xC00FF700",
+        "    r2 = #16",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    r0 = ##0x641F9201",
+        "    r1 = ##0xC00FF701",
+        "    r2 = #17",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    r0 = ##0x641F9221",
+        "    r1 = ##0xC00FF702",
+        "    r2 = #18",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    r0 = ##0x641F9243",
+        "    r1 = ##0xC00FF703",
+        "    r2 = #19",
+        "    {{ tlbw(r1:0, r2) }}",
+        // 清空 TLB[20..127] 並於 TLB[23] 暫掛 .text.boot 單頁 Identity Map (VA=PA=0x0010_0000)
+        "    r0 = #0",
+        "    r1 = #0",
+        "    r2 = #20",
+        "4:",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    r2 = add(r2, #1)",
+        "    p0 = cmp.gtu(r2, #127)",
+        "    if (!p0) jump 4b",
+        "    r0 = ##0xE7000201",
+        "    r1 = ##0xC0000100",
+        "    r2 = #23",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    isync",
+        "    r0 = #0x41",
+        "    syscfg = r0",
+        "    isync",
+        "    r5 = ##_hex_high_half_entry",
+        "    jumpr r5",
+
+        ".section .text",
+        ".balign 4",
+        ".global _hex_high_half_entry",
+        "_hex_high_half_entry:",
+        "    r0 = #0",
+        "    r1 = #0",
+        "    r2 = #23",
+        "    {{ tlbw(r1:0, r2) }}",
+        "    isync",
+        "    r0 = ##0xFF700000",
+        "    r1 = #0x58",
+        "    memw(r0 + #0) = r1",
+        "    r29 = ##_hex_boot_stack_top",
+        "    r29 = and(r29, #-16)",
+        "    r30 = #0",
+        "    call hexagon_rust_entry",
+        "5:  jump 5b",
+
+        ".section .bss.boot, \"aw\", @nobits",
+        ".balign 16",
+        "_hex_boot_stack:",
+        "    .space 524288",
+        "_hex_boot_stack_top:",
+    );
+
+    fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn write_dec_u32(mut v: u32) {
+        if v == 0 {
+            HexagonHal::debug_write_str("0");
+            return;
+        }
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        let mut out = [0u8; 10];
+        for i in 0..n {
+            out[i] = tmp[n - 1 - i];
+        }
+        if let Ok(s) = core::str::from_utf8(&out[..n]) {
+            HexagonHal::debug_write_str(s);
+        }
+    }
+
+    fn load_hexagon_bootpack(
+        font_out: &mut [BootFontModule; 4],
+        pkg_out: &mut [BootPackageModule<'static>; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES],
+    ) -> (usize, usize, u32) {
+        let window: &'static [u8] = unsafe {
+            let ptr: *const u8 =
+                core::ptr::with_exposed_provenance(kernel_hal::arch::hexagon::BOOTPACK_VADDR);
+            core::slice::from_raw_parts(ptr, kernel_hal::arch::hexagon::BOOTPACK_MAX_BYTES)
+        };
+        if &window[0..4] != b"LBPK" {
+            return (0, 0, 0);
+        }
+        let ver = rd_u32_le(window, 4);
+        let count = rd_u32_le(window, 8) as usize;
+        let total = rd_u32_le(window, 12) as usize;
+        if ver != 1 || total > window.len() || count > 64 || 16 + count * 80 > total {
+            return (0, 0, 0);
+        }
+        let mut fcnt = 0usize;
+        let mut pcnt = 0usize;
+        for i in 0..count {
+            let eoff = 16 + i * 80;
+            let kind = rd_u32_le(window, eoff);
+            let doff = rd_u32_le(window, eoff + 4) as usize;
+            let dlen = rd_u32_le(window, eoff + 8) as usize;
+            let nlen = (rd_u32_le(window, eoff + 12) as usize).min(64);
+            if dlen == 0 || doff.saturating_add(dlen) > total {
+                continue;
+            }
+            let payload = &window[doff..doff + dlen];
+            let name = core::str::from_utf8(&window[eoff + 16..eoff + 16 + nlen]).unwrap_or("");
+            match kind {
+                1..=4 => {
+                    if fcnt < font_out.len() {
+                        let role = match kind {
+                            1 => BootFontRoleHint::UiSansRegular,
+                            2 => BootFontRoleHint::UiSansBold,
+                            3 => BootFontRoleHint::MonoRegular,
+                            _ => BootFontRoleHint::CjkSuperOtc,
+                        };
+                        font_out[fcnt] = BootFontModule {
+                            role,
+                            bytes: payload,
+                        };
+                        fcnt += 1;
+                    }
+                }
+                10 => {
+                    if pcnt < pkg_out.len() && !name.is_empty() {
+                        pkg_out[pcnt] = BootPackageModule {
+                            name,
+                            bytes: payload,
+                        };
+                        pcnt += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (fcnt, pcnt, total as u32)
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn hexagon_rust_entry() -> ! {
+        HexagonHal::early_init();
+        HexagonHal::init_trap_handling();
+
+        let kend = core::ptr::addr_of!(_kernel_virt_end) as usize;
+        HexagonHal::debug_write_str(
+            "\n[HEX-BOOT] Qualcomm Hexagon V68 High-Half Wired+SwTLB MMU online\n",
+        );
+        if kend > HEX_HEAP_VADDR {
+            HexagonHal::debug_write_str("[PANIC] Hexagon kernel image exceeds 0xC180_0000 heap base!\n");
+            loop {
+                HexagonHal::wait_for_interrupt();
+            }
+        }
+
+        unsafe {
+            GLOBAL_HEAP_ALLOCATOR.init_primary(HEX_HEAP_VADDR as *mut u8, HEX_HEAP_BYTES);
+        }
+
+        let mut font_mods = [BootFontModule {
+            role: BootFontRoleHint::UiSansRegular,
+            bytes: &[],
+        }; 4];
+        let mut pkg_mods = [BootPackageModule {
+            name: "",
+            bytes: &[],
+        }; kernel_core::shell_boot::MAX_BOOT_LBP_MODULES];
+        let (font_cnt, pkg_cnt, bp_bytes) = load_hexagon_bootpack(&mut font_mods, &mut pkg_mods);
+        if font_cnt > 0 || pkg_cnt > 0 {
+            HexagonHal::debug_write_str("[BOOTPACK] LBPK mounted @ 0xCC00_0000 (PA 0x0C00_0000) | bytes=");
+            write_dec_u32(bp_bytes);
+            HexagonHal::debug_write_str(" | fonts=");
+            write_dec_u32(font_cnt as u32);
+            HexagonHal::debug_write_str(" | pkgs=");
+            write_dec_u32(pkg_cnt as u32);
+            HexagonHal::debug_write_str("\n");
+        }
+
+        let regions = [
+            PhysMemRegion {
+                base: 0x0000_0000,
+                len: 0x0010_0000,
+                kind: PhysRegionKind::LowCoreReserved,
+            },
+            PhysMemRegion {
+                base: 0x0010_0000,
+                len: 0x0370_0000, // Kernel + 32MiB Heap (0x0010_0000..0x0380_0000)
+                kind: PhysRegionKind::KernelAndModules,
+            },
+            PhysMemRegion {
+                base: 0x0380_0000,
+                len: 0x0880_0000, // 136 MiB 可用實體 RAM (0x0380_0000..0x0C00_0000)
+                kind: PhysRegionKind::Usable,
+            },
+            PhysMemRegion {
+                base: 0x0C00_0000,
+                len: 0x0200_0000, // 32 MiB 唯讀 LBPK 啟動包視窗 (0x0C00_0000..0x0E00_0000)
+                kind: PhysRegionKind::KernelAndModules,
+            },
+            PhysMemRegion {
+                base: 0x0E00_0000,
+                len: 0x0200_0000, // 32 MiB 高位可用實體 RAM (0x0E00_0000..0x1000_0000)
+                kind: PhysRegionKind::Usable,
+            },
+        ];
+
+        let handoff = BootHandOff {
+            protocol: BootProtocolKind::FdtDirect,
+            io_bus_hint: BootIoBusHint::AutoProbe,
+            phys_strategy: PhysAccessStrategy::ScopedFixmap { slots_per_cpu: 4 },
+            memory_map: &regions,
+            framebuffer: None,
+            acpi_rsdp_phys: None,
+            dtb_phys: None,
+            font_modules: &font_mods[..font_cnt],
+            package_modules: &pkg_mods[..pkg_cnt],
+        };
+        kernel_core::kernel_main::<HexagonHal>(&handoff)
     }
 }

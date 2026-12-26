@@ -34,6 +34,10 @@ build_one_arch() {
       target="s390x-unknown-none-softfloat"
       flags="-Clink-arg=-T${LD_SCRIPT}${SEP}-Clink-arg=-zmax-page-size=4096${SEP}-Crelocation-model=static"
       ;;
+    hexagon)
+      target="hexagon-unknown-none-elf"
+      flags="-Clink-arg=-T${LD_SCRIPT}${SEP}-Clink-arg=-zmax-page-size=4096${SEP}-Crelocation-model=static"
+      ;;
     *)
       echo "Unsupported arch: $arch" >&2
       exit 1
@@ -42,10 +46,10 @@ build_one_arch() {
 
   (
     cd "$ROOT_DIR/userspace"
-    if [[ "$arch" == "s390x" ]]; then
-      CARGO_ENCODED_RUSTFLAGS="$flags" cargo build -Z build-std=core,alloc --release -p calc-pad -p net-pulse -p note-pad -p vfsd -p netd -p gpud --target "$target"
+    if [[ "$arch" == "s390x" || "$arch" == "hexagon" ]]; then
+      CARGO_ENCODED_RUSTFLAGS="$flags" cargo build -Z build-std=core,alloc --release -p calc-pad -p net-pulse -p note-pad -p vfsd -p netd -p gpud -p kmsd --target "$target"
     else
-      CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --release -p calc-pad -p net-pulse -p note-pad -p vfsd -p netd -p gpud --target "$target"
+      CARGO_ENCODED_RUSTFLAGS="$flags" cargo build --release -p calc-pad -p net-pulse -p note-pad -p vfsd -p netd -p gpud -p kmsd --target "$target"
     fi
   )
 
@@ -109,6 +113,16 @@ build_one_arch() {
     --name-zh "顯示系統服務" \
     --elf "$ROOT_DIR/userspace/target/$target/release/gpud" \
     --out "$ROOT_DIR/build/pkgs/$arch/sys-gpud.lbp"
+
+  python3 "$ROOT_DIR/build-tools/pack-lbp.py" \
+    --arch "$arch" \
+    --id "sys.kmsd" \
+    --version "1.0.0" \
+    --bin-name "kmsd.elf" \
+    --name-en "Liberate Crypto KMS Daemon" \
+    --name-zh "金鑰與加密系統服務" \
+    --elf "$ROOT_DIR/userspace/target/$target/release/kmsd" \
+    --out "$ROOT_DIR/build/pkgs/$arch/sys-kmsd.lbp"
 }
 
 pack_cross_arch_rv64_for_host() {
@@ -162,11 +176,13 @@ if [[ "$REQ_ARCH" == "all" ]]; then
   build_one_arch riscv32
   build_one_arch loongarch64
   build_one_arch s390x
+  build_one_arch hexagon
   pack_cross_arch_rv64_for_host x86_64
   pack_cross_arch_rv64_for_host aarch64
   pack_cross_arch_rv64_for_host riscv32
   pack_cross_arch_rv64_for_host loongarch64
   pack_cross_arch_rv64_for_host s390x
+  pack_cross_arch_rv64_for_host hexagon
 else
   build_one_arch "$REQ_ARCH"
   pack_cross_arch_rv64_for_host "$REQ_ARCH"

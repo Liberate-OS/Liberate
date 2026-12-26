@@ -28,3 +28,8 @@ pub use riscv32::Riscv32Hal;
 pub mod s390x;
 #[cfg(target_arch = "s390x")]
 pub use s390x::S390xHal;
+
+#[cfg(target_arch = "hexagon")]
+pub mod hexagon;
+#[cfg(target_arch = "hexagon")]
+pub use hexagon::HexagonHal;

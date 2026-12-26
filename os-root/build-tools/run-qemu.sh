@@ -70,14 +70,22 @@ case "$ARCH" in
       BIOS_MODE="0"
     fi
     ;;
+  hexagon)
+    TARGET="hexagon-unknown-none-elf"
+    KERNEL_NAME="kernel-hexagon.elf"
+    if [[ "$BIOS_MODE" == "1" ]]; then
+      echo "提示: Qualcomm Hexagon 無傳統 16-bit PC BIOS，自動以 Direct-ELF + VirtIO-MMIO 啟動。"
+      BIOS_MODE="0"
+    fi
+    ;;
   *)
-    echo "用法: [BIOS=1] $0 [x86_64 | x86_64-bios | aarch64 | riscv64 | riscv32 | loongarch64 | s390x]"
+    echo "用法: [BIOS=1] $0 [x86_64 | x86_64-bios | aarch64 | riscv64 | riscv32 | loongarch64 | s390x | hexagon]"
     exit 1
     ;;
 esac
 
 echo "==> [1/3] 編譯微核心 ($ARCH -> $TARGET)..."
-if [[ "$ARCH" == "s390x" ]]; then
+if [[ "$ARCH" == "s390x" || "$ARCH" == "hexagon" ]]; then
   cargo build -Z build-std=core,alloc --release -p kernel-boot-limine --target "$TARGET"
 else
   cargo build --release -p kernel-boot-limine --target "$TARGET"
@@ -169,6 +177,99 @@ PYPACK
     -M virt -m 256M -bios default -no-reboot \
     -kernel "$KERNEL_ELF" -rtc base=utc \
     -device "loader,file=$BOOTPACK_BIN,addr=0x8c000000,force-raw=on" \
+    ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} \
+    ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} \
+    ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} \
+    ${MMIO_GPU_ARGS[@]+"${MMIO_GPU_ARGS[@]}"} \
+    ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
+    ${EXTRA_QEMU_ARGS[@]+"${EXTRA_QEMU_ARGS[@]}"} \
+    -serial stdio
+  exit 0
+elif [[ "$ARCH" == "hexagon" ]]; then
+  mkdir -p build
+  BOOTPACK_BIN="build/hexagon-bootpack.bin"
+  echo "==> [2/3] 打包 Qualcomm Hexagon 啟動包 ($BOOTPACK_BIN: 字型 + .lbp 套件)..."
+  SKIP_CJK="${SKIP_CJK:-0}" python3 - "$BOOTPACK_BIN" << 'PYPACK'
+import glob, os, struct, sys
+
+out_path = sys.argv[1]
+skip_cjk = os.environ.get("SKIP_CJK", "0") == "1"
+
+entries = []
+font_specs = [
+    (1, "build/fonts/Inter-Regular.ttf"),
+    (2, "build/fonts/Inter-Bold.ttf"),
+    (3, "build/fonts/JetBrainsMono-Regular.ttf"),
+]
+if not skip_cjk:
+    font_specs.append((4, "build/fonts/NotoSansCJK-Regular.ttc"))
+
+for kind, fp in font_specs:
+    if os.path.isfile(fp):
+        with open(fp, "rb") as f:
+            entries.append((kind, os.path.basename(fp), f.read()))
+
+for pf in sorted(glob.glob("build/pkgs/hexagon/*.lbp")):
+    if os.path.isfile(pf):
+        with open(pf, "rb") as f:
+            entries.append((10, os.path.basename(pf), f.read()))
+
+table_end = 16 + len(entries) * 80
+body = bytearray()
+table = bytearray()
+for kind, name, data in entries:
+    while (table_end + len(body)) % 16 != 0:
+        body.append(0)
+    off = table_end + len(body)
+    nb = name.encode("utf-8")[:64]
+    rec = bytearray(80)
+    struct.pack_into("<IIII", rec, 0, kind, off, len(data), len(nb))
+    rec[16:16 + len(nb)] = nb
+    table.extend(rec)
+    body.extend(data)
+
+total = 16 + len(table) + len(body)
+assert total <= 32 * 1024 * 1024, f"hexagon bootpack exceeds 32 MiB window: {total} bytes"
+hdr = struct.pack("<4sIII", b"LBPK", 1, len(entries), total)
+with open(out_path, "wb") as out:
+    out.write(hdr)
+    out.write(table)
+    out.write(body)
+print(f"    [LBPK] Packed {out_path} ({total / 1024:.1f} KiB, {len(entries)} entries, SKIP_CJK={int(skip_cjk)})")
+PYPACK
+
+  DISPLAY_ARGS=()
+  if [[ "${NOGRAPHIC:-0}" == "1" ]]; then
+    DISPLAY_ARGS=(-display none)
+  fi
+  MMIO_INPUT_ARGS=()
+  if [[ "$VIRTIO_INPUT_MODE" == "1" ]]; then
+    MMIO_INPUT_ARGS=(-device virtio-tablet-device -device virtio-keyboard-device)
+  fi
+  MMIO_GPU_ARGS=()
+  if [[ "$VIRTIO_GPU_MODE" == "1" ]]; then
+    MMIO_GPU_ARGS=(-device virtio-gpu-device,xres=1024,yres=768)
+  fi
+  MMIO_BLK_ARGS=()
+  if [[ "$VIRTIO_BLK_MODE" == "1" ]]; then
+    mkdir -p "$(dirname "$LIBERATE_DISK_IMG")"
+    if [[ ! -f "$LIBERATE_DISK_IMG" ]]; then
+      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=32768 2>/dev/null
+      echo "[QEMU] Created persistent 16 MiB LBFS v2 VirtIO disk image: $LIBERATE_DISK_IMG"
+    fi
+    MMIO_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-device,drive=lbdisk0)
+  fi
+  MMIO_NET_ARGS=()
+  if [[ "$VIRTIO_NET_MODE" == "1" ]]; then
+    MMIO_NET_ARGS=(-netdev user,id=lbnet0 -device virtio-net-device,netdev=lbnet0)
+  fi
+
+  echo "==> [3/3] 啟動 QEMU ($ARCH - Hexagon V68 Direct-ELF + VirtIO-GPU 1024x768 桌面模式)..."
+  qemu-system-hexagon \
+    -M virt -m 256M \
+    -global virtio-mmio.force-legacy=false \
+    -kernel "$KERNEL_ELF" \
+    -device "loader,file=$BOOTPACK_BIN,addr=0x0c000000,force-raw=on" \
     ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} \
     ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} \
     ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} \

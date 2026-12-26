@@ -26,6 +26,8 @@ use abi::ipc_proto::{
     VFS_RPC_ERR_LBP_TRUNCATED, VFS_RPC_ERR_LBP_UNSUPPORTED_VER, VFS_RPC_ERR_NAME_TOO_LONG,
     VFS_RPC_ERR_NOT_A_DIR, VFS_RPC_ERR_NOT_FOUND, VFS_RPC_ERR_NOT_MOUNTED, VFS_RPC_ERR_NO_SPACE,
     GPU_IPC_MODE_READY_WAIT, GPU_IPC_MODE_REPLY_WAIT, GPU_SVC_CAP_HW_EP, GPU_SVC_CAP_RPC_EP,
+    KMS_IPC_MODE_READY_WAIT, KMS_IPC_MODE_REPLY_WAIT, KMS_SVC_CAP_RPC_EP, KMS_SVC_CAP_TEE_EP,
+    USER_KMS_RPC_SHM_SIZE, USER_KMS_RPC_SHM_VADDR, USER_KMS_SECRET_SHM_SIZE, USER_KMS_SECRET_SHM_VADDR,
     NET_IPC_MODE_READY_WAIT, NET_IPC_MODE_REPLY_WAIT, NET_SVC_CAP_NIC_EP,
     NET_SVC_CAP_RPC_EP, USER_GPU_HW_SHM_SIZE, USER_GPU_HW_SHM_VADDR, USER_GPU_RPC_SHM_SIZE,
     USER_GPU_RPC_SHM_VADDR, VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP,
@@ -82,6 +84,12 @@ pub enum ServiceTrapEvent {
         op: u16,
         arg0: u64,
         arg1: u64,
+    },
+    /// `kmsd` 透過 `KMS_SVC_CAP_TEE_EP` 請求特權安全晶片 / `VMO_SECRET_LOCKED` 封裝通道
+    KmsTeeIpcCall {
+        op: u16,
+        provider_id: u16,
+        payload_len: u32,
     },
 }
 
@@ -141,17 +149,20 @@ pub fn eval_service_syscall(
             let is_vfs_ep = args[0] == VFS_SVC_CAP_RPC_EP;
             let is_net_ep = args[0] == NET_SVC_CAP_RPC_EP;
             let is_gpu_ep = args[0] == GPU_SVC_CAP_RPC_EP;
-            if !is_vfs_ep && !is_net_ep && !is_gpu_ep {
+            let is_kms_ep = args[0] == KMS_SVC_CAP_RPC_EP;
+            if !is_vfs_ep && !is_net_ep && !is_gpu_ep && !is_kms_ep {
                 UserSyscallAction::Resume(E_BADCAP)
             } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_READY_WAIT)
                 || (is_net_ep && args[1] == NET_IPC_MODE_READY_WAIT)
                 || (is_gpu_ep && args[1] == GPU_IPC_MODE_READY_WAIT)
+                || (is_kms_ep && args[1] == KMS_IPC_MODE_READY_WAIT)
             {
                 *event_out = ServiceTrapEvent::ReadyWait;
                 UserSyscallAction::Yielded(0)
             } else if (is_vfs_ep && args[1] == VFS_IPC_MODE_REPLY_WAIT)
                 || (is_net_ep && args[1] == NET_IPC_MODE_REPLY_WAIT)
                 || (is_gpu_ep && args[1] == GPU_IPC_MODE_REPLY_WAIT)
+                || (is_kms_ep && args[1] == KMS_IPC_MODE_REPLY_WAIT)
             {
                 *event_out = ServiceTrapEvent::ReplyWait {
                     status: (args[2] as u32) as i32,
@@ -182,6 +193,13 @@ pub fn eval_service_syscall(
                     op: args[1] as u16,
                     arg0: args[2],
                     arg1: args[3],
+                };
+                UserSyscallAction::Yielded(0)
+            } else if args[0] == KMS_SVC_CAP_TEE_EP {
+                *event_out = ServiceTrapEvent::KmsTeeIpcCall {
+                    op: args[1] as u16,
+                    provider_id: args[2] as u16,
+                    payload_len: args[3] as u32,
                 };
                 UserSyscallAction::Yielded(0)
             } else {
@@ -387,6 +405,18 @@ impl HeadlessShmLayout {
             rpc_ep_id: 5,
             io_ep_id: 6,
             vmo_id_base: 0xA000,
+        }
+    }
+
+    pub const fn kmsd() -> Self {
+        Self {
+            rpc_vaddr: USER_KMS_RPC_SHM_VADDR,
+            rpc_size: USER_KMS_RPC_SHM_SIZE,
+            io_vaddr: USER_KMS_SECRET_SHM_VADDR,
+            io_size: USER_KMS_SECRET_SHM_SIZE,
+            rpc_ep_id: 7,
+            io_ep_id: 8,
+            vmo_id_base: 0xB000,
         }
     }
 }

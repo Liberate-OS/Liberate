@@ -13,7 +13,8 @@ use crate::virtio_gpu::{
 };
 use abi::branding::{RgbColor, RgbaColor};
 use kernel_hal::ArchHal;
-use services_compositor::{DirtyRegionSet, Rect, SceneBuilder};
+use services_compositor::{measure_text_width, DirtyRegionSet, Rect, SceneBuilder};
+use services_i18n::LocaleId;
 
 const XP_BLACK: RgbColor = RgbColor::rgb(0x00, 0x00, 0x00);
 
@@ -215,6 +216,92 @@ pub fn play_xp_boot_splash_transition<H: ArchHal>() {
     }
 }
 
+
+/// 依目前系統語系取得安全關機提示字串（繁體中文預設為「你現在可以放心關機」）
+#[inline]
+pub const fn safe_power_off_message(locale: LocaleId) -> &'static str {
+    match locale {
+        LocaleId::ZhHk => "你現在可以放心關機",
+        LocaleId::ZhCn => "你现在可以放心关机",
+        LocaleId::EnUs => "It is now safe to turn off your computer.",
+        LocaleId::JaJp => "コンピューターの電源を切る準備ができました",
+        LocaleId::KoKr => "이제 컴퓨터의 전원을 끄셔도 안전합니다",
+    }
+}
+
+/// 計算安全關機提示文字於畫面下方三分一處之置中起點與縮放倍率
+#[inline]
+pub fn safe_power_off_text_layout(w: u32, h: u32, msg: &str) -> (u32, u32, u8) {
+    let scale: u8 = if w >= 640 { 2 } else { 1 };
+    let measured_w = measure_text_width(msg, scale);
+    let text_w = if measured_w > 0 {
+        measured_w
+    } else {
+        estimate_text_px(msg, scale)
+    };
+    let est_line_h = 16u32 * (scale as u32);
+    let tx = w.saturating_sub(text_w) / 2;
+    let ty = (h * 2 / 3)
+        .saturating_sub(est_line_h / 2)
+        .min(h.saturating_sub(est_line_h + 24));
+    (tx, ty, scale)
+}
+
+/// 建構「你現在可以放心關機」純黑安全畫面：
+/// - 畫面上方三分一：與開機畫面完全同大小同位置之純白 `<< Liberate` 向量標誌
+/// - 畫面下方三分一：水平與垂直置中之安全關機提示文字
+pub fn build_safe_power_off_scene(scene: &mut SceneBuilder<'_>, w: u32, h: u32, locale: LocaleId) {
+    let lockup = xp_brand_lockup_rect(w, h);
+    scene.liberate_lockup(lockup, RgbaColor::rgba(0xFF, 0xFF, 0xFF, 0xFF));
+
+    let msg = safe_power_off_message(locale);
+    let (tx, ty, scale) = safe_power_off_text_layout(w, h, msg);
+    scene.text_rgba(tx, ty, scale, msg, RgbaColor::rgba(0xEC, 0xEE, 0xF5, 0xFF));
+}
+
+/// 直接向 VirtIO-GPU 或線性幀緩衝渲染「你現在可以放心關機」全畫面（供無 `sys-gpud` 時後備使用）
+#[inline(never)]
+pub fn render_safe_power_off_frame<H: ArchHal>(locale: LocaleId) -> bool {
+    let use_gpu = live_gpu_is_active();
+    let (w, h) = if use_gpu {
+        let Some(dims) = live_gpu_dimensions() else {
+            return false;
+        };
+        dims
+    } else {
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if !fbm.is_mapped() {
+            return false;
+        }
+        let info = fbm.info();
+        (info.width, info.height)
+    };
+    if w < 160 || h < 120 {
+        return false;
+    }
+
+    let mut scene = SceneBuilder::new(XP_BLACK);
+    build_safe_power_off_scene(&mut scene, w, h, locale);
+
+    let mut dirty = DirtyRegionSet::new(w, h);
+    dirty.mark_full();
+
+    if use_gpu {
+        let mut cache = WALLPAPER_CACHE.lock();
+        return present_scene_to_live_virtio_gpu::<H>(&scene, &dirty, &mut cache).is_ok();
+    }
+
+    let fbm = FRAMEBUFFER_MGR.lock();
+    if !fbm.is_mapped() {
+        return false;
+    }
+    let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
+    let mut cache = WALLPAPER_CACHE.lock();
+    scene
+        .present_dirty_with_cache(&dirty, &mut sink, &mut cache)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +325,26 @@ mod tests {
         let mut s_mid = SceneBuilder::new(XP_BLACK);
         build_xp_boot_splash_scene(&mut s_mid, 1024, 768, 7); // 中段完整 3 格
         assert!(s_mid.command_count() > s_empty.command_count());
+    }
+
+    #[test]
+    fn verify_safe_power_off_screen_upper_third_logo_and_lower_third_message() {
+        let msg = safe_power_off_message(LocaleId::ZhHk);
+        assert_eq!(msg, "你現在可以放心關機");
+
+        let lockup = xp_brand_lockup_rect(1024, 768);
+        assert_eq!(lockup.h, 92);
+        assert_eq!(lockup.y, 768 * 32 / 100);
+        assert_eq!(lockup.x, (1024 - lockup.w) / 2);
+
+        let (tx, ty, scale) = safe_power_off_text_layout(1024, 768, msg);
+        assert_eq!(scale, 2);
+        assert!(ty > lockup.y + lockup.h);
+        assert!((ty as i32 - (768 * 2 / 3) as i32).abs() <= 24);
+        assert!(tx < 1024);
+
+        let mut scene = SceneBuilder::new(XP_BLACK);
+        build_safe_power_off_scene(&mut scene, 1024, 768, LocaleId::ZhHk);
+        let _ = scene;
     }
 }

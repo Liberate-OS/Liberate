@@ -1,5 +1,6 @@
 // kernel/hal/src/lib.rs
 #![no_std]
+#![cfg_attr(target_arch = "hexagon", feature(asm_experimental_arch))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod traits;
@@ -472,6 +473,8 @@ pub(crate) fn dispatch_core_trap(event: &mut TrapEvent) -> bool {
             Riscv32Hal::advance_ip_past_trap(event);
             #[cfg(target_arch = "s390x")]
             S390xHal::advance_ip_past_trap(event);
+            #[cfg(target_arch = "hexagon")]
+            HexagonHal::advance_ip_past_trap(event);
             true
         }
         _ => false,
@@ -578,6 +581,10 @@ pub mod phys_window {
         // SAFETY: 僅刷新當前核心剛更新之單一 Fixmap 虛擬頁 TLB
         unsafe {
             core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+        }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            crate::arch::hexagon::hex_tlb_invalidate_vaddr(va as u32);
         }
         let _ = va;
     }
@@ -1183,6 +1190,8 @@ pub use arch::LoongArch64Hal;
 pub use arch::Riscv32Hal;
 #[cfg(target_arch = "s390x")]
 pub use arch::S390xHal;
+#[cfg(target_arch = "hexagon")]
+pub use arch::HexagonHal;
 pub mod virtio_mmio_pio;
 pub mod ccw_bus;
 pub mod rtc_power;

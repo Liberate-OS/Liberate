@@ -15,5 +15,5 @@ abi = { workspace = true }
 kernel-hal = { workspace = true }
 kernel-core = { workspace = true }
 
-[target.'cfg(not(any(target_arch = "riscv32", target_arch = "s390x")))'.dependencies]
+[target.'cfg(not(any(target_arch = "riscv32", target_arch = "s390x", target_arch = "hexagon")))'.dependencies]
 limine = { workspace = true }

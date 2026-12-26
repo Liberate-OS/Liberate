@@ -32,6 +32,9 @@ pub mod win32_abi;
 pub mod service_sup;
 pub mod net_sup;
 pub mod gpu_sup;
+pub mod kms_sup;
+pub mod identity_mgr;
+pub mod session_mgr;
 
 use abi::{CapPtr, PageGranularityMask, ThreadArchConfig};
 use core::fmt::{self, Write};

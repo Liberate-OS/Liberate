@@ -5,7 +5,7 @@ use crate::crypto::blake3_hash;
 use kernel_hal::sync::SpinLock;
 use kernel_hal::ArchHal;
 
-pub const MAX_IR_OPS: usize = 32;
+pub const MAX_IR_OPS: usize = 64;
 pub const MAX_GUEST_BLOCK_INSNS: usize = 16;
 pub const MAX_CACHED_TBS: usize = 16;
 pub const MAX_WATCHED_CODE_PAGES: usize = 8;
@@ -43,6 +43,8 @@ pub enum GuestIsa {
     M68k,
     /// x86 16/32-bit (DOS Real-Mode `.COM` / Legacy Win32：強 TSO 記憶體序 + 密集 SMC)
     X86Legacy,
+    /// Qualcomm Hexagon VLIW (32-bit LE：bits[15:14] 平行封包 / Duplex / `.new` 轉發)
+    HexagonVliw,
 }
 
 /// 宿主機硬體記憶體序模型（決定是否為強記憶體序客體自動插入 Acquire / Release 屏障）
@@ -74,6 +76,8 @@ impl IrReg {
     pub const R3: Self = Self(3); // 6502: SP | M68k: A7 | x86: BL/EBX
     pub const T0: Self = Self(4);
     pub const T1: Self = Self(5);
+    pub const T2: Self = Self(6);
+    pub const T3: Self = Self(7);
 
     #[inline]
     pub const fn idx(self) -> usize {
@@ -234,6 +238,8 @@ pub struct IrBlock {
     /// 半開區間結束位址 `[guest_start, guest_end)`，精確至單一 Byte
     pub guest_end: u64,
     pub guest_insn_count: u16,
+    /// VLIW 架構已解碼封包數（純量 ISA 為 0）
+    pub vliw_packet_count: u16,
     pub fences_inserted: u16,
     pub op_count: usize,
     pub ops: [IrOp; MAX_IR_OPS],
@@ -247,6 +253,7 @@ impl IrBlock {
             guest_start: start_pc,
             guest_end: start_pc,
             guest_insn_count: 0,
+            vliw_packet_count: 0,
             fences_inserted: 0,
             op_count: 0,
             ops: [IrOp::Nop; MAX_IR_OPS],
@@ -321,8 +328,9 @@ pub fn translate_guest_block(
     let mut terminated = false;
 
     while cursor < guest_window.len() && (blk.guest_insn_count as usize) < MAX_GUEST_BLOCK_INSNS {
-        // 預留至少 4 個微指令槽位確保單條客體指令（含屏障與結尾 ExitBlock）絕不溢位
-        if blk.op_count + 4 >= MAX_IR_OPS {
+        // 預留微指令槽位確保單條客體指令／VLIW 封包（含影格提交、屏障與結尾 ExitBlock）絕不溢位
+        let min_headroom = if isa == GuestIsa::HexagonVliw { 12 } else { 4 };
+        if blk.op_count + min_headroom >= MAX_IR_OPS {
             break;
         }
         let insn_pc = guest_pc + (cursor as u64);
@@ -815,6 +823,349 @@ pub fn translate_guest_block(
                     }
                 }
                 blk.guest_insn_count += 1;
+            }
+            GuestIsa::HexagonVliw => {
+                // Qualcomm Hexagon VLIW 32-bit Little-Endian 封包解析：
+                // - bits[15:14] == 0b00: Duplex（單一 32-bit 含兩條 13-bit 平行子指令，封包即止）
+                // - bits[15:14] == 0b01/0b10: 封包延續（最多 4 字組）
+                // - bits[15:14] == 0b11: 封包結束
+                #[derive(Copy, Clone)]
+                enum HexSlotOp {
+                    Nop,
+                    SetImm { dst: IrReg, imm: u8 },
+                    Mov { dst: IrReg, src: IrReg },
+                    AddImm { dst: IrReg, src: IrReg, imm: u8 },
+                    AddReg { dst: IrReg, lhs: IrReg, rhs: IrReg },
+                    LoadGp8 { dst: IrReg, addr: u32 },
+                    StoreGp8 { src: IrReg, addr: u32 },
+                    StoreGp8New { dist: usize, addr: u32 },
+                    Return,
+                    Trap,
+                }
+
+                let map_arch_reg = |r: u8, pc: u64, word: u32| -> Result<IrReg, JitError> {
+                    if r < 4 {
+                        Ok(IrReg(r))
+                    } else {
+                        Err(JitError::UnsupportedGuestOpcode {
+                            isa,
+                            pc,
+                            opcode: (word >> 16) as u16,
+                        })
+                    }
+                };
+
+                let decode_duplex_a = |sub: u16, pc: u64, word: u32| -> Result<HexSlotOp, JitError> {
+                    let top2 = (sub >> 11) & 0x3;
+                    let top3 = (sub >> 10) & 0x7;
+                    let top5 = (sub >> 8) & 0x1F;
+                    if top2 == 0b00 {
+                        // SA1_addi: 00 sssssss xxxx (Rx = add(Rx, #s7))
+                        let rx = (sub & 0xF) as u8;
+                        let s7 = ((sub >> 4) & 0x7F) as u8;
+                        let imm = if (s7 & 0x40) != 0 { s7 | 0x80 } else { s7 };
+                        let reg = map_arch_reg(rx, pc, word)?;
+                        Ok(HexSlotOp::AddImm { dst: reg, src: reg, imm })
+                    } else if top3 == 0b010 {
+                        // SA1_seti: 010 uuuuuu dddd (Rd = #u6)
+                        let rd = (sub & 0xF) as u8;
+                        let u6 = ((sub >> 4) & 0x3F) as u8;
+                        Ok(HexSlotOp::SetImm {
+                            dst: map_arch_reg(rd, pc, word)?,
+                            imm: u6,
+                        })
+                    } else if top5 == 0b10000 {
+                        // SA1_tfr: 10000 ssss dddd (Rd = Rs)
+                        let rd = (sub & 0xF) as u8;
+                        let rs = ((sub >> 4) & 0xF) as u8;
+                        Ok(HexSlotOp::Mov {
+                            dst: map_arch_reg(rd, pc, word)?,
+                            src: map_arch_reg(rs, pc, word)?,
+                        })
+                    } else if top5 == 0b10001 {
+                        // SA1_inc: 10001 ssss dddd (Rd = add(Rs, #1))
+                        let rd = (sub & 0xF) as u8;
+                        let rs = ((sub >> 4) & 0xF) as u8;
+                        Ok(HexSlotOp::AddImm {
+                            dst: map_arch_reg(rd, pc, word)?,
+                            src: map_arch_reg(rs, pc, word)?,
+                            imm: 1,
+                        })
+                    } else {
+                        Err(JitError::UnsupportedGuestOpcode {
+                            isa,
+                            pc,
+                            opcode: sub,
+                        })
+                    }
+                };
+
+                let mut slot_ops = [HexSlotOp::Nop; 4];
+                let mut slot_count = 0usize;
+                let mut pkt_words = 0usize;
+                let mut pkt_closed = false;
+
+                while pkt_words < 4 {
+                    if cursor + 4 > guest_window.len() {
+                        return Err(JitError::TruncatedInstruction { pc: insn_pc });
+                    }
+                    let word = u32::from_le_bytes([
+                        guest_window[cursor],
+                        guest_window[cursor + 1],
+                        guest_window[cursor + 2],
+                        guest_window[cursor + 3],
+                    ]);
+                    cursor += 4;
+                    pkt_words += 1;
+
+                    let pp = (word >> 14) & 0x3;
+                    if pp == 0 {
+                        // Duplex：bits[31:29] 與 bit[13] 組成 4-bit iclass，0b0011 表示 A+A
+                        if pkt_words != 1 {
+                            return Err(JitError::UnsupportedGuestOpcode {
+                                isa,
+                                pc: insn_pc,
+                                opcode: (word >> 16) as u16,
+                            });
+                        }
+                        let iclass = (((word >> 29) & 0x7) << 1) | ((word >> 13) & 0x1);
+                        if iclass != 0x3 {
+                            return Err(JitError::UnsupportedGuestOpcode {
+                                isa,
+                                pc: insn_pc,
+                                opcode: iclass as u16,
+                            });
+                        }
+                        let slot1 = ((word >> 16) & 0x1FFF) as u16;
+                        let slot0 = (word & 0x1FFF) as u16;
+                        slot_ops[0] = decode_duplex_a(slot1, insn_pc, word)?;
+                        slot_ops[1] = decode_duplex_a(slot0, insn_pc, word)?;
+                        slot_count = 2;
+                        pkt_closed = true;
+                        break;
+                    }
+
+                    let op = if (word & 0xFFFF_3FFF) == 0x7F00_0000 {
+                        // A2_nop
+                        HexSlotOp::Nop
+                    } else if (word & 0xFF20_0000) == 0x7800_0000 {
+                        // A2_tfrsi: Rd = #s16
+                        let imm16 = (((word >> 22) & 0x3) << 14)
+                            | (((word >> 16) & 0x1F) << 9)
+                            | ((word >> 5) & 0x1FF);
+                        let rd = (word & 0x1F) as u8;
+                        HexSlotOp::SetImm {
+                            dst: map_arch_reg(rd, insn_pc, word)?,
+                            imm: (imm16 & 0xFF) as u8,
+                        }
+                    } else if (word & 0xF000_0000) == 0xB000_0000 {
+                        // A2_addi: Rd = add(Rs, #s16)
+                        let imm16 = (((word >> 21) & 0x7F) << 9) | ((word >> 5) & 0x1FF);
+                        let rs = ((word >> 16) & 0x1F) as u8;
+                        let rd = (word & 0x1F) as u8;
+                        HexSlotOp::AddImm {
+                            dst: map_arch_reg(rd, insn_pc, word)?,
+                            src: map_arch_reg(rs, insn_pc, word)?,
+                            imm: (imm16 & 0xFF) as u8,
+                        }
+                    } else if (word & 0xFFE0_20E0) == 0xF300_0000 {
+                        // A2_add: Rd = add(Rs, Rt)
+                        let rs = ((word >> 16) & 0x1F) as u8;
+                        let rt = ((word >> 8) & 0x1F) as u8;
+                        let rd = (word & 0x1F) as u8;
+                        HexSlotOp::AddReg {
+                            dst: map_arch_reg(rd, insn_pc, word)?,
+                            lhs: map_arch_reg(rs, insn_pc, word)?,
+                            rhs: map_arch_reg(rt, insn_pc, word)?,
+                        }
+                    } else if (word & 0xF9E0_1800) == 0x48A0_0000 {
+                        // S2_storerbnewgp: memb(gp + #u16) = Nt.new
+                        let off16 = (((word >> 25) & 0x3) << 14)
+                            | (((word >> 16) & 0x1F) << 9)
+                            | (((word >> 13) & 0x1) << 8)
+                            | (word & 0xFF);
+                        let nt = ((word >> 8) & 0x7) as usize;
+                        let dist = nt >> 1;
+                        if dist == 0 || dist > slot_count {
+                            return Err(JitError::UnsupportedGuestOpcode {
+                                isa,
+                                pc: insn_pc,
+                                opcode: (word >> 16) as u16,
+                            });
+                        }
+                        HexSlotOp::StoreGp8New { dist, addr: off16 }
+                    } else if (word & 0xF9E0_0000) == 0x4800_0000 {
+                        // S2_storerbgp: memb(gp + #u16) = Rt
+                        let off16 = (((word >> 25) & 0x3) << 14)
+                            | (((word >> 16) & 0x1F) << 9)
+                            | (((word >> 13) & 0x1) << 8)
+                            | (word & 0xFF);
+                        let rt = ((word >> 8) & 0x1F) as u8;
+                        HexSlotOp::StoreGp8 {
+                            src: map_arch_reg(rt, insn_pc, word)?,
+                            addr: off16,
+                        }
+                    } else if (word & 0xF9E0_0000) == 0x4920_0000 {
+                        // L2_loadrubgp: Rd = memub(gp + #u16)
+                        let off16 = (((word >> 25) & 0x3) << 14)
+                            | (((word >> 16) & 0x1F) << 9)
+                            | ((word >> 5) & 0x1FF);
+                        let rd = (word & 0x1F) as u8;
+                        HexSlotOp::LoadGp8 {
+                            dst: map_arch_reg(rd, insn_pc, word)?,
+                            addr: off16,
+                        }
+                    } else if (word & 0xFFE0_3FFF) == 0x5280_0000 {
+                        // J2_jumpr Rs (e.g. jumpr r31)
+                        HexSlotOp::Return
+                    } else if (word & 0xFFFF_3C03) == 0x5400_0000 {
+                        // J2_trap0(#u8)
+                        HexSlotOp::Trap
+                    } else {
+                        return Err(JitError::UnsupportedGuestOpcode {
+                            isa,
+                            pc: insn_pc,
+                            opcode: (word >> 16) as u16,
+                        });
+                    };
+
+                    slot_ops[slot_count] = op;
+                    slot_count += 1;
+                    if pp == 3 {
+                        pkt_closed = true;
+                        break;
+                    }
+                }
+
+                if !pkt_closed {
+                    return Err(JitError::TruncatedInstruction { pc: insn_pc });
+                }
+
+                // 階段 A：所有平行計算與讀取先寫入封包專屬影格 T0..T3（嚴格讀取封包前舊值）
+                let mut shadow_dst: [Option<IrReg>; 4] = [None; 4];
+                let mut pkt_exit: Option<BlockExitReason> = None;
+
+                for idx in 0..slot_count {
+                    let shadow = IrReg(4 + (idx as u8));
+                    match slot_ops[idx] {
+                        HexSlotOp::Nop => {}
+                        HexSlotOp::SetImm { dst, imm } => {
+                            blk.push(IrOp::LoadImm8 {
+                                dst: shadow,
+                                imm,
+                                update_zn: false,
+                            })?;
+                            shadow_dst[idx] = Some(dst);
+                        }
+                        HexSlotOp::Mov { dst, src } => {
+                            blk.push(IrOp::Move8 {
+                                dst: shadow,
+                                src,
+                                update_zn: false,
+                            })?;
+                            shadow_dst[idx] = Some(dst);
+                        }
+                        HexSlotOp::AddImm { dst, src, imm } => {
+                            blk.push(IrOp::AddImm8 {
+                                dst: shadow,
+                                src,
+                                imm,
+                                update_flags: false,
+                            })?;
+                            shadow_dst[idx] = Some(dst);
+                        }
+                        HexSlotOp::AddReg { dst, lhs, rhs } => {
+                            blk.push(IrOp::Add8 {
+                                dst: shadow,
+                                lhs,
+                                rhs,
+                                update_flags: false,
+                            })?;
+                            shadow_dst[idx] = Some(dst);
+                        }
+                        HexSlotOp::LoadGp8 { dst, addr } => {
+                            blk.push(IrOp::LoadGuest8 {
+                                dst: shadow,
+                                guest_addr: addr,
+                                update_zn: false,
+                            })?;
+                            if need_barriers {
+                                blk.push(IrOp::Fence {
+                                    kind: FenceKind::LoadAcquire,
+                                })?;
+                            }
+                            shadow_dst[idx] = Some(dst);
+                        }
+                        HexSlotOp::StoreGp8 { .. } | HexSlotOp::StoreGp8New { .. } => {}
+                        HexSlotOp::Return => {
+                            pkt_exit = Some(BlockExitReason::GuestReturn);
+                        }
+                        HexSlotOp::Trap => {
+                            pkt_exit = Some(BlockExitReason::GuestTrap);
+                        }
+                    }
+                }
+
+                // 階段 B：執行記憶體寫入（一般寫入讀舊暫存器；`.new` 寫入直接取生產者影格新值）
+                for idx in 0..slot_count {
+                    match slot_ops[idx] {
+                        HexSlotOp::StoreGp8 { src, addr } => {
+                            if need_barriers {
+                                blk.push(IrOp::Fence {
+                                    kind: FenceKind::StoreRelease,
+                                })?;
+                            }
+                            blk.push(IrOp::StoreGuest8 {
+                                src,
+                                guest_addr: addr,
+                            })?;
+                        }
+                        HexSlotOp::StoreGp8New { dist, addr } => {
+                            let producer_idx = idx - dist;
+                            if shadow_dst[producer_idx].is_none() {
+                                return Err(JitError::UnsupportedGuestOpcode {
+                                    isa,
+                                    pc: insn_pc,
+                                    opcode: 0x48A0,
+                                });
+                            }
+                            let producer_shadow = IrReg(4 + (producer_idx as u8));
+                            if need_barriers {
+                                blk.push(IrOp::Fence {
+                                    kind: FenceKind::StoreRelease,
+                                })?;
+                            }
+                            blk.push(IrOp::StoreGuest8 {
+                                src: producer_shadow,
+                                guest_addr: addr,
+                            })?;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 階段 C：封包結尾原子提交全部影格結果回架構暫存器 R0..R3
+                for idx in 0..slot_count {
+                    if let Some(dst) = shadow_dst[idx] {
+                        blk.push(IrOp::Move8 {
+                            dst,
+                            src: IrReg(4 + (idx as u8)),
+                            update_zn: false,
+                        })?;
+                    }
+                }
+
+                blk.guest_insn_count += slot_count as u16;
+                blk.vliw_packet_count += 1;
+
+                if let Some(reason) = pkt_exit {
+                    blk.push(IrOp::ExitBlock {
+                        next_pc: guest_pc + (cursor as u64),
+                        reason,
+                    })?;
+                    terminated = true;
+                    break;
+                }
             }
         }
     }
@@ -1470,6 +1821,97 @@ mod tests {
         execute_ir_block_reference(&ir0_v2, &mut cpu, &mut guest_ram, |_, _| {}).unwrap();
         assert_eq!(cpu.regs[0], 0x77);
 
+        cache.reset();
+    }
+
+    #[test]
+    fn verify_step17x1b_hexagon_vliw_packet_duplex_dotnew_and_smc() {
+        // 使用 LLVM 1.102.0-nightly 針對 hexagon-unknown-none-elf 實測組譯之真實 VLIW 機器碼字組：
+        // P0 [0x0100..0x0104] Duplex: { r0 = #0x12; r1 = #0x34 }                    -> 0x2920_2b41
+        // P1 [0x0104..0x0108] Duplex: { r0 = r1; r1 = r0 } (平行無污染交換)          -> 0x3010_3001
+        // P2 [0x0108..0x010C] Duplex: { r0 = add(r0, #5); r2 = add(r0, #1) }        -> 0x2050_3102
+        // P3 [0x010C..0x0114] 2-word: { r0 = add(r0, #3); memb(gp+#0x300) = r0.new } -> 0xb000_4060, 0x48a1_e200
+        // P4 [0x0114..0x0118] 1-word: { memb(gp+#0x301) = r1 }                      -> 0x4801_e101
+        // P5 [0x0118..0x011C] 1-word: { r2 = memub(gp+#0x300) }                     -> 0x4921_e002
+        // P6 [0x011C..0x0120] 1-word: { r0 = add(r0, r1) }                          -> 0xf300_c100 (pp=11)
+        // P7 [0x0120..0x0124] 1-word: { jumpr r31 }                                 -> 0x529f_c000
+        let hex_words: [u32; 9] = [
+            0x2920_2b41,
+            0x3010_3001,
+            0x2050_3102,
+            0xb000_4060,
+            0x48a1_e200,
+            0x4801_e101,
+            0x4921_e002,
+            0xf300_c100,
+            0x529f_c000,
+        ];
+
+        let mut guest_ram = [0u8; 1024];
+        for (i, w) in hex_words.iter().enumerate() {
+            let off = 0x0100 + i * 4;
+            guest_ram[off..off + 4].copy_from_slice(&w.to_le_bytes());
+        }
+
+        // 1) 在弱記憶體序宿主啟用 TSO 屏障驗證
+        let blk = translate_guest_block(
+            GuestIsa::HexagonVliw,
+            0x0100,
+            &guest_ram[0x0100..0x0130],
+            HostMemoryModel::WeaklyOrdered,
+            true,
+        )
+        .expect("Hexagon VLIW translate failed");
+        assert_eq!(blk.vliw_packet_count, 8);
+        assert_eq!(blk.guest_insn_count, 12); // 2+2+2+2+1+1+1+1
+        assert_eq!(blk.guest_byte_len(), 36);
+        assert_eq!(blk.fences_inserted, 3); // 2 stores (StoreRelease) + 1 load (LoadAcquire)
+
+        let mut st = GuestCpuState::new(0x0100);
+        let exit = execute_ir_block_reference(&blk, &mut st, &mut guest_ram, |_, _| {}).unwrap();
+        assert_eq!(exit, BlockExitReason::GuestReturn);
+        // 驗證：
+        // - P0 -> r0=0x12, r1=0x34
+        // - P1 平行交換 -> r0=0x34, r1=0x12
+        // - P2 平行舊值讀取 -> r0=0x39, r2=0x35 (非 0x3A)
+        // - P3 `.new` 轉發 -> r0=0x3C，且 mem[0x300] 收到新值 0x3C
+        // - P4 -> mem[0x301] = 0x12
+        // - P5 -> r2 = mem[0x300] = 0x3C
+        // - P6 -> r0 = 0x3C + 0x12 = 0x4E
+        assert_eq!(guest_ram[0x0300], 0x3C, ".new store must observe post-ALU value 0x3C");
+        assert_eq!(guest_ram[0x0301], 0x12, "regular store must observe swapped r1=0x12");
+        assert_eq!(st.regs[0], 0x4E);
+        assert_eq!(st.regs[1], 0x12);
+        assert_eq!(st.regs[2], 0x3C);
+
+        // 2) trap0(#1) 基本區塊退出測試 (0x5400_c004)
+        let trap_word: u32 = 0x5400_c004;
+        guest_ram[0x0200..0x0204].copy_from_slice(&trap_word.to_le_bytes());
+        let trap_blk = translate_guest_block(
+            GuestIsa::HexagonVliw,
+            0x0200,
+            &guest_ram[0x0200..0x0208],
+            HostMemoryModel::StrongTso,
+            false,
+        )
+        .expect("Hexagon trap0 translate failed");
+        assert_eq!(trap_blk.vliw_packet_count, 1);
+        assert_eq!(trap_blk.fences_inserted, 0);
+        let mut st_trap = GuestCpuState::new(0x0200);
+        assert_eq!(
+            execute_ir_block_reference(&trap_blk, &mut st_trap, &mut guest_ram, |_, _| {}).unwrap(),
+            BlockExitReason::GuestTrap
+        );
+
+        // 3) 驗證跨字組 VLIW 封包之 SMC 單 Byte 失效：改寫 P3 第二個字組 (0x0111) 必須使整塊 TB 失效且不波及同頁 0x0200
+        let mut cache = JIT_SMC_CACHE.lock();
+        let _ = cache.install_block(&blk, 0x0100, 128).unwrap();
+        let trap_meta = cache.install_block(&trap_blk, 0x0200, 32).unwrap();
+        let hit = cache.on_guest_write_fault(0x0111, 1);
+        assert_eq!(hit.invalidated_tbs, 1);
+        assert_eq!(hit.preserved_tbs_on_page, 1);
+        assert!(cache.lookup(GuestIsa::HexagonVliw, 0x0100).is_none());
+        assert_eq!(cache.lookup(GuestIsa::HexagonVliw, 0x0200), Some(trap_meta));
         cache.reset();
     }
 }

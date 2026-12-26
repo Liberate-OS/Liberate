@@ -33,6 +33,8 @@ pub const DEFAULT_TASKBAR_ORDER_LEN: u8 = 4;
 const SLOT_HDR_LEN: usize = 80;
 const RECORD_WIRE_LEN_V1: usize = 160;
 const RECORD_WIRE_LEN: usize = 192;
+pub const USER_PROFILE_MAGIC: [u8; 8] = *b"LBUP0001";
+pub const USER_PROFILE_BLOB_BYTES: usize = 8 + RECORD_WIRE_LEN + 32;
 pub const MAX_VFS_BLOB_LEN: usize = 1024;
 const MAX_PLAINTEXT_LEN: usize = RECORD_WIRE_LEN + 2 + MAX_VFS_BLOB_LEN;
 
@@ -173,6 +175,85 @@ impl PersistedSystemRecord {
         self.lang_profile = settings.language_profile();
         self.visual_effects = personalization.visual_effects;
         self.clock_show_seconds = personalization.show_seconds_on_clock;
+    }
+
+    /// 將單一使用者之個人設定 Profile 以 (volume_key, principal_id) 綁定加密並附上 BLAKE3 完整性標籤
+    pub fn seal_user_profile_bytes(
+        &self,
+        volume_key: &[u8; 32],
+        principal_id: &[u8; 16],
+    ) -> [u8; USER_PROFILE_BLOB_BYTES] {
+        let mut plain = [0u8; RECORD_WIRE_LEN];
+        self.encode_fixed(&mut plain);
+
+        let mut blob = [0u8; USER_PROFILE_BLOB_BYTES];
+        blob[0..8].copy_from_slice(&USER_PROFILE_MAGIC);
+
+        let mut ct = [0u8; RECORD_WIRE_LEN];
+        let mut blk_in = [0u8; 64];
+        blk_in[0..32].copy_from_slice(volume_key);
+        blk_in[32..48].copy_from_slice(principal_id);
+        blk_in[48..56].copy_from_slice(&USER_PROFILE_MAGIC);
+        for chunk_idx in 0..(RECORD_WIRE_LEN / 32) {
+            blk_in[56..64].copy_from_slice(&(chunk_idx as u64).to_le_bytes());
+            let ks = crate::crypto::blake3_hash(&blk_in);
+            let off = chunk_idx * 32;
+            for i in 0..32 {
+                ct[off + i] = plain[off + i] ^ ks[i];
+            }
+        }
+        blob[8..8 + RECORD_WIRE_LEN].copy_from_slice(&ct);
+
+        let mut mac_in = [0u8; 32 + 16 + 8 + RECORD_WIRE_LEN];
+        mac_in[0..32].copy_from_slice(volume_key);
+        mac_in[32..48].copy_from_slice(principal_id);
+        mac_in[48..56].copy_from_slice(&USER_PROFILE_MAGIC);
+        mac_in[56..].copy_from_slice(&ct);
+        let tag = crate::crypto::blake3_hash(&mac_in);
+        blob[8 + RECORD_WIRE_LEN..].copy_from_slice(&tag);
+        blob
+    }
+
+    /// 驗證標籤並解封單一使用者獨立 Profile（金鑰或主體不符／遭篡改時回傳 None）
+    pub fn unseal_user_profile_bytes(
+        blob: &[u8],
+        volume_key: &[u8; 32],
+        principal_id: &[u8; 16],
+    ) -> Option<Self> {
+        if blob.len() != USER_PROFILE_BLOB_BYTES || blob[0..8] != USER_PROFILE_MAGIC {
+            return None;
+        }
+        let ct = &blob[8..8 + RECORD_WIRE_LEN];
+        let stored_tag = &blob[8 + RECORD_WIRE_LEN..];
+
+        let mut mac_in = [0u8; 32 + 16 + 8 + RECORD_WIRE_LEN];
+        mac_in[0..32].copy_from_slice(volume_key);
+        mac_in[32..48].copy_from_slice(principal_id);
+        mac_in[48..56].copy_from_slice(&USER_PROFILE_MAGIC);
+        mac_in[56..].copy_from_slice(ct);
+        let expected_tag = crate::crypto::blake3_hash(&mac_in);
+        let mut diff = 0u8;
+        for i in 0..32 {
+            diff |= expected_tag[i] ^ stored_tag[i];
+        }
+        if diff != 0 {
+            return None;
+        }
+
+        let mut plain = [0u8; RECORD_WIRE_LEN];
+        let mut blk_in = [0u8; 64];
+        blk_in[0..32].copy_from_slice(volume_key);
+        blk_in[32..48].copy_from_slice(principal_id);
+        blk_in[48..56].copy_from_slice(&USER_PROFILE_MAGIC);
+        for chunk_idx in 0..(RECORD_WIRE_LEN / 32) {
+            blk_in[56..64].copy_from_slice(&(chunk_idx as u64).to_le_bytes());
+            let ks = crate::crypto::blake3_hash(&blk_in);
+            let off = chunk_idx * 32;
+            for i in 0..32 {
+                plain[off + i] = ct[off + i] ^ ks[i];
+            }
+        }
+        Some(Self::decode_wire(&plain))
     }
 
     fn encode_fixed(&self, out: &mut [u8; RECORD_WIRE_LEN]) {
@@ -758,6 +839,41 @@ pub fn live_commit_persisted_state<H: ArchHal>(
 ) -> Result<(u32, u64), DiskPersistError> {
     let mut dev = LiveVirtioBlkIo::<H>::new();
     commit_record_atomic_to_disk(&mut dev, &DEFAULT_DISK_VOLUME_KEY, record, vfs_blob)
+}
+
+/// 動態卷金鑰載入（優先以 `sys-kmsd` 派生金鑰解封；若遇舊版磁碟則透明回退至出廠種子並於下次落盤自動轉鑰）
+pub fn load_latest_record_with_key_fallback<D: BlockDeviceIo>(
+    dev: &mut D,
+    primary_key: &[u8; 32],
+    vfs_blob_out: Option<&mut [u8]>,
+) -> Result<LoadedSlotInfo, DiskPersistError> {
+    if primary_key == &DEFAULT_DISK_VOLUME_KEY {
+        return load_latest_record_from_disk(dev, primary_key, vfs_blob_out);
+    }
+    match load_latest_record_from_disk(dev, primary_key, None) {
+        Ok(_) => load_latest_record_from_disk(dev, primary_key, vfs_blob_out),
+        Err(DiskPersistError::NoValidSlotFound) => {
+            load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, vfs_blob_out)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn live_load_persisted_state_with_key<H: ArchHal>(
+    volume_key: &[u8; 32],
+    vfs_blob_out: Option<&mut [u8]>,
+) -> Result<LoadedSlotInfo, DiskPersistError> {
+    let mut dev = LiveVirtioBlkIo::<H>::new();
+    load_latest_record_with_key_fallback(&mut dev, volume_key, vfs_blob_out)
+}
+
+pub fn live_commit_persisted_state_with_key<H: ArchHal>(
+    volume_key: &[u8; 32],
+    record: &PersistedSystemRecord,
+    vfs_blob: &[u8],
+) -> Result<(u32, u64), DiskPersistError> {
+    let mut dev = LiveVirtioBlkIo::<H>::new();
+    commit_record_atomic_to_disk(&mut dev, volume_key, record, vfs_blob)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

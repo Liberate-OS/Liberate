@@ -10,10 +10,10 @@ Liberate is a operating system. It manages hardware, system resources, and provi
 
 ## System Requirements for Installation
 
-* Only for reference, to be detailed after the initial build being completed.
+* Only for reference, to be detailed after the initial build is completed.
 
 ### CPU:
-* 300 MHz or faster 32-bit x86, ARM, RISC-V, LoongArch, PowerPC, MIPS, SPARC or 64-bit S390X CPU
+* 300 MHz or faster 32-bit x86, ARM, RISC-V, LoongArch, PowerPC, MIPS, SPARC, 64-bit IBM Z (S390X) CPU or Qualcomm Hexagon NPU
 * 1 GHz CPU is recommended for advanced graphics effects
 * 64-bit CPU is recommended
 * Dual-core or above is recommended for daily use

@@ -893,6 +893,7 @@ pub fn run_boot_framebuffer_bringup<H: ArchHal, A: FrameAllocator>(
         3 => "riscv64",
         9 => "loongarch64",
             6 => "riscv32",
+        15 => "hexagon",
         _ => "mock",
     };
 

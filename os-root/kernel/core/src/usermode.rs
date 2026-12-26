@@ -526,6 +526,42 @@ const S390X_USER_PAGER: &[u8] = &[
     0xA7, 0xF4, 0x00, 0x00,             // j     .
 ];
 
+/// Qualcomm Hexagon V68 User-Mode Payload A：User Stack memw + DebugPing(16) -> ThreadSetDualTls(3) -> ThreadExit(2)
+const HEXAGON_PROG_A_WORDS: &[u32] = &[
+    0xBFFD_FE1D, 0x0000_404C, 0x7800_C6E1, 0xA19D_C100, 0x919D_C001,
+    0x0000_4400, 0x7800_C000, 0x7800_C206, 0x5400_C004, 0xA19D_C000,
+    0x7060_C001, 0x0000_41DE, 0x7800_C100, 0x7800_C066, 0x5400_C004,
+    0x919D_C000, 0x7800_C046, 0x5400_C004, 0x5800_C000,
+];
+
+/// Qualcomm Hexagon V68 User-Mode Payload B：越權讀取 U=0 Supervisor 頁 0x00C0_0042
+const HEXAGON_PROG_B_WORDS: &[u32] = &[
+    0x000C_4001, 0x7800_C041, 0x9121_C000, 0x5800_C000,
+];
+
+/// Qualcomm Hexagon V68 Step 6C Retro Client（wire32 client_fault_ep = 0x0001_0000）
+const HEXAGON_RETRO_CLIENT_WORDS: &[u32] = &[
+    0x0000_4400, 0x7800_C000, 0x7800_C001, 0x7800_C1A6, 0x5400_C004,
+    0x0000_4194, 0x7800_C050, 0x7800_C851, 0x9131_C012, 0x7800_C013,
+    0x7800_CB74, 0xA113_D400, 0x9133_C015, 0x8C10_D050, 0x8C15_C855,
+    0xF130_D500, 0xF120_D200, 0x7800_C046, 0x5400_C004, 0x5800_C000,
+];
+
+/// Qualcomm Hexagon V68 Step 6C User-Mode Pager
+const HEXAGON_USER_PAGER_WORDS: &[u32] = &[
+    0x0000_4440, 0x7800_C010, 0x7070_C000, 0x7800_C021, 0x7800_C106,
+    0x5400_C004, 0x8C00_CC31, 0x8C11_CC51, 0xF331_C012, 0x7800_C020,
+    0x7800_C001, 0x7800_C146, 0x5400_C004, 0x7060_C013, 0x0005_4000,
+    0x7800_C014, 0xB010_C020, 0x7073_C001, 0x7074_C002, 0x0000_4040,
+    0x7800_C003, 0x7800_C064, 0x7800_C005, 0x7800_C166, 0x5400_C004,
+    0xF314_D215, 0x7800_D4B6, 0xA115_D600, 0xB010_C040, 0x7073_C001,
+    0x7071_C002, 0x0000_4040, 0x7800_C003, 0x7800_C064, 0x7800_C005,
+    0x7800_C166, 0x5400_C004, 0xB010_C020, 0x7074_C001, 0x7800_C186,
+    0x5400_C004, 0x7070_C000, 0x7800_C001, 0x7800_C002, 0x7800_C003,
+    0x7800_C004, 0x7800_C005, 0x7800_C126, 0x5400_C004, 0x7800_C000,
+    0x7800_C046, 0x5400_C004, 0x5800_C000,
+];
+
 fn load_arch_payloads<H: ArchHal>(
     code_a_paddr: PhysAddr,
     code_b_paddr: PhysAddr,
@@ -540,6 +576,7 @@ fn load_arch_payloads<H: ArchHal>(
             6 => write_words_le(buf, RISCV32_PROG_A_WORDS),
             9 => write_words_le(buf, LOONGARCH64_PROG_A_WORDS),
             10 => buf[..S390X_PROG_A.len()].copy_from_slice(S390X_PROG_A),
+            15 => write_words_le(buf, HEXAGON_PROG_A_WORDS),
             _ => {}
         }
     })?;
@@ -552,6 +589,7 @@ fn load_arch_payloads<H: ArchHal>(
             6 => write_words_le(buf, RISCV32_PROG_B_WORDS),
             9 => write_words_le(buf, LOONGARCH64_PROG_B_WORDS),
             10 => buf[..S390X_PROG_B.len()].copy_from_slice(S390X_PROG_B),
+            15 => write_words_le(buf, HEXAGON_PROG_B_WORDS),
             _ => {}
         }
     })?;
@@ -609,7 +647,7 @@ fn decode_cap_wire32(wire: u64) -> u64 {
 }
 
 fn hardware_syscall_bridge<H: ArchHal>(nr: u64, mut args: [u64; 6]) -> UserSyscallAction {
-    let is_cap_wire32 = H::user_code_arch_id() == 6;
+    let is_cap_wire32 = matches!(H::user_code_arch_id(), 6 | 15);
     let sid = SyscallId::from_raw(nr);
     if is_cap_wire32 {
         match sid {
@@ -1119,6 +1157,7 @@ fn load_step6c_payloads<H: ArchHal>(
             6 => write_words_le(buf, RISCV32_RETRO_CLIENT_WORDS),
             9 => write_words_le(buf, LOONGARCH64_RETRO_CLIENT_WORDS),
             10 => buf[..S390X_RETRO_CLIENT.len()].copy_from_slice(S390X_RETRO_CLIENT),
+            15 => write_words_le(buf, HEXAGON_RETRO_CLIENT_WORDS),
             _ => {}
         }
     })?;
@@ -1131,6 +1170,7 @@ fn load_step6c_payloads<H: ArchHal>(
             6 => write_words_le(buf, RISCV32_USER_PAGER_WORDS),
             9 => write_words_le(buf, LOONGARCH64_USER_PAGER_WORDS),
             10 => buf[..S390X_USER_PAGER.len()].copy_from_slice(S390X_USER_PAGER),
+            15 => write_words_le(buf, HEXAGON_USER_PAGER_WORDS),
             _ => {}
         }
     })?;

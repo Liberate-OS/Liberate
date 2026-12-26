@@ -1,6 +1,7 @@
 //! Liberate User-Space 原生開發套件（`#![no_std]`）
 
 #![no_std]
+#![cfg_attr(target_arch = "hexagon", feature(asm_experimental_arch))]
 
 extern crate alloc;
 
@@ -8,6 +9,7 @@ pub mod fs;
 pub mod heap;
 pub mod input;
 pub mod gpu_service;
+pub mod kms_service;
 pub mod net_service;
 pub mod service;
 pub mod socket;
@@ -22,6 +24,7 @@ pub use input::{
     KEY_RIGHT, KEY_TAB, KEY_UP, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 pub use gpu_service::*;
+pub use kms_service::*;
 pub use net_service::*;
 pub use service::*;
 pub use socket::*;

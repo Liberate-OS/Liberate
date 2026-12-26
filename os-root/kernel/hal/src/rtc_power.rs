@@ -283,8 +283,9 @@ mod arch_rtc_power {
                 outw(0x0604, 0x2000);
                 outw(0xB004, 0x2000);
                 outw(0x4004, 0x3400);
-                loop {
-                    asm!("cli; hlt", options(nomem, nostack));
+                // Hardware auto power-off unavailable fallback: wait briefly then return for safe power-off screen
+                for _ in 0..200_000u32 {
+                    core::hint::spin_loop();
                 }
             },
             SystemPowerAction::Reboot => unsafe {
@@ -329,6 +330,12 @@ mod arch_rtc_power {
         };
         unsafe {
             asm!("hvc #0", inout("x0") fid => _, options(nomem, nostack));
+            if action == SystemPowerAction::Shutdown {
+                for _ in 0..200_000u32 {
+                    core::hint::spin_loop();
+                }
+                return;
+            }
             loop {
                 asm!("wfi", options(nomem, nostack));
             }
@@ -381,6 +388,12 @@ mod arch_rtc_power {
         let pslot = POWER_MMIO_SLOT.load(Ordering::Acquire);
         if pslot != usize::MAX {
             crate::virtio_mmio_pio::mmio_write_u32(pslot, 0x00, sifive_code);
+        }
+        if action == SystemPowerAction::Shutdown {
+            for _ in 0..200_000u32 {
+                core::hint::spin_loop();
+            }
+            return;
         }
         unsafe {
             loop {
@@ -455,6 +468,12 @@ mod arch_rtc_power {
                 );
                 core::ptr::write_volatile(p, sifive_code);
             }
+        }
+        if action == SystemPowerAction::Shutdown {
+            for _ in 0..200_000u32 {
+                core::hint::spin_loop();
+            }
+            return;
         }
         unsafe {
             loop {
@@ -538,8 +557,8 @@ mod arch_rtc_power {
                 );
                 core::ptr::write_volatile(ptr, 0x34); // SLP_EN | SLP_TYP=5 (S5)
                 asm!("dbar 0", options(nostack));
-                loop {
-                    asm!("idle 0", options(nomem, nostack));
+                for _ in 0..200_000u32 {
+                    core::hint::spin_loop();
                 }
             },
             SystemPowerAction::Reboot => unsafe {
@@ -596,9 +615,13 @@ mod arch_rtc_power {
         None
     }
 
-    pub fn execute_power_action(_action: SystemPowerAction) {
-        loop {
-            core::hint::spin_loop();
+    pub fn execute_power_action(action: SystemPowerAction) {
+        match action {
+            // 無硬體自動斷電控制器（如 Qualcomm Hexagon / 無 ACPI 平台）：立即返回由核心呈現「你現在可以放心關機」畫面
+            SystemPowerAction::Shutdown | SystemPowerAction::None => {}
+            SystemPowerAction::Reboot => loop {
+                core::hint::spin_loop();
+            },
         }
     }
 }

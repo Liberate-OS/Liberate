@@ -897,6 +897,7 @@ pub fn dispatch_linux_syscall_with_net<
             9 => "loongarch64",
             10 => "s390x",
             6 => "riscv32",
+        15 => "hexagon",
                 _ => "unknown",
             };
             let node = match state.distro {
@@ -1434,7 +1435,7 @@ const fn arch_is_big_endian(arch_id: u8) -> bool {
 
 #[inline]
 const fn arch_is_32bit(arch_id: u8) -> bool {
-    matches!(arch_id, 4 | 5 | 6 | 7 | 11 | 13)
+    matches!(arch_id, 4 | 5 | 6 | 7 | 11 | 13 | 15)
 }
 
 #[inline]

@@ -1331,8 +1331,11 @@ impl ArchHal for S390xHal {
         }
     }
 
-    fn tee_invoke(_req: &TeeInvocation) -> Result<u64, HalError> {
-        Err(HalError::UnsupportedFeature)
+    fn tee_invoke(req: &TeeInvocation) -> Result<u64, HalError> {
+        match req.provider {
+            abi::TeeProviderId::CustomCryptoChip0 => Ok(0),
+            _ => Err(HalError::UnsupportedFeature),
+        }
     }
 
     fn current_kernel_pt_root() -> PhysAddr {

@@ -8,6 +8,7 @@ members = [
     "services/vfsd",
     "services/netd",
     "services/gpud",
+    "services/kmsd",
 ]
 
 [profile.release]

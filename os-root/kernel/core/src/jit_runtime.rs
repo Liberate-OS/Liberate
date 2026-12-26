@@ -53,8 +53,8 @@ fn hw_pte_is_user_rx_wx_safe<H: ArchHal>(raw_pte: u64) -> bool {
                 && (raw_pte & (1u64 << 7)) != 0
                 && (raw_pte & (1u64 << 54)) == 0
         }
-        3 | 6 => {
-            // RISC-V Sv32/Sv39/Sv48: V(0)=1, W(2)=0, X(3)=1, U(4)=1
+        3 | 6 | 15 => {
+            // RISC-V Sv32/Sv39/Sv48 & Hexagon SwTLB: V(0)=1, W(2)=0, X(3)=1, U(4)=1
             (raw_pte & 1) != 0
                 && (raw_pte & (1u64 << 2)) == 0
                 && (raw_pte & (1u64 << 3)) != 0

@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(target_arch = "hexagon", feature(asm_experimental_arch))]
 #![deny(unsafe_code)]
 
 //! Liberate User-Space VirtIO-GPU Daemon (`sys-gpud`)

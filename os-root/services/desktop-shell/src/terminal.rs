@@ -119,6 +119,10 @@ pub enum VfsShellOp {
     VfsRevokeTerm,
     OpenAppTerm,
     ImeTerm,
+    KmsStatTerm,
+    KmsCrashTerm,
+    KmsCmdTerm,
+    IdentityCmdTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -360,6 +364,13 @@ impl HistorySlot {
 }
 
 /// 內建終端機完整狀態機（滾動緩衝、即時編輯列、雙 Shift 解碼、歷史紀錄與 `/tmp` 暫存 VFS）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SecretPromptMode {
+    None,
+    DevModeEnable,
+}
+
+#[derive(Clone)]
 pub struct TerminalState {
     lines: [TermLine; MAX_TERM_LINES],
     line_count: usize,
@@ -374,6 +385,10 @@ pub struct TerminalState {
     cwd: [u8; MAX_TERM_VFS_PATH],
     cwd_len: usize,
     pending_vfs_req: Option<VfsShellRequest>,
+    secret_mode: SecretPromptMode,
+    secret_buf: [u8; 48],
+    secret_len: usize,
+    secret_mask: [u8; 48],
 }
 
 impl Default for TerminalState {
@@ -382,8 +397,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 42] = [
-    "help", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 59] = [
+    "help", "sessions", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff",
 ];
@@ -404,6 +419,10 @@ impl TerminalState {
             cwd: { let mut b = [0u8; MAX_TERM_VFS_PATH]; b[0] = b'/'; b },
             cwd_len: 1,
             pending_vfs_req: None,
+            secret_mode: SecretPromptMode::None,
+            secret_buf: [0u8; 48],
+            secret_len: 0,
+            secret_mask: [b'*'; 48],
         };
         st.push_text(TermLineTone::Accent, "Liberate Interactive Shell (LB Kernel)");
         st.push_text(
@@ -459,6 +478,36 @@ impl TerminalState {
 
     pub fn input_str(&self) -> &str {
         core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("")
+    }
+
+    pub fn is_secret_prompt_active(&self) -> bool {
+        self.secret_mode != SecretPromptMode::None
+    }
+
+    pub fn prompt_prefix(&self) -> &'static str {
+        match self.secret_mode {
+            SecretPromptMode::None => "lb@liberate:~$ ",
+            SecretPromptMode::DevModeEnable => "Password: ",
+        }
+    }
+
+    /// 供介面繪製使用之當前輸入字串（密碼輸入模式下僅回傳遮罩 `*`，絕不回顯明文）
+    pub fn display_input_str(&self) -> &str {
+        match self.secret_mode {
+            SecretPromptMode::None => self.input_str(),
+            SecretPromptMode::DevModeEnable => {
+                let n = self.secret_len.min(self.secret_mask.len());
+                core::str::from_utf8(&self.secret_mask[..n]).unwrap_or("")
+            }
+        }
+    }
+
+    fn scrub_secret_buf(&mut self) {
+        for b in self.secret_buf.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.secret_len = 0;
     }
 
     pub fn clear_output(&mut self) {
@@ -616,6 +665,54 @@ impl TerminalState {
             return TerminalKeyOutcome::Ignored;
         }
 
+        if self.secret_mode != SecretPromptMode::None {
+            let shift = self.left_shift || self.right_shift || (modifiers & 0x01) != 0;
+            return match keycode {
+                KEY_ENTER | KEY_KPENTER => {
+                    let slen = self.secret_len.min(self.secret_buf.len());
+                    let mut masked = TermLine::with_tone(TermLineTone::Muted);
+                    let _ = core::fmt::Write::write_str(&mut masked, "Password: ");
+                    for _ in 0..slen {
+                        let _ = core::fmt::Write::write_str(&mut masked, "*");
+                    }
+                    self.push_line(masked);
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::IdentityCmdTerm,
+                        "dev-mode-enable",
+                        &self.secret_buf[..slen],
+                    ));
+                    self.scrub_secret_buf();
+                    self.secret_mode = SecretPromptMode::None;
+                    TerminalKeyOutcome::Redraw
+                }
+                KEY_BACKSPACE => {
+                    if self.secret_len > 0 {
+                        self.secret_len -= 1;
+                        self.secret_buf[self.secret_len] = core::hint::black_box(0u8);
+                        TerminalKeyOutcome::Redraw
+                    } else {
+                        TerminalKeyOutcome::Ignored
+                    }
+                }
+                KEY_ESC => {
+                    self.scrub_secret_buf();
+                    self.secret_mode = SecretPromptMode::None;
+                    self.push_text(TermLineTone::Muted, "[dev-mode] Password prompt cancelled.");
+                    TerminalKeyOutcome::Redraw
+                }
+                _ => {
+                    if let Some(ch) = evdev_to_ascii(keycode, shift) {
+                        if (0x20..=0x7E).contains(&ch) && self.secret_len < self.secret_buf.len() {
+                            self.secret_buf[self.secret_len] = ch;
+                            self.secret_len += 1;
+                            return TerminalKeyOutcome::Redraw;
+                        }
+                    }
+                    TerminalKeyOutcome::Ignored
+                }
+            };
+        }
+
         match keycode {
             KEY_ENTER | KEY_KPENTER => self.execute_current_input(ctx),
             KEY_BACKSPACE => {
@@ -730,6 +827,14 @@ impl TerminalState {
                 self.push_text(
                     TermLineTone::Normal,
                     "GPUd  : gpu-stat | gpu-crash (user-space sys-gpud IPC & #PF self-heal)",
+                );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "KMSd  : kms-stat | kms-cipher <aes|chacha|0x8000> | kms-lock | kms-crash",
+                );
+                self.push_text(
+                    TermLineTone::Normal,
+                    "Auth  : whoami | users | useradd <user> [pw] | passwd | login | liberate-id",
                 );
                 self.push_text(TermLineTone::Muted, "Shell : echo <text> | clear | help");
                 TerminalKeyOutcome::Redraw
@@ -1099,6 +1204,64 @@ impl TerminalState {
             "gpu-crash" => {
                 self.pending_vfs_req =
                     Some(VfsShellRequest::from_terminal(VfsShellOp::GpuCrashTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "kms-stat" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::KmsStatTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            "kms-crash" => {
+                self.pending_vfs_req =
+                    Some(VfsShellRequest::from_terminal(VfsShellOp::KmsCrashTerm, "/", &[]));
+                TerminalKeyOutcome::Redraw
+            }
+            sub @ ("kms-cipher" | "kms-lock" | "kms-unlock" | "kms-slot" | "kms-rotate") => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::KmsCmdTerm,
+                    sub,
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "dev-mode" | "devmode" => {
+                let sub_arg = rest.trim();
+                if sub_arg.eq_ignore_ascii_case("off") || sub_arg.eq_ignore_ascii_case("disable") {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::IdentityCmdTerm,
+                        "dev-mode-disable",
+                        &[],
+                    ));
+                } else if sub_arg.eq_ignore_ascii_case("status") {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::IdentityCmdTerm,
+                        "dev-mode-status",
+                        &[],
+                    ));
+                } else if sub_arg.is_empty()
+                    || sub_arg.eq_ignore_ascii_case("on")
+                    || sub_arg.eq_ignore_ascii_case("enable")
+                {
+                    self.scrub_secret_buf();
+                    self.secret_mode = SecretPromptMode::DevModeEnable;
+                    self.push_text(
+                        TermLineTone::Accent,
+                        "[dev-mode] Enter account password to unlock Developer Mode (Esc to cancel):",
+                    );
+                } else {
+                    self.push_text(
+                        TermLineTone::Muted,
+                        "Usage: dev-mode [on|off|status] (prompts for account password)",
+                    );
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            sub @ ("whoami" | "users" | "sessions" | "useradd" | "passwd" | "login" | "logout" | "liberate-id") => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::IdentityCmdTerm,
+                    sub,
+                    rest.trim().as_bytes(),
+                ));
                 TerminalKeyOutcome::Redraw
             }
             "vfs-caps" => {

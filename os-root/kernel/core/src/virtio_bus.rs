@@ -1254,6 +1254,16 @@ pub fn discover_virtio_transports<H: ArchHal, A: FrameAllocator>(
                     alloc,
                 );
             }
+        } else if handoff.dtb_phys.is_none() && arch_id == 15 {
+            for slot in 0..8u64 {
+                probe_mmio_slot::<H, A>(
+                    0x1100_0000 + slot * 0x1000,
+                    &mut transports,
+                    &mut active_count,
+                    &mut mmio_magic_slots,
+                    alloc,
+                );
+            }
         }
     }
 

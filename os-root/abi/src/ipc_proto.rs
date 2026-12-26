@@ -950,6 +950,7 @@ pub enum TargetCpuArch {
     Ppc64 = 12,
     Sparc32 = 13,
     Sparc64 = 14,
+    Hexagon = 15,
 }
 
 impl TargetCpuArch {
@@ -969,6 +970,7 @@ impl TargetCpuArch {
             12 => Self::Ppc64,
             13 => Self::Sparc32,
             14 => Self::Sparc64,
+            15 => Self::Hexagon,
             _ => Self::Any,
         }
     }
@@ -986,6 +988,7 @@ impl TargetCpuArch {
                 | Self::Mips32
                 | Self::Ppc32
                 | Self::Sparc32
+                | Self::Hexagon
         )
     }
 
@@ -1013,6 +1016,7 @@ impl TargetCpuArch {
             Self::Ppc64 => "PowerPC 64",
             Self::Sparc32 => "SPARC 32",
             Self::Sparc64 => "SPARC 64",
+            Self::Hexagon => "Qualcomm Hexagon (VLIW)",
         }
     }
 
@@ -1033,6 +1037,7 @@ impl TargetCpuArch {
             Self::Ppc64 => "PPC64",
             Self::Sparc32 => "SPARC32",
             Self::Sparc64 => "SPARC64",
+            Self::Hexagon => "HEXAGON",
         }
     }
 
@@ -1084,6 +1089,13 @@ impl TargetCpuArch {
             Self::Sparc32
         } else if t.eq_ignore_ascii_case("sparc64") || t.eq_ignore_ascii_case("sparcv9") {
             Self::Sparc64
+        } else if t.eq_ignore_ascii_case("hexagon")
+            || t.eq_ignore_ascii_case("qdsp6")
+            || t.eq_ignore_ascii_case("hexagonv60")
+            || t.eq_ignore_ascii_case("hexagonv68")
+            || t.eq_ignore_ascii_case("hexagonv73")
+        {
+            Self::Hexagon
         } else {
             Self::Any
         }
@@ -2644,6 +2656,366 @@ impl GpuHwShmHeader {
     }
 }
 
+
+// =============================================================================
+// 階段 25A：User-Space 金鑰管理與信封加密服務 (`kmsd`) 及 TEE 機密郵箱協定
+// =============================================================================
+
+/// `kmsd` RPC 請求／回傳共享 VMO（16 KiB：256B Header + 16,128B 加解密與狀態載荷視窗）
+pub const USER_KMS_RPC_SHM_VADDR: u64 = 0x0000_0000_00E6_0000;
+pub const USER_KMS_RPC_SHM_PAGES: usize = 4;
+pub const USER_KMS_RPC_SHM_SIZE: usize = USER_KMS_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_KMS_RPC_HEADER_BYTES: usize = 256;
+pub const USER_KMS_RPC_MAX_DATA: usize = USER_KMS_RPC_SHM_SIZE - USER_KMS_RPC_HEADER_BYTES;
+
+/// `kmsd` 受控 TEE 機密金鑰封裝共享 VMO（8 KiB：頁 0 為 64B Header，頁 1 為 4096B VMO_SECRET_LOCKED 機密交換頁）
+pub const USER_KMS_SECRET_SHM_VADDR: u64 = 0x0000_0000_00E7_0000;
+pub const USER_KMS_SECRET_SHM_PAGES: usize = 2;
+pub const USER_KMS_SECRET_SHM_SIZE: usize =
+    USER_KMS_SECRET_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
+pub const USER_KMS_SECRET_HEADER_BYTES: usize = 64;
+pub const USER_KMS_SECRET_PAGE_OFFSET: usize = USER_ABI_PAGE_SIZE as usize;
+
+/// `kmsd` 故障注入防護哨兵頁目標位址（共用 Supervisor-only Guard Page）
+pub const USER_KMS_FAULT_INJECT_VADDR: u64 = USER_ABI_GUARD_VADDR + 0xC6;
+
+/// `kmsd` 預設鑄造之專屬 Capability 端點句柄
+pub const KMS_SVC_CAP_RPC_EP: u64 = 0x0004_0001;
+pub const KMS_SVC_CAP_TEE_EP: u64 = 0x0004_0002;
+
+pub const KMS_IPC_MODE_READY_WAIT: u64 = 1;
+pub const KMS_IPC_MODE_REPLY_WAIT: u64 = 2;
+
+pub const KMS_RPC_MAGIC: u32 = 0x4B4D_5352; // "KMSR"
+pub const KMS_TEE_SHM_MAGIC: u32 = 0x4B54_4545; // "KTEE"
+pub const KMS_IPC_VERSION: u16 = 1;
+
+pub const KMS_RPC_OK: i32 = 0;
+pub const KMS_RPC_ERR_BAD_PROTOCOL: i32 = -1;
+pub const KMS_RPC_ERR_VAULT_LOCKED: i32 = -2;
+pub const KMS_RPC_ERR_AUTH_FAILED: i32 = -3;
+pub const KMS_RPC_ERR_UNSUPPORTED_CIPHER: i32 = -4;
+pub const KMS_RPC_ERR_UNSUPPORTED_TEE: i32 = -5;
+pub const KMS_RPC_ERR_INVALID_ARG: i32 = -6;
+pub const KMS_RPC_ERR_BUF_TOO_SMALL: i32 = -7;
+pub const KMS_RPC_ERR_SEAL_CORRUPT: i32 = -8;
+pub const KMS_RPC_ERR_PERMISSION_DENIED: i32 = -9;
+pub const KMS_RPC_ERR_SLOT_FULL: i32 = -10;
+
+/// 可插拔加密演算法槽位識別碼（0x0001..0x7FFF 標準槽；0x8000..=0xFFFF 預留予自家加密演算法插件）
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CipherSuiteId(pub u16);
+
+impl CipherSuiteId {
+    pub const AES_256_XTS: Self = Self(0x0001);
+    pub const CHACHA20_LIGHT: Self = Self(0x0002);
+    pub const CUSTOM_MIN: u16 = 0x8000;
+    pub const CUSTOM_SLOT_0: Self = Self(0x8000);
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_custom(self) -> bool {
+        self.0 >= Self::CUSTOM_MIN
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self.0 {
+            0x0001 => "AES-256-XTS",
+            0x0002 => "ChaCha20-Light",
+            0x8000 => "LB-Custom-0x8000",
+            0x8001..=0xFFFF => "Custom-Plugin",
+            _ => "Unknown-Cipher",
+        }
+    }
+}
+
+/// 分級資料保護等級（對應行動端與桌面端鎖屏金鑰隔離策略）
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KeyProtectionClass {
+    /// 系統啟動層：開機自動解封常駐，支撐系統卷、設定持久化與鎖屏服務
+    System = 1,
+    /// 個人機密層：鎖屏（F12 / MDM）即刻自 VMO_SECRET_LOCKED 覆寫清零，解鎖後重封載入
+    PersonalSecret = 2,
+}
+
+impl KeyProtectionClass {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::System),
+            2 => Some(Self::PersonalSecret),
+            _ => None,
+        }
+    }
+}
+
+pub const fn tee_provider_from_u16(v: u16) -> Option<crate::TeeProviderId> {
+    match v {
+        0x0001 => Some(crate::TeeProviderId::DiscreteTpm2),
+        0x0002 => Some(crate::TeeProviderId::ArmTrustZoneSmc),
+        0x0003 => Some(crate::TeeProviderId::RiscvSbiTee),
+        0x8000 => Some(crate::TeeProviderId::CustomCryptoChip0),
+        _ => None,
+    }
+}
+
+/// `ActivateAccountSession`／`ReleaseAccountSession` 並行會話控制旗標（攜帶於 `KmsRpcHeader::envelope_factor`）
+pub const KMS_SESSION_MODE_LEGACY_EXCLUSIVE: u8 = 0;
+pub const KMS_SESSION_MODE_FG_CONCURRENT: u8 = 1;
+pub const KMS_SESSION_MODE_BG_CONCURRENT: u8 = 2;
+pub const KMS_RELEASE_FLAG_LOCK_FG: u8 = 1;
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KmsRpcOp {
+    Ping = 1,
+    GetStatus = 2,
+    SetCipherSuite = 3,
+    SealBlock = 4,
+    OpenBlock = 5,
+    LockPersonalVault = 6,
+    UnlockPersonalVault = 7,
+    MigrateSealerSlot = 8,
+    RotateKek = 9,
+    DeriveVolumeKey = 10,
+    SealAccountBundle = 11,
+    ActivateAccountSession = 12,
+    RebindAccountFactor = 13,
+    ReleaseAccountSession = 14,
+    DebugCrash = 0xFF,
+}
+
+impl KmsRpcOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::Ping),
+            2 => Some(Self::GetStatus),
+            3 => Some(Self::SetCipherSuite),
+            4 => Some(Self::SealBlock),
+            5 => Some(Self::OpenBlock),
+            6 => Some(Self::LockPersonalVault),
+            7 => Some(Self::UnlockPersonalVault),
+            8 => Some(Self::MigrateSealerSlot),
+            9 => Some(Self::RotateKek),
+            10 => Some(Self::DeriveVolumeKey),
+            11 => Some(Self::SealAccountBundle),
+            12 => Some(Self::ActivateAccountSession),
+            13 => Some(Self::RebindAccountFactor),
+            14 => Some(Self::ReleaseAccountSession),
+            0xFF => Some(Self::DebugCrash),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KmsTeeOp {
+    ProbeProvider = 1,
+    SealMasterKey = 2,
+    UnsealMasterKey = 3,
+    ZeroizeSecretPage = 4,
+}
+
+impl KmsTeeOp {
+    pub const fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            1 => Some(Self::ProbeProvider),
+            2 => Some(Self::SealMasterKey),
+            3 => Some(Self::UnsealMasterKey),
+            4 => Some(Self::ZeroizeSecretPage),
+            _ => None,
+        }
+    }
+}
+
+/// 跨端序 KMS RPC 共享記憶體標頭（256 Bytes，固定 Little-Endian 序列化）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KmsRpcHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub req_seq: u32,
+    pub status: i32,
+    pub cipher_suite: u16,
+    pub tee_provider: u16,
+    pub key_class: u8,
+    pub personal_unlocked: u8,
+    pub active_slot_mask: u16,
+    pub key_epoch: u32,
+    pub data_len: u32,
+    pub object_id: u64,
+    pub nonce: [u8; 12],
+    pub requests_served: u32,
+    pub lock_zeroize_count: u32,
+    pub envelope_factor: u8,
+    pub auth_tag: [u8; 32],
+    pub principal_id: [u8; 16],
+}
+
+impl KmsRpcHeader {
+    pub const fn new_request(op: KmsRpcOp, req_seq: u32) -> Self {
+        Self {
+            magic: KMS_RPC_MAGIC,
+            version: KMS_IPC_VERSION,
+            op: op as u16,
+            req_seq,
+            status: KMS_RPC_OK,
+            cipher_suite: CipherSuiteId::AES_256_XTS.raw(),
+            tee_provider: crate::TeeProviderId::CustomCryptoChip0 as u16,
+            key_class: KeyProtectionClass::System as u8,
+            personal_unlocked: 0,
+            active_slot_mask: 0,
+            key_epoch: 1,
+            data_len: 0,
+            object_id: 0,
+            nonce: [0u8; 12],
+            requests_served: 0,
+            lock_zeroize_count: 0,
+            envelope_factor: 0,
+            auth_tag: [0u8; 32],
+            principal_id: [0u8; 16],
+        }
+    }
+
+    pub fn write_to_shm(&self, dst: &mut [u8]) -> bool {
+        if dst.len() < USER_KMS_RPC_HEADER_BYTES {
+            return false;
+        }
+        dst[..USER_KMS_RPC_HEADER_BYTES].fill(0);
+        dst[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.version.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.op.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.req_seq.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.status.to_le_bytes());
+        dst[16..18].copy_from_slice(&self.cipher_suite.to_le_bytes());
+        dst[18..20].copy_from_slice(&self.tee_provider.to_le_bytes());
+        dst[20] = self.key_class;
+        dst[21] = self.personal_unlocked;
+        dst[22..24].copy_from_slice(&self.active_slot_mask.to_le_bytes());
+        dst[24..28].copy_from_slice(&self.key_epoch.to_le_bytes());
+        dst[28..32].copy_from_slice(&self.data_len.to_le_bytes());
+        dst[32..40].copy_from_slice(&self.object_id.to_le_bytes());
+        dst[40..52].copy_from_slice(&self.nonce);
+        dst[52..56].copy_from_slice(&self.requests_served.to_le_bytes());
+        dst[56..60].copy_from_slice(&self.lock_zeroize_count.to_le_bytes());
+        dst[60] = self.envelope_factor;
+        dst[64..96].copy_from_slice(&self.auth_tag);
+        dst[96..112].copy_from_slice(&self.principal_id);
+        true
+    }
+
+    pub fn read_from_shm(src: &[u8]) -> Option<Self> {
+        if src.len() < USER_KMS_RPC_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(src[0..4].try_into().ok()?);
+        let version = u16::from_le_bytes(src[4..6].try_into().ok()?);
+        if magic != KMS_RPC_MAGIC || version != KMS_IPC_VERSION {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&src[40..52]);
+        let mut auth_tag = [0u8; 32];
+        auth_tag.copy_from_slice(&src[64..96]);
+        let mut principal_id = [0u8; 16];
+        principal_id.copy_from_slice(&src[96..112]);
+        Some(Self {
+            magic,
+            version,
+            op: u16::from_le_bytes(src[6..8].try_into().ok()?),
+            req_seq: u32::from_le_bytes(src[8..12].try_into().ok()?),
+            status: i32::from_le_bytes(src[12..16].try_into().ok()?),
+            cipher_suite: u16::from_le_bytes(src[16..18].try_into().ok()?),
+            tee_provider: u16::from_le_bytes(src[18..20].try_into().ok()?),
+            key_class: src[20],
+            personal_unlocked: src[21],
+            active_slot_mask: u16::from_le_bytes(src[22..24].try_into().ok()?),
+            key_epoch: u32::from_le_bytes(src[24..28].try_into().ok()?),
+            data_len: u32::from_le_bytes(src[28..32].try_into().ok()?),
+            object_id: u64::from_le_bytes(src[32..40].try_into().ok()?),
+            nonce,
+            requests_served: u32::from_le_bytes(src[52..56].try_into().ok()?),
+            lock_zeroize_count: u32::from_le_bytes(src[56..60].try_into().ok()?),
+            envelope_factor: src[60],
+            auth_tag,
+            principal_id,
+        })
+    }
+}
+
+/// `kmsd` 受控 TEE 機密交換郵箱標頭（64 Bytes，配合頁 1 之 VMO_SECRET_LOCKED 頁使用）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct KmsTeeShmHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub provider_id: u16,
+    pub flags: u16,
+    pub req_seq: u32,
+    pub status: i32,
+    pub payload_len: u32,
+    pub ret_val: u64,
+}
+
+impl KmsTeeShmHeader {
+    pub const fn new_request(op: KmsTeeOp, provider: crate::TeeProviderId, req_seq: u32) -> Self {
+        Self {
+            magic: KMS_TEE_SHM_MAGIC,
+            version: KMS_IPC_VERSION,
+            op: op as u16,
+            provider_id: provider as u16,
+            flags: 0,
+            req_seq,
+            status: KMS_RPC_OK,
+            payload_len: 0,
+            ret_val: 0,
+        }
+    }
+
+    pub fn write_to_shm(&self, dst: &mut [u8]) -> bool {
+        if dst.len() < USER_KMS_SECRET_HEADER_BYTES {
+            return false;
+        }
+        dst[..USER_KMS_SECRET_HEADER_BYTES].fill(0);
+        dst[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.version.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.op.to_le_bytes());
+        dst[8..10].copy_from_slice(&self.provider_id.to_le_bytes());
+        dst[10..12].copy_from_slice(&self.flags.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.req_seq.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.status.to_le_bytes());
+        dst[20..24].copy_from_slice(&self.payload_len.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.ret_val.to_le_bytes());
+        true
+    }
+
+    pub fn read_from_shm(src: &[u8]) -> Option<Self> {
+        if src.len() < USER_KMS_SECRET_HEADER_BYTES {
+            return None;
+        }
+        let magic = u32::from_le_bytes(src[0..4].try_into().ok()?);
+        let version = u16::from_le_bytes(src[4..6].try_into().ok()?);
+        if magic != KMS_TEE_SHM_MAGIC || version != KMS_IPC_VERSION {
+            return None;
+        }
+        Some(Self {
+            magic,
+            version,
+            op: u16::from_le_bytes(src[6..8].try_into().ok()?),
+            provider_id: u16::from_le_bytes(src[8..10].try_into().ok()?),
+            flags: u16::from_le_bytes(src[10..12].try_into().ok()?),
+            req_seq: u32::from_le_bytes(src[12..16].try_into().ok()?),
+            status: i32::from_le_bytes(src[16..20].try_into().ok()?),
+            payload_len: u32::from_le_bytes(src[20..24].try_into().ok()?),
+            ret_val: u64::from_le_bytes(src[24..32].try_into().ok()?),
+        })
+    }
+}
+
 #[cfg(test)]
 mod step15b_mailbox_tests {
     use super::*;
@@ -2736,6 +3108,7 @@ mod step15b_mailbox_tests {
             ("ppc64", TargetCpuArch::Ppc64, 12u16, false),
             ("sparc32", TargetCpuArch::Sparc32, 13u16, true),
             ("sparc64", TargetCpuArch::Sparc64, 14u16, false),
+            ("hexagon", TargetCpuArch::Hexagon, 15u16, true),
         ];
         for (tag, expected, code, is_32) in tags {
             let parsed = TargetCpuArch::from_manifest_tag(tag);
@@ -3075,4 +3448,60 @@ mod step23a_ctrl_ime_tests {
         assert_eq!(ctrl_read_ime_spot(&page), (142, 76));
         assert_eq!(ctrl_read_open_path(&page), "/home/q23.txt");
     }
+
+    #[test]
+    fn verify_step25a_kms_rpc_and_tee_shm_wire_roundtrip_and_non_overlap() {
+        // 驗證四大系統服務 SHM 虛擬位址區間兩兩零重疊且全數低於 16 MiB（相容 Sv32 / s390x）
+        let windows: [(u64, u64); 8] = [
+            (USER_VFS_RPC_SHM_VADDR, USER_VFS_RPC_SHM_VADDR + USER_VFS_RPC_SHM_SIZE as u64),
+            (USER_VFS_BLK_SHM_VADDR, USER_VFS_BLK_SHM_VADDR + USER_VFS_BLK_SHM_SIZE as u64),
+            (USER_NET_RPC_SHM_VADDR, USER_NET_RPC_SHM_VADDR + USER_NET_RPC_SHM_SIZE as u64),
+            (USER_NET_NIC_SHM_VADDR, USER_NET_NIC_SHM_VADDR + USER_NET_NIC_SHM_SIZE as u64),
+            (USER_GPU_RPC_SHM_VADDR, USER_GPU_RPC_SHM_VADDR + USER_GPU_RPC_SHM_SIZE as u64),
+            (USER_GPU_HW_SHM_VADDR, USER_GPU_HW_SHM_VADDR + USER_GPU_HW_SHM_SIZE as u64),
+            (USER_KMS_RPC_SHM_VADDR, USER_KMS_RPC_SHM_VADDR + USER_KMS_RPC_SHM_SIZE as u64),
+            (USER_KMS_SECRET_SHM_VADDR, USER_KMS_SECRET_SHM_VADDR + USER_KMS_SECRET_SHM_SIZE as u64),
+        ];
+        for (i, &(s1, e1)) in windows.iter().enumerate() {
+            assert!(s1 < e1 && e1 <= 0x0100_0000);
+            for (j, &(s2, e2)) in windows.iter().enumerate() {
+                if i != j {
+                    assert!(e1 <= s2 || e2 <= s1, "SHM overlap between {} and {}", i, j);
+                }
+            }
+        }
+
+        let mut rpc_buf = [0u8; USER_KMS_RPC_HEADER_BYTES];
+        let mut req = KmsRpcHeader::new_request(KmsRpcOp::SealBlock, 77);
+        req.cipher_suite = CipherSuiteId::CUSTOM_SLOT_0.raw();
+        req.key_class = KeyProtectionClass::PersonalSecret as u8;
+        req.personal_unlocked = 1;
+        req.active_slot_mask = 0b1001;
+        req.key_epoch = 4;
+        req.data_len = 512;
+        req.object_id = 0xDEAD_BEEF_1234_5678;
+        req.nonce = *b"LB-NONCE-025";
+        req.requests_served = 9;
+        req.lock_zeroize_count = 2;
+        req.auth_tag = [0xA5; 32];
+        assert!(req.write_to_shm(&mut rpc_buf));
+        let dec = KmsRpcHeader::read_from_shm(&rpc_buf).expect("decode KmsRpcHeader");
+        assert_eq!(dec, req);
+        assert!(CipherSuiteId(dec.cipher_suite).is_custom());
+        assert_eq!(KeyProtectionClass::from_u8(dec.key_class), Some(KeyProtectionClass::PersonalSecret));
+
+        let mut tee_buf = [0u8; USER_KMS_SECRET_HEADER_BYTES];
+        let mut treq = KmsTeeShmHeader::new_request(
+            KmsTeeOp::SealMasterKey,
+            crate::TeeProviderId::CustomCryptoChip0,
+            19,
+        );
+        treq.payload_len = 80;
+        treq.ret_val = 0x55AA;
+        assert!(treq.write_to_shm(&mut tee_buf));
+        let tdec = KmsTeeShmHeader::read_from_shm(&tee_buf).expect("decode KmsTeeShmHeader");
+        assert_eq!(tdec, treq);
+        assert_eq!(tee_provider_from_u16(tdec.provider_id), Some(crate::TeeProviderId::CustomCryptoChip0));
+    }
+
 }

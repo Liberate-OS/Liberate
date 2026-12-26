@@ -365,7 +365,8 @@ where
         target_arch = "aarch64",
         target_arch = "riscv64",
         target_arch = "riscv32",
-        target_arch = "loongarch64"
+        target_arch = "loongarch64",
+        target_arch = "hexagon"
     ))
 ))]
 fn arch_map_mmio_4k<H, F>(_vaddr: u64, _phys_page: PhysAddr, _alloc_pt: &mut F) -> Result<(), MmioBusError>
@@ -376,6 +377,54 @@ where
     Err(MmioBusError::UnsupportedPagingMode)
 }
 
+
+
+#[cfg(all(target_arch = "hexagon", target_os = "none"))]
+fn arch_map_mmio_4k<H, F>(vaddr: u64, phys_page: PhysAddr, alloc_pt: &mut F) -> Result<(), MmioBusError>
+where
+    H: ArchHal,
+    F: FnMut() -> Option<PhysAddr>,
+{
+    if (phys_page >> 34) != 0 || (vaddr >> 32) != 0 {
+        return Err(MmioBusError::UnsupportedPagingMode);
+    }
+    let root_pa = H::current_kernel_pt_root();
+    let pde_idx = ((vaddr >> 22) & 0x3FF) as usize;
+    let pte_idx = ((vaddr >> 12) & 0x3FF) as usize;
+
+    let pde = H::with_phys_frame_mut(root_pa, 12, |f| {
+        let off = pde_idx * 4;
+        u32::from_le_bytes([f[off], f[off + 1], f[off + 2], f[off + 3]])
+    })?;
+
+    let l0_pa = if (pde & 1) != 0 {
+        if (pde & 0x0E) != 0 {
+            return Err(MmioBusError::HugePageConflict);
+        }
+        (((pde >> 10) & 0x003F_FFFF) as u64) << 12
+    } else {
+        let new_pt = alloc_pt().ok_or(MmioBusError::OutOfPageTableFrames)?;
+        if (new_pt >> 34) != 0 {
+            return Err(MmioBusError::UnsupportedPagingMode);
+        }
+        H::with_phys_frame_mut(new_pt, 12, |f| f.fill(0))?;
+        let new_pde = (((new_pt >> 12) as u32) << 10) | 0x01;
+        H::with_phys_frame_mut(root_pa, 12, |f| {
+            let off = pde_idx * 4;
+            f[off..off + 4].copy_from_slice(&new_pde.to_le_bytes());
+        })?;
+        new_pt
+    };
+
+    let leaf_pte = (((phys_page >> 12) as u32) << 10) | 0xC7;
+    H::with_phys_frame_mut(l0_pa, 12, |f| {
+        let off = pte_idx * 4;
+        f[off..off + 4].copy_from_slice(&leaf_pte.to_le_bytes());
+    })?;
+
+    crate::arch::hexagon::hex_tlb_invalidate_vaddr(vaddr as u32);
+    Ok(())
+}
 
 #[cfg(all(target_arch = "riscv32", target_os = "none"))]
 fn arch_map_mmio_4k<H, F>(vaddr: u64, phys_page: PhysAddr, alloc_pt: &mut F) -> Result<(), MmioBusError>
@@ -882,6 +931,11 @@ pub fn monotonic_micros() -> u64 {
     {
         crate::arch::s390x::tod_micros()
     }
+    #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+    {
+        let ticks = crate::HexagonHal::read_qtimer_ticks();
+        (ticks / 96) * 5 + ((ticks % 96) * 5) / 96
+    }
     #[cfg(all(
         target_os = "none",
         not(any(
@@ -890,7 +944,8 @@ pub fn monotonic_micros() -> u64 {
             target_arch = "riscv64",
             target_arch = "riscv32",
             target_arch = "loongarch64",
-            target_arch = "s390x"
+            target_arch = "s390x",
+            target_arch = "hexagon"
         ))
     ))]
     {

@@ -202,7 +202,7 @@ pub(crate) fn sandbox_syscall_bridge(nr: u64, args: [u64; 6]) -> UserSyscallActi
         }
         let route_to_linux = match st.abi_mode {
             SyscallAbiMode::LiberateNative | SyscallAbiMode::HybridLinux => {
-                matches!(st.arch_id, 1 | 2 | 3 | 6 | 9 | 10) && nr >= 17
+                matches!(st.arch_id, 1 | 2 | 3 | 6 | 9 | 10 | 15) && nr >= 17
             }
             SyscallAbiMode::StrictLinuxPosix => true,
         };
@@ -2256,6 +2256,16 @@ fn emit_s390x_sandbox_app() -> Vec<u8> {
 }
 
 /// 取得對應目標硬體架構的原生 User-Space 沙盒視窗機器碼（用於打包 LBFS `/apps/bin/sandbox-canvas.elf`）
+/// 生成原生 Qualcomm Hexagon V68 User-Mode VLIW 沙盒畫布行程
+fn emit_hexagon_sandbox_app() -> Vec<u8> {
+    const WORDS: &[u32] = &[0x00094000, 0x7800C010, 0x000A4000, 0x7800C011, 0x7800C032, 0x7800C013, 0x9190C182, 0x7502C000, 0x5C00C034, 0x7800C003, 0xA190C30C, 0x0000400E, 0x7800C0E3, 0xF202C300, 0x5C00C016, 0x0000400E, 0x7800C0A3, 0xF202C300, 0x5C00C010, 0x0000400E, 0x7800C0C3, 0xF202C300, 0x5C00C010, 0x7800C032, 0x5800C014, 0x5800C000, 0x000C4001, 0x7800C044, 0x9124C005, 0x5800C00A, 0x7800C000, 0x7800C046, 0x5400C004, 0x59FFFFF0, 0x7512C000, 0x5C00C018, 0x7800C012, 0x7071C004, 0x0FF15848, 0x7800C565, 0x00004010, 0x7800C007, 0xA184C500, 0xB004C084, 0xBFE7FFE7, 0x7587C000, 0x5CDFE0F8, 0xB013C033, 0xA190D307, 0x7800C000, 0x7800C006, 0x5400C004, 0x59FFFFA4];
+    let mut out = Vec::with_capacity(WORDS.len() * 4);
+    for &w in WORDS {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
     match arch_id {
         1 => emit_x86_64_sandbox_app(),
@@ -2264,6 +2274,7 @@ pub fn emit_host_sandbox_code_bytes(arch_id: u8) -> Vec<u8> {
         6 => emit_riscv32_sandbox_app(),
         9 => emit_loongarch64_sandbox_app(),
         10 => emit_s390x_sandbox_app(),
+        15 => emit_hexagon_sandbox_app(),
         _ => emit_x86_64_sandbox_app(),
     }
 }

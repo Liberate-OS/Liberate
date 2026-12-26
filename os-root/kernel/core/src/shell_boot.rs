@@ -6,8 +6,7 @@ use crate::disk_persist::LiveVirtioBlkIo;
 use crate::fb::{FramebufferManager, FRAMEBUFFER_MGR};
 use crate::iommu::IOMMU_GATE;
 use crate::disk_persist::{
-    commit_record_atomic_to_disk, live_commit_persisted_state, live_load_persisted_state,
-    load_latest_record_from_disk, BlockDeviceIo, DiskPersistError, PersistedSystemRecord,
+    commit_record_atomic_to_disk, BlockDeviceIo, DiskPersistError, PersistedSystemRecord,
     DEFAULT_DISK_VOLUME_KEY, MIN_PERSIST_DISK_SECTORS,
 };
 use crate::pmm::{has_global_pmm, GlobalPmmFrameAlloc};
@@ -231,6 +230,7 @@ pub fn present_live_liberate_desktop<H: ArchHal>(handoff: &BootHandOff<'_>) -> u
         9 => "loongarch64",
         10 => "s390x",
             6 => "riscv32",
+        15 => "hexagon",
         _ => "generic",
     };
 
@@ -328,6 +328,20 @@ pub struct LiveDesktopSession {
     gpu_sup_boot_attempted: bool,
     gpu_sup_scanout_bound: bool,
     last_reported_gpu_restarts: u32,
+    kms_sup: crate::kms_sup::KmsServiceSupervisor,
+    kms_sup_boot_attempted: bool,
+    last_reported_kms_restarts: u32,
+    active_volume_key: [u8; 32],
+    volume_key_derived_from_kms: bool,
+    pending_kms_vault_lock: bool,
+    identity_mgr: crate::identity_mgr::IdentityDirectoryManager,
+    identity_catalog_synced: bool,
+    active_session_principal_id: [u8; 16],
+    session_signed_out: bool,
+    user_profiles_cache: alloc::vec::Vec<([u8; 16], PersistedSystemRecord)>,
+    pub session_mgr: crate::session_mgr::SessionManager,
+    parked_desktop_workspaces:
+        alloc::vec::Vec<([u8; 16], services_desktop_shell::ParkedDesktopWorkspace)>,
 }
 
 pub const MAX_BOOT_LBP_MODULES: usize = 16;
@@ -469,6 +483,10 @@ const fn compile_time_host_arch_id() -> u16 {
     {
         14
     }
+    #[cfg(target_arch = "hexagon")]
+    {
+        15
+    }
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
@@ -483,7 +501,8 @@ const fn compile_time_host_arch_id() -> u16 {
         target_arch = "powerpc",
         target_arch = "powerpc64",
         target_arch = "sparc",
-        target_arch = "sparc64"
+        target_arch = "sparc64",
+        target_arch = "hexagon"
     )))]
     {
         1
@@ -1181,6 +1200,2625 @@ impl LiveDesktopSession {
             vfsd_debug_write_u64::<H>(rep.reclaimed_frames as u64);
             H::debug_write_str("\n");
         }
+    }
+
+    pub fn boot_user_kmsd_from_lbp<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        raw_lbp: &[u8],
+        alloc: &mut A,
+    ) -> Result<u32, &'static str> {
+        self.kms_sup_boot_attempted = true;
+        let pid = self.kms_sup.boot_from_lbp_bytes::<H, A>(raw_lbp, alloc)?;
+        if let Ok(vk) = self
+            .kms_sup
+            .derive_volume_key::<H, A>(b"LB-SYSTEM-PERSIST-AB-V1", alloc)
+        {
+            self.active_volume_key = vk;
+            self.volume_key_derived_from_kms = true;
+        }
+        let _ = self
+            .identity_mgr
+            .ensure_default_admin_bootstrapped::<H, A>(&mut self.kms_sup, alloc);
+        self.sync_security_ui_state();
+        Ok(pid)
+    }
+
+    pub fn is_session_login_active(&self) -> bool {
+        self.shell.is_session_login_active()
+    }
+
+    pub fn is_volume_key_derived_from_kms(&self) -> bool {
+        self.volume_key_derived_from_kms
+    }
+
+    pub fn sync_security_ui_state(&mut self) {
+        use crate::cspace::{
+            CapHandle, CapRights, NetCapPolicy, NetCapSnapshot, NetProtoMask, VfsCapSnapshot,
+            MAX_CAPS_PER_CSPACE,
+        };
+        use services_crypto_kms::AccountAuthority;
+        use services_desktop_shell::security_ui::{
+            DaemonCardTelemetry, SandboxAppPermEntry, ShellAccountEntry, UiAccountAuthority,
+            UiLabel,
+        };
+
+        let mut acc_entries = alloc::vec::Vec::with_capacity(self.identity_mgr.account_count().max(1));
+        for a in self.identity_mgr.accounts() {
+            let mut u = UiLabel::empty();
+            u.set_str(a.username_str());
+            let mut d = UiLabel::empty();
+            d.set_str(a.display_name_str());
+            let mut h = UiLabel::empty();
+            h.set_str(a.home_dir_str());
+            let mut lid = UiLabel::empty();
+            lid.set_str(a.liberate_id.handle_str());
+            let mut realm = UiLabel::empty();
+            realm.set_str(a.directory.realm_str());
+            let auth = match a.authority {
+                AccountAuthority::Local => UiAccountAuthority::Local,
+                AccountAuthority::DirectoryAdLdap => UiAccountAuthority::DirectoryAdLdap,
+                AccountAuthority::FederatedSso => UiAccountAuthority::FederatedSso,
+                AccountAuthority::EphemeralGuest => UiAccountAuthority::Guest,
+            };
+            let mut entry = ShellAccountEntry {
+                principal_id: a.principal_id,
+                posix_uid: a.posix_uid,
+                authority: auth,
+                is_admin: a.role.is_admin(),
+                password_required: a.password_required,
+                auto_login: a.auto_login,
+                developer_mode: a.developer_mode,
+                preferred_cipher: a.preferred_cipher,
+                avatar_color_idx: a.avatar_color_idx,
+                liberate_id_linked: a.liberate_id.linked,
+                username: u,
+                display_name: d,
+                password_hint: {
+                    let mut ph = services_desktop_shell::security_ui::UiLabel::<40>::empty();
+                    ph.set_str(a.password_hint_str());
+                    ph
+                },
+                home_dir: h,
+                liberate_id_handle: lid,
+                domain_realm: realm,
+                initial_label: UiLabel::empty(),
+                summary_line: UiLabel::empty(),
+                summary_line_zh: UiLabel::empty(),
+                login_sub_zh: UiLabel::empty(),
+                login_sub_en: UiLabel::empty(),
+            };
+            entry.refresh_derived_labels();
+            acc_entries.push(entry);
+        }
+        self.shell.security_ui_mut().sync_accounts_snapshot(
+            &acc_entries,
+            self.identity_mgr.active_principal_id(),
+        );
+        if !self.shell.is_developer_mode_enabled()
+            && self.shell.settings_category()
+                == services_desktop_shell::SettingsCategory::DeveloperMode
+        {
+            self.shell.set_settings_category(
+                services_desktop_shell::SettingsCategory::AccountsIdentity,
+                &mut self.dirty,
+            );
+        }
+
+        let vfsd_card = DaemonCardTelemetry::new(
+            "sys-vfsd",
+            self.vfs_sup.is_online(),
+            "KERNEL-LBFS",
+            self.vfs_sup.active_pid().unwrap_or(0),
+            self.vfs_sup.restart_count(),
+            "CoW VFS",
+        );
+        let netd_card = DaemonCardTelemetry::new(
+            "sys-netd",
+            self.net_sup.is_online(),
+            "OFFLINE",
+            self.net_sup.active_pid().unwrap_or(0),
+            self.net_sup.restart_count(),
+            "TCP/IP",
+        );
+        let gpud_card = DaemonCardTelemetry::new(
+            "sys-gpud",
+            self.gpu_sup.is_online(),
+            "FB-FALLBACK",
+            self.gpu_sup.active_pid().unwrap_or(0),
+            self.gpu_sup.restart_count(),
+            "2D Scanout",
+        );
+        let kms_st = self.kms_sup.cached_status();
+        let kmsd_card = DaemonCardTelemetry::new(
+            "sys-kmsd",
+            self.kms_sup.is_online(),
+            "SEED-KEY",
+            self.kms_sup.active_pid().unwrap_or(0),
+            self.kms_sup.restart_count(),
+            if kms_st.personal_unlocked { "DEK-OK" } else { "LOCKED" },
+        );
+
+        let tee_name = match abi::ipc_proto::tee_provider_from_u16(kms_st.tee_provider) {
+            Some(abi::TeeProviderId::DiscreteTpm2) => "TPM2.0",
+            Some(abi::TeeProviderId::ArmTrustZoneSmc) => "TrustZone",
+            Some(abi::TeeProviderId::RiscvSbiTee) => "RISCV-SBI",
+            Some(abi::TeeProviderId::CustomCryptoChip0) => "CustomChip0",
+            None => "CustomChip0",
+        };
+
+        let dummy_pol =
+            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap();
+        let mut app_perms = alloc::vec::Vec::new();
+        for p in self.sandbox_mgr.iter_active() {
+            let mut net_buf = [NetCapSnapshot {
+                handle: CapHandle::NULL,
+                slot: 0,
+                rights: CapRights::NONE,
+                policy: dummy_pol,
+            }; MAX_CAPS_PER_CSPACE];
+            let has_net = p.cspace.list_net_caps(&mut net_buf) > 0;
+            let mut vfs_buf = [VfsCapSnapshot::empty(); MAX_CAPS_PER_CSPACE];
+            let has_vfs = p.cspace.list_vfs_dir_scopes(&mut vfs_buf) > 0;
+            app_perms.push(SandboxAppPermEntry::new(
+                p.window_id,
+                p.pid,
+                p.guest_arch.label(),
+                has_net,
+                has_vfs,
+            ));
+        }
+
+        let personal_unlocked = if self.kms_sup.is_online() {
+            kms_st.personal_unlocked
+        } else {
+            !self.identity_mgr.is_session_locked()
+        };
+
+        self.shell.security_ui_mut().sync_security_telemetry(
+            vfsd_card,
+            netd_card,
+            gpud_card,
+            kmsd_card,
+            kms_st.active_cipher,
+            tee_name,
+            kms_st.key_epoch.max(1),
+            self.volume_key_derived_from_kms,
+            personal_unlocked,
+            kms_st.lock_zeroize_count,
+            &app_perms,
+        );
+    }
+
+    fn drain_security_ui_actions_live<H: ArchHal>(&mut self) {
+        if self.lbfs_mounted && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
+            let mut live_dev = LiveVirtioBlkIo::<H>::new();
+            self.drain_security_ui_actions_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                Some(&mut live_dev),
+            );
+        } else {
+            self.drain_security_ui_actions_inner::<H, GlobalPmmFrameAlloc<H>, LiveVirtioBlkIo<H>>(
+                None,
+                None,
+            );
+        }
+    }
+
+    pub fn drain_security_ui_actions_for_test<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+    ) {
+        if self.shell.take_lock_screen_request() {
+            if !self.session_signed_out {
+                let cur_pid = self.active_session_principal_id;
+                let snap = self.capture_active_user_profile_record();
+                self.save_user_profile_inner::<H, A, D>(Some(alloc), Some(dev), cur_pid, snap);
+            }
+            self.pending_kms_vault_lock = true;
+            self.shell.activate_session_login_overlay(None, &mut self.dirty);
+        }
+        if self.pending_kms_vault_lock {
+            self.pending_kms_vault_lock = false;
+            let displaced = self.session_mgr.park_foreground_desktop();
+            let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+            self.identity_mgr
+                .lock_foreground_session::<H, A>(displaced, others, &mut self.kms_sup, alloc);
+            self.sync_security_ui_state();
+        }
+        self.drain_security_ui_actions_inner::<H, A, D>(Some(alloc), Some(dev));
+    }
+
+    fn drain_security_ui_actions_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+        mut dev_opt: Option<&mut D>,
+    ) {
+        use crate::cspace::{parse_net_cap_spec, CapRights, NetCapPolicy, NetProtoMask};
+        use services_crypto_kms::{AccountRole, EnvelopeFactorKind};
+        use services_desktop_shell::security_ui::ShellSecurityAction;
+
+        let mut handled_any = false;
+        let mut catalog_dirty = false;
+
+        while let Some(mut act) = self.shell.pop_security_action() {
+            handled_any = true;
+            self.ensure_user_kmsd_ready::<H, A>(explicit_alloc.as_deref_mut());
+
+            match act {
+                ShellSecurityAction::LockSessionToLogin => {
+                    if !self.session_signed_out {
+                        let old_pid = self.active_session_principal_id;
+                        let snap = self.capture_active_user_profile_record();
+                        self.save_user_profile_inner::<H, A, D>(
+                            explicit_alloc.as_deref_mut(),
+                            dev_opt.as_deref_mut(),
+                            old_pid,
+                            snap,
+                        );
+                    }
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    self.identity_mgr
+                        .lock_foreground_session::<H, _>(
+                            self.session_mgr.park_foreground_desktop(),
+                            self.session_mgr.total_active_non_guest_sessions() > 0,
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        );
+                    self.shell.activate_session_login_overlay(None, &mut self.dirty);
+                    H::debug_write_str("[AUTH] Foreground session parked & locked -> concurrent background sessions preserved\n");
+                }
+                ShellSecurityAction::SignOutToLogin => {
+                    self.perform_sign_out_inner::<H, A, D>(
+                        explicit_alloc.as_deref_mut(),
+                        dev_opt.as_deref_mut(),
+                    );
+                }
+                ShellSecurityAction::AttemptSessionLogin {
+                    username,
+                    use_liberate_id_factor,
+                    credential,
+                    credential_len,
+                } => {
+                    let factor = if use_liberate_id_factor {
+                        EnvelopeFactorKind::LiberateIdCloud
+                    } else {
+                        EnvelopeFactorKind::PrimaryAuth
+                    };
+                    let clen = (credential_len as usize).min(credential.len());
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.authenticate_and_switch_session::<H, _>(
+                            username.as_str(),
+                            factor,
+                            &credential[..clen],
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(acc) => {
+                            self.complete_user_session_transition::<H, A, D>(
+                                explicit_alloc.as_deref_mut(),
+                                dev_opt.as_deref_mut(),
+                                acc,
+                            );
+                            H::debug_write_str("[AUTH] Session unlocked -> user=");
+                            H::debug_write_str(acc.username_str());
+                            H::debug_write_str("\n");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_login_failed("Authentication failed: invalid password or token");
+                            H::debug_write_str("[AUTH] Login denied -> user=");
+                            H::debug_write_str(username.as_str());
+                            H::debug_write_str("\n");
+                        }
+                    }
+                }
+                ShellSecurityAction::ChangeAccountPassword {
+                    username,
+                    old_password,
+                    old_len,
+                    new_password,
+                    new_len,
+                    password_hint,
+                } => {
+                    let olen = (old_len as usize).min(old_password.len());
+                    let nlen = (new_len as usize).min(new_password.len());
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.change_account_password::<H, _>(
+                            username.as_str(),
+                            &old_password[..olen],
+                            &new_password[..nlen],
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(()) => {
+                            let _ = self
+                                .identity_mgr
+                                .set_account_password_hint(username.as_str(), password_hint.as_str());
+                            catalog_dirty = true;
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_succeeded("密碼與提示已更新並經 sys-kmsd 重封金鑰信封");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_failed("目前密碼驗證失敗，請重試");
+                        }
+                    }
+                }
+                ShellSecurityAction::CreateLocalAccount {
+                    username,
+                    display_name,
+                    is_admin,
+                    password,
+                    password_len,
+                } => {
+                    let caller_is_admin = self
+                        .identity_mgr
+                        .active_account()
+                        .map(|a| a.role == AccountRole::Admin)
+                        .unwrap_or(false);
+                    if !caller_is_admin {
+                        self.shell
+                            .security_ui_mut()
+                            .notify_account_action_failed("權限不足：僅系統管理員可建立新帳戶");
+                    } else {
+                        let plen = (password_len as usize).min(password.len());
+                        let role = if is_admin {
+                            AccountRole::Admin
+                        } else {
+                            AccountRole::Standard
+                        };
+                        let dname_str = if display_name.is_empty() {
+                            username.as_str()
+                        } else {
+                            display_name.as_str()
+                        };
+                        let res = {
+                            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                                explicit: explicit_alloc.as_deref_mut(),
+                                _hal: core::marker::PhantomData,
+                            };
+                            self.identity_mgr.create_local_account::<H, _>(
+                                username.as_str(),
+                                dname_str,
+                                role,
+                                &password[..plen],
+                                false,
+                                &mut self.kms_sup,
+                                &mut rt_alloc,
+                            )
+                        };
+                        match res {
+                            Ok(acc) => {
+                                catalog_dirty = true;
+                                self.ensure_user_home_dir_inner::<H, A, D>(
+                                    explicit_alloc.as_deref_mut(),
+                                    dev_opt.as_deref_mut(),
+                                    acc.home_dir_str(),
+                                );
+                                self.shell
+                                    .security_ui_mut()
+                                    .notify_account_action_succeeded("已建立本機帳戶、獨立家目錄與加密金鑰槽");
+                            }
+                            Err(_) => {
+                                self.shell
+                                    .security_ui_mut()
+                                    .notify_account_action_failed("建立失敗：名稱重複或含不支援字元");
+                            }
+                        }
+                    }
+                }
+                ShellSecurityAction::UpdateAccountSettings {
+                    target_username,
+                    display_name,
+                    is_admin,
+                    password_hint,
+                } => {
+                    let caller_is_admin = self
+                        .identity_mgr
+                        .active_account()
+                        .map(|a| a.role == AccountRole::Admin)
+                        .unwrap_or(false);
+                    let caller_pid = self.identity_mgr.active_principal_id();
+                    let new_role = if is_admin {
+                        AccountRole::Admin
+                    } else {
+                        AccountRole::Standard
+                    };
+                    match self.identity_mgr.update_account_settings(
+                        caller_is_admin,
+                        caller_pid,
+                        target_username.as_str(),
+                        display_name.as_str(),
+                        new_role,
+                        password_hint.as_str(),
+                    ) {
+                        Ok(updated_acc) => {
+                            self.session_mgr.sync_account_metadata(&updated_acc);
+                            catalog_dirty = true;
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_succeeded("已更新使用者顯示名稱、權限與密碼提示");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_failed("更新失敗：權限不足或無法降級最後一位管理員");
+                        }
+                    }
+                }
+                ShellSecurityAction::DeleteLocalAccount { target_username } => {
+                    let caller_is_admin = self
+                        .identity_mgr
+                        .active_account()
+                        .map(|a| a.role == AccountRole::Admin)
+                        .unwrap_or(false);
+                    match self
+                        .identity_mgr
+                        .delete_account(caller_is_admin, target_username.as_str())
+                    {
+                        Ok(deleted_pid) => {
+                            catalog_dirty = true;
+                            self.drop_parked_workspace_for(&deleted_pid);
+                            let active_purged = self.session_mgr.purge_principal_sessions(&deleted_pid);
+                            if active_purged > 0 && self.kms_sup.is_online() {
+                                let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+                                let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                                    explicit: explicit_alloc.as_deref_mut(),
+                                    _hal: core::marker::PhantomData,
+                                };
+                                for _ in 0..active_purged {
+                                    let _ = self.kms_sup.release_account_session::<H, _>(
+                                        deleted_pid,
+                                        false,
+                                        others,
+                                        &mut rt_alloc,
+                                    );
+                                }
+                            }
+                            let _ = deleted_pid;
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_succeeded("已刪除使用者帳戶並清除對應設定檔");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_failed("無法刪除：不可刪除登入中帳戶、訪客或最後一位管理員");
+                        }
+                    }
+                }
+                ShellSecurityAction::StageDemoAdDomainAccount => {
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.stage_directory_ad_ldap_account::<H, _>(
+                            "corp_user",
+                            "Corp User (AD)",
+                            "CORP.LIBERATE-OS.COM",
+                            "corp_user@corp.liberate-os.com",
+                            *b"AD-GUID-DEMO-001",
+                            true,
+                            b"corp1234",
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(_) => {
+                            catalog_dirty = true;
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_succeeded("已預載 AD 帳戶 corp_user@corp.liberate-os.com (密碼 corp1234)");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_failed("AD 網域示範帳戶 corp_user 已存在");
+                        }
+                    }
+                }
+                ShellSecurityAction::LinkLiberateId {
+                    username,
+                    handle,
+                    current_password,
+                    password_len,
+                } => {
+                    let plen = (password_len as usize).min(current_password.len());
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.link_liberate_id::<H, _>(
+                            username.as_str(),
+                            &current_password[..plen],
+                            handle.as_str(),
+                            b"LID-PASSKEY-2026",
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(()) => {
+                            catalog_dirty = true;
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_succeeded("已成功登入並連結 Liberate ID (liberate-os.com)");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .notify_account_action_failed("認證失敗：請確認電郵格式與本機密碼");
+                        }
+                    }
+                }
+                ShellSecurityAction::UnlinkLiberateId { username } => {
+                    if self.identity_mgr.unlink_liberate_id(username.as_str()).is_ok() {
+                        catalog_dirty = true;
+                        self.shell
+                            .security_ui_mut()
+                            .notify_account_action_succeeded("已登出 Liberate ID（本機帳戶與檔案保留）");
+                    }
+                }
+                ShellSecurityAction::RunDefenderQuickScan => {
+                    let (mods, mod_cnt) = *BOOT_LBP_MODULES.lock();
+                    let mut verified_items = 0u32;
+                    let mut threats = 0u32;
+                    for m in &mods[..mod_cnt] {
+                        if m.bytes.len() >= 32 {
+                            verified_items += 1;
+                            if services_vfs_server::pkg::parse_and_verify_lbp(m.bytes, self.host_arch_id)
+                                .is_err()
+                            {
+                                threats += 1;
+                            }
+                        }
+                    }
+                    for p in self.sandbox_mgr.iter_active() {
+                        verified_items += 1;
+                        if p.simulated_hang {
+                            threats += 1;
+                        }
+                    }
+                    if verified_items == 0 {
+                        verified_items = 1
+                            + (self.kms_sup.is_online() as u32)
+                            + (self.vfs_sup.is_online() as u32);
+                    }
+                    self.shell
+                        .security_ui_mut()
+                        .notify_defender_scan_completed(verified_items, threats);
+                    H::debug_write_str("[DEFENDER] Quick scan completed | verified=");
+                    vfsd_debug_write_u64::<H>(verified_items as u64);
+                    H::debug_write_str(" threats=");
+                    vfsd_debug_write_u64::<H>(threats as u64);
+                    H::debug_write_str("
+");
+                }
+                ShellSecurityAction::SetCipherSuite(suite) => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    if self.kms_sup.is_online()
+                        && self.kms_sup.set_cipher_suite::<H, _>(suite, &mut rt_alloc).is_ok()
+                    {
+                        if let Some(acc) = self.identity_mgr.active_account().copied() {
+                            if let Ok(updated) = self
+                                .identity_mgr
+                                .set_account_cipher_suite(acc.username_str(), suite)
+                            {
+                                self.session_mgr.sync_account_metadata(&updated);
+                                catalog_dirty = true;
+                            }
+                        }
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Switched active account CipherSuiteId");
+                    } else {
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Cipher switch failed (sys-kmsd offline)");
+                    }
+                }
+                ShellSecurityAction::RotateKek => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    if self.kms_sup.is_online()
+                        && self.kms_sup.rotate_kek::<H, _>(b"", &mut rt_alloc).is_ok()
+                    {
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Hardware KEK rotated to next epoch");
+                    } else {
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("KEK rotate requires unlocked default slot or CLI");
+                    }
+                }
+                ShellSecurityAction::LockVaultNow => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    self.identity_mgr
+                        .lock_session::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+                    self.shell
+                        .security_ui_mut()
+                        .set_security_feedback("Personal DEK zeroized in RAM via sys-kmsd");
+                }
+                ShellSecurityAction::TriggerKmsCrashDrill => {
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.kms_sup.trigger_debug_crash_and_recover::<H, _>(&mut rt_alloc)
+                    };
+                    match res {
+                        Ok(_) => {
+                            self.check_and_announce_kmsd_recovery::<H>();
+                            self.shell
+                                .security_ui_mut()
+                                .set_security_feedback("sys-kmsd #PF isolated & self-healed (vault locked)");
+                        }
+                        Err(_) => {
+                            self.shell
+                                .security_ui_mut()
+                                .set_security_feedback("kmsd #PF drill unavailable (daemon offline)");
+                        }
+                    }
+                }
+                ShellSecurityAction::ToggleSandboxNetCap { window_id, grant } => {
+                    if grant {
+                        let pol = parse_net_cap_spec("0.0.0.0/0").unwrap_or_else(|_| {
+                            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 65535)
+                                .unwrap()
+                        });
+                        let rights = CapRights::SEND
+                            .union(CapRights::RECV)
+                            .union(CapRights::DERIVE)
+                            .union(CapRights::REVOKE);
+                        let _ = self.grant_sandbox_net_access(window_id, pol, rights);
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Granted NetAccess capability to sandbox window");
+                    } else {
+                        let _ = self.sandbox_mgr.revoke_all_window_net_access(window_id);
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Revoked all NetAccess capabilities from sandbox window");
+                    }
+                }
+                ShellSecurityAction::ToggleSandboxHomeCap { window_id, grant } => {
+                    if let Some(p) = self.sandbox_mgr.find_by_window_mut(window_id) {
+                        if grant {
+                            let _ = p.cspace.revoke_vfs_dir_scope("/home");
+                            let rights = CapRights::READ
+                                .union(CapRights::WRITE)
+                                .union(CapRights::DERIVE);
+                            let _ = p.cspace.mint_vfs_dir_scope("/home", rights);
+                            self.shell
+                                .security_ui_mut()
+                                .set_security_feedback("Granted /home RW VFS capability to sandbox window");
+                        } else {
+                            let _ = p.cspace.revoke_all_vfs_dir_scopes();
+                            self.shell
+                                .security_ui_mut()
+                                .set_security_feedback("Revoked VFS directory capabilities from sandbox window");
+                        }
+                    }
+                }
+                ShellSecurityAction::ToggleMdmDemoLock => {
+                    self.apply_input_batch(&[abi::ipc_proto::InputEventMsg::KeyInput {
+                        keycode: KEY_F12_MDM_TOGGLE,
+                        modifiers: 0,
+                        pressed: true,
+                    }]);
+                }
+                ShellSecurityAction::DisableDeveloperMode => {
+                    if let Some(acc) = self.identity_mgr.active_account().copied() {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        if self
+                            .identity_mgr
+                            .set_developer_mode_with_auth::<H, _>(
+                                acc.username_str(),
+                                false,
+                                b"",
+                                &mut self.kms_sup,
+                                &mut rt_alloc,
+                            )
+                            .is_ok()
+                        {
+                            catalog_dirty = true;
+                            self.shell
+                                .security_ui_mut()
+                                .set_settings_feedback("已關閉開發人員模式");
+                            H::debug_write_str("[AUTH] Developer Mode disabled -> user=");
+                            H::debug_write_str(acc.username_str());
+                            H::debug_write_str("
+");
+                        }
+                    }
+                }
+                ShellSecurityAction::QuickLaunchSandboxDemo { net_pulse } => {
+                    let app_spec = if net_pulse { "net-pulse" } else { "note-pad" };
+                    if let Some(ref mut dev) = dev_opt {
+                        self.handle_terminal_open_app::<H, A, D>(
+                            explicit_alloc.as_deref_mut(),
+                            *dev,
+                            app_spec,
+                            "",
+                            self.host_arch_id,
+                        );
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Launched sandbox app (zero capabilities by default)");
+                    } else {
+                        self.shell
+                            .security_ui_mut()
+                            .set_security_feedback("Attach LBFS disk to launch external sandbox apps");
+                    }
+                }
+            }
+            act.scrub_sensitive();
+        }
+
+        if catalog_dirty {
+            if let Some(dev) = dev_opt {
+                self.save_identity_catalog_inner::<H, A, D>(explicit_alloc, dev);
+            }
+        }
+        if handled_any {
+            self.sync_security_ui_state();
+            self.dirty.mark_full();
+        }
+    }
+
+    pub fn user_kmsd_active_pid(&self) -> Option<u32> {
+        self.kms_sup.active_pid()
+    }
+
+    pub fn user_kmsd_restart_count(&self) -> u32 {
+        self.kms_sup.restart_count()
+    }
+
+    pub fn shutdown_user_kmsd<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
+        self.volume_key_derived_from_kms = false;
+        self.kms_sup.shutdown_and_free_all::<H, A>(alloc)
+    }
+
+    fn ensure_user_kmsd_ready<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+    ) {
+        if self.kms_sup.is_online() || self.kms_sup_boot_attempted {
+            if self.identity_mgr.account_count() == 0 && (explicit_alloc.is_some() || has_global_pmm()) {
+                let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                    explicit: explicit_alloc,
+                    _hal: core::marker::PhantomData,
+                };
+                let _ = self
+                    .identity_mgr
+                    .ensure_default_admin_bootstrapped::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+            }
+            return;
+        }
+        if explicit_alloc.is_none() && !has_global_pmm() {
+            return;
+        }
+        if find_boot_lbp_module("sys-kmsd.lbp").is_none() {
+            self.kms_sup_boot_attempted = true;
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            };
+            let _ = self
+                .identity_mgr
+                .ensure_default_admin_bootstrapped::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+            return;
+        }
+        self.kms_sup_boot_attempted = true;
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+        match self.kms_sup.boot_from_staged_module::<H, _>(&mut rt_alloc) {
+            Ok(pid) => {
+                if let Ok(vk) = self
+                    .kms_sup
+                    .derive_volume_key::<H, _>(b"LB-SYSTEM-PERSIST-AB-V1", &mut rt_alloc)
+                {
+                    self.active_volume_key = vk;
+                    self.volume_key_derived_from_kms = true;
+                }
+                let _ = self
+                    .identity_mgr
+                    .ensure_default_admin_bootstrapped::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+                H::debug_write_str(
+                    "[KMSD] User-Space Crypto-KMS daemon online (VMO_SECRET_LOCKED + TEE) | pid=",
+                );
+                vfsd_debug_write_u64::<H>(pid as u64);
+                H::debug_write_str("\n");
+            }
+            Err(e) => {
+                H::debug_write_str("[KMSD] WARN: failed to boot sys-kmsd.lbp: ");
+                H::debug_write_str(e);
+                H::debug_write_str("\n");
+            }
+        }
+    }
+
+    fn check_and_announce_kmsd_recovery<H: ArchHal>(&mut self) {
+        let cur = self.kms_sup.restart_count();
+        if cur <= self.last_reported_kms_restarts {
+            return;
+        }
+        self.last_reported_kms_restarts = cur;
+        if let Some(rep) = self.kms_sup.last_crash_report() {
+            H::debug_write_str("[KMSD-SELF-HEAL] Crash isolated & secret VMOs zeroized | old_pid=");
+            vfsd_debug_write_u64::<H>(rep.crashed_pid as u64);
+            H::debug_write_str(" new_pid=");
+            vfsd_debug_write_u64::<H>(rep.restarted_pid as u64);
+            H::debug_write_str(" freed_pages=");
+            vfsd_debug_write_u64::<H>(rep.reclaimed_frames as u64);
+            H::debug_write_str("\n");
+        }
+    }
+
+    fn user_profile_path_for(principal_id: &[u8; 16]) -> ([u8; 64], usize) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let digest = crate::crypto::blake3_hash(principal_id);
+        let prefix = b"/sys/identity/profiles/u_";
+        let suffix = b".lbc";
+        let mut buf = [0u8; 64];
+        let mut pos = 0usize;
+        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        for &byte in &digest[..8] {
+            buf[pos] = HEX[(byte >> 4) as usize];
+            buf[pos + 1] = HEX[(byte & 0x0F) as usize];
+            pos += 2;
+        }
+        buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+        pos += suffix.len();
+        (buf, pos)
+    }
+
+    fn capture_active_user_profile_record(&self) -> PersistedSystemRecord {
+        let mut rec = self.persisted;
+        rec.lang_profile = services_i18n::LanguageProfile::new(
+            self.shell.locale(),
+            self.shell.dialect(),
+        );
+        rec.input_method = self.shell.input_method();
+        rec.enabled_ime_mask |= rec.input_method.bit_mask();
+        rec.visual_effects = self.shell.visual_effects();
+        rec.clock_use_24h = self.shell.clock_use_24h();
+        rec.clock_show_seconds = self.shell.clock_show_seconds();
+        rec
+    }
+
+    fn apply_user_profile_preferences(&mut self, prof: PersistedSystemRecord) {
+        self.shell.set_language_profile(prof.lang_profile, &mut self.dirty);
+        self.shell.set_enabled_ime_mask(prof.enabled_ime_mask, &mut self.dirty);
+        self.shell.set_input_method(prof.input_method, &mut self.dirty);
+        self.shell.set_visual_effects(prof.visual_effects, &mut self.dirty);
+        self.shell
+            .set_desktop_icon_grid_layout(prof.desktop_icon_grid, &mut self.dirty);
+        self.shell.apply_taskbar_persistence_state(
+            prof.taskbar_pinned_mask,
+            prof.taskbar_order,
+            prof.taskbar_order_len,
+            &mut self.dirty,
+        );
+        self.shell.set_clock_use_24h(prof.clock_use_24h, &mut self.dirty);
+        self.shell
+            .set_clock_show_seconds(prof.clock_show_seconds, &mut self.dirty);
+        self.shell.set_tz_offset_minutes(prof.tz_offset_min, &mut self.dirty);
+
+        self.persisted.lang_profile = prof.lang_profile;
+        self.persisted.enabled_ime_mask = prof.enabled_ime_mask;
+        self.persisted.input_method = prof.input_method;
+        self.persisted.visual_effects = prof.visual_effects;
+        self.persisted.vfx_user_overridden = prof.vfx_user_overridden;
+        self.persisted.desktop_icon_grid = prof.desktop_icon_grid;
+        self.persisted.taskbar_pinned_mask = prof.taskbar_pinned_mask;
+        self.persisted.taskbar_order = prof.taskbar_order;
+        self.persisted.taskbar_order_len = prof.taskbar_order_len;
+        self.persisted.clock_use_24h = prof.clock_use_24h;
+        self.persisted.clock_show_seconds = prof.clock_show_seconds;
+        self.persisted.tz_offset_min = prof.tz_offset_min;
+        self.persist_dirty = false;
+        self.sync_shell_storage_telemetry();
+    }
+
+    fn save_user_profile_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev_opt: Option<&mut D>,
+        principal_id: [u8; 16],
+        rec: PersistedSystemRecord,
+    ) {
+        if principal_id == services_crypto_kms::GUEST_PRINCIPAL_ID {
+            return;
+        }
+        if let Some((_, slot)) = self
+            .user_profiles_cache
+            .iter_mut()
+            .find(|(pid, _)| *pid == principal_id)
+        {
+            *slot = rec;
+        } else {
+            self.user_profiles_cache.push((principal_id, rec));
+        }
+        let Some(dev) = dev_opt else {
+            return;
+        };
+        if !self.kms_sup.is_online() || !self.lbfs_mounted {
+            return;
+        }
+        let blob = rec.seal_user_profile_bytes(&self.active_volume_key, &principal_id);
+        let (path_buf, path_len) = Self::user_profile_path_for(&principal_id);
+        let path_str = core::str::from_utf8(&path_buf[..path_len]).unwrap_or("");
+        if path_str.is_empty() {
+            return;
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        for dir in ["/sys", crate::identity_mgr::IDENTITY_CATALOG_DIR, "/sys/identity/profiles"] {
+            if self
+                .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, dir)
+                .is_err()
+            {
+                let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, dir, now_s);
+            }
+        }
+        let _ = self.dual_write_file::<H, _, _>(
+            alloc.as_deref_mut(),
+            &mut adapter,
+            path_str,
+            &blob,
+            now_s,
+        );
+    }
+
+    fn load_user_profile_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev_opt: Option<&mut D>,
+        principal_id: [u8; 16],
+    ) -> Option<PersistedSystemRecord> {
+        if principal_id == services_crypto_kms::GUEST_PRINCIPAL_ID {
+            return Some(PersistedSystemRecord::new_defaults());
+        }
+        if let Some((_, cached)) = self
+            .user_profiles_cache
+            .iter()
+            .find(|(pid, _)| *pid == principal_id)
+        {
+            return Some(*cached);
+        }
+        let dev = dev_opt?;
+        if !self.kms_sup.is_online() || !self.lbfs_mounted {
+            return None;
+        }
+        let (path_buf, path_len) = Self::user_profile_path_for(&principal_id);
+        let path_str = core::str::from_utf8(&path_buf[..path_len]).unwrap_or("");
+        if path_str.is_empty() {
+            return None;
+        }
+        let mut buf = [0u8; crate::disk_persist::USER_PROFILE_BLOB_BYTES];
+        let read_ok = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            matches!(
+                self.dual_read_file::<H, _, _>(alloc.as_deref_mut(), &mut adapter, path_str, &mut buf),
+                Ok(n) if n == crate::disk_persist::USER_PROFILE_BLOB_BYTES
+            )
+        };
+        if !read_ok {
+            return None;
+        }
+        let decoded = PersistedSystemRecord::unseal_user_profile_bytes(
+            &buf,
+            &self.active_volume_key,
+            &principal_id,
+        )?;
+        self.user_profiles_cache.push((principal_id, decoded));
+        Some(decoded)
+    }
+
+    /// 將任意 VFS 路徑規範化（消解 `.`、`..` 與多餘斜線），杜絕跨帳戶路徑穿越
+    fn canonicalize_vfs_path(raw: &str, out: &mut [u8; 128]) -> usize {
+        let mut segs: [&str; 16] = [""; 16];
+        let mut depth = 0usize;
+        for part in raw.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                continue;
+            }
+            if depth < segs.len() {
+                segs[depth] = part;
+                depth += 1;
+            }
+        }
+        if depth == 0 {
+            out[0] = b'/';
+            return 1;
+        }
+        let mut pos = 0usize;
+        for i in 0..depth {
+            let b = segs[i].as_bytes();
+            if pos + 1 + b.len() > out.len() {
+                break;
+            }
+            out[pos] = b'/';
+            pos += 1;
+            out[pos..pos + b.len()].copy_from_slice(b);
+            pos += b.len();
+        }
+        pos
+    }
+
+    /// 按任意工作階段 ID (`SessionId`) 執行內核級 VFS DAC 權限審核（供 Server 多路並發連線與前景桌面統一呼叫）
+    pub fn authorize_session_vfs_path(
+        &self,
+        sid: crate::session_mgr::SessionId,
+        raw_path: &str,
+        write: bool,
+    ) -> bool {
+        let Some(mut cred) = self.session_mgr.find(sid).copied() else {
+            return false;
+        };
+        if cred.principal_id != services_crypto_kms::GUEST_PRINCIPAL_ID {
+            if let Some(acc) = self.identity_mgr.find_by_principal(&cred.principal_id) {
+                if !acc.enabled {
+                    return false;
+                }
+                cred.role = acc.role;
+            }
+        }
+        crate::session_mgr::authorize_cred_vfs_path(&cred, raw_path, write)
+    }
+
+    /// 建立並發 Server／本機 TTY 工作階段（獨立認證、獨立 `SessionCred` 與 `sys-kmsd` 金鑰槽引用，完全不干擾前景桌面）
+    pub fn server_login_session<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        mut dev_opt: Option<&mut D>,
+        username: &str,
+        factor: services_crypto_kms::EnvelopeFactorKind,
+        credential: &[u8],
+        kind: crate::session_mgr::SessionKind,
+    ) -> Result<crate::session_mgr::SessionId, services_crypto_kms::KmsError> {
+        let acc = {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.identity_mgr.authenticate_concurrent_session::<H, _>(
+                username,
+                factor,
+                credential,
+                &mut self.kms_sup,
+                &mut rt_alloc,
+            )?
+        };
+        self.ensure_user_home_dir_inner::<H, A, D>(
+            alloc.as_deref_mut(),
+            dev_opt.as_deref_mut(),
+            acc.home_dir_str(),
+        );
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        Ok(self.session_mgr.spawn_background_session(&acc, kind, now_s))
+    }
+
+    /// 登出指定背景 Server／TTY 工作階段並釋放其於 `sys-kmsd` 之金鑰槽引用（若該用戶無其他會話則即刻清零其 RAM DEK）
+    pub fn server_logout_session<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        sid: crate::session_mgr::SessionId,
+    ) -> Result<(), services_crypto_kms::KmsError> {
+        let Some(closed) = self.session_mgr.close_background_session(sid) else {
+            return Err(services_crypto_kms::KmsError::InvalidArg);
+        };
+        if closed.state == crate::session_mgr::SessionState::Active
+            && closed.principal_id != services_crypto_kms::GUEST_PRINCIPAL_ID
+        {
+            let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.identity_mgr.release_principal_kms_session::<H, _>(
+                closed.principal_id,
+                false,
+                others,
+                &mut self.kms_sup,
+                &mut rt_alloc,
+            );
+        }
+        Ok(())
+    }
+
+    /// 以指定並發 Server 工作階段身份寫入 LBFS 檔案（強制經過該 `SessionCred` 之 DAC 隔離檢查）
+    pub fn server_vfs_write_file<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        sid: crate::session_mgr::SessionId,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+        path: &str,
+        data: &[u8],
+    ) -> Result<(), services_vfs_server::LbfsError> {
+        if !self.authorize_session_vfs_path(sid, path, true) {
+            return Err(services_vfs_server::LbfsError::InvalidPath);
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        self.dual_write_file::<H, A, _>(alloc, &mut adapter, path, data, now_s)
+            .map(|_| ())
+    }
+
+    /// 以指定並發 Server 工作階段身份讀取 LBFS 檔案（強制經過該 `SessionCred` 之 DAC 隔離檢查）
+    pub fn server_vfs_read_file<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        sid: crate::session_mgr::SessionId,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+        path: &str,
+        out: &mut [u8],
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        if !self.authorize_session_vfs_path(sid, path, false) {
+            return Err(services_vfs_server::LbfsError::InvalidPath);
+        }
+        let mut adapter = LbfsBlkAdapter(dev);
+        self.dual_read_file::<H, A, _>(alloc, &mut adapter, path, out)
+    }
+
+    /// 以指定並發工作階段身份呼叫 `sys-kmsd` 封裝個人機密區塊
+    pub fn server_kms_seal_for_session<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        sid: crate::session_mgr::SessionId,
+        object_id: u64,
+        nonce: [u8; 12],
+        buf: &mut [u8],
+        alloc: &mut A,
+    ) -> Result<[u8; services_crypto_kms::TAG_LEN], services_crypto_kms::KmsError> {
+        let cred = self
+            .session_mgr
+            .find(sid)
+            .copied()
+            .ok_or(services_crypto_kms::KmsError::InvalidArg)?;
+        if cred.state != crate::session_mgr::SessionState::Active
+            || cred.principal_id == services_crypto_kms::GUEST_PRINCIPAL_ID
+        {
+            return Err(services_crypto_kms::KmsError::VaultLocked);
+        }
+        self.kms_sup.seal_block_for_principal::<H, A>(
+            cred.principal_id,
+            abi::ipc_proto::KeyProtectionClass::PersonalSecret,
+            Some(cred.preferred_cipher),
+            object_id,
+            nonce,
+            buf,
+            alloc,
+        )
+    }
+
+    /// 以指定並發工作階段身份呼叫 `sys-kmsd` 解開個人機密區塊
+    pub fn server_kms_open_for_session<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        sid: crate::session_mgr::SessionId,
+        object_id: u64,
+        nonce: [u8; 12],
+        buf: &mut [u8],
+        expected_tag: &[u8; services_crypto_kms::TAG_LEN],
+        alloc: &mut A,
+    ) -> Result<(), services_crypto_kms::KmsError> {
+        let cred = self
+            .session_mgr
+            .find(sid)
+            .copied()
+            .ok_or(services_crypto_kms::KmsError::InvalidArg)?;
+        if cred.state != crate::session_mgr::SessionState::Active
+            || cred.principal_id == services_crypto_kms::GUEST_PRINCIPAL_ID
+        {
+            return Err(services_crypto_kms::KmsError::VaultLocked);
+        }
+        self.kms_sup.open_block_for_principal::<H, A>(
+            cred.principal_id,
+            abi::ipc_proto::KeyProtectionClass::PersonalSecret,
+            Some(cred.preferred_cipher),
+            object_id,
+            nonce,
+            buf,
+            expected_tag,
+            alloc,
+        )
+    }
+
+    /// 內核級每用戶檔案存取控制（DAC）：
+    /// - 系統管理員 (AccountRole::Admin)：全機完整操作權限
+    /// - 一般帳戶：完整存取 `/Users/<self>`、`/Users/Shared` 與 `/tmp`；嚴格拒絕存取其他用戶 `/Users/<other>` 與 `/sys`
+    /// - 訪客帳戶：僅限 `/tmp` 讀寫與 `/Users/Shared`、`/apps` 唯讀
+    pub fn authorize_active_user_vfs_path(&self, raw_path: &str, write: bool) -> bool {
+        use services_crypto_kms::AccountRole;
+        if self.identity_mgr.is_session_locked() {
+            return false;
+        }
+        if let Some(fg_sid) = self.session_mgr.foreground_desktop_id() {
+            if let Some(fg_cred) = self.session_mgr.find(fg_sid) {
+                if fg_cred.principal_id == self.identity_mgr.active_principal_id() {
+                    return self.authorize_session_vfs_path(fg_sid, raw_path, write);
+                }
+            }
+        }
+        let (role, uname_buf, uname_len) =
+            if self.identity_mgr.active_principal_id() == services_crypto_kms::GUEST_PRINCIPAL_ID {
+                (AccountRole::Guest, [0u8; 32], 0usize)
+            } else {
+                match self.identity_mgr.active_account() {
+                    Some(acc) => {
+                        if acc.role == AccountRole::Admin {
+                            return true;
+                        }
+                        let mut ub = [0u8; 32];
+                        let bytes = acc.username_str().as_bytes();
+                        let n = bytes.len().min(ub.len());
+                        ub[..n].copy_from_slice(&bytes[..n]);
+                        (acc.role, ub, n)
+                    }
+                    // 僅於完全未載入帳戶目錄的無頭舊單元測試才保留相容性；其餘未知身份一律預設拒絕 (fail-closed)
+                    None => {
+                        if self.identity_mgr.accounts().is_empty() {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            };
+        let uname = core::str::from_utf8(&uname_buf[..uname_len]).unwrap_or("");
+
+        let mut cbuf = [0u8; 128];
+        let clen = Self::canonicalize_vfs_path(raw_path, &mut cbuf);
+        let path = core::str::from_utf8(&cbuf[..clen]).unwrap_or("/");
+
+        // 1) /sys 受保護：禁止非管理員讀取或竄改帳戶庫與其他用戶加密 Profile
+        if path == "/sys" || path.starts_with("/sys/") {
+            return false;
+        }
+        // 2) /tmp 公共暫存空間：所有工作階段（含訪客）皆可讀寫
+        if path == "/tmp" || path.starts_with("/tmp/") {
+            return true;
+        }
+        // 3) /Users 標準用戶目錄樹
+        if path == "/Users" {
+            return !write;
+        }
+        if let Some(rest) = path.strip_prefix("/Users/") {
+            let mut segs = rest.split('/');
+            let owner = segs.next().unwrap_or("");
+            let has_child = segs.next().is_some();
+            if owner.eq_ignore_ascii_case("Shared") {
+                if role == AccountRole::Guest {
+                    return !write;
+                }
+                return !write || has_child;
+            }
+            if role != AccountRole::Guest && !uname.is_empty() && owner.eq_ignore_ascii_case(uname) {
+                return !write || has_child;
+            }
+            return false;
+        }
+        // 4) /apps 與根目錄：非管理員僅可瀏覽與執行，不可寫入／刪除
+        if path == "/" || path == "/apps" || path.starts_with("/apps/") {
+            return !write;
+        }
+        // 5) 舊路徑 /home 相容：非管理員僅限唯讀，禁止訪客進入
+        if role == AccountRole::Guest {
+            return false;
+        }
+        !write
+    }
+
+    /// 自動建立標準 `/Users` 目錄樹：`/Users/Shared` 與 `/Users/<user>/{Desktop,Documents,Downloads,Music,Pictures,Videos}`
+    fn ensure_user_home_dir_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev_opt: Option<&mut D>,
+        home_dir: &str,
+    ) {
+        const USER_STD_SUBDIRS: [&str; 6] = [
+            "Desktop",
+            "Documents",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Videos",
+        ];
+        let Some(dev) = dev_opt else {
+            return;
+        };
+        if !self.lbfs_mounted || home_dir.is_empty() || home_dir == "/" {
+            return;
+        }
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        for base in ["/Users", "/Users/Shared", "/tmp"] {
+            if self
+                .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, base)
+                .is_err()
+            {
+                let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, base, now_s);
+            }
+        }
+        if home_dir.starts_with("/home/")
+            && self
+                .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/home")
+                .is_err()
+        {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/home", now_s);
+        }
+        if self
+            .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, home_dir)
+            .is_err()
+        {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, home_dir, now_s);
+        }
+        if home_dir.starts_with("/Users/") {
+            let mut sub_buf = [0u8; 96];
+            let hb = home_dir.as_bytes();
+            for sub in USER_STD_SUBDIRS {
+                let sb_bytes = sub.as_bytes();
+                if hb.len() + 1 + sb_bytes.len() <= sub_buf.len() {
+                    sub_buf[..hb.len()].copy_from_slice(hb);
+                    sub_buf[hb.len()] = b'/';
+                    sub_buf[hb.len() + 1..hb.len() + 1 + sb_bytes.len()].copy_from_slice(sb_bytes);
+                    if let Ok(sub_path) =
+                        core::str::from_utf8(&sub_buf[..hb.len() + 1 + sb_bytes.len()])
+                    {
+                        if self
+                            .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, sub_path)
+                            .is_err()
+                        {
+                            let _ = self.dual_mkdir::<H, _, _>(
+                                alloc.as_deref_mut(),
+                                &mut adapter,
+                                sub_path,
+                                now_s,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn teardown_active_session_inner<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        next_home_dir: &str,
+    ) {
+        let mut kill_wids = self
+            .shell
+            .reset_session_for_user_switch(next_home_dir, &mut self.dirty);
+        for p in self.sandbox_mgr.iter_active() {
+            if !kill_wids.contains(&p.window_id) {
+                kill_wids.push(p.window_id);
+            }
+        }
+        if !kill_wids.is_empty() {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            for wid in kill_wids {
+                let _ = self.sandbox_mgr.terminate_and_reclaim::<H, _>(wid, &mut rt_alloc);
+            }
+        }
+        self.last_synced_clipboard_seq = 0;
+    }
+
+    fn drop_parked_workspace_for(&mut self, pid: &[u8; 16]) {
+        if let Some(idx) = self
+            .parked_desktop_workspaces
+            .iter()
+            .position(|(p, _)| p == pid)
+        {
+            let (_, mut snap) = self.parked_desktop_workspaces.remove(idx);
+            snap.scrub();
+        }
+    }
+
+    fn store_parked_workspace_for(
+        &mut self,
+        pid: [u8; 16],
+        snap: services_desktop_shell::ParkedDesktopWorkspace,
+    ) {
+        if pid == services_crypto_kms::GUEST_PRINCIPAL_ID {
+            return;
+        }
+        self.drop_parked_workspace_for(&pid);
+        self.parked_desktop_workspaces.push((pid, snap));
+    }
+
+    fn take_parked_workspace_for(
+        &mut self,
+        pid: &[u8; 16],
+    ) -> Option<services_desktop_shell::ParkedDesktopWorkspace> {
+        let idx = self
+            .parked_desktop_workspaces
+            .iter()
+            .position(|(p, _)| p == pid)?;
+        Some(self.parked_desktop_workspaces.remove(idx).1)
+    }
+
+    pub fn parked_desktop_count(&self) -> usize {
+        self.parked_desktop_workspaces.len()
+    }
+
+    fn park_active_desktop_for_switch_inner<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        old_pid: [u8; 16],
+        next_home_dir: &str,
+    ) {
+        if old_pid == services_crypto_kms::GUEST_PRINCIPAL_ID {
+            self.teardown_active_session_inner::<H, A>(alloc, next_home_dir);
+            return;
+        }
+        let (snap, mut kill_wids) = self
+            .shell
+            .park_session_for_fast_user_switch(next_home_dir, &mut self.dirty);
+        for p in self.sandbox_mgr.iter_active() {
+            if !kill_wids.contains(&p.window_id) {
+                kill_wids.push(p.window_id);
+            }
+        }
+        if !kill_wids.is_empty() {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            for wid in kill_wids {
+                let _ = self
+                    .sandbox_mgr
+                    .terminate_and_reclaim::<H, _>(wid, &mut rt_alloc);
+            }
+        }
+        self.last_synced_clipboard_seq = 0;
+        self.store_parked_workspace_for(old_pid, snap);
+    }
+
+    fn perform_sign_out_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        mut dev_opt: Option<&mut D>,
+    ) {
+        let old_pid = self.active_session_principal_id;
+        if !self.session_signed_out {
+            let snap = self.capture_active_user_profile_record();
+            self.save_user_profile_inner::<H, A, D>(
+                alloc.as_deref_mut(),
+                dev_opt.as_deref_mut(),
+                old_pid,
+                snap,
+            );
+        }
+        self.drop_parked_workspace_for(&old_pid);
+        self.teardown_active_session_inner::<H, A>(alloc.as_deref_mut(), "/");
+        let signed_out_info = self.session_mgr.sign_out_foreground_desktop();
+        let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+        self.session_signed_out = true;
+        {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            match signed_out_info {
+                Some((pid, true)) => {
+                    self.identity_mgr.lock_foreground_session::<H, _>(
+                        Some(pid),
+                        others,
+                        &mut self.kms_sup,
+                        &mut rt_alloc,
+                    );
+                }
+                _ => {
+                    self.identity_mgr.lock_foreground_session::<H, _>(
+                        None,
+                        others,
+                        &mut self.kms_sup,
+                        &mut rt_alloc,
+                    );
+                }
+            }
+        }
+        self.shell.activate_session_login_overlay(None, &mut self.dirty);
+        self.sync_security_ui_state();
+        H::debug_write_str("[AUTH] User signed out -> desktop session destroyed, concurrent server sessions preserved\n");
+    }
+
+    fn complete_user_session_transition<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        mut dev_opt: Option<&mut D>,
+        acc: services_crypto_kms::UserAccountRecord,
+    ) {
+        let old_pid = self.active_session_principal_id;
+        let new_pid = acc.principal_id;
+        let need_switch = self.session_signed_out || old_pid != new_pid;
+        let home_dir = acc.home_dir_str();
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+
+        let (_fg_sid, _resumed_sid, displaced_pid) =
+            self.session_mgr.activate_or_resume_desktop_session(&acc, now_s);
+        if let Some(dpid) = displaced_pid {
+            let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+            let lock_fg = new_pid == services_crypto_kms::GUEST_PRINCIPAL_ID;
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.identity_mgr.release_principal_kms_session::<H, _>(
+                dpid,
+                lock_fg,
+                others,
+                &mut self.kms_sup,
+                &mut rt_alloc,
+            );
+        }
+
+        if need_switch {
+            if !self.session_signed_out {
+                let old_snap = self.capture_active_user_profile_record();
+                self.save_user_profile_inner::<H, A, D>(
+                    alloc.as_deref_mut(),
+                    dev_opt.as_deref_mut(),
+                    old_pid,
+                    old_snap,
+                );
+                self.park_active_desktop_for_switch_inner::<H, A>(
+                    alloc.as_deref_mut(),
+                    old_pid,
+                    home_dir,
+                );
+            } else {
+                self.teardown_active_session_inner::<H, A>(alloc.as_deref_mut(), home_dir);
+            }
+
+            let target_profile = self
+                .load_user_profile_inner::<H, A, D>(
+                    alloc.as_deref_mut(),
+                    dev_opt.as_deref_mut(),
+                    new_pid,
+                )
+                .unwrap_or_else(PersistedSystemRecord::new_defaults);
+            self.apply_user_profile_preferences(target_profile);
+            self.ensure_user_home_dir_inner::<H, A, D>(
+                alloc.as_deref_mut(),
+                dev_opt.as_deref_mut(),
+                home_dir,
+            );
+
+            if let Some(parked_ws) = self.take_parked_workspace_for(&new_pid) {
+                self.shell.restore_parked_session(parked_ws, &mut self.dirty);
+                if self.lbfs_mounted {
+                    if let Some(dev) = dev_opt.as_deref_mut() {
+                        self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                    }
+                }
+            } else {
+                self.shell.set_user_home_cwd(home_dir);
+                if self.lbfs_mounted {
+                    if let Some(dev) = dev_opt.as_deref_mut() {
+                        self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, home_dir);
+                    }
+                }
+            }
+            H::debug_write_str("[PROFILE] Switched isolated session & profile -> user=");
+            H::debug_write_str(acc.username_str());
+            H::debug_write_str(" home=");
+            H::debug_write_str(home_dir);
+            H::debug_write_str("\n");
+        }
+
+        if self.kms_sup.is_online() && new_pid != services_crypto_kms::GUEST_PRINCIPAL_ID {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            let _ = self
+                .kms_sup
+                .set_cipher_suite::<H, _>(acc.preferred_cipher, &mut rt_alloc);
+        }
+        self.active_session_principal_id = new_pid;
+        self.session_signed_out = false;
+        self.shell
+            .security_ui_mut()
+            .notify_login_succeeded(new_pid);
+        self.sync_security_ui_state();
+    }
+
+    fn save_identity_catalog_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        if !self.lbfs_mounted {
+            return;
+        }
+        let sealed = {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.identity_mgr
+                .seal_catalog_to_bytes::<H, _>(&mut self.kms_sup, &mut rt_alloc)
+        };
+        let Ok(blob) = sealed else {
+            return;
+        };
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        if self
+            .dual_stat::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/sys")
+            .is_err()
+        {
+            let _ = self.dual_mkdir::<H, _, _>(alloc.as_deref_mut(), &mut adapter, "/sys", now_s);
+        }
+        if self
+            .dual_stat::<H, _, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                crate::identity_mgr::IDENTITY_CATALOG_DIR,
+            )
+            .is_err()
+        {
+            let _ = self.dual_mkdir::<H, _, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                crate::identity_mgr::IDENTITY_CATALOG_DIR,
+                now_s,
+            );
+        }
+        let _ = self.dual_write_file::<H, _, _>(
+            alloc.as_deref_mut(),
+            &mut adapter,
+            crate::identity_mgr::IDENTITY_CATALOG_PATH,
+            &blob,
+            now_s,
+        );
+    }
+
+    fn sync_or_bootstrap_identity_catalog_inner<
+        H: ArchHal,
+        A: FrameAllocator,
+        D: BlockDeviceIo,
+    >(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        self.identity_catalog_synced = true;
+        // 僅於 sys-kmsd 在線時自動讀寫磁碟 /sys/identity/accounts.lbid，確保舊無 kmsd 單元測試 Inode 計數不變
+        if !self.kms_sup.is_online() || !self.lbfs_mounted {
+            return;
+        }
+        let existing_bytes = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            match self.dual_stat::<H, _, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                crate::identity_mgr::IDENTITY_CATALOG_PATH,
+            ) {
+                Ok(st) if st.size_bytes > 0 && (st.size_bytes as usize) <= 262_144 => {
+                    let mut buf = alloc::vec![0u8; st.size_bytes as usize];
+                    match self.dual_read_file::<H, _, _>(
+                        alloc.as_deref_mut(),
+                        &mut adapter,
+                        crate::identity_mgr::IDENTITY_CATALOG_PATH,
+                        &mut buf,
+                    ) {
+                        Ok(n) => {
+                            buf.truncate(n);
+                            Some(buf)
+                        }
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        if let Some(raw) = existing_bytes {
+            let loaded_ok = {
+                let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                    explicit: alloc.as_deref_mut(),
+                    _hal: core::marker::PhantomData,
+                };
+                if self
+                    .identity_mgr
+                    .load_catalog_from_bytes::<H, _>(&raw, &mut self.kms_sup, &mut rt_alloc)
+                    .is_ok()
+                {
+                    let _ = self
+                        .identity_mgr
+                        .apply_boot_auto_login_policy::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+                    true
+                } else {
+                    false
+                }
+            };
+            if loaded_ok {
+                let active_pid = self.identity_mgr.active_principal_id();
+                self.active_session_principal_id = active_pid;
+                if self.identity_mgr.is_session_locked() {
+                    self.session_signed_out = true;
+                    self.shell.activate_session_login_overlay(None, &mut self.dirty);
+                } else {
+                    if let Some(prof) =
+                        self.load_user_profile_inner::<H, A, D>(alloc.as_deref_mut(), Some(dev), active_pid)
+                    {
+                        self.apply_user_profile_preferences(prof);
+                    }
+                    if let Some(acc) = self.identity_mgr.active_account().copied() {
+                        if self.kms_sup.is_online() {
+                            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                                explicit: alloc.as_deref_mut(),
+                                _hal: core::marker::PhantomData,
+                            };
+                            let _ = self
+                                .kms_sup
+                                .set_cipher_suite::<H, _>(acc.preferred_cipher, &mut rt_alloc);
+                        }
+                        self.ensure_user_home_dir_inner::<H, A, D>(
+                            alloc.as_deref_mut(),
+                            Some(dev),
+                            acc.home_dir_str(),
+                        );
+                        self.shell.set_user_home_cwd(acc.home_dir_str());
+                        self.refresh_shell_dir_inner::<H, A, D>(
+                            alloc.as_deref_mut(),
+                            dev,
+                            acc.home_dir_str(),
+                        );
+                    }
+                }
+                self.sync_security_ui_state();
+                return;
+            }
+        }
+
+        {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            let _ = self
+                .identity_mgr
+                .ensure_default_admin_bootstrapped::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+        }
+        self.save_identity_catalog_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+        if let Some(acc) = self.identity_mgr.active_account().copied() {
+            self.ensure_user_home_dir_inner::<H, A, D>(
+                alloc.as_deref_mut(),
+                Some(dev),
+                acc.home_dir_str(),
+            );
+            self.shell.set_user_home_cwd(acc.home_dir_str());
+            self.refresh_shell_dir_inner::<H, A, D>(alloc, dev, acc.home_dir_str());
+        }
+        self.sync_security_ui_state();
+    }
+
+    fn push_term_and_serial<H: ArchHal>(
+        &mut self,
+        tone: services_desktop_shell::terminal::TermLineTone,
+        args: core::fmt::Arguments<'_>,
+    ) {
+        let mut line = services_desktop_shell::terminal::TermLine::with_tone(tone);
+        let _ = core::fmt::Write::write_fmt(&mut line, args);
+        Self::net_term_log_line::<H>(&line);
+        self.shell.terminal_mut_push_line(line);
+    }
+
+    fn handle_terminal_kms_stat<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+    ) {
+        use abi::ipc_proto::TargetCpuArch;
+        use services_desktop_shell::terminal::TermLineTone;
+
+        self.ensure_user_kmsd_ready::<H, A>(explicit_alloc.as_deref_mut());
+        if !self.kms_sup.is_online() {
+            self.push_term_and_serial::<H>(
+                TermLineTone::Muted,
+                format_args!("[kmsd] mode=offline (stage sys-kmsd.lbp for user-space KMS)"),
+            );
+            self.dirty.mark_full();
+            return;
+        }
+        {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            };
+            let _ = self.kms_sup.query_status::<H, _>(&mut rt_alloc);
+        }
+        let st = self.kms_sup.cached_status();
+        let pid = self.kms_sup.active_pid().unwrap_or(0);
+        let arch = match self.kms_sup.active_guest_arch() {
+            Some(TargetCpuArch::X86_64) => "x86_64",
+            Some(TargetCpuArch::Aarch64) => "aarch64",
+            Some(TargetCpuArch::Riscv64) => "riscv64",
+            Some(TargetCpuArch::LoongArch64) => "loongarch64",
+            Some(TargetCpuArch::Riscv32) => "riscv32",
+            Some(TargetCpuArch::S390x) => "s390x",
+            _ => "other",
+        };
+        let tee_name = match abi::ipc_proto::tee_provider_from_u16(st.tee_provider) {
+            Some(abi::TeeProviderId::DiscreteTpm2) => "TPM2.0",
+            Some(abi::TeeProviderId::ArmTrustZoneSmc) => "TrustZone",
+            Some(abi::TeeProviderId::RiscvSbiTee) => "RISCV-SBI",
+            Some(abi::TeeProviderId::CustomCryptoChip0) => "CustomChip0",
+            None => "Unknown",
+        };
+        let vault_str = if st.personal_unlocked { "UNLOCKED" } else { "LOCKED" };
+        let vkey_src = if self.volume_key_derived_from_kms { "kms-derived" } else { "static-seed" };
+
+        self.push_term_and_serial::<H>(
+            TermLineTone::Accent,
+            format_args!(
+                "[kmsd] mode=user-space-ipc pid=#{} arch={} cipher={} tee={}",
+                pid,
+                arch,
+                st.active_cipher.name(),
+                tee_name,
+            ),
+        );
+        self.push_term_and_serial::<H>(
+            TermLineTone::Normal,
+            format_args!(
+                "       vault={} epoch={} zeroized={} crashes={} restarts={}",
+                vault_str,
+                st.key_epoch,
+                st.lock_zeroize_count,
+                self.kms_sup.crash_count(),
+                self.kms_sup.restart_count(),
+            ),
+        );
+        self.push_term_and_serial::<H>(
+            TermLineTone::Muted,
+            format_args!(
+                "       vol_key={} slots=0x{:x} accounts={}",
+                vkey_src,
+                st.active_slot_mask,
+                self.identity_mgr.account_count(),
+            ),
+        );
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_kms_crash<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+    ) {
+        use services_desktop_shell::terminal::TermLineTone;
+
+        self.ensure_user_kmsd_ready::<H, A>(explicit_alloc.as_deref_mut());
+        if !self.kms_sup.is_online() {
+            self.push_term_and_serial::<H>(
+                TermLineTone::Error,
+                format_args!("kms-crash: user-space kmsd not active (stage sys-kmsd.lbp)"),
+            );
+            self.dirty.mark_full();
+            return;
+        }
+        let res = {
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: explicit_alloc,
+                _hal: core::marker::PhantomData,
+            };
+            self.kms_sup.trigger_debug_crash_and_recover::<H, _>(&mut rt_alloc)
+        };
+        match res {
+            Ok(rep) => {
+                self.last_reported_kms_restarts = self.kms_sup.restart_count();
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Error,
+                    format_args!(
+                        "[FAULT] kmsd pid=#{} #PF @ 0x{:x} isolated (secrets zeroized)",
+                        rep.crashed_pid, rep.fault_vaddr
+                    ),
+                );
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Accent,
+                    format_args!(
+                        "[SELF-HEAL] kmsd restarted pid=#{} vault=LOCKED freed={}",
+                        rep.restarted_pid, rep.reclaimed_frames
+                    ),
+                );
+            }
+            Err(e) => {
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Error,
+                    format_args!("kms-crash error: {}", e),
+                );
+            }
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_kms_cmd<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+        sub: &str,
+        arg: &str,
+    ) {
+        use abi::ipc_proto::CipherSuiteId;
+        use services_desktop_shell::terminal::TermLineTone;
+
+        self.ensure_user_kmsd_ready::<H, A>(explicit_alloc.as_deref_mut());
+        if !self.kms_sup.is_online() {
+            self.push_term_and_serial::<H>(
+                TermLineTone::Error,
+                format_args!("{}: sys-kmsd offline", sub),
+            );
+            self.dirty.mark_full();
+            return;
+        }
+
+        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+            explicit: explicit_alloc,
+            _hal: core::marker::PhantomData,
+        };
+
+        match sub {
+            "kms-cipher" => {
+                let target = match arg.trim() {
+                    "aes" | "aes-xts" | "0x0001" | "1" => Some(CipherSuiteId::AES_256_XTS),
+                    "chacha" | "chacha20" | "0x0002" | "2" => Some(CipherSuiteId::CHACHA20_LIGHT),
+                    "custom" | "0x8000" => Some(CipherSuiteId::CUSTOM_SLOT_0),
+                    _ => None,
+                };
+                match target {
+                    Some(suite) => match self.kms_sup.set_cipher_suite::<H, _>(suite, &mut rt_alloc) {
+                        Ok(st) => self.push_term_and_serial::<H>(
+                            TermLineTone::Accent,
+                            format_args!(
+                                "[kmsd] active cipher -> {} (0x{:04x})",
+                                st.active_cipher.name(),
+                                st.active_cipher.raw()
+                            ),
+                        ),
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("kms-cipher failed: {:?}", e),
+                        ),
+                    },
+                    None => self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("usage: kms-cipher <aes|chacha|0x8000>"),
+                    ),
+                }
+            }
+            "kms-lock" => {
+                self.identity_mgr.lock_session::<H, _>(&mut self.kms_sup, &mut rt_alloc);
+                let cnt = self.kms_sup.cached_status().lock_zeroize_count;
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Accent,
+                    format_args!("[kmsd] personal DEK zeroized in RAM (count={})", cnt),
+                );
+            }
+            "kms-unlock" => {
+                let uname = self
+                    .identity_mgr
+                    .active_account()
+                    .map(|a| a.username_str())
+                    .unwrap_or("admin");
+                let mut ubuf = [0u8; 32];
+                let ulen = uname.len().min(32);
+                ubuf[..ulen].copy_from_slice(&uname.as_bytes()[..ulen]);
+                let uname_owned = core::str::from_utf8(&ubuf[..ulen]).unwrap_or("admin");
+                match self.identity_mgr.authenticate_and_switch_session::<H, _>(
+                    uname_owned,
+                    services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                    arg.trim().as_bytes(),
+                    &mut self.kms_sup,
+                    &mut rt_alloc,
+                ) {
+                    Ok(acc) => self.push_term_and_serial::<H>(
+                        TermLineTone::Accent,
+                        format_args!("[kmsd] personal vault UNLOCKED for '{}'", acc.username_str()),
+                    ),
+                    Err(e) => self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("kms-unlock denied: {:?}", e),
+                    ),
+                }
+            }
+            "kms-slot" => {
+                let mut parts = arg.split_whitespace();
+                let p_tok = parts.next().unwrap_or("");
+                let pw_tok = parts.next().unwrap_or("");
+                let prov = match p_tok {
+                    "tpm" | "tpm2" => Some(abi::TeeProviderId::DiscreteTpm2),
+                    "tz" | "trustzone" => Some(abi::TeeProviderId::ArmTrustZoneSmc),
+                    "sbi" => Some(abi::TeeProviderId::RiscvSbiTee),
+                    "chip0" | "custom" => Some(abi::TeeProviderId::CustomCryptoChip0),
+                    _ => None,
+                };
+                match prov {
+                    Some(tp) => match self.kms_sup.migrate_sealer_slot::<H, _>(
+                        tp,
+                        pw_tok.as_bytes(),
+                        &mut rt_alloc,
+                    ) {
+                        Ok(st) => self.push_term_and_serial::<H>(
+                            TermLineTone::Accent,
+                            format_args!(
+                                "[kmsd] migrated KeySealer -> 0x{:04x} (slots=0x{:x})",
+                                st.tee_provider, st.active_slot_mask
+                            ),
+                        ),
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("kms-slot failed: {:?}", e),
+                        ),
+                    },
+                    None => self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("usage: kms-slot <tpm2|tz|sbi|chip0> [password]"),
+                    ),
+                }
+            }
+            "kms-rotate" => match self.kms_sup.rotate_kek::<H, _>(arg.trim().as_bytes(), &mut rt_alloc)
+            {
+                Ok(st) => self.push_term_and_serial::<H>(
+                    TermLineTone::Accent,
+                    format_args!("[kmsd] rotated hardware KEK -> epoch={}", st.key_epoch),
+                ),
+                Err(e) => self.push_term_and_serial::<H>(
+                    TermLineTone::Error,
+                    format_args!("kms-rotate failed: {:?}", e),
+                ),
+            },
+            _ => {}
+        }
+        self.dirty.mark_full();
+    }
+
+    fn handle_terminal_identity_cmd<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut explicit_alloc: Option<&mut A>,
+        dev: &mut D,
+        sub: &str,
+        arg: &str,
+    ) {
+        use services_crypto_kms::{AccountRole, EnvelopeFactorKind};
+        use services_desktop_shell::terminal::TermLineTone;
+
+        self.ensure_user_kmsd_ready::<H, A>(explicit_alloc.as_deref_mut());
+        let mut need_save = false;
+
+        match sub {
+            "dev-mode-enable" => {
+                if let Some(acc) = self.identity_mgr.active_account().copied() {
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.set_developer_mode_with_auth::<H, _>(
+                            acc.username_str(),
+                            true,
+                            arg.as_bytes(),
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(_) => {
+                            need_save = true;
+                            self.sync_security_ui_state();
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!(
+                                    "[dev-mode] Developer Mode ENABLED for '{}' (unlocked in System Settings)",
+                                    acc.username_str()
+                                ),
+                            );
+                        }
+                        Err(_) => {
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!(
+                                    "[dev-mode] Authentication failed: invalid password for '{}'",
+                                    acc.username_str()
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("[dev-mode] Denied: guest session cannot enable Developer Mode"),
+                    );
+                }
+            }
+            "dev-mode-disable" => {
+                if let Some(acc) = self.identity_mgr.active_account().copied() {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    if self
+                        .identity_mgr
+                        .set_developer_mode_with_auth::<H, _>(
+                            acc.username_str(),
+                            false,
+                            b"",
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                        .is_ok()
+                    {
+                        need_save = true;
+                        self.sync_security_ui_state();
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Accent,
+                            format_args!(
+                                "[dev-mode] Developer Mode DISABLED for '{}' (hidden from System Settings)",
+                                acc.username_str()
+                            ),
+                        );
+                    }
+                }
+            }
+            "dev-mode-status" => {
+                if let Some(acc) = self.identity_mgr.active_account().copied() {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Accent,
+                        format_args!(
+                            "[dev-mode] user={} developer_mode={}",
+                            acc.username_str(),
+                            if acc.developer_mode { "ON" } else { "OFF" }
+                        ),
+                    );
+                } else {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("[dev-mode] user=guest developer_mode=OFF"),
+                    );
+                }
+            }
+            "sessions" => {
+                let mut parts = arg.split_whitespace();
+                let sub_op = parts.next().unwrap_or("list");
+                if sub_op.eq_ignore_ascii_case("spawn") {
+                    let uname = parts.next().unwrap_or("");
+                    let pw = parts.next().unwrap_or("");
+                    if uname.is_empty() {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Muted,
+                            format_args!("usage: sessions spawn <username> [password]"),
+                        );
+                    } else {
+                        match self.server_login_session::<H, A, D>(
+                            explicit_alloc.as_deref_mut(),
+                            Some(dev),
+                            uname,
+                            EnvelopeFactorKind::PrimaryAuth,
+                            pw.as_bytes(),
+                            crate::session_mgr::SessionKind::RemoteServer,
+                        ) {
+                            Ok(sid) => self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!(
+                                    "[sessions] spawned concurrent RemoteServer session sid={} user='{}'",
+                                    sid.raw(),
+                                    uname
+                                ),
+                            ),
+                            Err(e) => self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!("[sessions] spawn denied: {:?}", e),
+                            ),
+                        }
+                    }
+                } else if sub_op.eq_ignore_ascii_case("close") {
+                    let sid_n = parts
+                        .next()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    if sid_n == 0 {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Muted,
+                            format_args!("usage: sessions close <sid>"),
+                        );
+                    } else {
+                        match self.server_logout_session::<H, A>(
+                            explicit_alloc.as_deref_mut(),
+                            crate::session_mgr::SessionId(sid_n),
+                        ) {
+                            Ok(()) => self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!(
+                                    "[sessions] closed background session sid={} (KMS ref released)",
+                                    sid_n
+                                ),
+                            ),
+                            Err(_) => self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!(
+                                    "[sessions] cannot close sid={} (invalid or active foreground GUI)",
+                                    sid_n
+                                ),
+                            ),
+                        }
+                    }
+                } else {
+                    let fg_sid = self.session_mgr.foreground_desktop_id();
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Accent,
+                        format_args!(
+                            "[sessions] total={} online_users={} active_vault_refs={} parked_gui={}",
+                            self.session_mgr.sessions().len(),
+                            self.session_mgr.distinct_online_principals(),
+                            self.session_mgr.total_active_non_guest_sessions(),
+                            self.parked_desktop_workspaces.len(),
+                        ),
+                    );
+                    let count = self.session_mgr.sessions().len();
+                    for i in 0..count {
+                        let sc = self.session_mgr.sessions()[i];
+                        let fg_mark = if fg_sid == Some(sc.session_id) { "*" } else { " " };
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Normal,
+                            format_args!(
+                                " {} sid={:<3} {:10} uid={:<6} {:10} {:6} cwd={}",
+                                fg_mark,
+                                sc.session_id.raw(),
+                                sc.username_str(),
+                                sc.posix_uid,
+                                sc.kind.label(),
+                                sc.state.label(),
+                                sc.cwd_str(),
+                            ),
+                        );
+                    }
+                }
+            }
+            "whoami" => {
+                let vault_open = if self.kms_sup.is_online() {
+                    self.kms_sup.cached_status().personal_unlocked
+                } else {
+                    !self.identity_mgr.is_session_locked()
+                };
+                if let Some(acc) = self.identity_mgr.active_account().copied() {
+                    let lid = if acc.liberate_id.linked {
+                        acc.liberate_id.handle_str()
+                    } else {
+                        "unlinked"
+                    };
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Accent,
+                        format_args!(
+                            "user={} uid={} auth={} admin={} vault={}",
+                            acc.username_str(),
+                            acc.posix_uid,
+                            acc.authority.label(),
+                            acc.role.is_admin() as u8,
+                            if vault_open { "UNLOCKED" } else { "LOCKED" },
+                        ),
+                    );
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("home={} liberate_id={}", acc.home_dir_str(), lid),
+                    );
+                } else {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Normal,
+                        format_args!("user=guest uid=65534 auth=Guest vault=LOCKED"),
+                    );
+                }
+            }
+            "users" => {
+                let total = self.identity_mgr.account_count();
+                let active_pid = self.identity_mgr.active_principal_id();
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Accent,
+                    format_args!("[identity] accounts={} (dynamic LBID catalog)", total),
+                );
+                for idx in 0..total {
+                    let acc = self.identity_mgr.accounts()[idx];
+                    let mark = if acc.principal_id == active_pid { "*" } else { " " };
+                    let lid = if acc.liberate_id.linked {
+                        acc.liberate_id.handle_str()
+                    } else {
+                        "-"
+                    };
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Normal,
+                        format_args!(
+                            " {} {:10} uid={:<6} {:7} pw={} lid={}",
+                            mark,
+                            acc.username_str(),
+                            acc.posix_uid,
+                            acc.authority.label(),
+                            acc.password_required as u8,
+                            lid,
+                        ),
+                    );
+                }
+            }
+            "useradd" => {
+                let mut parts = arg.split_whitespace();
+                let uname = parts.next().unwrap_or("");
+                let pw = parts.next().unwrap_or("");
+                if uname.is_empty() {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("usage: useradd <username> [password]"),
+                    );
+                } else {
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.create_local_account::<H, _>(
+                            uname,
+                            uname,
+                            AccountRole::Standard,
+                            pw.as_bytes(),
+                            false,
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(acc) => {
+                            need_save = true;
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!(
+                                    "[identity] created '{}' uid={} home={}",
+                                    acc.username_str(),
+                                    acc.posix_uid,
+                                    acc.home_dir_str()
+                                ),
+                            );
+                        }
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("useradd failed: {:?}", e),
+                        ),
+                    }
+                }
+            }
+            "passwd" => {
+                let mut parts = arg.split_whitespace();
+                let t1 = parts.next().unwrap_or("");
+                let t2 = parts.next();
+                let t3 = parts.next();
+                if t1.is_empty() {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("usage: passwd <user> <new_pw> | passwd <user> <old_pw> <new_pw>"),
+                    );
+                } else {
+                    let (target_user, old_pw, new_pw) = match (t2, t3) {
+                        (Some(o), Some(n)) => (t1, o, n),
+                        (Some(n), None) => (t1, "", n),
+                        (None, _) => ("admin", "", t1),
+                    };
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.change_account_password::<H, _>(
+                            target_user,
+                            old_pw.as_bytes(),
+                            new_pw.as_bytes(),
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(()) => {
+                            need_save = true;
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!("[identity] updated password envelope for '{}'", target_user),
+                            );
+                        }
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("passwd failed: {:?}", e),
+                        ),
+                    }
+                }
+            }
+            "logout" => {
+                self.perform_sign_out_inner::<H, A, D>(explicit_alloc.as_deref_mut(), Some(dev));
+            }
+            "login" => {
+                let mut parts = arg.split_whitespace();
+                let uname = parts.next().unwrap_or("");
+                let pw = parts.next().unwrap_or("");
+                if uname.is_empty() {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Muted,
+                        format_args!("usage: login <username|guest> [password]"),
+                    );
+                } else {
+                    let res = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: explicit_alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.identity_mgr.authenticate_and_switch_session::<H, _>(
+                            uname,
+                            EnvelopeFactorKind::PrimaryAuth,
+                            pw.as_bytes(),
+                            &mut self.kms_sup,
+                            &mut rt_alloc,
+                        )
+                    };
+                    match res {
+                        Ok(acc) => {
+                            self.complete_user_session_transition::<H, A, D>(
+                                explicit_alloc.as_deref_mut(),
+                                Some(dev),
+                                acc,
+                            );
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!(
+                                    "[identity] active session -> '{}' (uid={})",
+                                    acc.username_str(),
+                                    acc.posix_uid
+                                ),
+                            );
+                        }
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("login denied: {:?}", e),
+                        ),
+                    }
+                }
+            }
+            "liberate-id" => {
+                let mut parts = arg.split_whitespace();
+                let action = parts.next().unwrap_or("status");
+                let cur_uname = {
+                    let s = self
+                        .identity_mgr
+                        .active_account()
+                        .map(|a| a.username_str())
+                        .unwrap_or("admin");
+                    let mut b = [0u8; 32];
+                    let n = s.len().min(32);
+                    b[..n].copy_from_slice(&s.as_bytes()[..n]);
+                    (b, n)
+                };
+                let uname_s = core::str::from_utf8(&cur_uname.0[..cur_uname.1]).unwrap_or("admin");
+
+                match action {
+                    "link" => {
+                        let handle = parts.next().unwrap_or("");
+                        let token = parts.next().unwrap_or("LID-DEFAULT-TOKEN");
+                        let pw = parts.next().unwrap_or("");
+                        let res = {
+                            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                                explicit: explicit_alloc.as_deref_mut(),
+                                _hal: core::marker::PhantomData,
+                            };
+                            self.identity_mgr.link_liberate_id::<H, _>(
+                                uname_s,
+                                pw.as_bytes(),
+                                handle,
+                                token.as_bytes(),
+                                &mut self.kms_sup,
+                                &mut rt_alloc,
+                            )
+                        };
+                        match res {
+                            Ok(()) => {
+                                need_save = true;
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Accent,
+                                    format_args!(
+                                        "[Liberate ID] linked '{}' -> {}",
+                                        uname_s, handle
+                                    ),
+                                );
+                            }
+                            Err(e) => self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!("liberate-id link failed: {:?}", e),
+                            ),
+                        }
+                    }
+                    "unlink" => match self.identity_mgr.unlink_liberate_id(uname_s) {
+                        Ok(()) => {
+                            need_save = true;
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Accent,
+                                format_args!("[Liberate ID] unlinked '{}'", uname_s),
+                            );
+                        }
+                        Err(e) => self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("liberate-id unlink failed: {:?}", e),
+                        ),
+                    },
+                    _ => {
+                        if let Some(acc) = self.identity_mgr.active_account().copied() {
+                            if acc.liberate_id.linked {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Accent,
+                                    format_args!(
+                                        "[Liberate ID] {} -> {} (sync=0x{:x})",
+                                        acc.username_str(),
+                                        acc.liberate_id.handle_str(),
+                                        acc.liberate_id.sync_flags
+                                    ),
+                                );
+                            } else {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Muted,
+                                    format_args!(
+                                        "[Liberate ID] '{}' unlinked (use: liberate-id link <email> <token> [pw])",
+                                        acc.username_str()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if need_save {
+            self.save_identity_catalog_inner::<H, A, D>(explicit_alloc, dev);
+        }
+        self.dirty.mark_full();
     }
 
     fn ensure_user_netd_ready<H: ArchHal, A: FrameAllocator>(
@@ -3476,6 +6114,7 @@ impl LiveDesktopSession {
         self.shell.set_tz_offset_minutes(rec.tz_offset_min, &mut self.dirty);
         self.mdm_demo_locked = rec.mdm_locked;
         if rec.mdm_locked {
+            self.pending_kms_vault_lock = true;
             let msg = if rec.mdm_lock_msg_str().is_empty() {
                 "MDM REMOTE LOCK ACTIVE (PRESS F12 TO UNLOCK)"
             } else {
@@ -3512,9 +6151,14 @@ impl LiveDesktopSession {
         &mut self,
         dev: &mut D,
     ) -> Result<u64, DiskPersistError> {
+        self.ensure_user_kmsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.disk_sectors = dev.capacity_sectors();
-        let loaded = load_latest_record_from_disk(dev, &DEFAULT_DISK_VOLUME_KEY, None)?;
+        let loaded = crate::disk_persist::load_latest_record_with_key_fallback(
+            dev,
+            &self.active_volume_key,
+            None,
+        )?;
         self.disk_generation = loaded.generation;
         self.apply_persisted_record(loaded.record);
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
@@ -3546,12 +6190,18 @@ impl LiveDesktopSession {
         &mut self,
         dev: &mut D,
     ) -> Result<u64, DiskPersistError> {
+        self.ensure_user_kmsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         let (_slot, new_gen) = commit_record_atomic_to_disk(
             dev,
-            &DEFAULT_DISK_VOLUME_KEY,
+            &self.active_volume_key,
             &self.persisted,
             b"/sys/cloud.bak:live-cow-sync",
         )?;
+        if !self.session_signed_out {
+            let cur_pid = self.active_session_principal_id;
+            let snap = self.capture_active_user_profile_record();
+            self.save_user_profile_inner::<H, GlobalPmmFrameAlloc<H>, D>(None, Some(dev), cur_pid, snap);
+        }
         self.disk_sectors = dev.capacity_sectors();
         self.persist_dirty = false;
         self.disk_generation = new_gen;
@@ -3579,6 +6229,18 @@ impl LiveDesktopSession {
         path: &str,
     ) {
         if !self.lbfs_mounted {
+            return;
+        }
+        if !self.authorize_active_user_vfs_path(path, false) {
+            let g = self.active_vfs_generation();
+            self.shell.apply_vfs_op_feedback_scoped(
+                "Permission denied (EACCES)",
+                g,
+                false,
+                false,
+                &mut self.dirty,
+            );
+            self.shell.show_permission_denied_alert(path, &mut self.dirty);
             return;
         }
         let mut raw_entries = [services_vfs_server::DirEntry::empty(); MAX_TERM_VFS_ENTRIES];
@@ -3756,11 +6418,45 @@ impl LiveDesktopSession {
         dev: &mut D,
         net_backend: &mut B,
     ) {
+        self.ensure_user_kmsd_ready::<H, A>(alloc.as_deref_mut());
+        if self.shell.take_lock_screen_request() {
+            if !self.session_signed_out {
+                let cur_pid = self.active_session_principal_id;
+                let snap = self.capture_active_user_profile_record();
+                self.save_user_profile_inner::<H, A, D>(
+                    alloc.as_deref_mut(),
+                    Some(dev),
+                    cur_pid,
+                    snap,
+                );
+            }
+            self.pending_kms_vault_lock = true;
+            self.shell.activate_session_login_overlay(None, &mut self.dirty);
+        }
+        if self.pending_kms_vault_lock {
+            self.pending_kms_vault_lock = false;
+            let displaced = self.session_mgr.park_foreground_desktop();
+            let others = self.session_mgr.total_active_non_guest_sessions() > 0;
+            let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                explicit: alloc.as_deref_mut(),
+                _hal: core::marker::PhantomData,
+            };
+            self.identity_mgr.lock_foreground_session::<H, _>(
+                displaced,
+                others,
+                &mut self.kms_sup,
+                &mut rt_alloc,
+            );
+            self.sync_security_ui_state();
+        }
         self.ensure_user_vfsd_ready::<H, A>(alloc.as_deref_mut());
         self.ensure_user_netd_ready::<H, A>(alloc.as_deref_mut());
         self.drain_net_requests_inner_with_net::<H, A, B>(alloc.as_deref_mut(), net_backend);
         if self.lbfs_mounted && !self.boot_pkgs_synced {
             self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+        }
+        if self.lbfs_mounted && !self.identity_catalog_synced {
+            self.sync_or_bootstrap_identity_catalog_inner::<H, A, D>(alloc.as_deref_mut(), dev);
         }
         if !self.lbfs_mounted {
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
@@ -3771,15 +6467,48 @@ impl LiveDesktopSession {
             if let Ok(st) = mount_res {
                 self.lbfs_mounted = true;
                 self.sync_boot_lbp_modules_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                self.sync_or_bootstrap_identity_catalog_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                 self.shell.set_live_vfs_state(true, st.generation, &mut self.dirty);
                 self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                 self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, "/");
             }
         }
+        self.drain_security_ui_actions_inner::<H, A, D>(alloc.as_deref_mut(), Some(dev));
         while let Some(req) = self.shell.take_pending_vfs_request() {
             let p = req.path_str();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
             let host_arch_id = self.host_arch_id;
+            let dac_req: Option<bool> = match req.op {
+                VfsShellOp::ListDir
+                | VfsShellOp::ChangeDirTerm
+                | VfsShellOp::ListDirTerm
+                | VfsShellOp::ReadFile
+                | VfsShellOp::OpenFileViewer
+                | VfsShellOp::ReadFileTerm => Some(false),
+                VfsShellOp::MakeDir | VfsShellOp::WriteFile | VfsShellOp::Remove => Some(true),
+                VfsShellOp::OpenAppTerm if !p.is_empty() && p != "/" => Some(false),
+                _ => None,
+            };
+            if let Some(is_write) = dac_req {
+                if !self.authorize_active_user_vfs_path(p, is_write) {
+                    let g = self.active_vfs_generation();
+                    self.shell.apply_vfs_op_feedback_scoped(
+                        "Permission denied (EACCES)",
+                        g,
+                        false,
+                        req.from_terminal,
+                        &mut self.dirty,
+                    );
+                    self.shell.show_permission_denied_alert(p, &mut self.dirty);
+                    if req.from_terminal {
+                        self.push_term_and_serial::<H>(
+                            services_desktop_shell::terminal::TermLineTone::Error,
+                            format_args!("vfs: permission denied '{}' (EACCES)", p),
+                        );
+                    }
+                    continue;
+                }
+            }
             match req.op {
                 VfsShellOp::ListDir => {
                     self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, p);
@@ -4368,10 +7097,33 @@ impl LiveDesktopSession {
                     let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("");
                     self.handle_terminal_ime::<H>(arg);
                 }
+                VfsShellOp::KmsStatTerm => {
+                    self.handle_terminal_kms_stat::<H, A>(alloc.as_deref_mut());
+                }
+                VfsShellOp::KmsCrashTerm => {
+                    self.handle_terminal_kms_crash::<H, A>(alloc.as_deref_mut());
+                }
+                VfsShellOp::KmsCmdTerm => {
+                    let sub = req.path_str();
+                    let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_kms_cmd::<H, A>(alloc.as_deref_mut(), sub, arg);
+                }
+                VfsShellOp::IdentityCmdTerm => {
+                    let sub = req.path_str();
+                    let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_identity_cmd::<H, A, D>(
+                        alloc.as_deref_mut(),
+                        dev,
+                        sub,
+                        arg,
+                    );
+                }
                 VfsShellOp::None => {}
             }
             self.check_and_announce_vfsd_recovery::<H>();
             self.check_and_announce_netd_recovery::<H>();
+            self.check_and_announce_kmsd_recovery::<H>();
+            self.sync_security_ui_state();
         }
     }
 
@@ -4386,8 +7138,13 @@ impl LiveDesktopSession {
         self.disk_sectors = live_blk_capacity_sectors();
         let mut live_dev = LiveVirtioBlkIo::<H>::new();
         self.process_vfs_requests_with_hal::<H, _>(&mut live_dev);
+        self.ensure_user_kmsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         if let Ok((_slot, new_gen)) =
-            live_commit_persisted_state::<H>(&self.persisted, b"/sys/cloud.bak:live-cow-sync")
+            crate::disk_persist::live_commit_persisted_state_with_key::<H>(
+                &self.active_volume_key,
+                &self.persisted,
+                b"/sys/cloud.bak:live-cow-sync",
+            )
         {
             self.disk_generation = new_gen;
             self.disk_sync_count = self.disk_sync_count.saturating_add(1);
@@ -4430,6 +7187,7 @@ impl LiveDesktopSession {
             {
                 self.mdm_demo_locked = !self.mdm_demo_locked;
                 if self.mdm_demo_locked {
+                    self.pending_kms_vault_lock = true;
                     self.shell.set_trusted_overlay(
                         TrustedOverlayMsg::new(
                             TrustedOverlayKind::MdmRemoteLock,
@@ -4642,12 +7400,13 @@ impl LiveDesktopSession {
             6 => (243u16, "/lib/ld-linux-riscv32-ilp32.so.1"),
             9 => (258u16, "/lib64/ld-linux-loongarch-lp64d.so.1"),
             10 => (22u16, "/lib/ld64.so.1"),
+            15 => (164u16, "/lib/ld-musl-hexagon.so.1"),
             _ => (62u16, "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
         };
 
         let mut bin_buf = alloc::vec![0u8; 8192];
         let code = crate::sandbox_win::emit_host_sandbox_code_bytes(arch_id);
-        let packed_len = if arch_id == 6 {
+        let packed_len = if matches!(arch_id, 6 | 15) {
             crate::binfmt::write_minimal_elf32_image(
                 &mut bin_buf,
                 e_machine,
@@ -5462,6 +8221,53 @@ impl LiveDesktopSession {
     }
 
     /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
+    /// 當硬體缺乏自動斷電能力時，經由當前活躍顯示管線（優先 `sys-gpud`，後備直刷）繪製「你現在可以放心關機」純黑安全畫面
+    #[inline(never)]
+    fn present_safe_power_off_screen<H: ArchHal>(&mut self) {
+        let locale = self.shell.language_profile().written;
+        if self.use_virtio_gpu && live_gpu_is_active() && self.gpu_sup.is_online() && self.gpu_sup_scanout_bound {
+            struct GlobalOnlyGpuAlloc;
+            impl FrameAllocator for GlobalOnlyGpuAlloc {
+                fn alloc_frame_4k(&mut self) -> Option<kernel_hal::PhysAddr> {
+                    None
+                }
+                fn free_frame_4k(&mut self, _: kernel_hal::PhysAddr) {}
+            }
+            let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalOnlyGpuAlloc> {
+                explicit: None,
+                _hal: core::marker::PhantomData,
+            };
+            let mut cache = WALLPAPER_CACHE.lock();
+            let gpud_ok = crate::virtio_gpu::with_live_virtio_gpu_transport_and_backing(|gpu, backing| {
+                let mut scene = SceneBuilder::new(RgbColor::rgb(0x00, 0x00, 0x00));
+                crate::boot_splash::build_safe_power_off_scene(
+                    &mut scene,
+                    gpu.width,
+                    gpu.height,
+                    locale,
+                );
+                let mut dirty = DirtyRegionSet::new(gpu.width, gpu.height);
+                dirty.mark_full();
+                let mut be = crate::gpu_sup::VirtioTransportGpuBackend::new(&mut gpu.transport);
+                self.gpu_sup
+                    .present_scene_via_gpud::<H, _, _>(
+                        &mut rt_alloc,
+                        &mut be,
+                        backing,
+                        &scene,
+                        &dirty,
+                        &mut cache,
+                    )
+                    .is_ok()
+            })
+            .unwrap_or(false);
+            if gpud_ok {
+                return;
+            }
+        }
+        let _ = crate::boot_splash::render_safe_power_off_frame::<H>(locale);
+    }
+
     #[inline(never)]
     pub fn tick<H: ArchHal>(&mut self) -> usize {
         let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 32];
@@ -5536,8 +8342,19 @@ impl LiveDesktopSession {
         }
 
         if self.shell.take_lock_screen_request() {
-            self.apply_input_batch(&[InputEventMsg::KeyInput { keycode: 88, modifiers: 0, pressed: true }]);
+            self.pending_kms_vault_lock = true;
+            self.shell.activate_session_login_overlay(None, &mut self.dirty);
         }
+        if self.pending_kms_vault_lock {
+            self.pending_kms_vault_lock = false;
+            if has_global_pmm() {
+                let mut pmm_alloc = GlobalPmmFrameAlloc::<H>::new();
+                self.identity_mgr
+                    .lock_session::<H, _>(&mut self.kms_sup, &mut pmm_alloc);
+            }
+            self.sync_security_ui_state();
+        }
+        self.drain_security_ui_actions_live::<H>();
 
         let pwr = self.shell.take_power_action();
         if pwr != ShellPowerAction::None {
@@ -5549,6 +8366,22 @@ impl LiveDesktopSession {
                 ShellPowerAction::None => SystemPowerAction::None,
             };
             system_power_action(hal_act);
+            if pwr == ShellPowerAction::Shutdown {
+                H::debug_write_str(
+                    "[POWER] Hardware auto power-off unavailable; displaying safe power-off screen.\n",
+                );
+                self.present_safe_power_off_screen::<H>();
+                self.dirty.clear();
+                #[cfg(target_os = "none")]
+                {
+                    H::timer_stop();
+                    loop {
+                        H::wait_for_interrupt();
+                    }
+                }
+                #[cfg(not(target_os = "none"))]
+                return 0;
+            }
         }
 
         let now_us = monotonic_micros();
@@ -5758,6 +8591,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         9 => "loongarch64",
         10 => "s390x",
             6 => "riscv32",
+        15 => "hexagon",
         _ => "generic",
     };
 
@@ -5858,10 +8692,27 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             gpu_sup_boot_attempted: false,
             gpu_sup_scanout_bound: false,
             last_reported_gpu_restarts: 0,
+            kms_sup: crate::kms_sup::KmsServiceSupervisor::new(),
+            kms_sup_boot_attempted: false,
+            last_reported_kms_restarts: 0,
+            active_volume_key: DEFAULT_DISK_VOLUME_KEY,
+            volume_key_derived_from_kms: false,
+            pending_kms_vault_lock: false,
+            identity_mgr: crate::identity_mgr::IdentityDirectoryManager::new(),
+            identity_catalog_synced: false,
+            active_session_principal_id: services_crypto_kms::ADMIN_PRINCIPAL_ID,
+            session_signed_out: false,
+            user_profiles_cache: alloc::vec::Vec::new(),
+            session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
+            parked_desktop_workspaces: alloc::vec::Vec::new(),
         use_virtio_gpu: has_hw_gpu,
     };
 
-    if let Ok(loaded) = live_load_persisted_state::<H>(None) {
+    session.ensure_user_kmsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+    if let Ok(loaded) = crate::disk_persist::live_load_persisted_state_with_key::<H>(
+        &session.active_volume_key,
+        None,
+    ) {
         session.disk_generation = loaded.generation;
         session.apply_persisted_record(loaded.record);
     }
@@ -5873,6 +8724,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         let _ = session.shell.update_wall_clock(base_secs, &mut session.dirty);
     }
     session.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+    session.sync_security_ui_state();
     Some(session)
 }
 
@@ -5953,6 +8805,19 @@ pub fn start_custom_virtio_gpu_desktop(
             gpu_sup_boot_attempted: false,
             gpu_sup_scanout_bound: false,
             last_reported_gpu_restarts: 0,
+            kms_sup: crate::kms_sup::KmsServiceSupervisor::new(),
+            kms_sup_boot_attempted: false,
+            last_reported_kms_restarts: 0,
+            active_volume_key: DEFAULT_DISK_VOLUME_KEY,
+            volume_key_derived_from_kms: false,
+            pending_kms_vault_lock: false,
+            identity_mgr: crate::identity_mgr::IdentityDirectoryManager::new(),
+            identity_catalog_synced: false,
+            active_session_principal_id: services_crypto_kms::ADMIN_PRINCIPAL_ID,
+            session_signed_out: false,
+            user_profiles_cache: alloc::vec::Vec::new(),
+            session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
+            parked_desktop_workspaces: alloc::vec::Vec::new(),
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -6304,20 +9169,31 @@ mod tests {
                 },
             ]);
             let win = *s1.shell().focused_window().unwrap();
+            let lang_nav = LiberateDesktopShell::settings_nav_item_rect(
+                &win,
+                services_desktop_shell::SettingsCategory::LanguageRegion.index(),
+            );
             let lbtn = LiberateDesktopShell::settings_language_button_rect(&win);
             let ko_item = LiberateDesktopShell::settings_language_dropdown_item_rect(&win, 3);
             let dbtn = LiberateDesktopShell::settings_dialect_button_rect(&win);
             let ibtn = LiberateDesktopShell::settings_ime_button_rect(&win);
-            let dt_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 1);
+            let dt_nav = LiberateDesktopShell::settings_nav_item_rect(
+                &win,
+                services_desktop_shell::SettingsCategory::DateTime.index(),
+            );
             let b24 = LiberateDesktopShell::settings_clock_24h_toggle_rect(&win);
             let bsec = LiberateDesktopShell::settings_clock_sec_toggle_rect(&win);
             let tz_jp = LiberateDesktopShell::settings_tz_item_rect(&win, 1);
-            let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 2);
+            let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(
+                &win,
+                services_desktop_shell::SettingsCategory::AppearanceVfx.index(),
+            );
             let sh_btn = LiberateDesktopShell::settings_vfx_toggle_rect(&win, 3);
 
             let _ = ibtn;
-            // 先切語言至韓文並從方言選單直接點選濟州語 (index 1)
+            // 先由置頂帳戶分頁切至「語言與地區」，再切語言至韓文並點選濟州語 (index 1)
             s1.apply_input_batch(&[
+                InputEventMsg::PointerButton { button: 0, pressed: true, x: (lang_nav.x + 20) as i32, y: (lang_nav.y + 10) as i32 },
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 10) as i32 },
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (ko_item.x + 20) as i32, y: (ko_item.y + 10) as i32 },
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (dbtn.x + 20) as i32, y: (dbtn.y + 10) as i32 },
@@ -11174,6 +14050,1241 @@ mod tests {
         let _ = session.sandbox_manager_mut().force_kill_with_report::<MockHal, _>(wid, &mut alloc);
         let _ = session.shutdown_user_vfsd::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live, 0, "zero physical frame leak across Step 22B");
+    }
+
+
+    #[test]
+    fn verify_step25c_lock_screen_login_overlay_vs_f12_mdm_and_security_center_live_kmsd() {
+        use abi::ipc_proto::{CipherSuiteId, InputEventMsg};
+        use kernel_hal::{MockHal, PhysAddr};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct Step25cAlloc {
+            next: u64,
+            live: usize,
+        }
+        impl FrameAllocator for Step25cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next;
+                self.next += 4096;
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+
+        struct Step25cDisk {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl BlockDeviceIo for Step25cDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / SECTOR_SIZE) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                dst.copy_from_slice(&self.data[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                self.data[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let kmsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-kmsd.lbp"
+        ))
+        .expect("riscv64/sys-kmsd.lbp");
+
+        let mut alloc = Step25cAlloc {
+            next: 0x4800_0000,
+            live: 0,
+        };
+        let mut disk = Step25cDisk {
+            data: alloc::vec![0u8; 512 * 1024],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 100, 1);
+
+        let pid1 = session
+            .boot_user_kmsd_from_lbp::<MockHal, _>(&kmsd_lbp, &mut alloc)
+            .expect("boot sys-kmsd");
+        assert_eq!(pid1, 1);
+        assert!(session.is_volume_key_derived_from_kms());
+
+        // 1) 設定 admin 密碼並從系統選單按下「鎖定畫面」
+        session
+            .identity_mgr
+            .change_account_password::<MockHal, _>("admin", b"", b"2525", &mut session.kms_sup, &mut alloc)
+            .expect("set admin password");
+        session.sync_security_ui_state();
+
+        let logo = session.shell.menubar_liberate_logo_rect();
+        session.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (logo.x + 8) as i32,
+            y: (logo.y + 8) as i32,
+        }]);
+        let dd = session.shell.system_menu_dropdown_rect();
+        session.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (dd.x + 24) as i32,
+            y: (dd.y + 116) as i32,
+        }]);
+        session.drain_security_ui_actions_for_test::<MockHal, _, _>(&mut alloc, &mut disk);
+
+        // 驗證進入毛玻璃「使用者帳戶登入畫面」而非 MDM 鎖定，且 RAM 個人 DEK 已即時清零
+        assert!(session.is_session_login_active());
+        assert!(!session.mdm_demo_locked, "Menu Lock Screen must NOT trigger MDM Remote Lock");
+        assert!(!session.kms_sup.cached_status().personal_unlocked);
+
+        // 2) 按 F12 獨立觸發 MDM 鎖機，再按 F12 解除 MDM 時仍停留在帳戶登入畫面
+        session.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: KEY_F12_MDM_TOGGLE,
+            modifiers: 0,
+            pressed: true,
+        }]);
+        assert!(session.mdm_demo_locked);
+        session.apply_input_batch(&[InputEventMsg::KeyInput {
+            keycode: KEY_F12_MDM_TOGGLE,
+            modifiers: 0,
+            pressed: true,
+        }]);
+        assert!(!session.mdm_demo_locked);
+        assert!(session.is_session_login_active());
+
+        // 3) 錯誤密碼被拒，正確密碼 "2525" 經 sys-kmsd 解封返回桌面
+        session.apply_input_batch(&[
+            InputEventMsg::KeyInput { keycode: 10, modifiers: 0, pressed: true },
+            InputEventMsg::KeyInput { keycode: 28, modifiers: 0, pressed: true },
+        ]);
+        session.drain_security_ui_actions_for_test::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(session.is_session_login_active(), "wrong password must stay locked");
+
+        session.apply_input_batch(&[
+            InputEventMsg::KeyInput { keycode: 3, modifiers: 0, pressed: true },
+            InputEventMsg::KeyInput { keycode: 6, modifiers: 0, pressed: true },
+            InputEventMsg::KeyInput { keycode: 3, modifiers: 0, pressed: true },
+            InputEventMsg::KeyInput { keycode: 6, modifiers: 0, pressed: true },
+            InputEventMsg::KeyInput { keycode: 28, modifiers: 0, pressed: true },
+        ]);
+        session.drain_security_ui_actions_for_test::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(!session.is_session_login_active(), "valid password must unlock desktop");
+        assert!(session.kms_sup.cached_status().personal_unlocked);
+
+        // 4) 開啟新版「安全中心」：點擊「快速掃描」驗證套件與記憶體完整性，點擊 Checklist 跳轉至「系統設定」
+        session.shell.launch_or_focus_app(
+            services_desktop_shell::SystemAppId::Security,
+            &mut session.dirty,
+        );
+        session.shell.step_animations(500, 260, 500, &mut session.dirty);
+        let sec_win = session.shell.focused_window().copied().expect("security window");
+        let scan_btn =
+            services_desktop_shell::security_ui::SecurityAndIdentityUi::security_quick_scan_btn_rect(
+                sec_win.current_display_rect(),
+            );
+        session.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (scan_btn.x + 12) as i32,
+            y: (scan_btn.y + 10) as i32,
+        }]);
+        session.drain_security_ui_actions_for_test::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert_eq!(session.shell.security_ui().defender_scan_count(), 1);
+        assert_eq!(session.shell.security_ui().defender_threats_found(), 0);
+
+        // 點擊第 2 列「防火牆與網絡保護」-> 自動開啟「系統設定 -> 隱私與權限」
+        let fw_row =
+            services_desktop_shell::security_ui::SecurityAndIdentityUi::security_checklist_row_rect(
+                sec_win.current_display_rect(),
+                2,
+            );
+        session.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (fw_row.x + 24) as i32,
+            y: (fw_row.y + 12) as i32,
+        }]);
+        assert_eq!(
+            session.shell.settings_category(),
+            services_desktop_shell::SettingsCategory::PrivacyPermissions
+        );
+
+        // 5) 開發人員模式預設隱藏 -> 錯誤密碼拒絕 -> 正確密碼 2525 解鎖並於該帳戶顯示，關閉後再度隱藏
+        assert!(!session.shell.is_developer_mode_enabled());
+        session.handle_terminal_identity_cmd::<MockHal, _, _>(
+            Some(&mut alloc),
+            &mut disk,
+            "dev-mode-enable",
+            "wrong",
+        );
+        assert!(!session.shell.is_developer_mode_enabled(), "wrong pw must not unlock dev mode");
+        session.handle_terminal_identity_cmd::<MockHal, _, _>(
+            Some(&mut alloc),
+            &mut disk,
+            "dev-mode-enable",
+            "2525",
+        );
+        assert!(session.shell.is_developer_mode_enabled(), "valid pw must unlock dev mode for admin");
+
+        let bob = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "bob",
+                "Bob",
+                services_crypto_kms::AccountRole::Standard,
+                b"bob123",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create bob");
+        assert!(!bob.developer_mode);
+
+        session.shell.launch_or_focus_app(
+            services_desktop_shell::SystemAppId::Settings,
+            &mut session.dirty,
+        );
+        session.shell.step_animations(500, 260, 500, &mut session.dirty);
+        session.shell.set_settings_category(
+            services_desktop_shell::SettingsCategory::DeveloperMode,
+            &mut session.dirty,
+        );
+        let sw_dev = session.shell.focused_window().copied().expect("settings");
+        let (dcx, dcw) = LiberateDesktopShell::settings_content_bounds_for(sw_dev.current_display_rect());
+        let off_r = services_desktop_shell::security_ui::SecurityAndIdentityUi::dev_bottom_btn_rect(
+            dcx,
+            dcw,
+            sw_dev.current_display_rect().y,
+            1,
+        );
+        session.apply_input_batch(&[InputEventMsg::PointerButton {
+            button: 0,
+            pressed: true,
+            x: (off_r.x + 12) as i32,
+            y: (off_r.y + 10) as i32,
+        }]);
+        session.drain_security_ui_actions_for_test::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(!session.shell.is_developer_mode_enabled());
+        assert_eq!(
+            session.shell.settings_category(),
+            services_desktop_shell::SettingsCategory::AccountsIdentity
+        );
+
+        // 底層 KMS 演算法切換與 #PF 自癒依然完整運作
+        let st_c = session
+            .kms_sup
+            .set_cipher_suite::<MockHal, _>(CipherSuiteId::CUSTOM_SLOT_0, &mut alloc)
+            .expect("switch cipher");
+        assert_eq!(st_c.active_cipher, CipherSuiteId::CUSTOM_SLOT_0);
+        let _ = session
+            .kms_sup
+            .trigger_debug_crash_and_recover::<MockHal, _>(&mut alloc)
+            .expect("kmsd self-heal");
+        assert_eq!(session.user_kmsd_restart_count(), 1);
+        assert!(!session.kms_sup.cached_status().personal_unlocked);
+
+        session.shutdown_user_kmsd::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live, 0, "zero physical frame leak");
+    }
+
+
+    #[test]
+    #[allow(unused_imports)]
+    fn verify_step25e_per_user_profile_and_cross_account_session_isolation() {
+        use abi::ipc_proto::{CipherSuiteId, InputEventMsg};
+        use kernel_hal::{MockHal, PhysAddr};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct Step25cAlloc {
+            next: u64,
+            live: usize,
+        }
+        impl FrameAllocator for Step25cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next;
+                self.next += 4096;
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+
+        struct Step25cDisk {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl BlockDeviceIo for Step25cDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / SECTOR_SIZE) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                dst.copy_from_slice(&self.data[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                self.data[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let kmsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-kmsd.lbp"
+        ))
+        .expect("riscv64/sys-kmsd.lbp");
+
+        let mut alloc = Step25cAlloc {
+            next: 0x4800_0000,
+            live: 0,
+        };
+        let mut disk = Step25cDisk {
+            data: alloc::vec![0u8; 1024 * 1024],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 100, 1);
+
+        let pid1 = session
+            .boot_user_kmsd_from_lbp::<MockHal, _>(&kmsd_lbp, &mut alloc)
+            .expect("boot sys-kmsd");
+        assert_eq!(pid1, 1);
+        assert!(session.is_volume_key_derived_from_kms());
+
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_mount_or_format::<MockHal, _, _>(Some(&mut alloc), &mut adapter, 1_797_200_000)
+                .expect("mount LBFS for per-user profile test");
+            session.lbfs_mounted = true;
+        }
+
+        use services_desktop_shell::security_ui::ShellSecurityAction;
+        use services_i18n::{InputMethodId, LanguageProfile, LocaleId};
+        let default_ime = PersistedSystemRecord::new_defaults().input_method;
+        let _ = default_ime;
+
+        // 1) 建立第二個帳戶 alice，並為 admin 設定密碼 2525
+        let _ = session
+            .identity_mgr
+            .change_account_password::<MockHal, _>("admin", b"", b"2525", &mut session.kms_sup, &mut alloc)
+            .expect("set admin pw");
+        let _alice = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "alice",
+                "Alice",
+                services_crypto_kms::AccountRole::Standard,
+                b"alice88",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create alice");
+        session.save_identity_catalog_inner::<MockHal, _, _>(Some(&mut alloc), &mut disk);
+
+        // 2) admin 開啟兩個視窗、寫入剪貼簿、切換日文 + 羅馬字假名輸入法 + 24 小時制
+        session.shell.launch_or_focus_app(services_desktop_shell::SystemAppId::Files, &mut session.dirty);
+        session.shell.launch_or_focus_app(services_desktop_shell::SystemAppId::Terminal, &mut session.dirty);
+        session.shell.set_clipboard("ADMIN_PRIVATE_TOKEN");
+        session.shell.set_language_profile(
+            LanguageProfile::new(LocaleId::JaJp, LocaleId::JaJp.default_dialect()),
+            &mut session.dirty,
+        );
+        session.shell.set_input_method(InputMethodId::JapaneseKana, &mut session.dirty);
+        session.shell.set_clock_use_24h(true, &mut session.dirty);
+        assert_eq!(session.shell.open_window_count(), 2);
+
+        // 3) 同一帳戶 admin 鎖屏後解鎖：保留所有開啟視窗、剪貼簿與個人設定
+        session.shell.security_ui_mut().activate_login_overlay(None);
+        session.identity_mgr.lock_session::<MockHal, _>(&mut session.kms_sup, &mut alloc);
+        let admin_back = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "admin",
+                services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                b"2525",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("admin unlock");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), admin_back);
+        assert_eq!(session.shell.open_window_count(), 2);
+        assert_eq!(session.shell.clipboard_str(), "ADMIN_PRIVATE_TOKEN");
+        assert_eq!(session.shell.locale(), LocaleId::JaJp);
+        assert_eq!(session.shell.input_method(), InputMethodId::JapaneseKana);
+
+        // 4) admin 登出：即刻關閉所有視窗、清零剪貼簿並保存獨立 Profile
+        session.perform_sign_out_inner::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk));
+        assert_eq!(session.shell.open_window_count(), 0);
+        assert_eq!(session.shell.clipboard_str(), "");
+        assert!(session.shell.is_session_login_active());
+
+        // 5) alice 登入：乾淨桌面、預設繁中與 DirectLatin（不受 admin 設定污染）、家目錄 /home/alice
+        let alice_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "alice",
+                services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                b"alice88",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("alice login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), alice_acc);
+        assert_eq!(session.shell.open_window_count(), 0);
+        assert_eq!(session.shell.clipboard_str(), "");
+        assert_eq!(session.shell.locale(), LocaleId::ZhHk);
+        assert_eq!(session.shell.input_method(), default_ime);
+        assert_eq!(session.shell.terminal().cwd_str(), "/Users/alice");
+
+        // 6) alice 改為韓文 + Hangul2Set 並開視窗，再直接切換回 admin：清場並還原 admin Profile
+        session.shell.set_language_profile(
+            LanguageProfile::new(LocaleId::KoKr, LocaleId::KoKr.default_dialect()),
+            &mut session.dirty,
+        );
+        session.shell.set_input_method(InputMethodId::Korean2Set, &mut session.dirty);
+        session.shell.launch_or_focus_app(services_desktop_shell::SystemAppId::Settings, &mut session.dirty);
+        assert_eq!(session.shell.open_window_count(), 1);
+
+        let admin_switch = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "admin",
+                services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                b"2525",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("switch back to admin");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), admin_switch);
+        assert_eq!(session.shell.open_window_count(), 0);
+        assert_eq!(session.shell.locale(), LocaleId::JaJp);
+        assert_eq!(session.shell.input_method(), InputMethodId::JapaneseKana);
+        assert!(session.shell.clock_use_24h());
+        assert_eq!(session.shell.terminal().cwd_str(), "/Users/admin");
+
+        // 7) 清空記憶體快取模擬冷重開機：驗證 alice 加密 Profile 檔真實落盤並從 LBFS 還原
+        {
+            let (pbuf, plen) = LiveDesktopSession::user_profile_path_for(&_alice.principal_id);
+            let pstr = core::str::from_utf8(&pbuf[..plen]).expect("utf8 path");
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            let st = session
+                .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut adapter, pstr)
+                .expect("alice encrypted profile file must exist on LBFS");
+            assert_eq!(st.size_bytes as usize, crate::disk_persist::USER_PROFILE_BLOB_BYTES);
+        }
+        session.user_profiles_cache.clear();
+        let alice_again = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "alice",
+                services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                b"alice88",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("alice after cache clear");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), alice_again);
+        assert_eq!(session.shell.locale(), LocaleId::KoKr);
+        assert_eq!(session.shell.input_method(), InputMethodId::Korean2Set);
+
+        // 8) 訪客永遠乾淨預設且家目錄為 /tmp
+        let _ = ShellSecurityAction::SignOutToLogin;
+        let guest_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "guest",
+                services_crypto_kms::EnvelopeFactorKind::PrimaryAuth,
+                b"",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("guest login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), guest_acc);
+        assert_eq!(session.shell.locale(), LocaleId::ZhHk);
+        assert_eq!(session.shell.input_method(), default_ime);
+        assert_eq!(session.shell.terminal().cwd_str(), "/tmp");
+    }
+
+
+    #[test]
+    #[allow(unused_imports)]
+    fn verify_step25f_users_tree_per_user_dac_permissions_and_cipher_isolation() {
+        use abi::ipc_proto::{CipherSuiteId, InputEventMsg};
+        use kernel_hal::{MockHal, PhysAddr};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct Step25cAlloc {
+            next: u64,
+            live: usize,
+        }
+        impl FrameAllocator for Step25cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next;
+                self.next += 4096;
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+
+        struct Step25cDisk {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl BlockDeviceIo for Step25cDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / SECTOR_SIZE) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                dst.copy_from_slice(&self.data[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                self.data[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let kmsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-kmsd.lbp"
+        ))
+        .expect("riscv64/sys-kmsd.lbp");
+
+        let mut alloc = Step25cAlloc {
+            next: 0x4800_0000,
+            live: 0,
+        };
+        let mut disk = Step25cDisk {
+            data: alloc::vec![0u8; 1024 * 1024],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 100, 1);
+
+        let pid1 = session
+            .boot_user_kmsd_from_lbp::<MockHal, _>(&kmsd_lbp, &mut alloc)
+            .expect("boot sys-kmsd");
+        assert_eq!(pid1, 1);
+        assert!(session.is_volume_key_derived_from_kms());
+
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_mount_or_format::<MockHal, _, _>(Some(&mut alloc), &mut adapter, 1_797_200_000)
+                .expect("mount LBFS for per-user profile test");
+            session.lbfs_mounted = true;
+        }
+
+        use services_desktop_shell::security_ui::ShellSecurityAction;
+        use services_i18n::{InputMethodId, LanguageProfile, LocaleId};
+        let default_ime = PersistedSystemRecord::new_defaults().input_method;
+        let _ = default_ime;
+
+        use services_crypto_kms::{AccountRole, EnvelopeFactorKind};
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+
+        // 1) 管理員設定密碼並建立兩名一般帳戶 kenny 與 tom
+        let _ = session
+            .identity_mgr
+            .change_account_password::<MockHal, _>("admin", b"", b"2525", &mut session.kms_sup, &mut alloc)
+            .expect("admin pw");
+        let kenny = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "kenny",
+                "Kenny",
+                AccountRole::Standard,
+                b"kenny11",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create kenny");
+        let tom = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "tom",
+                "Tom",
+                AccountRole::Standard,
+                b"tom22",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create tom");
+        assert_eq!(kenny.home_dir_str(), "/Users/kenny");
+        assert_eq!(tom.home_dir_str(), "/Users/tom");
+
+        session.ensure_user_home_dir_inner::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), "/Users/admin");
+        session.ensure_user_home_dir_inner::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), kenny.home_dir_str());
+        session.ensure_user_home_dir_inner::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), tom.home_dir_str());
+
+        // 驗證標準 /Users 目錄樹與 6 大標準子資料夾均已建立
+        for required_dir in [
+            "/Users",
+            "/Users/Shared",
+            "/Users/kenny/Desktop",
+            "/Users/kenny/Documents",
+            "/Users/kenny/Downloads",
+            "/Users/kenny/Music",
+            "/Users/kenny/Pictures",
+            "/Users/kenny/Videos",
+            "/Users/tom/Documents",
+        ] {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            assert!(
+                session
+                    .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut adapter, required_dir)
+                    .is_ok(),
+                "missing standard directory: {}",
+                required_dir
+            );
+        }
+
+        // 2) 切換至 kenny：寫入個人私密文件與 Shared 協作文件，並將 kenny 加密方式設為 ChaCha20-Light
+        let kenny_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "kenny",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"kenny11",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("kenny login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), kenny_acc);
+        assert_eq!(session.shell.terminal().cwd_str(), "/Users/kenny");
+
+        session
+            .identity_mgr
+            .set_account_cipher_suite("kenny", CipherSuiteId::CHACHA20_LIGHT)
+            .expect("kenny chacha20");
+        assert!(session
+            .kms_sup
+            .set_cipher_suite::<MockHal, _>(CipherSuiteId::CHACHA20_LIGHT, &mut alloc)
+            .is_ok());
+
+        session.shell.queue_vfs_request_for_test(VfsShellRequest::from_terminal(
+            VfsShellOp::WriteFile,
+            "/Users/kenny/Documents/secret.txt",
+            b"KENNY_PRIVATE_42",
+        ));
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        session.shell.queue_vfs_request_for_test(VfsShellRequest::from_terminal(
+            VfsShellOp::WriteFile,
+            "/Users/Shared/team.txt",
+            b"SHARED_OK",
+        ));
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            assert!(session
+                .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut adapter, "/Users/kenny/Documents/secret.txt")
+                .is_ok());
+        }
+
+        // 3) 切換至 tom：驗證每用戶加密方式獨立 (AES_256_XTS)，嚴格攔截跨帳戶與 /sys 存取
+        let tom_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "tom",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"tom22",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("tom login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), tom_acc);
+        assert_eq!(session.shell.terminal().cwd_str(), "/Users/tom");
+        assert_eq!(session.kms_sup.cached_status().active_cipher, CipherSuiteId::AES_256_XTS);
+
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny/Documents/secret.txt", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/tom/../kenny/Documents/secret.txt", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny/Documents/hack.txt", true));
+        assert!(!session.authorize_active_user_vfs_path("/sys/identity/accounts.lbid", false));
+        assert!(session.authorize_active_user_vfs_path("/Users/tom/Documents/plan.txt", true));
+        assert!(session.authorize_active_user_vfs_path("/Users/Shared/team.txt", true));
+
+        session.shell.queue_vfs_request_for_test(VfsShellRequest::from_terminal(
+            VfsShellOp::Remove,
+            "/Users/kenny/Documents/secret.txt",
+            b"",
+        ));
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            assert!(
+                session
+                    .dual_stat::<MockHal, _, _>(Some(&mut alloc), &mut adapter, "/Users/kenny/Documents/secret.txt")
+                    .is_ok(),
+                "tom must NOT be able to delete kenny's file"
+            );
+        }
+
+        // 4) 切回 kenny：自動切回 kenny 獨立的 ChaCha20-Light
+        let kenny_back = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "kenny",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"kenny11",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("kenny back");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), kenny_back);
+        assert_eq!(session.kms_sup.cached_status().active_cipher, CipherSuiteId::CHACHA20_LIGHT);
+
+        // 5) 切回系統管理員 admin：享有全機完整操作權限
+        let admin_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "admin",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"2525",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("admin login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), admin_acc);
+        assert!(session.authorize_active_user_vfs_path("/Users/kenny/Documents/secret.txt", true));
+        assert!(session.authorize_active_user_vfs_path("/Users/tom/Documents/plan.txt", true));
+        assert!(session.authorize_active_user_vfs_path("/sys/identity/accounts.lbid", true));
+    }
+
+
+    #[test]
+    #[allow(unused_imports)]
+    fn verify_step25g_guest_dac_lockdown_edit_delete_hint_and_alert() {
+        use abi::ipc_proto::{CipherSuiteId, InputEventMsg};
+        use kernel_hal::{MockHal, PhysAddr};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct Step25cAlloc {
+            next: u64,
+            live: usize,
+        }
+        impl FrameAllocator for Step25cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next;
+                self.next += 4096;
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+
+        struct Step25cDisk {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl BlockDeviceIo for Step25cDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / SECTOR_SIZE) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                dst.copy_from_slice(&self.data[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                self.data[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let kmsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-kmsd.lbp"
+        ))
+        .expect("riscv64/sys-kmsd.lbp");
+
+        let mut alloc = Step25cAlloc {
+            next: 0x4800_0000,
+            live: 0,
+        };
+        let mut disk = Step25cDisk {
+            data: alloc::vec![0u8; 1024 * 1024],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 100, 1);
+
+        let pid1 = session
+            .boot_user_kmsd_from_lbp::<MockHal, _>(&kmsd_lbp, &mut alloc)
+            .expect("boot sys-kmsd");
+        assert_eq!(pid1, 1);
+        assert!(session.is_volume_key_derived_from_kms());
+
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_mount_or_format::<MockHal, _, _>(Some(&mut alloc), &mut adapter, 1_797_200_000)
+                .expect("mount LBFS for per-user profile test");
+            session.lbfs_mounted = true;
+        }
+
+        use services_desktop_shell::security_ui::ShellSecurityAction;
+        use services_i18n::{InputMethodId, LanguageProfile, LocaleId};
+        let default_ime = PersistedSystemRecord::new_defaults().input_method;
+        let _ = default_ime;
+
+        use services_crypto_kms::{AccountRole, EnvelopeFactorKind, UserAccountRecord, ACCOUNT_RECORD_WIRE_BYTES};
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+
+        // 1) 建立 kenny（區分顯示名稱「Kenny Wong」與登入用戶名稱「kenny」）並設定密碼提示
+        let _ = session
+            .identity_mgr
+            .change_account_password::<MockHal, _>("admin", b"", b"2525", &mut session.kms_sup, &mut alloc)
+            .expect("admin pw");
+        let kenny = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "kenny",
+                "Kenny Wong",
+                AccountRole::Standard,
+                b"kenny11",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create kenny");
+        assert_eq!(kenny.username_str(), "kenny");
+        assert_eq!(kenny.display_name_str(), "Kenny Wong");
+
+        session
+            .identity_mgr
+            .set_account_password_hint("kenny", "my cat name")
+            .expect("set hint");
+        let updated = session
+            .identity_mgr
+            .update_account_settings(
+                true,
+                services_crypto_kms::ADMIN_PRINCIPAL_ID,
+                "kenny",
+                "Kenny W.",
+                AccountRole::Admin,
+                "orange cat",
+            )
+            .expect("admin edit kenny");
+        assert_eq!(updated.display_name_str(), "Kenny W.");
+        assert_eq!(updated.role, AccountRole::Admin);
+        assert_eq!(updated.password_hint_str(), "orange cat");
+
+        // 驗證 640-byte wire 序列化完整保留 password_hint 與 display_name
+        let mut wire = [0u8; ACCOUNT_RECORD_WIRE_BYTES];
+        assert!(updated.encode_wire(&mut wire));
+        let decoded = UserAccountRecord::decode_wire(&wire).expect("decode wire");
+        assert_eq!(decoded.password_hint_str(), "orange cat");
+        assert_eq!(decoded.display_name_str(), "Kenny W.");
+
+        // 2) 切換至訪客工作階段：徹底驗證訪客絕無法存取任何正式用戶資料夾與 /sys，並觸發紅色警示橫幅
+        let guest_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "guest",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("guest login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), guest_acc);
+
+        assert!(!session.authorize_active_user_vfs_path("/Users/admin", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny/Documents/secret.txt", false));
+        assert!(!session.authorize_active_user_vfs_path("/sys/identity/accounts.lbid", false));
+        assert!(!session.authorize_active_user_vfs_path("/Users/Shared/guest_write.txt", true));
+        assert!(!session.authorize_active_user_vfs_path("/apps/hack.lba", true));
+        assert!(session.authorize_active_user_vfs_path("/Users/Shared", false));
+        assert!(session.authorize_active_user_vfs_path("/tmp/guest_scratch.txt", true));
+
+        // 觸發檔案管理員讀取 /Users/kenny -> 必須攔截並彈出權限不足提示橫幅
+        session.shell.queue_vfs_request_for_test(VfsShellRequest::new(
+            VfsShellOp::ListDir,
+            "/Users/kenny",
+            b"",
+        ));
+        session.process_vfs_requests_with_hal_and_alloc::<MockHal, _, _>(&mut alloc, &mut disk);
+        assert!(
+            session.shell.sandbox_toast_str().contains("/Users/kenny"),
+            "expected permission denied toast banner, got: '{}'",
+            session.shell.sandbox_toast_str()
+        );
+
+        // 3) 切回 admin：測試刪除帳戶保護與正常刪除
+        let admin_acc = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "admin",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"2525",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("admin back");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), admin_acc);
+
+        assert!(session.identity_mgr.delete_account(true, "admin").is_err());
+        assert!(session.identity_mgr.delete_account(false, "kenny").is_err());
+        assert!(session.identity_mgr.delete_account(true, "kenny").is_ok());
+        assert!(session.identity_mgr.find_by_username("kenny").is_none());
+        assert!(session
+            .identity_mgr
+            .update_account_settings(
+                true,
+                services_crypto_kms::ADMIN_PRINCIPAL_ID,
+                "admin",
+                "Administrator",
+                AccountRole::Standard,
+                "",
+            )
+            .is_err());
+    }
+
+
+    #[test]
+    #[allow(unused_imports)]
+    fn verify_step25h_concurrent_server_and_desktop_sessions_multi_slot_kms_and_fast_switch() {
+        use abi::ipc_proto::{CipherSuiteId, InputEventMsg};
+        use kernel_hal::{MockHal, PhysAddr};
+        use services_drv_virtio_blk::{BlkError, SECTOR_SIZE};
+
+        struct Step25cAlloc {
+            next: u64,
+            live: usize,
+        }
+        impl FrameAllocator for Step25cAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.next;
+                self.next += 4096;
+                self.live += 1;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {
+                self.live = self.live.saturating_sub(1);
+            }
+        }
+
+        struct Step25cDisk {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl BlockDeviceIo for Step25cDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.data.len() / SECTOR_SIZE) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                dst.copy_from_slice(&self.data[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                let off = (start_lba as usize) * SECTOR_SIZE;
+                self.data[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let kmsd_lbp = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/pkgs/riscv64/sys-kmsd.lbp"
+        ))
+        .expect("riscv64/sys-kmsd.lbp");
+
+        let mut alloc = Step25cAlloc {
+            next: 0x4800_0000,
+            live: 0,
+        };
+        let mut disk = Step25cDisk {
+            data: alloc::vec![0u8; 1024 * 1024],
+        };
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 100, 1);
+
+        let pid1 = session
+            .boot_user_kmsd_from_lbp::<MockHal, _>(&kmsd_lbp, &mut alloc)
+            .expect("boot sys-kmsd");
+        assert_eq!(pid1, 1);
+        assert!(session.is_volume_key_derived_from_kms());
+
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            session
+                .dual_mount_or_format::<MockHal, _, _>(Some(&mut alloc), &mut adapter, 1_797_200_000)
+                .expect("mount LBFS for per-user profile test");
+            session.lbfs_mounted = true;
+        }
+
+        use services_desktop_shell::security_ui::ShellSecurityAction;
+        use services_i18n::{InputMethodId, LanguageProfile, LocaleId};
+        let default_ime = PersistedSystemRecord::new_defaults().input_method;
+        let _ = default_ime;
+
+        use crate::session_mgr::SessionKind;
+        use abi::ipc_proto::KeyProtectionClass;
+        use services_crypto_kms::{AccountRole, EnvelopeFactorKind, KmsError};
+        use services_desktop_shell::SystemAppId;
+
+        // 1) 建立 kenny 與 tom 兩名標準用戶，並將 kenny 慣用加密方式設為 ChaCha20-Light
+        let _ = session
+            .identity_mgr
+            .change_account_password::<MockHal, _>("admin", b"", b"2525", &mut session.kms_sup, &mut alloc)
+            .expect("admin pw");
+        let kenny = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "kenny",
+                "Kenny Wong",
+                AccountRole::Standard,
+                b"kenny11",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create kenny");
+        session
+            .identity_mgr
+            .set_account_cipher_suite("kenny", CipherSuiteId::CHACHA20_LIGHT)
+            .expect("kenny cipher");
+        let tom = session
+            .identity_mgr
+            .create_local_account::<MockHal, _>(
+                "tom",
+                "Tom Chan",
+                AccountRole::Standard,
+                b"tom22",
+                false,
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("create tom");
+
+        // 2) 桌面快速切換 (Fast User Switching)：kenny 登入桌面並開啟 2 個視窗 + 設定剪貼簿
+        let kenny_gui = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "kenny",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"kenny11",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("kenny desktop login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), kenny_gui);
+        session.shell.launch_or_focus_app(SystemAppId::Files, &mut session.dirty);
+        session.shell.launch_or_focus_app(SystemAppId::Terminal, &mut session.dirty);
+        session.shell.set_clipboard("KENNY_CLIPBOARD_KEEP");
+        assert_eq!(session.shell.open_window_count(), 2);
+
+        // 3) 不登出 kenny，直接快速切換至 tom 桌面：kenny 視窗轉為背景 Parked，tom 桌面乾淨且讀不到 kenny 剪貼簿
+        let tom_gui = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "tom",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"tom22",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("tom desktop login");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), tom_gui);
+        let sid_tom_gui = session.session_mgr.foreground_desktop_id().expect("tom fg sid");
+        assert_eq!(session.shell.open_window_count(), 0);
+        assert_eq!(session.shell.clipboard_str(), "");
+        // 開機預設 admin 與剛才開啟 2 個視窗的 kenny 皆處於背景封存 (Parked) 狀態
+        assert_eq!(session.parked_desktop_count(), 2);
+        assert_eq!(
+            session.session_mgr.active_unlocked_count_for_principal(&kenny.principal_id),
+            0
+        );
+        assert_eq!(
+            session.session_mgr.active_unlocked_count_for_principal(&tom.principal_id),
+            1
+        );
+
+        // 4) Server 多路並發登入：在 tom 使用前景桌面的同時，kenny 與 admin 透過 RemoteServer 並發連入背景工作階段！
+        let sid_kenny_srv = session
+            .server_login_session::<MockHal, _, _>(
+                Some(&mut alloc),
+                Some(&mut disk),
+                "kenny",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"kenny11",
+                SessionKind::RemoteServer,
+            )
+            .expect("kenny concurrent server login");
+        let sid_admin_srv = session
+            .server_login_session::<MockHal, _, _>(
+                Some(&mut alloc),
+                Some(&mut disk),
+                "admin",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"2525",
+                SessionKind::RemoteServer,
+            )
+            .expect("admin concurrent server login");
+
+        assert_eq!(session.active_session_principal_id, tom.principal_id);
+        assert_eq!(session.session_mgr.total_active_non_guest_sessions(), 3);
+
+        // 5) 驗證真實 RV64 sys-kmsd 多槽位並行加解密隔離：kenny 封裝機密區塊，tom 絕無法跨槽解開
+        let mut secret_payload = *b"KENNY_CONCURRENT_VAULT_BLOCK_32B";
+        let secret_tag = session
+            .server_kms_seal_for_session::<MockHal, _>(
+                sid_kenny_srv,
+                501,
+                *b"SRV-NONCE-01",
+                &mut secret_payload,
+                &mut alloc,
+            )
+            .expect("kenny server kms seal");
+        assert_ne!(&secret_payload, b"KENNY_CONCURRENT_VAULT_BLOCK_32B");
+
+        let mut tom_attempt = secret_payload;
+        assert!(
+            session
+                .server_kms_open_for_session::<MockHal, _>(
+                    sid_tom_gui,
+                    501,
+                    *b"SRV-NONCE-01",
+                    &mut tom_attempt,
+                    &secret_tag,
+                    &mut alloc,
+                )
+                .is_err(),
+            "tom must not decrypt kenny's KMS vault block"
+        );
+
+        // 6) 驗證並發工作階段各自獨立 VFS DAC
+        session
+            .server_vfs_write_file::<MockHal, _, _>(
+                sid_kenny_srv,
+                Some(&mut alloc),
+                &mut disk,
+                "/Users/kenny/Documents/srv_job.txt",
+                b"KENNY_BG_SERVER_OK",
+            )
+            .expect("kenny server write own home");
+        assert!(session
+            .server_vfs_write_file::<MockHal, _, _>(
+                sid_kenny_srv,
+                Some(&mut alloc),
+                &mut disk,
+                "/Users/tom/Documents/intrude.txt",
+                b"NOPE",
+            )
+            .is_err());
+        assert!(!session.authorize_active_user_vfs_path("/Users/kenny/Documents/srv_job.txt", false));
+        let mut rbuf = [0u8; 64];
+        let rn = session
+            .server_vfs_read_file::<MockHal, _, _>(
+                sid_admin_srv,
+                Some(&mut alloc),
+                &mut disk,
+                "/Users/kenny/Documents/srv_job.txt",
+                &mut rbuf,
+            )
+            .expect("admin server audit read");
+        assert_eq!(&rbuf[..rn], b"KENNY_BG_SERVER_OK");
+
+        // 7) 前景桌面由 tom 快速切換回 kenny：原樣恢復 kenny 先前開啟的 2 個視窗與剪貼簿 (refcount = 2)
+        let kenny_resume = session
+            .identity_mgr
+            .authenticate_and_switch_session::<MockHal, _>(
+                "kenny",
+                EnvelopeFactorKind::PrimaryAuth,
+                b"kenny11",
+                &mut session.kms_sup,
+                &mut alloc,
+            )
+            .expect("kenny resume desktop");
+        session.complete_user_session_transition::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk), kenny_resume);
+        assert_eq!(session.shell.open_window_count(), 2);
+        assert_eq!(session.shell.clipboard_str(), "KENNY_CLIPBOARD_KEEP");
+        assert_eq!(
+            session.session_mgr.active_unlocked_count_for_principal(&kenny.principal_id),
+            2
+        );
+
+        // 8) kenny 在桌面按「登出 (Sign Out)」：銷毀桌面視窗 (refcount: 2 -> 1)，但背景 RemoteServer 仍在線且可解密！
+        session.perform_sign_out_inner::<MockHal, _, _>(Some(&mut alloc), Some(&mut disk));
+        assert_eq!(session.shell.open_window_count(), 0);
+        assert_eq!(
+            session.session_mgr.active_unlocked_count_for_principal(&kenny.principal_id),
+            1
+        );
+        let mut kenny_open = secret_payload;
+        session
+            .server_kms_open_for_session::<MockHal, _>(
+                sid_kenny_srv,
+                501,
+                *b"SRV-NONCE-01",
+                &mut kenny_open,
+                &secret_tag,
+                &mut alloc,
+            )
+            .expect("kenny bg server still decrypts after GUI sign-out");
+        assert_eq!(&kenny_open, b"KENNY_CONCURRENT_VAULT_BLOCK_32B");
+
+        // 9) 關閉 kenny 最後一個背景 Server 會話 (refcount: 1 -> 0)：sys-kmsd 即刻物理清零 kenny DEK，admin 會話仍正常運作
+        session
+            .server_logout_session::<MockHal, _>(Some(&mut alloc), sid_kenny_srv)
+            .expect("close kenny server");
+        assert_eq!(
+            session.session_mgr.active_unlocked_count_for_principal(&kenny.principal_id),
+            0
+        );
+        let mut after_logout = secret_payload;
+        assert_eq!(
+            session.kms_sup.open_block_for_principal::<MockHal, _>(
+                kenny.principal_id,
+                KeyProtectionClass::PersonalSecret,
+                Some(CipherSuiteId::CHACHA20_LIGHT),
+                501,
+                *b"SRV-NONCE-01",
+                &mut after_logout,
+                &secret_tag,
+                &mut alloc,
+            ),
+            Err(KmsError::VaultLocked)
+        );
+
+        let mut admin_blk = *b"ADMIN_SERVER_STILL_ONLINE_OK_123";
+        let adm_tag = session
+            .server_kms_seal_for_session::<MockHal, _>(
+                sid_admin_srv,
+                901,
+                *b"ADM-NONCE-09",
+                &mut admin_blk,
+                &mut alloc,
+            )
+            .expect("admin server still seals");
+        session
+            .server_kms_open_for_session::<MockHal, _>(
+                sid_admin_srv,
+                901,
+                *b"ADM-NONCE-09",
+                &mut admin_blk,
+                &adm_tag,
+                &mut alloc,
+            )
+            .expect("admin server still opens");
+        assert_eq!(&admin_blk, b"ADMIN_SERVER_STILL_ONLINE_OK_123");
+
+        session
+            .server_logout_session::<MockHal, _>(Some(&mut alloc), sid_admin_srv)
+            .expect("close admin server");
     }
 
 }

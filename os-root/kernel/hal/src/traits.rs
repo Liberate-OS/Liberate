@@ -345,6 +345,10 @@ pub trait ArchHal {
         unsafe {
             core::arch::asm!("dbar 0", options(nostack, preserves_flags));
         }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// 取得當前硬體高半核頁表根實體位址（x86_64 CR3 / AArch64 TTBR1_EL1 / RISC-V satp）
@@ -378,7 +382,7 @@ pub trait ArchHal {
                 _ => 3,
             };
         }
-        #[cfg(all(target_arch = "riscv32", target_os = "none"))]
+        #[cfg(all(any(target_arch = "riscv32", target_arch = "hexagon"), target_os = "none"))]
         {
             return 2;
         }
@@ -451,6 +455,10 @@ pub trait ArchHal {
                 options(nostack)
             );
         }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            crate::arch::hexagon::hex_activate_kernel_root(new_root);
+        }
     }
 
     #[allow(unreachable_code)]
@@ -487,6 +495,10 @@ pub trait ArchHal {
             let pgdh: u64;
             core::arch::asm!("csrrd {p}, 0x1a", p = out(reg) pgdh, options(nomem, nostack));
             return Some(pgdh & 0x0000_FFFF_FFFF_F000);
+        }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            return Some(crate::HexagonHal::current_kernel_pt_root());
         }
         None
     }
@@ -525,6 +537,10 @@ pub trait ArchHal {
         #[cfg(all(target_arch = "loongarch64", target_os = "none"))]
         unsafe {
             core::arch::asm!("invtlb 0x6, $zero, {v}", "dbar 0", v = in(reg) vaddr, options(nostack));
+        }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            crate::arch::hexagon::hex_tlb_invalidate_vaddr(vaddr as u32);
         }
     }
 
@@ -641,6 +657,11 @@ pub trait ArchHal {
             ctx.gpr[12] = native_tls;
             ctx.gpr[13] = personality_tls;
         }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            ctx.gpr[26] = native_tls;
+            ctx.gpr[27] = personality_tls;
+        }
     }
 
     /// 讀回當前硬體／UserContext 雙 TLS 暫存器基底 `(native_tls, personality_tls)`
@@ -684,6 +705,10 @@ pub trait ArchHal {
         #[cfg(all(target_arch = "s390x", target_os = "none"))]
         {
             return (ctx.gpr[12], ctx.gpr[13]);
+        }
+        #[cfg(all(target_arch = "hexagon", target_os = "none"))]
+        {
+            return (ctx.gpr[26], ctx.gpr[27]);
         }
         (0, 0)
     }

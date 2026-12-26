@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 pub mod jelly_bank;
 pub mod terminal;
+pub mod security_ui;
 
 use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
 use terminal::{
@@ -628,6 +629,21 @@ impl FilesInstance {
         core::str::from_utf8(&self.cwd[..self.cwd_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("/")
     }
 
+    fn set_cwd(&mut self, path: &str) {
+        self.cwd.fill(0);
+        let b = path.as_bytes();
+        let take = b.len().min(MAX_TERM_VFS_PATH);
+        if take == 0 {
+            self.cwd[0] = b'/';
+            self.cwd_len = 1;
+        } else {
+            self.cwd[..take].copy_from_slice(&b[..take]);
+            self.cwd_len = take;
+        }
+        self.selected_idx = None;
+        self.preview_len = 0;
+    }
+
     fn preview_str(&self) -> &str {
         core::str::from_utf8(&self.preview[..self.preview_len.min(MAX_TERM_PREVIEW_BYTES)])
             .unwrap_or("")
@@ -937,6 +953,37 @@ fn centered_scaled_rect(r: Rect, permille: u32, offset_y: i32) -> Rect {
     Rect::new(nx, ny, nw, nh)
 }
 
+/// 桌面快速切換（Fast User Switching）背景封存之個人工作現場（含視窗佈局、終端機歷史、檔案管理員分頁與獨立剪貼簿；Drop 時自動清零剪貼簿）
+#[derive(Clone)]
+pub struct ParkedDesktopWorkspace {
+    windows: Vec<ManagedWindow>,
+    z_order: Vec<usize>,
+    next_window_id: u32,
+    terminals: Vec<TerminalState>,
+    active_term_slot: usize,
+    files_slots: Vec<FilesInstance>,
+    active_files_slot: usize,
+    viewers: Vec<TextViewerInstance>,
+    active_viewer_slot: usize,
+    clipboard_data: Vec<u8>,
+}
+
+impl ParkedDesktopWorkspace {
+    pub fn scrub(&mut self) {
+        for b in self.clipboard_data.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.clipboard_data.clear();
+    }
+}
+
+impl Drop for ParkedDesktopWorkspace {
+    fn drop(&mut self) {
+        self.scrub();
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ManagedWindow {
     pub open: bool,
@@ -1120,18 +1167,24 @@ impl WindowTransitionGhost {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SettingsCategory {
-    LanguageRegion = 0,
-    DateTime = 1,
-    AppearanceVfx = 2,
-    SystemStorage = 3,
+    AccountsIdentity = 0,
+    LanguageRegion = 1,
+    DateTime = 2,
+    AppearanceVfx = 3,
+    SystemStorage = 4,
+    PrivacyPermissions = 5,
+    DeveloperMode = 6,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
+        Self::AccountsIdentity,
         Self::LanguageRegion,
         Self::DateTime,
         Self::AppearanceVfx,
         Self::SystemStorage,
+        Self::PrivacyPermissions,
+        Self::DeveloperMode,
     ];
 
     #[inline]
@@ -1142,10 +1195,13 @@ impl SettingsCategory {
     #[inline]
     pub const fn from_index(idx: usize) -> Option<Self> {
         match idx {
-            0 => Some(Self::LanguageRegion),
-            1 => Some(Self::DateTime),
-            2 => Some(Self::AppearanceVfx),
-            3 => Some(Self::SystemStorage),
+            0 => Some(Self::AccountsIdentity),
+            1 => Some(Self::LanguageRegion),
+            2 => Some(Self::DateTime),
+            3 => Some(Self::AppearanceVfx),
+            4 => Some(Self::SystemStorage),
+            5 => Some(Self::PrivacyPermissions),
+            6 => Some(Self::DeveloperMode),
             _ => None,
         }
     }
@@ -1267,6 +1323,7 @@ pub struct LiberateDesktopShell {
     system_menu_open: bool,
     about_dialog_open: bool,
     lock_screen_requested: bool,
+    security_ui: security_ui::SecurityAndIdentityUi,
     pending_power_action: ShellPowerAction,
     wall_clock_unix_secs: u64,
     tz_offset_min: i16,
@@ -1356,7 +1413,7 @@ impl LiberateDesktopShell {
             ui_clock_ms: 1_000,
             last_icon_click_idx: None,
             last_icon_click_ms: 0,
-            settings_category: SettingsCategory::LanguageRegion,
+            settings_category: SettingsCategory::AccountsIdentity,
             settings_dropdown: SettingsDropdown::None,
             settings_nav_spring: Spring1D::new_custom(0, 800, 53),
             settings_pane_elapsed_ms: 180,
@@ -1425,6 +1482,7 @@ impl LiberateDesktopShell {
             system_menu_open: false,
             about_dialog_open: false,
             lock_screen_requested: false,
+            security_ui: security_ui::SecurityAndIdentityUi::new(),
             pending_power_action: ShellPowerAction::None,
             wall_clock_unix_secs: 0,
             tz_offset_min: 480,
@@ -2006,6 +2064,10 @@ impl LiberateDesktopShell {
                 | VfsShellOp::NetRevokeTerm
                 | VfsShellOp::GpuStatTerm
                 | VfsShellOp::GpuCrashTerm
+                | VfsShellOp::KmsStatTerm
+                | VfsShellOp::KmsCrashTerm
+                | VfsShellOp::KmsCmdTerm
+                | VfsShellOp::IdentityCmdTerm
         );
         if self.live_vfs_active || is_net {
             self.pending_vfs_req = Some(req);
@@ -2114,7 +2176,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::ImeTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::ImeTerm | VfsShellOp::KmsStatTerm | VfsShellOp::KmsCrashTerm | VfsShellOp::KmsCmdTerm | VfsShellOp::IdentityCmdTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }
@@ -4041,11 +4103,11 @@ impl LiberateDesktopShell {
 
     #[inline]
     fn settings_sidebar_width_for(r: Rect) -> u32 {
-        (r.w / 4).clamp(124, 158)
+        (r.w * 31 / 100).clamp(166, 192)
     }
 
     #[inline]
-    fn settings_content_bounds_for(r: Rect) -> (u32, u32) {
+    pub fn settings_content_bounds_for(r: Rect) -> (u32, u32) {
         let side_w = Self::settings_sidebar_width_for(r);
         let cx = r.x + side_w + 18;
         let cw = r.w.saturating_sub(side_w + 36);
@@ -4054,7 +4116,7 @@ impl LiberateDesktopShell {
 
     #[inline]
     fn settings_nav_item_rect_for(r: Rect, idx: usize) -> Rect {
-        if idx >= 4 {
+        if idx >= SettingsCategory::ALL.len() {
             return Rect::EMPTY;
         }
         let side_w = Self::settings_sidebar_width_for(r);
@@ -4317,6 +4379,21 @@ impl LiberateDesktopShell {
             (LocaleId::EnUs, SettingsCategory::DateTime) => "Date & Time",
             (LocaleId::EnUs, SettingsCategory::AppearanceVfx) => "Appearance",
             (LocaleId::EnUs, SettingsCategory::SystemStorage) => "System",
+            (LocaleId::ZhHk, SettingsCategory::AccountsIdentity) => "帳戶與 Liberate ID",
+            (LocaleId::ZhCn, SettingsCategory::AccountsIdentity) => "帐户与 Liberate ID",
+            (LocaleId::JaJp, SettingsCategory::AccountsIdentity) => "アカウント",
+            (LocaleId::KoKr, SettingsCategory::AccountsIdentity) => "계정 및 ID",
+            (LocaleId::EnUs, SettingsCategory::AccountsIdentity) => "Accounts & ID",
+            (LocaleId::ZhHk, SettingsCategory::PrivacyPermissions) => "隱私與權限",
+            (LocaleId::ZhCn, SettingsCategory::PrivacyPermissions) => "隐私与权限",
+            (LocaleId::JaJp, SettingsCategory::PrivacyPermissions) => "プライバシー",
+            (LocaleId::KoKr, SettingsCategory::PrivacyPermissions) => "개인정보 및 권한",
+            (LocaleId::EnUs, SettingsCategory::PrivacyPermissions) => "Privacy & Apps",
+            (LocaleId::ZhHk, SettingsCategory::DeveloperMode) => "開發人員模式",
+            (LocaleId::ZhCn, SettingsCategory::DeveloperMode) => "开发人员模式",
+            (LocaleId::JaJp, SettingsCategory::DeveloperMode) => "開発者モード",
+            (LocaleId::KoKr, SettingsCategory::DeveloperMode) => "개발자 모드",
+            (LocaleId::EnUs, SettingsCategory::DeveloperMode) => "Developer Mode",
         }
     }
 
@@ -6327,6 +6404,31 @@ impl LiberateDesktopShell {
         }
     }
 
+    /// 權限遭拒（EACCES）即時彈出醒目紅色警示橫幅通知（附盾牌圖示，4.2 秒後自動收起）
+    pub fn show_permission_denied_alert(&mut self, path: &str, dirty: &mut DirtyRegionSet) {
+        let prefix = match self.locale() {
+            LocaleId::ZhHk => "權限不足：無法存取 ",
+            LocaleId::ZhCn => "权限不足：无法访问 ",
+            LocaleId::JaJp => "アクセス拒否：",
+            LocaleId::KoKr => "권한 거부: ",
+            _ => "Access Denied: ",
+        };
+        let mut buf = [0u8; 96];
+        let pb = prefix.as_bytes();
+        let n1 = pb.len().min(buf.len());
+        buf[..n1].copy_from_slice(&pb[..n1]);
+        let rem = buf.len().saturating_sub(n1);
+        let target = if path.is_empty() { "/" } else { path };
+        let tb = target.as_bytes();
+        let mut n2 = tb.len().min(rem);
+        while n2 > 0 && !target.is_char_boundary(n2) {
+            n2 -= 1;
+        }
+        buf[n1..n1 + n2].copy_from_slice(&tb[..n2]);
+        let msg = core::str::from_utf8(&buf[..n1 + n2]).unwrap_or(prefix);
+        self.show_sandbox_toast(msg, 4200, dirty);
+    }
+
     fn show_sandbox_toast(&mut self, msg: &str, duration_ms: u32, dirty: &mut DirtyRegionSet) {
         let b = msg.as_bytes();
         let mut n = b.len().min(self.sandbox_toast_buf.len());
@@ -6626,6 +6728,72 @@ impl LiberateDesktopShell {
             && self.trusted_overlay.block_normal_input
         {
             return false;
+        }
+
+        if self.security_ui.is_login_overlay_active() {
+            match ev {
+                InputEventMsg::PointerMove { x, y } => {
+                    let old_r = Rect::new(
+                        self.cursor_x.max(0) as u32,
+                        self.cursor_y.max(0) as u32,
+                        22,
+                        22,
+                    );
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    let new_r = Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22);
+                    dirty.mark_dirty(old_r);
+                    dirty.mark_dirty(new_r);
+                }
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x,
+                    y,
+                } => {
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    let (ux, uy, uw, uh) = self.surface.usable_rect();
+                    self.security_ui.handle_login_overlay_pointer(
+                        ux,
+                        uy,
+                        uw,
+                        uh,
+                        self.cursor_x,
+                        self.cursor_y,
+                    );
+                    dirty.mark_full();
+                }
+                InputEventMsg::KeyInput {
+                    keycode,
+                    modifiers,
+                    pressed,
+                } => {
+                    let mb: u8 = match keycode {
+                        42 => 1 << 0,
+                        54 => 1 << 1,
+                        29 => 1 << 2,
+                        97 => 1 << 3,
+                        56 => 1 << 4,
+                        100 => 1 << 5,
+                        _ => 0,
+                    };
+                    if mb != 0 {
+                        if pressed {
+                            self.kbd_mod_bits |= mb;
+                        } else {
+                            self.kbd_mod_bits &= !mb;
+                        }
+                    }
+                    if pressed {
+                        let shift = (modifiers & 0x01) != 0 || (self.kbd_mod_bits & 0x03) != 0;
+                        self.security_ui.handle_login_overlay_key(keycode, shift);
+                        dirty.mark_full();
+                    }
+                }
+                _ => {}
+            }
+            return true;
         }
 
         match ev {
@@ -6929,6 +7097,20 @@ impl LiberateDesktopShell {
                 dirty.mark_dirty(old_cur);
                 self.dragging_win = None;
 
+                if self.security_ui.is_account_modal_open() {
+                    let (ux, uy, uw, uh) = self.surface.usable_rect();
+                    self.security_ui.handle_account_modal_pointer(
+                        ux,
+                        uy,
+                        uw,
+                        uh,
+                        self.cursor_x,
+                        self.cursor_y,
+                    );
+                    dirty.mark_full();
+                    return true;
+                }
+
                 // 0. 工作列右鍵選單、Windows 7 懸浮預覽列、關於視窗、系統選單與輸入法選單
                 if self.handle_taskbar_ctx_menu_click(x, y, dirty) {
                     return true;
@@ -7154,9 +7336,12 @@ impl LiberateDesktopShell {
                     } else if wcopy.app == SystemAppId::Settings {
                         // A. 左側分類導覽列點擊切換（觸發阻尼彈簧＋右側分頁非線性滑入動畫）
                         let mut handled_nav = false;
-                        for cat_idx in 0..SettingsCategory::ALL.len() {
+                        for cat_idx in 0..self.visible_settings_category_count() {
                             if Self::settings_nav_item_rect(&wcopy, cat_idx).contains_point(x, y) {
                                 if let Some(cat) = SettingsCategory::from_index(cat_idx) {
+                                    if cat != SettingsCategory::AccountsIdentity {
+                                        self.security_ui.clear_settings_focus();
+                                    }
                                     self.set_settings_category(cat, dirty);
                                 }
                                 handled_nav = true;
@@ -7264,10 +7449,45 @@ impl LiberateDesktopShell {
                                     }
                                 }
                                 SettingsCategory::SystemStorage => {}
+                                SettingsCategory::AccountsIdentity => {
+                                    let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let _ = self.security_ui.handle_settings_accounts_click(
+                                        cx, cw, vis_r.y, x, y,
+                                    );
+                                }
+                                SettingsCategory::PrivacyPermissions => {
+                                    let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let _ = self.security_ui.handle_settings_privacy_click(
+                                        cx, cw, vis_r.y, x, y,
+                                    );
+                                }
+                                SettingsCategory::DeveloperMode => {
+                                    let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let _ = self.security_ui.handle_settings_developer_click(
+                                        cx, cw, vis_r.y, x, y,
+                                    );
+                                }
                             }
                         }
                     } else if wcopy.app == SystemAppId::Files {
                         self.handle_files_explorer_click(vis_r, x, y, dirty);
+                    } else if wcopy.app == SystemAppId::Security {
+                        match self.security_ui.handle_security_window_click(vis_r, x, y) {
+                            security_ui::SecurityClickOutcome::OpenSettingsAccounts => {
+                                self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                                self.set_settings_category(SettingsCategory::AccountsIdentity, dirty);
+                            }
+                            security_ui::SecurityClickOutcome::OpenSettingsPrivacy => {
+                                self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                                self.set_settings_category(SettingsCategory::PrivacyPermissions, dirty);
+                            }
+                            security_ui::SecurityClickOutcome::OpenSettingsSystem => {
+                                self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                                self.set_settings_category(SettingsCategory::SystemStorage, dirty);
+                            }
+                            security_ui::SecurityClickOutcome::None
+                            | security_ui::SecurityClickOutcome::Redraw => {}
+                        }
                     }
                     self.sync_jelly_hover(dirty);
                     dirty.mark_full();
@@ -7350,6 +7570,14 @@ impl LiberateDesktopShell {
                     | (if (self.kbd_mod_bits & 0x03) != 0 { 0x01 } else { 0 })
                     | (if (self.kbd_mod_bits & 0x0C) != 0 { 0x02 } else { 0 })
                     | (if (self.kbd_mod_bits & 0x30) != 0 { 0x04 } else { 0 });
+                if self.security_ui.is_account_modal_open() {
+                    if pressed {
+                        let shift = (modifiers & 0x01) != 0;
+                        self.security_ui.handle_account_modal_key(keycode, shift);
+                        dirty.mark_full();
+                    }
+                    return true;
+                }
                 if pressed && keycode == 57 && (modifiers & 0x02) != 0 && (modifiers & 0x04) == 0 {
                     self.cycle_input_method(dirty);
                     return true;
@@ -7703,33 +7931,47 @@ impl LiberateDesktopShell {
             return;
         }
 
-        let dim = if self.all_apps_open { 112 } else { 0 };
-        scene.aurora_backdrop(Rect::new(ux, uy, uw, uh), dim);
+        if self.security_ui.is_login_overlay_active() {
+            self.security_ui.render_login_overlay(
+                scene,
+                self.locale(),
+                self.clock_display_str(),
+                ux,
+                uy,
+                uw,
+                uh,
+            );
+        } else {
+            let dim = if self.all_apps_open { 112 } else { 0 };
+            scene.aurora_backdrop(Rect::new(ux, uy, uw, uh), dim);
 
-        let bot_bar = self.bottom_taskbar_rect();
+            let bot_bar = self.bottom_taskbar_rect();
 
-        if self.all_apps_open {
-            if uw >= 480 && uh >= 320 {
-                self.build_start_screen_overview(scene, ux, uy, uw, bot_bar.y.saturating_sub(uy));
+            if self.all_apps_open {
+                if uw >= 480 && uh >= 320 {
+                    self.build_start_screen_overview(scene, ux, uy, uw, bot_bar.y.saturating_sub(uy));
+                }
+            } else if uw >= 480 && uh >= 320 {
+                let work_top = uy + self.menubar_height();
+                let work_h = bot_bar.y.saturating_sub(work_top);
+                self.build_desktop_workspace(scene, ux, work_top, uw, work_h);
             }
-        } else if uw >= 480 && uh >= 320 {
-            let work_top = uy + self.menubar_height();
-            let work_h = bot_bar.y.saturating_sub(work_top);
-            self.build_desktop_workspace(scene, ux, work_top, uw, work_h);
-        }
 
-        if self.is_top_menubar_visible() {
-            self.build_top_menubar(scene);
-        }
+            if self.is_top_menubar_visible() {
+                self.build_top_menubar(scene);
+            }
 
-        self.build_bottom_taskbar(scene, bot_bar);
-        self.build_taskbar_preview_strip(scene);
-        self.build_sandbox_toast(scene);
-        self.build_system_menu_dropdown(scene);
-        self.build_top_menu_dropdown(scene);
-        self.build_ime_menu_dropdown(scene);
-        self.build_about_dialog(scene);
-        self.build_ime_candidate_popup(scene, ux, uy + self.menubar_height(), uw, bot_bar.y);
+            self.build_bottom_taskbar(scene, bot_bar);
+            self.build_taskbar_preview_strip(scene);
+            self.build_sandbox_toast(scene);
+            self.build_system_menu_dropdown(scene);
+            self.build_top_menu_dropdown(scene);
+            self.build_ime_menu_dropdown(scene);
+            self.build_about_dialog(scene);
+            self.security_ui
+                .render_account_modal(scene, self.locale(), ux, uy, uw, uh);
+            self.build_ime_candidate_popup(scene, ux, uy + self.menubar_height(), uw, bot_bar.y);
+        }
 
         if self.modalities.contains(InputModalityMask::POINTER) && uw >= 240 && uh >= 160 {
             scene.icon(
@@ -8026,6 +8268,255 @@ impl LiberateDesktopShell {
         req
     }
 
+    pub fn security_ui(&self) -> &security_ui::SecurityAndIdentityUi {
+        &self.security_ui
+    }
+
+    pub fn security_ui_mut(&mut self) -> &mut security_ui::SecurityAndIdentityUi {
+        &mut self.security_ui
+    }
+
+    /// 登出或切換至另一位使用者時執行完整工作階段清場隔離：
+    /// 關閉所有開啟視窗、抹除剪貼簿機密、重設終端機／檔案管理員／檢視器與輸入法組字緩衝，
+    /// 並回傳需要由內核安全終止與零洩漏回收之沙盒視窗 ID 清單。
+    /// 快速切換用戶（非登出）：將當前用戶開啟之桌面視窗、終端機、檔案管理員與剪貼簿封存，並清空前景桌面交予下一位用戶
+    pub fn park_session_for_fast_user_switch(
+        &mut self,
+        next_home_dir: &str,
+        dirty: &mut DirtyRegionSet,
+    ) -> (ParkedDesktopWorkspace, Vec<u32>) {
+        let mut index_map: Vec<Option<usize>> = Vec::with_capacity(self.windows.len());
+        let mut saved_windows: Vec<ManagedWindow> = Vec::new();
+        for w in &self.windows {
+            if w.open && w.app != SystemAppId::Sandbox {
+                let mut wc = *w;
+                wc.anim_elapsed_ms = wc.anim_duration_ms;
+                index_map.push(Some(saved_windows.len()));
+                saved_windows.push(wc);
+            } else {
+                index_map.push(None);
+            }
+        }
+        let mut saved_z: Vec<usize> = Vec::new();
+        for &old_idx in &self.z_order {
+            if let Some(Some(new_idx)) = index_map.get(old_idx) {
+                if !saved_z.contains(new_idx) {
+                    saved_z.push(*new_idx);
+                }
+            }
+        }
+        let clip_len = self.clipboard_len.min(self.clipboard_buf.len());
+        let snap = ParkedDesktopWorkspace {
+            windows: saved_windows,
+            z_order: saved_z,
+            next_window_id: self.next_window_id,
+            terminals: self.terminals.clone(),
+            active_term_slot: self.active_term_slot,
+            files_slots: self.files_slots.clone(),
+            active_files_slot: self.active_files_slot,
+            viewers: self.viewers.clone(),
+            active_viewer_slot: self.active_viewer_slot,
+            clipboard_data: self.clipboard_buf[..clip_len].to_vec(),
+        };
+        let saved_next_wid = self.next_window_id;
+        let kill_wids = self.reset_session_for_user_switch(next_home_dir, dirty);
+        self.next_window_id = self.next_window_id.max(saved_next_wid);
+        (snap, kill_wids)
+    }
+
+    /// 恢復先前因「切換用戶」而背景封存之個人桌面工作現場
+    pub fn restore_parked_session(
+        &mut self,
+        mut snap: ParkedDesktopWorkspace,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.windows = core::mem::take(&mut snap.windows);
+        self.z_order = core::mem::take(&mut snap.z_order);
+        self.next_window_id = self.next_window_id.max(snap.next_window_id);
+
+        if !snap.terminals.is_empty() {
+            self.terminals = core::mem::take(&mut snap.terminals);
+            self.active_term_slot = snap.active_term_slot.min(self.terminals.len() - 1);
+        }
+        if !snap.files_slots.is_empty() {
+            self.files_slots = core::mem::take(&mut snap.files_slots);
+            self.active_files_slot = snap.active_files_slot.min(self.files_slots.len() - 1);
+            self.files_motions.clear();
+            for _ in 0..self.files_slots.len() {
+                self.files_motions.push(UiMotionBank::new());
+            }
+        }
+        if !snap.viewers.is_empty() {
+            self.viewers = core::mem::take(&mut snap.viewers);
+            self.active_viewer_slot = snap.active_viewer_slot.min(self.viewers.len() - 1);
+        }
+
+        for b in self.clipboard_buf.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        let clen = snap.clipboard_data.len().min(self.clipboard_buf.len());
+        self.clipboard_buf[..clen].copy_from_slice(&snap.clipboard_data[..clen]);
+        self.clipboard_len = clen;
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+        snap.scrub();
+        dirty.mark_full();
+    }
+
+    pub fn reset_session_for_user_switch(
+        &mut self,
+        home_dir: &str,
+        dirty: &mut DirtyRegionSet,
+    ) -> Vec<u32> {
+        let mut kill_wids: Vec<u32> = Vec::new();
+        for w in &self.windows {
+            if w.open && w.app == SystemAppId::Sandbox && !kill_wids.contains(&w.window_id) {
+                kill_wids.push(w.window_id);
+            }
+        }
+        for wid in self.pending_sandbox_kills.drain(..) {
+            if !kill_wids.contains(&wid) {
+                kill_wids.push(wid);
+            }
+        }
+        for slot in &self.sandbox_slots {
+            if slot.active && slot.window_id > 0 && !kill_wids.contains(&slot.window_id) {
+                kill_wids.push(slot.window_id);
+            }
+        }
+
+        // 1) 關閉全部視窗、轉場殘影與拖曳/懸浮/選單狀態
+        self.windows.clear();
+        self.z_order.clear();
+        self.ghosts = [WindowTransitionGhost::empty(); MAX_WINDOW_GHOSTS];
+        self.all_apps_open = false;
+        self.widgets_tab_active = false;
+        self.dragging_win = None;
+        self.selected_desktop_icon = None;
+        self.dragging_icon = None;
+        self.settings_category = SettingsCategory::AccountsIdentity;
+        self.settings_dropdown = SettingsDropdown::None;
+        self.settings_nav_spring.snap_to(0);
+        self.ime_menu_open = false;
+        self.active_top_menu_idx = None;
+        self.active_top_menu_items.clear();
+        self.custom_hoisted_menu = None;
+        self.system_menu_open = false;
+        self.about_dialog_open = false;
+        self.dragging_taskbar = None;
+        self.taskbar_ctx_menu = None;
+        self.taskbar_preview_app = None;
+        self.taskbar_preview_hover_wid = None;
+        self.security_ui.close_account_modal();
+
+        // 2) 安全清零剪貼簿，嚴防跨帳戶資訊洩漏
+        for b in self.clipboard_buf.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.clipboard_len = 0;
+        self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
+
+        // 3) 清除沙盒 IPC 佇列與畫布槽
+        self.sandbox_slots.clear();
+        self.pending_sandbox_spawns.clear();
+        self.pending_sandbox_pointers.clear();
+        self.pending_sandbox_keys.clear();
+        self.pending_sandbox_ime.clear();
+        self.pending_sandbox_preedit.clear();
+        self.sandbox_ime_spots.clear();
+        self.sandbox_painting_wid = None;
+        self.sandbox_toast_len = 0;
+        self.sandbox_toast_ms = 0;
+        self.pending_menu_commands.clear();
+
+        // 4) 重設終端機、檔案管理員與文字檢視器至新用戶獨立家目錄
+        let target_home = if home_dir.is_empty() { "/" } else { home_dir };
+        self.terminals.truncate(1);
+        if self.terminals.is_empty() {
+            self.terminals.push(TerminalState::new());
+        } else {
+            self.terminals[0].reset_session();
+        }
+        self.terminals[0].set_cwd(target_home);
+        self.active_term_slot = 0;
+
+        self.files_slots.truncate(1);
+        if self.files_slots.is_empty() {
+            self.files_slots.push(FilesInstance::new());
+        } else {
+            self.files_slots[0].reset_to_root();
+        }
+        self.files_slots[0].set_cwd(target_home);
+        self.active_files_slot = 0;
+
+        self.viewers.truncate(1);
+        if self.viewers.is_empty() {
+            self.viewers.push(TextViewerInstance::empty());
+        } else {
+            self.viewers[0].clear();
+        }
+        self.active_viewer_slot = 0;
+        self.pending_vfs_req = None;
+
+        // 5) 清空輸入法未提交組字緩衝
+        self.ime_engine =
+            services_i18n::ImeEngine::new(self.input_method);
+
+        dirty.mark_full();
+        kill_wids
+    }
+
+    pub fn set_user_home_cwd(&mut self, home_dir: &str) {
+        let target_home = if home_dir.is_empty() { "/" } else { home_dir };
+        if let Some(t) = self.terminals.get_mut(self.active_term_slot) {
+            t.set_cwd(target_home);
+        }
+        if let Some(f) = self.files_slots.get_mut(self.active_files_slot) {
+            f.set_cwd(target_home);
+        }
+    }
+
+    pub fn queue_vfs_request_for_test(&mut self, req: terminal::VfsShellRequest) {
+        self.pending_vfs_req = Some(req);
+    }
+
+    pub fn is_session_login_active(&self) -> bool {
+        self.security_ui.is_login_overlay_active()
+    }
+
+    pub fn is_developer_mode_enabled(&self) -> bool {
+        self.security_ui.active_user_developer_mode()
+    }
+
+    fn visible_settings_category_count(&self) -> usize {
+        if self.is_developer_mode_enabled() {
+            SettingsCategory::ALL.len()
+        } else {
+            SettingsCategory::ALL.len() - 1
+        }
+    }
+
+    pub fn pop_security_action(&mut self) -> Option<security_ui::ShellSecurityAction> {
+        self.security_ui.pop_pending_action()
+    }
+
+    pub fn activate_session_login_overlay(
+        &mut self,
+        preselect_username: Option<&str>,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.system_menu_open = false;
+        self.active_top_menu_idx = None;
+        self.ime_menu_open = false;
+        self.about_dialog_open = false;
+        self.taskbar_ctx_menu = None;
+        self.taskbar_preview_app = None;
+        self.dragging_win = None;
+        self.security_ui.close_account_modal();
+        self.security_ui.activate_login_overlay(preselect_username);
+        dirty.mark_full();
+    }
+
     #[inline]
     pub fn menubar_liberate_logo_rect(&self) -> Rect {
         let bar = self.top_menubar_rect();
@@ -8041,20 +8532,21 @@ impl LiberateDesktopShell {
         if bar.is_empty() {
             return Rect::EMPTY;
         }
-        Rect::new(bar.x + 6, bar.bottom() + 4, 214, 206)
+        Rect::new(bar.x + 6, bar.bottom() + 4, 214, 234)
     }
 
     #[inline]
     fn system_menu_item_rect(&self, idx: usize) -> Rect {
         let m = self.system_menu_dropdown_rect();
-        // 6 個 macOS 風格系統選單項（含 3 條分隔線間距，不含磁碟同步）
+        // 7 個系統選單項（明確區分「切換用戶」與「登出」）
         let y_off: u32 = match idx {
             0 => 8,   // 關於 Liberate
             1 => 44,  // 系統設定...
             2 => 72,  // 安全與認證中心...
-            3 => 108, // 鎖定畫面
-            4 => 144, // 重新啟動
-            _ => 172, // 關機
+            3 => 108, // 切換用戶
+            4 => 136, // 登出
+            5 => 172, // 重新啟動
+            _ => 200, // 關機
         };
         Rect::new(m.x + 6, m.y + y_off, m.w.saturating_sub(12), 26)
     }
@@ -8080,13 +8572,14 @@ impl LiberateDesktopShell {
     }
 
     #[inline]
-    fn system_menu_labels(&self) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
+    fn system_menu_labels(&self) -> (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str) {
         match self.locale() {
             LocaleId::ZhHk => (
                 "關於 Liberate",
                 "系統設定...",
                 "安全與認證中心...",
-                "鎖定畫面",
+                "切換用戶",
+                "登出",
                 "重新啟動",
                 "關機",
                 "關閉",
@@ -8095,7 +8588,8 @@ impl LiberateDesktopShell {
                 "关于 Liberate",
                 "系统设置...",
                 "安全与认证中心...",
-                "锁定屏幕",
+                "切换用户",
+                "注销",
                 "重新启动",
                 "关机",
                 "关闭",
@@ -8104,7 +8598,8 @@ impl LiberateDesktopShell {
                 "Liberate について",
                 "システム設定...",
                 "セキュリティセンター...",
-                "画面をロック",
+                "ユーザを切り替え",
+                "ログアウト",
                 "再起動",
                 "システム終了",
                 "閉じる",
@@ -8113,7 +8608,8 @@ impl LiberateDesktopShell {
                 "Liberate에 관하여",
                 "시스템 설정...",
                 "보안 센터...",
-                "화면 잠금",
+                "사용자 전환",
+                "로그아웃",
                 "재시동",
                 "시스템 종료",
                 "닫기",
@@ -8122,7 +8618,8 @@ impl LiberateDesktopShell {
                 "About Liberate",
                 "System Settings...",
                 "Security Center...",
-                "Lock Screen",
+                "Switch User",
+                "Sign Out",
                 "Restart",
                 "Shut Down",
                 "Close",
@@ -8176,7 +8673,7 @@ impl LiberateDesktopShell {
 
         let m = self.system_menu_dropdown_rect();
         if m.contains_point(x, y) {
-            for idx in 0..6usize {
+            for idx in 0..7usize {
                 if self.system_menu_item_rect(idx).contains_point(x, y) {
                     self.close_system_menu(dirty);
                     match idx {
@@ -8192,9 +8689,14 @@ impl LiberateDesktopShell {
                             let _ = self.launch_or_focus_app(SystemAppId::Security, dirty);
                         }
                         3 => {
+                            // 切換用戶（保留原工作階段，喚出登入畫面）
                             self.lock_screen_requested = true;
                         }
                         4 => {
+                            // 登出（儲存 Profile 並清場關閉全部視窗與剪貼簿）
+                            self.security_ui.queue_sign_out_action();
+                        }
+                        5 => {
                             self.terminal_sync_requested = true;
                             self.pending_power_action = ShellPowerAction::Reboot;
                         }
@@ -8221,8 +8723,8 @@ impl LiberateDesktopShell {
         if m.is_empty() {
             return;
         }
-        let (l0, l1, l2, l3, l4, l5, _) = self.system_menu_labels();
-        let items = [l0, l1, l2, l3, l4, l5];
+        let (l0, l1, l2, l3, l4, l5, l6, _) = self.system_menu_labels();
+        let items = [l0, l1, l2, l3, l4, l5, l6];
 
         scene.rounded_rect(
             m,
@@ -8236,7 +8738,7 @@ impl LiberateDesktopShell {
             RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 165),
         );
 
-        for sep_y in [38u32, 102u32, 138u32] {
+        for sep_y in [38u32, 102u32, 166u32] {
             scene.alpha_rect(
                 Rect::new(m.x + 12, m.y + sep_y, m.w.saturating_sub(24), 1),
                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 42),
@@ -8254,7 +8756,7 @@ impl LiberateDesktopShell {
                     RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 215),
                 );
             }
-            let fg = if idx == 5 && !hovered {
+            let fg = if (idx == 4 || idx == 6) && !hovered {
                 LiberatePalette::SOFT_CREAM
             } else {
                 LiberatePalette::PURE_WHITE
@@ -8523,7 +9025,7 @@ impl LiberateDesktopShell {
         if d.w < 200 || d.h < 140 {
             return;
         }
-        let (title, _, _, _, _, _, close_lbl) = self.system_menu_labels();
+        let (title, _, _, _, _, _, _, close_lbl) = self.system_menu_labels();
 
         scene.rounded_rect(
             d,
@@ -9290,7 +9792,8 @@ impl LiberateDesktopShell {
                             );
                         }
 
-                        for (ci, &cat) in SettingsCategory::ALL.iter().enumerate() {
+                        let vis_cats = &SettingsCategory::ALL[..self.visible_settings_category_count()];
+                        for (ci, &cat) in vis_cats.iter().enumerate() {
                             let nr = Self::settings_nav_item_rect_for(r, ci);
                             if nr.bottom() + 6 >= r.bottom() {
                                 break;
@@ -9905,6 +10408,24 @@ impl LiberateDesktopShell {
                                     cur_y = cur_y.saturating_add(card_h + 8);
                                 }
                             }
+                            SettingsCategory::AccountsIdentity => {
+                                let (cx, cw) = Self::settings_content_bounds_for(r);
+                                self.security_ui.render_settings_accounts_pane(
+                                    scene, loc, r, cx, cw, pane_a,
+                                );
+                            }
+                            SettingsCategory::PrivacyPermissions => {
+                                let (cx, cw) = Self::settings_content_bounds_for(r);
+                                self.security_ui.render_settings_privacy_pane(
+                                    scene, loc, r, cx, cw, pane_a,
+                                );
+                            }
+                            SettingsCategory::DeveloperMode => {
+                                let (cx, cw) = Self::settings_content_bounds_for(r);
+                                self.security_ui.render_settings_developer_pane(
+                                    scene, loc, r, cx, cw, pane_a,
+                                );
+                            }
                         }
                     }
                     SystemAppId::Files => {
@@ -9934,36 +10455,14 @@ impl LiberateDesktopShell {
                         );
                     }
                     SystemAppId::Security => {
-                        scene.text_rgba(
-                            bx,
-                            by,
-                            1,
-                            tr(loc, TextKey::SecurityIommuHeader),
-                            RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
-                        );
-                        scene.text_rgba(
-                            bx,
-                            by + 24,
-                            1,
+                        let _ = (bx, by);
+                        self.security_ui.render_security_window(
+                            scene,
+                            loc,
+                            r,
                             self.telemetry.iommu_mode_name,
-                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                            body_a,
                         );
-                        if by + 106 < r.bottom() {
-                            scene.text_rgba(
-                                bx,
-                                by + 58,
-                                1,
-                                tr(loc, TextKey::SecurityMdmHeader),
-                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
-                            );
-                            scene.text_rgba(
-                                bx,
-                                by + 82,
-                                1,
-                                tr(loc, TextKey::SecurityActiveEnforced),
-                                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
-                            );
-                        }
                     }
                     SystemAppId::Terminal => {
                         let term_box = Rect::new(
@@ -10020,7 +10519,7 @@ impl LiberateDesktopShell {
                                 }
                             }
 
-                            let prompt_prefix = "lb@liberate:~$ ";
+                            let prompt_prefix = term_inst.prompt_prefix();
                             let prefix_w = measure_mono_text_width(prompt_prefix, 1);
                             let px = term_box.x + 10;
                             let py = term_box.y + 8 + (vis_hist as u32) * row_step;
@@ -10031,7 +10530,7 @@ impl LiberateDesktopShell {
                                 prompt_prefix,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
-                            let input_s = term_inst.input_str();
+                            let input_s = term_inst.display_input_str();
                             let input_x = px + prefix_w;
                             if !input_s.is_empty() {
                                 scene.text_mono_rgba(
@@ -11559,6 +12058,7 @@ mod tests {
         let win = *sh.focused_window().unwrap();
         assert_eq!(win.app, SystemAppId::Settings);
 
+        sh.set_settings_category(SettingsCategory::LanguageRegion, &mut dirty);
         let lang_btn = LiberateDesktopShell::settings_language_button_rect(&win);
         let dial_btn = LiberateDesktopShell::settings_dialect_button_rect(&win);
         let ime_btn = LiberateDesktopShell::settings_ime_button_rect(&win);
@@ -12166,7 +12666,7 @@ mod tests {
         assert!(jp_max.pull_x > 0);
 
         // 4. 滑鼠移至「柔和環境陰影」(idx=3) 開關並點擊 -> 手動開啟環境陰影
-        let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 2);
+        let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(&win, SettingsCategory::AppearanceVfx.index());
         shell.handle_input(
             InputEventMsg::PointerButton { button: 0, pressed: true, x: (vfx_nav.x + 20) as i32, y: (vfx_nav.y + 12) as i32 },
             &mut dirty,
@@ -12399,7 +12899,7 @@ mod tests {
             },
             &mut dirty,
         );
-        let shut_item = sh.system_menu_item_rect(5);
+        let shut_item = sh.system_menu_item_rect(6);
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
@@ -12410,6 +12910,31 @@ mod tests {
             &mut dirty,
         );
         assert_eq!(sh.take_power_action(), ShellPowerAction::Shutdown);
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (logo.x + 10) as i32,
+                y: (logo.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        let signout_item = sh.system_menu_item_rect(4);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (signout_item.x + 12) as i32,
+                y: (signout_item.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_session_login_active());
+        assert_eq!(
+            sh.pop_security_action(),
+            Some(security_ui::ShellSecurityAction::SignOutToLogin)
+        );
     }
 
 
@@ -12555,9 +13080,15 @@ mod tests {
 
         sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
         let win = *sh.focused_window().unwrap();
-        assert_eq!(sh.settings_category(), SettingsCategory::LanguageRegion);
+        assert_eq!(sh.settings_category(), SettingsCategory::AccountsIdentity);
 
         // 1. 下拉選單直接切換至 English (ALL_LOCALES[2])
+        let lang_nav = LiberateDesktopShell::settings_nav_item_rect(&win, SettingsCategory::LanguageRegion.index());
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (lang_nav.x + 20) as i32, y: (lang_nav.y + 12) as i32 },
+            &mut dirty,
+        );
+        assert_eq!(sh.settings_category(), SettingsCategory::LanguageRegion);
         let lbtn = LiberateDesktopShell::settings_language_button_rect(&win);
         sh.handle_input(
             InputEventMsg::PointerButton { button: 0, pressed: true, x: (lbtn.x + 20) as i32, y: (lbtn.y + 12) as i32 },
@@ -12573,7 +13104,7 @@ mod tests {
         assert!(!sh.is_settings_lang_dropdown_open());
 
         // 2. 點擊左側「日期與時間」(idx = 1)
-        let dt_nav = LiberateDesktopShell::settings_nav_item_rect(&win, 1);
+        let dt_nav = LiberateDesktopShell::settings_nav_item_rect(&win, SettingsCategory::DateTime.index());
         sh.handle_input(
             InputEventMsg::PointerButton { button: 0, pressed: true, x: (dt_nav.x + 20) as i32, y: (dt_nav.y + 12) as i32 },
             &mut dirty,
@@ -12605,7 +13136,7 @@ mod tests {
         assert!(sh.clock_display_str().contains("15:05:09"));
 
         // 3. 驗證 4 個分頁完整場景構建零崩潰
-        for ci in 0..4 {
+        for ci in 0..SettingsCategory::ALL.len() {
             let nr = LiberateDesktopShell::settings_nav_item_rect(&win, ci);
             sh.handle_input(
                 InputEventMsg::PointerButton { button: 0, pressed: true, x: (nr.x + 20) as i32, y: (nr.y + 12) as i32 },
@@ -12693,7 +13224,7 @@ mod tests {
         for _ in 0..40 {
             sh.step_animations(16, 150, 150, &mut dirty);
         }
-        let nav2 = LiberateDesktopShell::settings_nav_item_rect(&win, 2);
+        let nav2 = LiberateDesktopShell::settings_nav_item_rect(&win, SettingsCategory::AppearanceVfx.index());
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
@@ -13607,6 +14138,253 @@ name.en-US=Arch Paint
             shell.handle_input(InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true }, &mut dirty);
         }
         assert_eq!(shell.take_pending_sandbox_ime(), alloc::vec![(wid, alloc::string::String::from("你"))]);
+    }
+
+
+    #[test]
+    fn verify_step25c_login_overlay_vs_mdm_settings_accounts_and_security_center_scene() {
+        use crate::security_ui::{ShellAccountEntry, ShellSecurityAction};
+        use abi::ipc_proto::CipherSuiteId;
+
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        let mut admin = ShellAccountEntry::default_admin_placeholder();
+        admin.password_required = true;
+        sh.security_ui_mut()
+            .sync_accounts_snapshot(&[admin], admin.principal_id);
+
+        // 1) 開啟使用者登入遮罩：驗證背景 Start 按鈕點擊被攔截，且密碼輸入送出 AttemptSessionLogin
+        sh.activate_session_login_overlay(Some("admin"), &mut dirty);
+        assert!(sh.is_session_login_active());
+        let sb_rect = sh.start_button_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (sb_rect.x + 8) as i32,
+                y: (sb_rect.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_all_apps_open(), "login overlay must block desktop taskbar clicks");
+
+        let mut login_scene = SceneBuilder::new(LiberatePalette::PRIMARY);
+        sh.build_scene(&mut login_scene);
+        assert!(login_scene.command_count() > 12);
+
+        // MdmRemoteLock 優先級高於一般帳戶登入畫面
+        sh.set_trusted_overlay(
+            TrustedOverlayMsg::new(TrustedOverlayKind::MdmRemoteLock, true, 5, "MDM LOCK"),
+            &mut dirty,
+        );
+        assert!(!sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 2, modifiers: 0, pressed: true },
+            &mut dirty,
+        ));
+        sh.set_trusted_overlay(TrustedOverlayMsg::none(), &mut dirty);
+
+        // 輸入密碼 "1" 並按 Enter 送出解封請求
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 2, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 28, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(matches!(
+            sh.pop_security_action(),
+            Some(ShellSecurityAction::AttemptSessionLogin { .. })
+        ));
+        sh.security_ui_mut().notify_login_succeeded(admin.principal_id);
+        assert!(!sh.is_session_login_active());
+
+        // 2) 開啟「系統設定」：驗證預設直接落在最頂部第 1 分頁（索引 0：帳戶與 Liberate ID）並點擊「登入」彈出瀏覽器視窗
+        sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.step_animations(500, 260, 500, &mut dirty);
+        assert_eq!(SettingsCategory::AccountsIdentity.index(), 0);
+        assert_eq!(sh.settings_category(), SettingsCategory::AccountsIdentity);
+        let set_win = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .copied()
+            .expect("settings window");
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(set_win.current_display_rect());
+        let cta = crate::security_ui::SecurityAndIdentityUi::settings_hero_cta_btn_rect(
+            cx,
+            cw,
+            set_win.current_display_rect().y,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cta.x + 12) as i32,
+                y: (cta.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.security_ui().is_account_modal_open());
+        let mut modal_scene = SceneBuilder::new(LiberatePalette::PRIMARY);
+        sh.build_scene(&mut modal_scene);
+        assert!(modal_scene.command_count() > 35);
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 1, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(!sh.security_ui().is_account_modal_open());
+
+        // 3) 開啟「安全中心 (security.lba)」：驗證快速防毒掃描，以及點擊 Checklist 自動跳轉至「系統設定」對應分頁
+        let _ = CipherSuiteId::CUSTOM_SLOT_0;
+        sh.launch_or_focus_app(SystemAppId::Security, &mut dirty);
+        sh.step_animations(500, 260, 500, &mut dirty);
+        let sec_win = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Security)
+            .copied()
+            .expect("security window");
+        let scan_btn = crate::security_ui::SecurityAndIdentityUi::security_quick_scan_btn_rect(
+            sec_win.current_display_rect(),
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (scan_btn.x + 12) as i32,
+                y: (scan_btn.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.pop_security_action(),
+            Some(ShellSecurityAction::RunDefenderQuickScan)
+        );
+        let mut sec_scene = SceneBuilder::new(LiberatePalette::PRIMARY);
+        sh.build_scene(&mut sec_scene);
+        assert!(sec_scene.command_count() > 30);
+
+        // 點擊 Checklist 第 2 列「防火牆與網絡保護」-> 自動開啟並跳轉至「系統設定 -> 隱私與權限」
+        let fw_row = crate::security_ui::SecurityAndIdentityUi::security_checklist_row_rect(
+            sec_win.current_display_rect(),
+            2,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (fw_row.x + 24) as i32,
+                y: (fw_row.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.focused_window().map(|w| w.app),
+            Some(SystemAppId::Settings)
+        );
+        assert_eq!(sh.settings_category(), SettingsCategory::PrivacyPermissions);
+    }
+
+
+    #[test]
+    fn verify_step25d_developer_mode_hidden_by_default_terminal_masked_auth_and_panel() {
+        use crate::security_ui::{SecurityAndIdentityUi, ShellAccountEntry, ShellSecurityAction};
+        use crate::terminal::VfsShellOp;
+
+        let surf = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surf,
+            InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD),
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert!(!sh.is_developer_mode_enabled());
+        sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.step_animations(500, 260, 500, &mut dirty);
+        let sw = sh.focused_window().copied().expect("settings");
+        let nav6 = LiberateDesktopShell::settings_nav_item_rect(&sw, SettingsCategory::DeveloperMode.index());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (nav6.x + 16) as i32,
+                y: (nav6.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert_ne!(sh.settings_category(), SettingsCategory::DeveloperMode);
+
+        // 經由真實鍵盤 scancode 輸入 "dev-mode" 並按 Enter
+        sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        sh.step_animations(500, 260, 500, &mut dirty);
+        for kc in [32u16, 18, 47, 12, 50, 24, 32, 18, 28] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert!(sh.terminal().is_secret_prompt_active());
+        assert_eq!(sh.terminal().prompt_prefix(), "Password: ");
+
+        // 輸入密碼 "2525"：畫面僅顯示 "****"，input_str() 維持空字串防止明文外洩
+        for kc in [3u16, 6, 3, 6] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.terminal().display_input_str(), "****");
+        assert_eq!(sh.terminal().input_str(), "");
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 28, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(!sh.terminal().is_secret_prompt_active());
+        let req = sh.take_pending_vfs_request().expect("dev-mode-enable req");
+        assert_eq!(req.op, VfsShellOp::IdentityCmdTerm);
+        assert_eq!(req.path_str(), "dev-mode-enable");
+        assert_eq!(req.data_bytes(), b"2525");
+
+        let mut admin = ShellAccountEntry::default_admin_placeholder();
+        admin.developer_mode = true;
+        sh.security_ui_mut().sync_accounts_snapshot(&[admin], admin.principal_id);
+        assert!(sh.is_developer_mode_enabled());
+        sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.step_animations(500, 260, 500, &mut dirty);
+        let sw2 = sh.focused_window().copied().expect("settings");
+        let nav6_on = LiberateDesktopShell::settings_nav_item_rect(&sw2, SettingsCategory::DeveloperMode.index());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (nav6_on.x + 16) as i32,
+                y: (nav6_on.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.settings_category(), SettingsCategory::DeveloperMode);
+        let mut sc = SceneBuilder::new(LiberatePalette::PRIMARY);
+        sh.build_scene(&mut sc);
+        assert!(sc.command_count() > 35);
+
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(sw2.current_display_rect());
+        let off_btn = SecurityAndIdentityUi::dev_bottom_btn_rect(cx, cw, sw2.current_display_rect().y, 1);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (off_btn.x + 12) as i32,
+                y: (off_btn.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.pop_security_action(), Some(ShellSecurityAction::DisableDeveloperMode));
     }
 
 }

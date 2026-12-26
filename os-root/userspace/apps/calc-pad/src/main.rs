@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
+#![cfg_attr(target_arch = "hexagon", feature(asm_experimental_arch))]
 #![deny(unsafe_code)]
 
 extern crate alloc;
@@ -139,13 +140,18 @@ const fn compiled_arch_badge() -> &'static str {
     {
         "S390X"
     }
+    #[cfg(target_arch = "hexagon")]
+    {
+        "HEXAGON"
+    }
     #[cfg(not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "riscv64",
         target_arch = "riscv32",
         target_arch = "loongarch64",
-        target_arch = "s390x"
+        target_arch = "s390x",
+        target_arch = "hexagon"
     )))]
     {
         "GENERIC"

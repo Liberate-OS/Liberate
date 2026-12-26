@@ -132,6 +132,23 @@ pub fn raw_syscall(nr: u64, args: [u64; 6]) -> i64 {
         r2
     }
 
+    #[cfg(all(target_os = "none", target_arch = "hexagon"))]
+    unsafe {
+        let mut r0: i32 = args[0] as i32;
+        core::arch::asm!(
+            "trap0(#1)",
+            inlateout("r0") r0,
+            in("r1") args[1] as u32,
+            in("r2") args[2] as u32,
+            in("r3") args[3] as u32,
+            in("r4") args[4] as u32,
+            in("r5") args[5] as u32,
+            in("r6") nr as u32,
+            options(nostack)
+        );
+        r0 as i64
+    }
+
     #[cfg(not(target_os = "none"))]
     {
         let _ = (nr, args);

@@ -18,6 +18,7 @@ members = [
     "services/drv-virtio-gpu",
     "services/drv-virtio-net",
     "services/net-stack",
+    "services/crypto-kms",
 ]
 
 [workspace.package]
