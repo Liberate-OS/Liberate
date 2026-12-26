@@ -8221,10 +8221,14 @@ impl LiveDesktopSession {
     }
 
     /// 單次非阻塞事件與渲染幀步進：輪詢 VirtIO 鍵鼠 -> 推進 60 FPS 物理動畫 -> 局部髒矩形刷入 WC 顯存
-    /// 當硬體缺乏自動斷電能力時，經由當前活躍顯示管線（優先 `sys-gpud`，後備直刷）繪製「你現在可以放心關機」純黑安全畫面
+    /// 透過目前活躍顯示管線（優先已綁定之 `sys-gpud`，後備崩潰安全直刷）呈現全螢幕場景
     #[inline(never)]
-    fn present_safe_power_off_screen<H: ArchHal>(&mut self) {
-        let locale = self.shell.language_profile().written;
+    fn present_fullscreen_via_active_pipeline<H: ArchHal>(
+        &mut self,
+        scene: &SceneBuilder<'_>,
+        w: u32,
+        h: u32,
+    ) -> bool {
         if self.use_virtio_gpu && live_gpu_is_active() && self.gpu_sup.is_online() && self.gpu_sup_scanout_bound {
             struct GlobalOnlyGpuAlloc;
             impl FrameAllocator for GlobalOnlyGpuAlloc {
@@ -8239,13 +8243,6 @@ impl LiveDesktopSession {
             };
             let mut cache = WALLPAPER_CACHE.lock();
             let gpud_ok = crate::virtio_gpu::with_live_virtio_gpu_transport_and_backing(|gpu, backing| {
-                let mut scene = SceneBuilder::new(RgbColor::rgb(0x00, 0x00, 0x00));
-                crate::boot_splash::build_safe_power_off_scene(
-                    &mut scene,
-                    gpu.width,
-                    gpu.height,
-                    locale,
-                );
                 let mut dirty = DirtyRegionSet::new(gpu.width, gpu.height);
                 dirty.mark_full();
                 let mut be = crate::gpu_sup::VirtioTransportGpuBackend::new(&mut gpu.transport);
@@ -8254,7 +8251,7 @@ impl LiveDesktopSession {
                         &mut rt_alloc,
                         &mut be,
                         backing,
-                        &scene,
+                        scene,
                         &dirty,
                         &mut cache,
                     )
@@ -8262,6 +8259,20 @@ impl LiveDesktopSession {
             })
             .unwrap_or(false);
             if gpud_ok {
+                return true;
+            }
+        }
+        crate::crash_screen::present_crash_scene_direct::<H>(scene, w, h)
+    }
+
+    /// 當硬體缺乏自動斷電能力時，經由當前活躍顯示管線繪製「你現在可以放心關機」純黑安全畫面
+    #[inline(never)]
+    fn present_safe_power_off_screen<H: ArchHal>(&mut self) {
+        let locale = self.shell.language_profile().written;
+        if let Some((w, h)) = crate::crash_screen::probe_crash_display_dims() {
+            let mut scene = SceneBuilder::new(RgbColor::rgb(0x00, 0x00, 0x00));
+            crate::boot_splash::build_safe_power_off_scene(&mut scene, w, h, locale);
+            if self.present_fullscreen_via_active_pipeline::<H>(&scene, w, h) {
                 return;
             }
         }
@@ -8355,6 +8366,33 @@ impl LiveDesktopSession {
             self.sync_security_ui_state();
         }
         self.drain_security_ui_actions_live::<H>();
+
+        crate::crash_screen::set_crash_screen_locale(self.shell.language_profile().written);
+        if let Some(crash_mode) = self.shell.take_crash_test_request() {
+            self.persist_dirty = true;
+            self.flush_persisted_if_dirty::<H>();
+            let report = match crash_mode {
+                0 => crate::crash_screen::FatalCrashReport::software(
+                    "FETCH_ACROSS_BOUNDARY",
+                    0x0004_0062,
+                ),
+                1 => crate::crash_screen::FatalCrashReport::hardware_or_unknown(
+                    "Unknown Error",
+                    0x0000_0000,
+                    true,
+                ),
+                _ => crate::crash_screen::FatalCrashReport::hardware_or_unknown(
+                    "Unknown Error",
+                    0x0000_0000,
+                    false,
+                ),
+            };
+            crate::crash_screen::run_fatal_screen_with_presenter::<H, _>(
+                &report,
+                |scene, w, h| self.present_fullscreen_via_active_pipeline::<H>(scene, w, h),
+            );
+            return 0;
+        }
 
         let pwr = self.shell.take_power_action();
         if pwr != ShellPowerAction::None {
@@ -8832,6 +8870,9 @@ static LIVE_DESKTOP_SESSION: SpinLock<Option<LiveDesktopSession>> = SpinLock::ne
 pub fn init_live_liberate_desktop_in_bss<H: ArchHal>(handoff: &BootHandOff<'_>) -> bool {
     let sess = build_live_liberate_desktop_no_tick::<H>(handoff);
     let ok = sess.is_some();
+    if sess.is_some() {
+        crate::crash_screen::mark_boot_stage_completed();
+    }
     *LIVE_DESKTOP_SESSION.lock() = sess;
     ok
 }

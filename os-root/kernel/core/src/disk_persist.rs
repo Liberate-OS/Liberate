@@ -107,6 +107,10 @@ pub struct PersistedSystemRecord {
     pub taskbar_pinned_mask: u8,
     pub taskbar_order: [u8; MAX_PERSIST_TASKBAR_ORDER],
     pub taskbar_order_len: u8,
+    /// 階段 26A 預留：連續開機期間進入系統錯誤畫面之次數（成功進入桌面即歸零）
+    pub boot_fail_streak: u8,
+    /// 階段 26A 預留：連續 3 次啟動失敗後設為 true，供階段 26C 開機自動切換 Recovery 模式
+    pub pending_recovery_boot: bool,
 }
 
 impl Default for PersistedSystemRecord {
@@ -140,6 +144,8 @@ impl PersistedSystemRecord {
             taskbar_pinned_mask: DEFAULT_TASKBAR_PINNED_MASK,
             taskbar_order: DEFAULT_TASKBAR_ORDER,
             taskbar_order_len: DEFAULT_TASKBAR_ORDER_LEN,
+            boot_fail_streak: 0,
+            pending_recovery_boot: false,
         }
     }
 
@@ -287,6 +293,9 @@ impl PersistedSystemRecord {
         out[157] = self.taskbar_pinned_mask;
         out[158] = self.taskbar_order_len.min(MAX_PERSIST_TASKBAR_ORDER as u8);
         out[159..159 + MAX_PERSIST_TASKBAR_ORDER].copy_from_slice(&self.taskbar_order);
+        out[167] = self.boot_fail_streak;
+        out[168] = self.pending_recovery_boot as u8;
+        out[169] = 0xA6; // Stage 26A recovery-contract magic
     }
 
     fn decode_wire(raw: &[u8]) -> Self {
@@ -377,6 +386,12 @@ impl PersistedSystemRecord {
             } else {
                 DEFAULT_TASKBAR_ORDER_LEN
             },
+            boot_fail_streak: if raw.len() >= 170 && raw[169] == 0xA6 {
+                raw[167]
+            } else {
+                0
+            },
+            pending_recovery_boot: raw.len() >= 170 && raw[169] == 0xA6 && raw[168] != 0,
         }
     }
 }

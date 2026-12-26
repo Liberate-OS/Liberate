@@ -385,6 +385,7 @@ pub struct TerminalState {
     cwd: [u8; MAX_TERM_VFS_PATH],
     cwd_len: usize,
     pending_vfs_req: Option<VfsShellRequest>,
+    pending_crash_test: Option<u8>,
     secret_mode: SecretPromptMode,
     secret_buf: [u8; 48],
     secret_len: usize,
@@ -397,10 +398,10 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 59] = [
+const BUILTIN_CMDS: [&str; 60] = [
     "help", "sessions", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
-    "date", "reboot", "poweroff",
+    "date", "reboot", "poweroff", "crash-test",
 ];
 
 impl TerminalState {
@@ -419,6 +420,7 @@ impl TerminalState {
             cwd: { let mut b = [0u8; MAX_TERM_VFS_PATH]; b[0] = b'/'; b },
             cwd_len: 1,
             pending_vfs_req: None,
+            pending_crash_test: None,
             secret_mode: SecretPromptMode::None,
             secret_buf: [0u8; 48],
             secret_len: 0,
@@ -449,6 +451,11 @@ impl TerminalState {
         let take = n.min(MAX_TERM_VFS_PATH);
         self.cwd[..take].copy_from_slice(&norm[..take]);
         self.cwd_len = take;
+    }
+
+    #[inline]
+    pub fn take_pending_crash_test(&mut self) -> Option<u8> {
+        self.pending_crash_test.take()
     }
 
     pub fn take_pending_vfs_request(&mut self) -> Option<VfsShellRequest> {
@@ -990,6 +997,26 @@ impl TerminalState {
             "poweroff" | "shutdown" => {
                 self.push_text(TermLineTone::Accent, "Shutting down Liberate (flushing disk)...");
                 TerminalKeyOutcome::RedrawAndShutdown
+            }
+            "crash-test" => {
+                match rest.trim() {
+                    "" | "sw" | "software" => {
+                        self.push_text(TermLineTone::Error, "Triggering software fault crash screen...");
+                        self.pending_crash_test = Some(0);
+                    }
+                    "hw" | "hardware" | "unknown" => {
+                        self.push_text(TermLineTone::Error, "Triggering hardware/unknown fault crash screen...");
+                        self.pending_crash_test = Some(1);
+                    }
+                    "nolog" | "hw-nolog" => {
+                        self.push_text(TermLineTone::Error, "Triggering fault crash screen (log unavailable)...");
+                        self.pending_crash_test = Some(2);
+                    }
+                    _ => {
+                        self.push_text(TermLineTone::Normal, "Usage: crash-test [sw | hw | nolog]");
+                    }
+                }
+                TerminalKeyOutcome::Redraw
             }
             "disk" => {
                 let mut l1 = TermLine::with_tone(TermLineTone::Normal);

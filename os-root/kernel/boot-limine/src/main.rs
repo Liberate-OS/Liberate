@@ -860,10 +860,8 @@ fn rust_panic(info: &PanicInfo) -> ! {
         let _ = write!(w, "{}:{}: ", loc.file(), loc.line());
     }
     let _ = writeln!(w, "{}", info.message());
-    SelectedHal::debug_write_str("[PANIC] Microkernel halted safely.\n");
-    loop {
-        SelectedHal::wait_for_interrupt();
-    }
+    SelectedHal::debug_write_str("[PANIC] Entering kernel fatal error screen...\n");
+    kernel_core::crash_screen::trigger_kernel_panic_screen::<SelectedHal>();
 }
 
 

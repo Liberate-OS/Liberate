@@ -898,6 +898,24 @@ pub fn present_scene_to_live_virtio_gpu<H: ArchHal>(
     present_scene_to_bound_gpu::<H, KernelVirtioTransport>(gpu, &mut backing, scene, dirty, cache)
 }
 
+/// 崩潰畫面專用無死鎖刷幀入口：僅以 `try_lock` 取得 VirtIO-GPU 與 Backing Store，避免於持鎖崩潰時死鎖
+pub fn try_present_scene_to_live_virtio_gpu_crash_safe<H: ArchHal>(
+    scene: &SceneBuilder<'_>,
+    dirty: &DirtyRegionSet,
+    cache: &mut WallpaperCache,
+) -> Result<u32, &'static str> {
+    let Some(mut gpu_guard) = LIVE_VIRTIO_GPU.try_lock() else {
+        return Err("live VirtIO-GPU lock busy");
+    };
+    let Some(gpu) = gpu_guard.as_mut() else {
+        return Err("no live VirtIO-GPU bound");
+    };
+    let Some(mut backing) = LIVE_GPU_BACKING.try_lock() else {
+        return Err("live VirtIO-GPU backing lock busy");
+    };
+    present_scene_to_bound_gpu::<H, KernelVirtioTransport>(gpu, &mut backing, scene, dirty, cache)
+}
+
 /// 鎖定全域實機 `BoundVirtioGpu` 與 `GpuBackingStore`，供 `GpuServiceSupervisor` 零拷貝驅動 VirtIO-GPU Transport
 pub fn with_live_virtio_gpu_transport_and_backing<R, F>(f: F) -> Option<R>
 where

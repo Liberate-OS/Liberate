@@ -23,6 +23,7 @@ pub mod virtio_bus;
 pub mod disk_persist;
 pub mod virtio_gpu;
 pub mod boot_splash;
+pub mod crash_screen;
 pub mod sandbox_win;
 pub mod binfmt;
 pub mod linux_abi;
@@ -622,6 +623,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
 }
 
 pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
+    crash_screen::install_fatal_trap_hook::<H>();
     kernel_bootstrap_once::<H>(handoff);
     // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
     boot_splash::play_xp_boot_splash_transition::<H>();

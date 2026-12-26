@@ -1325,6 +1325,7 @@ pub struct LiberateDesktopShell {
     lock_screen_requested: bool,
     security_ui: security_ui::SecurityAndIdentityUi,
     pending_power_action: ShellPowerAction,
+    pending_crash_test: Option<u8>,
     wall_clock_unix_secs: u64,
     tz_offset_min: i16,
     clock_use_24h: bool,
@@ -1484,6 +1485,7 @@ impl LiberateDesktopShell {
             lock_screen_requested: false,
             security_ui: security_ui::SecurityAndIdentityUi::new(),
             pending_power_action: ShellPowerAction::None,
+            pending_crash_test: None,
             wall_clock_unix_secs: 0,
             tz_offset_min: 480,
             clock_use_24h: false,
@@ -1805,6 +1807,9 @@ impl LiberateDesktopShell {
         }
         if let Some(req) = self.terminals[self.active_term_slot].take_pending_vfs_request() {
             self.submit_vfs_request(req, dirty);
+        }
+        if let Some(mode) = self.terminals[self.active_term_slot].take_pending_crash_test() {
+            self.pending_crash_test = Some(mode);
         }
     }
 
@@ -8259,6 +8264,11 @@ impl LiberateDesktopShell {
         let act = self.pending_power_action;
         self.pending_power_action = ShellPowerAction::None;
         act
+    }
+
+    #[inline]
+    pub fn take_crash_test_request(&mut self) -> Option<u8> {
+        self.pending_crash_test.take()
     }
 
     #[inline]

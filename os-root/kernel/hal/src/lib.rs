@@ -161,6 +161,7 @@ pub(crate) mod fb_console {
     }
 
     pub fn write_str(s: &str) {
+        crate::kernel_log::record_str(s);
         while CONSOLE
             .lock
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -439,6 +440,177 @@ macro_rules! static_x86_timer_quantum_helpers {
 
 pub(crate) static USER_PREEMPT_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+
+// ============================================================================
+// 階段 26A：零配置 4 KiB 核心日誌環形緩衝區與未處理致命異常回呼掛鉤
+// ============================================================================
+
+pub mod kernel_log {
+    use crate::sync::SpinLock;
+
+    pub const KERNEL_LOG_RING_BYTES: usize = 4096;
+
+    struct KernelLogRing {
+        buf: [u8; KERNEL_LOG_RING_BYTES],
+        write_pos: usize,
+        len: usize,
+    }
+
+    impl KernelLogRing {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; KERNEL_LOG_RING_BYTES],
+                write_pos: 0,
+                len: 0,
+            }
+        }
+
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                if b == b'\r' {
+                    continue;
+                }
+                self.buf[self.write_pos] = b;
+                self.write_pos = (self.write_pos + 1) % KERNEL_LOG_RING_BYTES;
+                if self.len < KERNEL_LOG_RING_BYTES {
+                    self.len += 1;
+                }
+            }
+        }
+
+        fn clear(&mut self) {
+            self.write_pos = 0;
+            self.len = 0;
+        }
+
+        fn copy_tail_lines(&self, out: &mut [u8], max_lines: usize) -> usize {
+            if self.len == 0 || out.is_empty() || max_lines == 0 {
+                return 0;
+            }
+            let start_phys = (self.write_pos + KERNEL_LOG_RING_BYTES - self.len)
+                % KERNEL_LOG_RING_BYTES;
+
+            let mut trimmed_len = self.len;
+            while trimmed_len > 0 {
+                let idx = (start_phys + trimmed_len - 1) % KERNEL_LOG_RING_BYTES;
+                if self.buf[idx] == b'\n' {
+                    trimmed_len -= 1;
+                } else {
+                    break;
+                }
+            }
+            if trimmed_len == 0 {
+                return 0;
+            }
+
+            let mut lines_found = 0usize;
+            let mut slice_start = 0usize;
+            let mut pos = trimmed_len;
+            while pos > 0 {
+                pos -= 1;
+                let idx = (start_phys + pos) % KERNEL_LOG_RING_BYTES;
+                if self.buf[idx] == b'\n' {
+                    lines_found += 1;
+                    if lines_found == max_lines {
+                        slice_start = pos + 1;
+                        break;
+                    }
+                }
+            }
+
+            let mut total = trimmed_len - slice_start;
+            if total > out.len() {
+                slice_start += total - out.len();
+                while slice_start < trimmed_len {
+                    let idx = (start_phys + slice_start) % KERNEL_LOG_RING_BYTES;
+                    slice_start += 1;
+                    if self.buf[idx] == b'\n' {
+                        break;
+                    }
+                }
+                total = trimmed_len.saturating_sub(slice_start);
+            }
+
+            for i in 0..total {
+                let idx = (start_phys + slice_start + i) % KERNEL_LOG_RING_BYTES;
+                let b = self.buf[idx];
+                out[i] = if b == b'\n' || (0x20..=0x7E).contains(&b) {
+                    b
+                } else {
+                    b' '
+                };
+            }
+            total
+        }
+    }
+
+    static KERNEL_LOG: SpinLock<KernelLogRing> = SpinLock::new(KernelLogRing::new());
+
+    /// 將核心輸出字串無死鎖寫入靜態環形緩衝區（若鎖正被佔用則略過以免二次卡死）
+    #[inline]
+    pub fn record_str(s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(mut ring) = KERNEL_LOG.try_lock() {
+            ring.push_bytes(s.as_bytes());
+        }
+    }
+
+    /// 崩潰安全擷取最後 `max_lines` 行核心日誌；若緩衝區鎖定中或無紀錄則回傳 `None`
+    pub fn snapshot_tail_lines(out: &mut [u8], max_lines: usize) -> Option<usize> {
+        let ring = KERNEL_LOG.try_lock()?;
+        let n = ring.copy_tail_lines(out, max_lines);
+        if n == 0 {
+            None
+        } else {
+            Some(n)
+        }
+    }
+
+    /// 清空核心日誌緩衝區（供單元測試與模擬「無法顯示」情境使用）
+    pub fn clear() {
+        if let Some(mut ring) = KERNEL_LOG.try_lock() {
+            ring.clear();
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FatalTrapKind {
+    SoftwareFault = 0,
+    HardwareOrUnknown = 1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FatalTrapInfo {
+    pub kind: FatalTrapKind,
+    pub code_name: &'static str,
+    pub error_code: u64,
+    pub ip: u64,
+    pub fault_vaddr: u64,
+}
+
+pub(crate) static GLOBAL_FATAL_TRAP_HOOK: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// 註冊核心致命錯誤畫面回呼（供未處理核心硬體例外直接跳轉呈現錯誤畫面）
+pub fn register_fatal_trap_hook(hook: fn(&FatalTrapInfo) -> !) {
+    GLOBAL_FATAL_TRAP_HOOK.store(hook as *mut (), core::sync::atomic::Ordering::Release);
+}
+
+/// 觸發已註冊之核心致命錯誤畫面回呼；若尚未註冊則返回由底層架構停機
+#[allow(dead_code)]
+pub fn dispatch_fatal_trap(info: &FatalTrapInfo) {
+    let ptr = GLOBAL_FATAL_TRAP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: 僅能由 register_fatal_trap_hook 存入合法 fn(&FatalTrapInfo) -> ! 函式指標
+        let hook: fn(&FatalTrapInfo) -> ! = unsafe { core::mem::transmute(ptr) };
+        hook(info);
+    }
+}
 
 pub(crate) static GLOBAL_TIMER_HOOK: core::sync::atomic::AtomicPtr<()> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());

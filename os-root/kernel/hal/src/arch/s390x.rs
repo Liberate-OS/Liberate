@@ -1220,6 +1220,7 @@ impl ArchHal for S390xHal {
     }
 
     fn debug_write_str(s: &str) {
+        crate::kernel_log::record_str(s);
         let bytes = s.as_bytes();
         let mut off = 0usize;
         while off < bytes.len() {

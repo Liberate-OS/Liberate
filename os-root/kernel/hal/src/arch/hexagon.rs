@@ -1235,6 +1235,23 @@ pub(crate) mod hexagon_traps {
             "\n[HEX-TRAP] unhandled vec={} ssr=0x{:08x} elr=0x{:08x} badva=0x{:08x}",
             frame.vec_id, frame.ssr, frame.elr, frame.badva
         );
+        let kind = if frame.vec_id == 4 || frame.vec_id == 6 {
+            crate::FatalTrapKind::SoftwareFault
+        } else {
+            crate::FatalTrapKind::HardwareOrUnknown
+        };
+        let code_name = match frame.vec_id {
+            4 => "FETCH_ACROSS_BOUNDARY",
+            6 => "KERNEL_PAGE_FAULT",
+            _ => "HEXAGON_UNHANDLED_TRAP",
+        };
+        crate::dispatch_fatal_trap(&crate::FatalTrapInfo {
+            kind,
+            code_name,
+            error_code: ((frame.vec_id as u64) << 16) | ((frame.ssr & 0xFF) as u64),
+            ip: frame.elr as u64,
+            fault_vaddr: frame.badva as u64,
+        });
         loop {
             HexagonHal::wait_for_interrupt();
         }
