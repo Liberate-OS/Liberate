@@ -17,6 +17,7 @@ pub mod jit_runtime;
 pub mod loader;
 pub mod fb;
 pub mod mdm_backup;
+pub mod cloud_sync;
 pub mod iommu;
 pub mod shell_boot;
 pub mod virtio_bus;
@@ -77,7 +78,10 @@ impl<H: ArchHal> vmm::FrameAllocator for PmmFrameAlloc<'_, H> {
     }
 }
 
-pub use crate::shell_boot::{clear_boot_lbp_modules, register_boot_lbp_module};
+pub use crate::shell_boot::{
+    boot_recovery_image_summary, clear_boot_lbp_modules, clear_boot_recovery_image,
+    register_boot_lbp_module, register_boot_recovery_image,
+};
 
 fn stage_boot_package_modules(handoff: &BootHandOff<'_>) {
     for pm in handoff.package_modules {

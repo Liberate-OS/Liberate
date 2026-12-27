@@ -379,6 +379,38 @@ static BOOT_LBP_MODULES: kernel_hal::sync::SpinLock<([BootLbpModule; MAX_BOOT_LB
 
 /// 由 Bootloader 註冊隨開機載入之 `.lbp` 套件模組（零 `unsafe` 靜態切片交接，掛載 LBFS 時自動同步至 `/apps/pkgs/`）
 /// 依檔名查詢隨開機載入之 `.lbp` 唯讀模組位元組（例如 `"sys-vfsd.lbp"`）
+#[derive(Copy, Clone)]
+struct BootRecoveryImageSlot {
+    bytes: &'static [u8],
+    summary: recovery_repair_wizard::RecoveryImageSummary,
+}
+
+static BOOT_RECOVERY_IMAGE: kernel_hal::sync::SpinLock<Option<BootRecoveryImageSlot>> =
+    kernel_hal::sync::SpinLock::new(None);
+
+/// 階段 26C-3：由 Bootloader 註冊唯讀簽章 `recovery.img`（強制驗算目標架構、BLAKE3 與 HMAC-BLAKE3 簽章）
+pub fn register_boot_recovery_image(
+    bytes: &'static [u8],
+) -> Result<recovery_repair_wizard::RecoveryImageSummary, recovery_repair_wizard::RecoveryImageError> {
+    let expected = recovery_repair_wizard::current_target_rec_arch_id();
+    let view = recovery_repair_wizard::RecoveryImageView::parse_and_verify(bytes, Some(expected))?;
+    let summary = view.summary();
+    *BOOT_RECOVERY_IMAGE.lock() = Some(BootRecoveryImageSlot { bytes, summary });
+    Ok(summary)
+}
+
+pub fn clear_boot_recovery_image() {
+    *BOOT_RECOVERY_IMAGE.lock() = None;
+}
+
+pub fn boot_recovery_image_summary() -> Option<recovery_repair_wizard::RecoveryImageSummary> {
+    BOOT_RECOVERY_IMAGE.lock().map(|s| s.summary)
+}
+
+pub fn boot_recovery_image_bytes() -> Option<&'static [u8]> {
+    BOOT_RECOVERY_IMAGE.lock().map(|s| s.bytes)
+}
+
 pub fn find_boot_lbp_module(file_name: &str) -> Option<&'static [u8]> {
     let (slots, count) = *BOOT_LBP_MODULES.lock();
     for m in &slots[..count] {
@@ -4046,6 +4078,8 @@ impl LiveDesktopSession {
             NetServiceError::NoFreeSocket => "no free socket slots in netd",
             NetServiceError::PermissionDenied => "network capability / owner permission denied",
             NetServiceError::AlreadyConnected => "socket already connected",
+            NetServiceError::TlsFailed => "TLS 1.3 handshake or decryption failed",
+            NetServiceError::TlsCertVerifyFailed => "TLS 1.3 certificate fingerprint mismatch",
             NetServiceError::ServiceFault(m) => m,
         }
     }
@@ -5423,11 +5457,16 @@ impl LiveDesktopSession {
             explicit: explicit_alloc,
             _hal: core::marker::PhantomData,
         };
+        let polls = if url.trim().len() >= 8 && url.trim().as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+            4096
+        } else {
+            1024
+        };
         match self.net_sup.http_get::<H, _, _>(
             url,
             &mut body,
             start_ms,
-            1024,
+            polls,
             3,
             net_backend,
             &mut rt_alloc,
@@ -5439,7 +5478,8 @@ impl LiveDesktopSession {
                 let _ = core::fmt::Write::write_fmt(
                     &mut l1,
                     format_args!(
-                        "HTTP {} {}.{}.{}.{}:{} bytes={}/{} fnv64={:016x}{}{} ({}ms)",
+                        "{} {} {}.{}.{}.{}:{} bytes={}/{} fnv64={:016x}{}{} ({}ms)",
+                        if rep.tls { "HTTPS" } else { "HTTP" },
                         rep.status_code,
                         rep.server_ip[0], rep.server_ip[1], rep.server_ip[2], rep.server_ip[3],
                         rep.port,
@@ -7124,6 +7164,17 @@ impl LiveDesktopSession {
                         arg,
                     );
                 }
+                VfsShellOp::CloudSyncCmdTerm => {
+                    let sub = req.path_str();
+                    let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("");
+                    self.handle_terminal_cloud_sync_cmd::<H, A, B, D>(
+                        alloc.as_deref_mut(),
+                        net_backend,
+                        dev,
+                        sub,
+                        arg,
+                    );
+                }
                 VfsShellOp::None => {}
             }
             self.check_and_announce_vfsd_recovery::<H>();
@@ -7131,6 +7182,466 @@ impl LiveDesktopSession {
             self.check_and_announce_kmsd_recovery::<H>();
             self.sync_security_ui_state();
         }
+    }
+
+    fn parse_sha256_hex_64(s: &str) -> Option<[u8; 32]> {
+        let bytes = s.trim().as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = match bytes[i * 2] {
+                b'0'..=b'9' => bytes[i * 2] - b'0',
+                b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+                b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+                _ => return None,
+            };
+            let lo = match bytes[i * 2 + 1] {
+                b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+                b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+                b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+                _ => return None,
+            };
+            out[i] = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    fn format_cloud_sync_err(e: crate::cloud_sync::CloudSyncError) -> &'static str {
+        use crate::cloud_sync::CloudSyncError;
+        match e {
+            CloudSyncError::InvalidEnvelope => "invalid cloud backup envelope format",
+            CloudSyncError::UnsupportedVersion => "unsupported cloud backup envelope version",
+            CloudSyncError::PrincipalMismatch => "cloud backup belongs to a different account",
+            CloudSyncError::AuthenticationFailed => "cloud backup AEAD decryption/key check failed",
+            CloudSyncError::Backup(_) => "backup bundle integrity check failed",
+            CloudSyncError::Disk(_) => "disk I/O or LBFS metadata error",
+            CloudSyncError::Network(ne) => Self::format_net_err(ne),
+            CloudSyncError::HttpStatus(_) => "remote server returned non-2xx HTTP status",
+            CloudSyncError::IntegrityMismatch => "downloaded file failed BLAKE3 integrity verification",
+            CloudSyncError::IncompleteHeal => "post-heal BLAKE3 verification still found damaged files",
+            CloudSyncError::InvalidUrl => "invalid URL (expected http:// or https://)",
+        }
+    }
+
+    fn capture_cloud_backup_bundle(&self, now_s: u64) -> crate::mdm_backup::BackupBundle {
+        use crate::mdm_backup::{
+            BackupBundle, DesktopLayoutState, PersonalizationState, SystemBackupSnapshot,
+            SystemSettingsState, WallpaperAsset, WallpaperFitMode,
+        };
+        let mut settings = SystemSettingsState::new();
+        settings.set_language_profile(self.shell.language_profile());
+        let personalization = PersonalizationState::new();
+        let (w, h) = self.recovery_screen_dims;
+        let desktop_layout = DesktopLayoutState::new(w.max(640), h.max(480));
+        let wallpaper = WallpaperAsset::new(
+            WallpaperFitMode::Fill,
+            b"LIBERATE_DEFAULT_AURORA_WALLPAPER_V1",
+        );
+        let snap = SystemBackupSnapshot {
+            backup_id: now_s,
+            created_epoch: now_s,
+            settings,
+            personalization,
+            desktop_layout,
+            wallpaper,
+        };
+        BackupBundle::seal(snap)
+    }
+
+    fn seed_system_cow_snapshot_and_manifest<D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+        now_s: u64,
+    ) -> Result<(services_vfs_server::SystemSnapshotInfo, usize), services_vfs_server::LbfsError> {
+        let mut adapter = LbfsBlkAdapter(dev);
+        if !self.lbfs.is_mounted() {
+            self.lbfs.mount(&mut adapter)?;
+        }
+        let snap_info = self.lbfs.take_system_cow_snapshot(&mut adapter, now_s)?;
+        let mut mf = alloc::boxed::Box::new(services_vfs_server::SystemIntegrityManifest::empty());
+        let mf_cnt = services_vfs_server::build_and_save_system_manifest(
+            &self.lbfs,
+            &mut adapter,
+            now_s,
+            &mut mf,
+        )?;
+        Ok((snap_info, mf_cnt))
+    }
+
+    fn handle_terminal_cloud_sync_cmd<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+        D: BlockDeviceIo,
+    >(
+        &mut self,
+        explicit_alloc: Option<&mut A>,
+        net_backend: &mut B,
+        dev: &mut D,
+        sub: &str,
+        arg: &str,
+    ) {
+        use core::fmt::Write;
+        use services_desktop_shell::terminal::{TermLine, TermLineTone};
+        use services_net_stack::Tls13ClientConfig;
+        use services_vfs_server::{
+            build_and_save_system_manifest, load_system_manifest, verify_volume_against_manifest,
+            LbfsVolume, SystemIntegrityManifest, SystemIntegrityScanReport,
+        };
+
+        const CLOUD_BACKUP_PRINCIPAL: [u8; 16] = *b"LB-CLOUD-SYNC-01";
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_798_300_000);
+        let now_ms = net_backend.query_info().map(|i| i.now_ms).unwrap_or(0);
+
+        match sub {
+            "snapshot" => {
+                let op = arg.split_ascii_whitespace().next().unwrap_or("status");
+                match op {
+                    "status" | "list" | "info" => {
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        let snap = LbfsVolume::inspect_system_cow_snapshot(&mut adapter)
+                            .ok()
+                            .flatten();
+                        let mut mf = alloc::boxed::Box::new(SystemIntegrityManifest::empty());
+                        let mf_ok = load_system_manifest(&mut adapter, &mut mf).unwrap_or(false);
+                        let mut l = TermLine::with_tone(TermLineTone::Accent);
+                        if let Some(s) = snap {
+                            let _ = write!(
+                                l,
+                                "CoW Snapshot: gen={} sys_files={} pinned_4k={} ts={} | Manifest: {}",
+                                s.generation,
+                                s.sys_file_count,
+                                s.pinned_blocks,
+                                s.timestamp_secs,
+                                if mf_ok { mf.entry_count } else { 0 }
+                            );
+                        } else {
+                            let _ = write!(
+                                l,
+                                "CoW Snapshot: none (run 'snapshot take') | Manifest files: {}",
+                                if mf_ok { mf.entry_count } else { 0 }
+                            );
+                        }
+                        if let Some(ri) = boot_recovery_image_summary() {
+                            let _ = write!(
+                                l,
+                                " | RecoveryImg: LBREC001({} entries={}, ro+signed)",
+                                recovery_repair_wizard::rec_arch_name(ri.arch_id),
+                                ri.entry_count
+                            );
+                        }
+                        Self::net_term_log_line::<H>(&l);
+                        self.shell.terminal_mut_push_line(l);
+                    }
+                    "take" | "create" => {
+                        let mut tmp_vol = alloc::boxed::Box::new(LbfsVolume::new_unmounted());
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        match tmp_vol.mount(&mut adapter).and_then(|_| {
+                            let info = tmp_vol.take_system_cow_snapshot(&mut adapter, now_s)?;
+                            let mut mf = alloc::boxed::Box::new(SystemIntegrityManifest::empty());
+                            let cnt = build_and_save_system_manifest(
+                                &tmp_vol,
+                                &mut adapter,
+                                now_s,
+                                &mut mf,
+                            )?;
+                            Ok((info, cnt))
+                        }) {
+                            Ok((info, cnt)) => {
+                                let mut l = TermLine::with_tone(TermLineTone::Accent);
+                                let _ = write!(
+                                    l,
+                                    "snapshot saved: gen={} sys_files={} pinned_4k={} manifest_entries={}",
+                                    info.generation, info.sys_file_count, info.pinned_blocks, cnt
+                                );
+                                Self::net_term_log_line::<H>(&l);
+                                self.shell.terminal_mut_push_line(l);
+                            }
+                            Err(_) => {
+                                let mut l = TermLine::with_tone(TermLineTone::Error);
+                                let _ = l.write_str("snapshot take failed: LBFS disk not ready");
+                                Self::net_term_log_line::<H>(&l);
+                                self.shell.terminal_mut_push_line(l);
+                            }
+                        }
+                    }
+                    "rollback" | "restore" => {
+                        self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                        let mut adapter = LbfsBlkAdapter(dev);
+                        let res = self
+                            .lbfs
+                            .mount(&mut adapter)
+                            .and_then(|_| self.lbfs.rollback_system_cow_snapshot(&mut adapter));
+                        match res {
+                            Ok(rb) => {
+                                self.lbfs_mounted = true;
+                                let mut l = TermLine::with_tone(TermLineTone::Accent);
+                                let _ = write!(
+                                    l,
+                                    "CoW rollback OK: gen={} restored_sys={} preserved_user={} reclaimed_4k={}",
+                                    rb.restored_generation,
+                                    rb.restored_sys_inodes,
+                                    rb.preserved_user_inodes,
+                                    rb.reclaimed_blocks
+                                );
+                                Self::net_term_log_line::<H>(&l);
+                                self.shell.terminal_mut_push_line(l);
+                            }
+                            Err(_) => {
+                                let mut l = TermLine::with_tone(TermLineTone::Error);
+                                let _ = l.write_str(
+                                    "snapshot rollback failed: no valid CoW snapshot on disk",
+                                );
+                                Self::net_term_log_line::<H>(&l);
+                                self.shell.terminal_mut_push_line(l);
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut l = TermLine::with_tone(TermLineTone::Error);
+                        let _ = l.write_str("usage: snapshot [status | take | rollback]");
+                        self.shell.terminal_mut_push_line(l);
+                    }
+                }
+            }
+            "sys-heal" => {
+                let mut parts = arg.split_ascii_whitespace();
+                let first = parts.next().unwrap_or("scan");
+                let pin_tok = parts.next();
+
+                let mut mf = alloc::boxed::Box::new(SystemIntegrityManifest::empty());
+                let mf_loaded = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    load_system_manifest(&mut adapter, &mut mf).unwrap_or(false)
+                };
+                if !mf_loaded {
+                    let mut l = TermLine::with_tone(TermLineTone::Error);
+                    let _ = l.write_str(
+                        "sys-heal: no BLAKE3 system manifest on disk (run 'snapshot take' first)",
+                    );
+                    self.shell.terminal_mut_push_line(l);
+                    self.dirty.mark_full();
+                    return;
+                }
+
+                if first.eq_ignore_ascii_case("scan") {
+                    let mut tmp_vol = alloc::boxed::Box::new(LbfsVolume::new_unmounted());
+                    let mut scan = alloc::boxed::Box::new(SystemIntegrityScanReport::empty());
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    match tmp_vol
+                        .mount(&mut adapter)
+                        .and_then(|_| verify_volume_against_manifest(&tmp_vol, &mut adapter, &mf, &mut scan))
+                    {
+                        Ok(()) => {
+                            let tone = if scan.is_all_healthy() {
+                                TermLineTone::Accent
+                            } else {
+                                TermLineTone::Error
+                            };
+                            let mut l = TermLine::with_tone(tone);
+                            let _ = write!(
+                                l,
+                                "BLAKE3 scan: checked={} healthy={} damaged={}",
+                                scan.total_checked, scan.healthy_count, scan.damaged_count
+                            );
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                        Err(_) => {
+                            let mut l = TermLine::with_tone(TermLineTone::Error);
+                            let _ = l.write_str("sys-heal scan failed: unable to mount LBFS");
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                    }
+                } else {
+                    if !self.net_sup.is_online() {
+                        let mut l = TermLine::with_tone(TermLineTone::Error);
+                        let _ = l.write_str("sys-heal: user-space netd not active");
+                        self.shell.terminal_mut_push_line(l);
+                        self.dirty.mark_full();
+                        return;
+                    }
+                    let tls_cfg = match pin_tok {
+                        Some(hex) => match Self::parse_sha256_hex_64(hex) {
+                            Some(fp) => Tls13ClientConfig::pinned_sha256(fp),
+                            None => {
+                                let mut l = TermLine::with_tone(TermLineTone::Error);
+                                let _ = l.write_str("sys-heal: cert pin must be 64 hex chars");
+                                self.shell.terminal_mut_push_line(l);
+                                self.dirty.mark_full();
+                                return;
+                            }
+                        },
+                        None => Tls13ClientConfig::default_client(),
+                    };
+                    self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: explicit_alloc,
+                        _hal: core::marker::PhantomData,
+                    };
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    let res = self.lbfs.mount(&mut adapter).map_err(crate::cloud_sync::CloudSyncError::Disk).and_then(|_| {
+                        crate::cloud_sync::micro_heal_system_files_over_net::<H, _, B, _>(
+                            &mut self.lbfs,
+                            &mut adapter,
+                            &mf,
+                            &mut self.net_sup,
+                            first,
+                            &tls_cfg,
+                            now_s,
+                            now_ms,
+                            4096,
+                            3,
+                            net_backend,
+                            &mut rt_alloc,
+                        )
+                    });
+                    match res {
+                        Ok(rep) => {
+                            self.lbfs_mounted = true;
+                            let mut l = TermLine::with_tone(TermLineTone::Accent);
+                            let _ = write!(
+                                l,
+                                "sys-heal OK: checked={} damaged={} healed={} downloaded={}B",
+                                rep.checked_files,
+                                rep.initially_damaged,
+                                rep.healed_files,
+                                rep.downloaded_bytes
+                            );
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                        Err(e) => {
+                            let mut l = TermLine::with_tone(TermLineTone::Error);
+                            let _ = write!(l, "sys-heal failed: {}", Self::format_cloud_sync_err(e));
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                    }
+                }
+            }
+            "cloud-backup" | "cloud-restore" => {
+                let mut parts = arg.split_ascii_whitespace();
+                let Some(url) = parts.next() else {
+                    let mut l = TermLine::with_tone(TermLineTone::Error);
+                    let _ = write!(l, "usage: {} <http(s)://host[:port]/path> [cert_sha256]", sub);
+                    self.shell.terminal_mut_push_line(l);
+                    self.dirty.mark_full();
+                    return;
+                };
+                if !self.net_sup.is_online() {
+                    let mut l = TermLine::with_tone(TermLineTone::Error);
+                    let _ = write!(l, "{}: user-space netd not active", sub);
+                    self.shell.terminal_mut_push_line(l);
+                    self.dirty.mark_full();
+                    return;
+                }
+                let tls_cfg = match parts.next() {
+                    Some(hex) => match Self::parse_sha256_hex_64(hex) {
+                        Some(fp) => Tls13ClientConfig::pinned_sha256(fp),
+                        None => {
+                            let mut l = TermLine::with_tone(TermLineTone::Error);
+                            let _ = write!(l, "{}: cert pin must be 64 hex chars", sub);
+                            self.shell.terminal_mut_push_line(l);
+                            self.dirty.mark_full();
+                            return;
+                        }
+                    },
+                    None => Tls13ClientConfig::default_client(),
+                };
+                let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                    explicit: explicit_alloc,
+                    _hal: core::marker::PhantomData,
+                };
+                if sub == "cloud-backup" {
+                    let bundle = self.capture_cloud_backup_bundle(now_s);
+                    match crate::cloud_sync::upload_encrypted_cloud_backup::<H, _, B>(
+                        &mut self.net_sup,
+                        url,
+                        &tls_cfg,
+                        &bundle,
+                        &self.active_volume_key,
+                        &CLOUD_BACKUP_PRINCIPAL,
+                        now_ms,
+                        4096,
+                        3,
+                        net_backend,
+                        &mut rt_alloc,
+                    ) {
+                        Ok(rep) => {
+                            let mut l = TermLine::with_tone(TermLineTone::Accent);
+                            let _ = write!(
+                                l,
+                                "cloud-backup OK: {} {} uploaded={}B b3={:02x}{:02x}{:02x}{:02x}.. ({}ms)",
+                                if rep.tls { "HTTPS" } else { "HTTP" },
+                                rep.http_status,
+                                rep.bytes_uploaded,
+                                rep.envelope_blake3[0],
+                                rep.envelope_blake3[1],
+                                rep.envelope_blake3[2],
+                                rep.envelope_blake3[3],
+                                rep.rtt_ms
+                            );
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                        Err(e) => {
+                            let mut l = TermLine::with_tone(TermLineTone::Error);
+                            let _ = write!(l, "cloud-backup failed: {}", Self::format_cloud_sync_err(e));
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                    }
+                } else {
+                    let (w, h) = self.recovery_screen_dims;
+                    match crate::cloud_sync::download_and_restore_cloud_backup::<H, _, B>(
+                        &mut self.net_sup,
+                        url,
+                        &tls_cfg,
+                        &self.active_volume_key,
+                        &CLOUD_BACKUP_PRINCIPAL,
+                        w.max(640),
+                        h.max(480),
+                        now_ms,
+                        4096,
+                        3,
+                        net_backend,
+                        &mut rt_alloc,
+                    ) {
+                        Ok(rep) => {
+                            let mut rec = self.capture_active_user_profile_record();
+                            rec.lang_profile = rep.snapshot.settings.language_profile();
+                            rec.boot_fail_streak = 0;
+                            rec.pending_recovery_boot = false;
+                            self.apply_persisted_record(rec);
+                            self.persist_dirty = true;
+                            let mut l = TermLine::with_tone(TermLineTone::Accent);
+                            let _ = write!(
+                                l,
+                                "cloud-restore OK: {} {} downloaded={}B id={} ({}ms)",
+                                if rep.tls { "HTTPS" } else { "HTTP" },
+                                rep.http_status,
+                                rep.bytes_downloaded,
+                                rep.snapshot.backup_id,
+                                rep.rtt_ms
+                            );
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                        Err(e) => {
+                            let mut l = TermLine::with_tone(TermLineTone::Error);
+                            let _ = write!(l, "cloud-restore failed: {}", Self::format_cloud_sync_err(e));
+                            Self::net_term_log_line::<H>(&l);
+                            self.shell.terminal_mut_push_line(l);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty.mark_full();
     }
 
     fn flush_persisted_if_dirty<H: ArchHal>(&mut self) {
@@ -8370,6 +8881,14 @@ impl LiveDesktopSession {
     ) -> Result<usize, services_vfs_server::LbfsError> {
         let mut fixed = 0usize;
         let _ = vol.ensure_default_app_manifests(dev, now_s);
+        if let Some(rec_bytes) = boot_recovery_image_bytes() {
+            let expected = recovery_repair_wizard::current_target_rec_arch_id();
+            if let Ok(view) =
+                recovery_repair_wizard::RecoveryImageView::parse_and_verify(rec_bytes, Some(expected))
+            {
+                fixed = fixed.saturating_add(view.seed_into_lbfs(vol, dev, now_s)?);
+            }
+        }
         let (mods, mod_cnt) = *BOOT_LBP_MODULES.lock();
         if mod_cnt > 0 {
             if vol.stat("/apps").is_err() {
@@ -8432,6 +8951,25 @@ impl LiveDesktopSession {
         let mut adapter = LbfsBlkAdapter(dev);
         if recovery_repair_wizard::save_recovery_snapshot_anchor(&mut adapter, now_s, &sealed).is_ok() {
             self.recovery_snapshot_seeded = true;
+            if LbfsVolume::inspect_system_cow_snapshot(&mut adapter)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                let mut tmp_vol = alloc::boxed::Box::new(LbfsVolume::new_unmounted());
+                if tmp_vol.mount(&mut adapter).is_ok() {
+                    let _ = tmp_vol.take_system_cow_snapshot(&mut adapter, now_s);
+                    let mut mf = alloc::boxed::Box::new(
+                        services_vfs_server::SystemIntegrityManifest::empty(),
+                    );
+                    let _ = services_vfs_server::build_and_save_system_manifest(
+                        &tmp_vol,
+                        &mut adapter,
+                        now_s,
+                        &mut mf,
+                    );
+                }
+            }
         }
     }
 
@@ -8497,6 +9035,19 @@ impl LiveDesktopSession {
         match cmd {
             WizardCommand::None | WizardCommand::Redraw => {}
             WizardCommand::ExecuteDataRestore => {
+                // 階段 26C-2C：0.5 秒 Pinned CoW 系統卷瞬時回滾（100% 保留 /Users 與 /home）
+                self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    if LbfsVolume::inspect_system_cow_snapshot(&mut adapter)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        && self.lbfs.mount(&mut adapter).is_ok()
+                    {
+                        let _ = self.lbfs.rollback_system_cow_snapshot(&mut adapter);
+                    }
+                }
                 const SNAPSHOT_PRINCIPAL: [u8; 16] = *b"LB-RECOVERY-SNAP";
                 let mut raw = [0u8; recovery_repair_wizard::MAX_SNAPSHOT_PAYLOAD_BYTES];
                 let mut restored = None;
@@ -8547,7 +9098,82 @@ impl LiveDesktopSession {
                     )
                 };
                 match res {
-                    Ok(fixed) => {
+                    Ok(mut fixed) => {
+                        // 階段 26C-2C：BLAKE3 完整性掃描 → 本地 Pinned CoW 回滾或 HTTPS 雲端微創修補
+                        let mut mf = alloc::boxed::Box::new(
+                            services_vfs_server::SystemIntegrityManifest::empty(),
+                        );
+                        let mut scan = alloc::boxed::Box::new(
+                            services_vfs_server::SystemIntegrityScanReport::empty(),
+                        );
+                        let has_mf = {
+                            let mut adapter = LbfsBlkAdapter(dev);
+                            services_vfs_server::load_system_manifest(&mut adapter, &mut mf)
+                                .unwrap_or(false)
+                        };
+                        if has_mf {
+                            let need_heal = {
+                                let mut adapter = LbfsBlkAdapter(dev);
+                                services_vfs_server::verify_volume_against_manifest(
+                                    &self.lbfs,
+                                    &mut adapter,
+                                    &mf,
+                                    &mut scan,
+                                )
+                                .is_ok()
+                                    && !scan.is_all_healthy()
+                            };
+                            if need_heal {
+                                let damaged_before = scan.damaged_count;
+                                let mut still_damaged = true;
+                                {
+                                    let mut adapter = LbfsBlkAdapter(dev);
+                                    if self.lbfs.rollback_system_cow_snapshot(&mut adapter).is_ok() {
+                                        if services_vfs_server::verify_volume_against_manifest(
+                                            &self.lbfs,
+                                            &mut adapter,
+                                            &mf,
+                                            &mut scan,
+                                        )
+                                        .is_ok()
+                                            && scan.is_all_healthy()
+                                        {
+                                            fixed = fixed.saturating_add(damaged_before);
+                                            still_damaged = false;
+                                        }
+                                    }
+                                }
+                                if still_damaged && self.net_sup.is_online() {
+                                    let now_ms = monotonic_micros() / 1000;
+                                    let mut live_net =
+                                        crate::net_sup::LiveVirtioNetBackend::<H>::new(now_ms);
+                                    let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalPmmFrameAlloc<H>> {
+                                        explicit: None,
+                                        _hal: core::marker::PhantomData,
+                                    };
+                                    let tls_cfg = services_net_stack::Tls13ClientConfig::default_client();
+                                    let mut adapter = LbfsBlkAdapter(dev);
+                                    if let Ok(hrep) = crate::cloud_sync::micro_heal_system_files_over_net::<H, _, _, _>(
+                                        &mut self.lbfs,
+                                        &mut adapter,
+                                        &mf,
+                                        &mut self.net_sup,
+                                        "https://updates.liberate-os.com/sysroot",
+                                        &tls_cfg,
+                                        now_s,
+                                        now_ms,
+                                        4096,
+                                        3,
+                                        &mut live_net,
+                                        &mut rt_alloc,
+                                    ) {
+                                        fixed = fixed.saturating_add(hrep.healed_files);
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = self.seed_system_cow_snapshot_and_manifest(dev, now_s);
+                        }
                         self.persisted.boot_fail_streak = 0;
                         self.persisted.pending_recovery_boot = false;
                         self.persist_dirty = true;
@@ -8583,6 +9209,7 @@ impl LiveDesktopSession {
                                 &[],
                             );
                         }
+                        let _ = self.seed_system_cow_snapshot_and_manifest(dev, now_s);
                         self.recovery_snapshot_seeded = false;
                         self.save_clean_boot_snapshot_anchor_if_needed::<H, D>(dev);
                         self.refresh_recovery_disk_probe_with_dev(wiz, dev);
@@ -8647,11 +9274,18 @@ impl LiveDesktopSession {
                         explicit: None,
                         _hal: core::marker::PhantomData,
                     };
+                    let help_polls = if url_str.as_bytes().len() >= 8
+                        && url_str.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+                    {
+                        4096
+                    } else {
+                        2048
+                    };
                     match self.net_sup.http_get::<H, _, _>(
                         url_str,
                         &mut body,
                         now_ms,
-                        2048,
+                        help_polls,
                         3,
                         &mut live_net,
                         &mut rt_alloc,
@@ -16201,5 +16835,254 @@ mod tests {
         assert!(session.is_warm_os_restart_scheduled());
         session.teardown_for_warm_os_restart::<MockHal>();
         assert!(!session.is_in_recovery_mode());
+    }
+
+    #[test]
+    fn verify_step26c2c_recovery_cow_rollback_and_blake3_auto_heal() {
+        let _guard = BOOT_LBP_TEST_MUTEX.lock().unwrap();
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 16, 1);
+        session.enter_recovery_mode::<MockHal>(
+            recovery_repair_wizard::RecoveryEntryReason::ManualF8,
+        );
+
+        struct MemBlkIo(alloc::vec::Vec<[u8; 512]>);
+        impl BlockDeviceIo for MemBlkIo {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                start_lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = dst.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.0[s + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                start_lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = src.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    self.0[s + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        let mut disk = MemBlkIo(alloc::vec![[0u8; 512]; 1024]);
+        let mut wiz = session.recovery_wizard.take().unwrap();
+        session.refresh_recovery_disk_probe_with_dev(&mut wiz, &mut disk);
+
+        // 1) 全新空白硬碟自動安裝 -> 自動落盤 Pinned CoW 系統快照（LBA 96..110）與 BLAKE3 清單（LBA 112..127）
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteInstall(
+                recovery_repair_wizard::InstallStrategy::PreservePersonalFiles,
+            ),
+            &mut disk,
+        );
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            assert!(
+                LbfsVolume::inspect_system_cow_snapshot(&mut adapter)
+                    .unwrap()
+                    .is_some(),
+                "install must seed Pinned CoW snapshot at LBA 96..110"
+            );
+            let mut mf = alloc::boxed::Box::new(
+                services_vfs_server::SystemIntegrityManifest::empty(),
+            );
+            assert!(
+                services_vfs_server::load_system_manifest(&mut adapter, &mut mf).unwrap(),
+                "install must seed BLAKE3 manifest at LBA 112..127"
+            );
+            assert!(mf.entry_count >= 1);
+        }
+
+        // 2) 建立個人檔案並刻意竄改 /sys/os-release
+        let mut orig_os = [0u8; 256];
+        let orig_os_len = {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            let n = session.lbfs.read_file(&mut adapter, "/sys/os-release", &mut orig_os).unwrap();
+            let _ = session.lbfs.mkdir(&mut adapter, "/Users", 1_798_300_001);
+            let _ = session.lbfs.mkdir(&mut adapter, "/Users/kenny", 1_798_300_001);
+            session
+                .lbfs
+                .write_file(
+                    &mut adapter,
+                    "/Users/kenny/important.txt",
+                    b"user-personal-data-must-survive",
+                    1_798_300_002,
+                )
+                .unwrap();
+            session
+                .lbfs
+                .write_file_with_flags(
+                    &mut adapter,
+                    "/sys/os-release",
+                    b"BROKEN_SYSTEM_FILE",
+                    services_vfs_server::INODE_FLAG_SYSTEM,
+                    1_798_300_003,
+                )
+                .unwrap();
+            n
+        };
+
+        // 3) 觸發「自動系統修復」-> BLAKE3 偵測異常並以 CoW 快照瞬時修復，同時 100% 保留 /Users
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteAutoRepair,
+            &mut disk,
+        );
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            let mut after_os = [0u8; 256];
+            let n = session.lbfs.read_file(&mut adapter, "/sys/os-release", &mut after_os).unwrap();
+            assert_eq!(&after_os[..n], &orig_os[..orig_os_len]);
+            let mut user_buf = [0u8; 64];
+            let un = session
+                .lbfs
+                .read_file(&mut adapter, "/Users/kenny/important.txt", &mut user_buf)
+                .unwrap();
+            assert_eq!(&user_buf[..un], b"user-personal-data-must-survive");
+        }
+
+        // 4) 再次竄改系統檔並執行「資料還原」-> 同步觸發 0.5 秒 Pinned CoW 系統回滾並保留 /Users
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            session
+                .lbfs
+                .write_file_with_flags(
+                    &mut adapter,
+                    "/sys/os-release",
+                    b"BROKEN_AGAIN",
+                    services_vfs_server::INODE_FLAG_SYSTEM,
+                    1_798_300_010,
+                )
+                .unwrap();
+        }
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteDataRestore,
+            &mut disk,
+        );
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            let mut after_os = [0u8; 256];
+            let n = session.lbfs.read_file(&mut adapter, "/sys/os-release", &mut after_os).unwrap();
+            assert_eq!(&after_os[..n], &orig_os[..orig_os_len]);
+            let mut user_buf = [0u8; 64];
+            let un = session
+                .lbfs
+                .read_file(&mut adapter, "/Users/kenny/important.txt", &mut user_buf)
+                .unwrap();
+            assert_eq!(&user_buf[..un], b"user-personal-data-must-survive");
+        }
+
+        session.recovery_wizard = Some(wiz);
+    }
+
+    #[test]
+    fn verify_step26c3_boot_recovery_image_register_and_seed() {
+        let _guard = BOOT_LBP_TEST_MUTEX.lock().unwrap();
+        clear_boot_recovery_image();
+
+        let arch_id = recovery_repair_wizard::current_target_rec_arch_id();
+        let arch_name = recovery_repair_wizard::rec_arch_name(arch_id);
+        let img_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/recovery")
+            .join(arch_name)
+            .join("recovery.img");
+        if !img_path.is_file() {
+            return;
+        }
+        let raw_vec = std::fs::read(&img_path).expect("read host-arch recovery.img");
+
+        // 1) 竄改映像必須被 register_boot_recovery_image 拒絕
+        let mut tampered = raw_vec.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let tampered_static: &'static [u8] = alloc::boxed::Box::leak(tampered.into_boxed_slice());
+        assert_eq!(
+            register_boot_recovery_image(tampered_static).err(),
+            Some(recovery_repair_wizard::RecoveryImageError::ContentHashMismatch)
+        );
+        assert!(boot_recovery_image_summary().is_none());
+
+        // 2) 合法唯讀簽章映像成功註冊
+        let valid_static: &'static [u8] = alloc::boxed::Box::leak(raw_vec.into_boxed_slice());
+        let summary = register_boot_recovery_image(valid_static).expect("valid recovery.img must register");
+        assert_eq!(summary.arch_id, arch_id);
+        assert!(summary.entry_count >= 2);
+        assert_eq!(boot_recovery_image_summary(), Some(summary));
+
+        // 3) 空白硬碟透過 Recovery 安裝 -> 自動從唯讀 recovery.img 播種 /sys/recovery-release 並建立 CoW 快照
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 16, 1);
+        session.enter_recovery_mode::<MockHal>(
+            recovery_repair_wizard::RecoveryEntryReason::ManualF8,
+        );
+
+        struct MemBlkIo(alloc::vec::Vec<[u8; 512]>);
+        impl BlockDeviceIo for MemBlkIo {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(
+                &mut self,
+                start_lba: u64,
+                dst: &mut [u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = dst.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.0[s + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(
+                &mut self,
+                start_lba: u64,
+                src: &[u8],
+            ) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = src.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    self.0[s + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        let mut disk = MemBlkIo(alloc::vec![[0u8; 512]; 4096]);
+        let mut wiz = session.recovery_wizard.take().unwrap();
+        session.refresh_recovery_disk_probe_with_dev(&mut wiz, &mut disk);
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteInstall(
+                recovery_repair_wizard::InstallStrategy::PreservePersonalFiles,
+            ),
+            &mut disk,
+        );
+        {
+            let mut adapter = LbfsBlkAdapter(&mut disk);
+            let mut buf = [0u8; 160];
+            let n = session
+                .lbfs
+                .read_file(&mut adapter, "/sys/recovery-release", &mut buf)
+                .expect("/sys/recovery-release must be seeded from signed recovery.img");
+            let text = core::str::from_utf8(&buf[..n]).unwrap();
+            assert!(text.contains("IMAGE=LBREC001"));
+            assert!(text.contains("SIGNED=hmac-blake3"));
+        }
+
+        session.recovery_wizard = Some(wiz);
+        clear_boot_recovery_image();
     }
 }

@@ -14,6 +14,7 @@ pub enum HttpError {
     HeaderTooLarge,
     InvalidChunkedEncoding,
     Tcp(TcpError),
+    Tls(crate::tls13::TlsError<TcpError>),
 }
 
 impl From<TcpError> for HttpError {
@@ -603,6 +604,313 @@ pub fn http_get_ip<I: NetFrameIo>(
     } else {
         let _ = tcp.close(stack, io, polls_per_try, max_retries);
     }
+
+    Ok(HttpResponseInfo {
+        status_code,
+        content_length,
+        chunked,
+        body_len,
+        total_body_seen,
+        truncated,
+        header_bytes: head_end,
+    })
+}
+
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ParsedWebUrl<'a> {
+    pub tls: bool,
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
+    pub literal_ipv4: Option<[u8; 4]>,
+}
+
+/// 統一解析 `http://` (預設埠 80) 與 `https://` (預設埠 443) URL
+pub fn parse_web_url(url: &str) -> Result<ParsedWebUrl<'_>, HttpError> {
+    let trimmed = url.trim();
+    let (tls, after_scheme, default_port) =
+        if trimmed.len() >= 9 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            (true, &trimmed[8..], crate::tls13::HTTPS_DEFAULT_PORT)
+        } else if trimmed.len() >= 8 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            (false, &trimmed[7..], HTTP_DEFAULT_PORT)
+        } else {
+            return Err(HttpError::InvalidUrl);
+        };
+
+    let no_frag = match after_scheme.find('#') {
+        Some(i) => &after_scheme[..i],
+        None => after_scheme,
+    };
+    let (authority, path) = match no_frag.find('/') {
+        Some(i) => (&no_frag[..i], &no_frag[i..]),
+        None => {
+            if no_frag.contains('?') {
+                return Err(HttpError::InvalidUrl);
+            }
+            (no_frag, "/")
+        }
+    };
+    if authority.is_empty()
+        || has_bad_http_char(authority)
+        || has_bad_http_char(path)
+        || authority.contains('@')
+        || authority.starts_with('[')
+    {
+        return Err(HttpError::InvalidUrl);
+    }
+    let (host, port) = match authority.rfind(':') {
+        Some(colon) => {
+            let h = &authority[..colon];
+            let p_str = &authority[colon + 1..];
+            if h.is_empty() || h.contains(':') || p_str.is_empty() {
+                return Err(HttpError::InvalidUrl);
+            }
+            let p: u16 = p_str.parse().map_err(|_| HttpError::InvalidUrl)?;
+            if p == 0 {
+                return Err(HttpError::InvalidUrl);
+            }
+            (h, p)
+        }
+        None => (authority, default_port),
+    };
+    if host.is_empty() || host.len() > 253 {
+        return Err(HttpError::InvalidUrl);
+    }
+    Ok(ParsedWebUrl {
+        tls,
+        host,
+        port,
+        path,
+        literal_ipv4: parse_ipv4(host),
+    })
+}
+
+struct StackTcpTlsAdapter<'a, I: NetFrameIo> {
+    stack: &'a mut NetStack,
+    tcp: &'a mut TcpClient,
+    io: &'a mut I,
+    polls_per_try: usize,
+    max_retries: usize,
+}
+
+impl<I: NetFrameIo> crate::tls13::TlsTransport for StackTcpTlsAdapter<'_, I> {
+    type Error = TcpError;
+
+    fn tls_send_all(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        self.tcp
+            .send_all(self.stack, self.io, data, self.polls_per_try, self.max_retries)
+    }
+
+    fn tls_recv(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let recv_polls = self.polls_per_try.saturating_mul(self.max_retries.max(1) + 2);
+        self.tcp.recv(self.stack, self.io, buf, recv_polls)
+    }
+}
+
+/// 以已解析之目標 IP 發起 TLS 1.3 HTTPS/1.1 GET（外部傳入 `TcpClient` 與 `Tls13Scratch`，零堆疊溢位風險）
+#[allow(clippy::too_many_arguments)]
+pub fn https_get_ip<I: NetFrameIo>(
+    stack: &mut NetStack,
+    tcp: &mut TcpClient,
+    tls_scratch: &mut crate::tls13::Tls13Scratch,
+    tls_cfg: &crate::tls13::Tls13ClientConfig,
+    io: &mut I,
+    server_ip: [u8; 4],
+    host_header: &str,
+    port: u16,
+    path: &str,
+    out_body: &mut [u8],
+    start_ms: u64,
+    polls_per_try: usize,
+    max_retries: usize,
+) -> Result<HttpResponseInfo, HttpError> {
+    if port == 0 || host_header.is_empty() || path.is_empty() || !path.starts_with('/') {
+        return Err(HttpError::InvalidUrl);
+    }
+    if has_bad_http_char(host_header) || has_bad_http_char(path) {
+        return Err(HttpError::InvalidUrl);
+    }
+
+    let mut req = [0u8; HTTP_MAX_REQ_BYTES];
+    let mut req_len = 0usize;
+    push_req_bytes(&mut req, &mut req_len, b"GET ")?;
+    push_req_bytes(&mut req, &mut req_len, path.as_bytes())?;
+    push_req_bytes(&mut req, &mut req_len, b" HTTP/1.1\r\nHost: ")?;
+    push_req_bytes(&mut req, &mut req_len, host_header.as_bytes())?;
+    if port != crate::tls13::HTTPS_DEFAULT_PORT {
+        push_req_bytes(&mut req, &mut req_len, b":")?;
+        push_u16_decimal(&mut req, &mut req_len, port)?;
+    }
+    push_req_bytes(
+        &mut req,
+        &mut req_len,
+        b"\r\nUser-Agent: LiberateOS/0.1\r\nConnection: close\r\n\r\n",
+    )?;
+
+    tcp.connect(stack, io, server_ip, port, start_ms, polls_per_try, max_retries)?;
+
+    let mut seed = [0u8; 32];
+    seed[0..6].copy_from_slice(&stack.mac());
+    seed[6..10].copy_from_slice(&server_ip);
+    seed[10..12].copy_from_slice(&tcp.local_port().to_le_bytes());
+    seed[12..20].copy_from_slice(&start_ms.to_le_bytes());
+    let seed_digest = crate::tls13::Sha256::hash(&seed);
+
+    let mut adapter = StackTcpTlsAdapter {
+        stack,
+        tcp,
+        io,
+        polls_per_try,
+        max_retries,
+    };
+
+    let mut tls = match crate::tls13::Tls13Client::connect(
+        &mut adapter,
+        tls_scratch,
+        host_header,
+        tls_cfg,
+        &seed_digest,
+        start_ms,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            adapter.tcp.abort(adapter.stack, adapter.io);
+            return Err(HttpError::Tls(e));
+        }
+    };
+
+    if let Err(e) = tls.send_all(&mut adapter, tls_scratch, &req[..req_len]) {
+        adapter.tcp.abort(adapter.stack, adapter.io);
+        return Err(HttpError::Tls(e));
+    }
+
+    let mut hdr_buf = [0u8; HTTP_MAX_HEADER_BYTES];
+    let mut hdr_len = 0usize;
+    let mut recv_tmp = [0u8; 512];
+
+    let head_end = loop {
+        if let Some(end) = find_header_end(&hdr_buf[..hdr_len]) {
+            break end;
+        }
+        if hdr_len >= hdr_buf.len() {
+            adapter.tcp.abort(adapter.stack, adapter.io);
+            return Err(HttpError::HeaderTooLarge);
+        }
+        let space = (hdr_buf.len() - hdr_len).min(recv_tmp.len());
+        match tls.recv(&mut adapter, tls_scratch, &mut recv_tmp[..space]) {
+            Ok(0) => {
+                adapter.tcp.abort(adapter.stack, adapter.io);
+                return Err(HttpError::BadResponse);
+            }
+            Ok(n) => {
+                hdr_buf[hdr_len..hdr_len + n].copy_from_slice(&recv_tmp[..n]);
+                hdr_len += n;
+            }
+            Err(e) => {
+                adapter.tcp.abort(adapter.stack, adapter.io);
+                return Err(HttpError::Tls(e));
+            }
+        }
+    };
+
+    let (status_code, content_length, chunked) = match parse_http_response_head(&hdr_buf[..head_end]) {
+        Ok(v) => v,
+        Err(e) => {
+            adapter.tcp.abort(adapter.stack, adapter.io);
+            return Err(e);
+        }
+    };
+
+    let mut body_len = 0usize;
+    let mut total_body_seen = 0usize;
+    let mut truncated = false;
+    let mut decoder = ChunkedDecoder::new();
+
+    let leftover = &hdr_buf[head_end..hdr_len];
+    if !leftover.is_empty() {
+        if chunked {
+            if let Err(e) = decoder.feed(leftover, out_body) {
+                adapter.tcp.abort(adapter.stack, adapter.io);
+                return Err(e);
+            }
+            body_len = decoder.written;
+            total_body_seen = decoder.total_seen;
+            truncated = decoder.truncated;
+        } else {
+            let take = match content_length {
+                Some(cl) => leftover.len().min(cl),
+                None => leftover.len(),
+            };
+            let copy_n = take.min(out_body.len());
+            out_body[..copy_n].copy_from_slice(&leftover[..copy_n]);
+            body_len = copy_n;
+            total_body_seen = take;
+            if copy_n < take {
+                truncated = true;
+            }
+        }
+    }
+
+    loop {
+        if chunked && decoder.is_done() {
+            break;
+        }
+        if let Some(cl) = content_length {
+            if !chunked && total_body_seen >= cl {
+                break;
+            }
+        }
+        match tls.recv(&mut adapter, tls_scratch, &mut recv_tmp) {
+            Ok(0) => {
+                if chunked && !decoder.is_done() {
+                    adapter.tcp.abort(adapter.stack, adapter.io);
+                    return Err(HttpError::InvalidChunkedEncoding);
+                }
+                if let Some(cl) = content_length {
+                    if !chunked && total_body_seen < cl {
+                        adapter.tcp.abort(adapter.stack, adapter.io);
+                        return Err(HttpError::BadResponse);
+                    }
+                }
+                break;
+            }
+            Ok(n) => {
+                if chunked {
+                    if let Err(e) = decoder.feed(&recv_tmp[..n], out_body) {
+                        adapter.tcp.abort(adapter.stack, adapter.io);
+                        return Err(e);
+                    }
+                    body_len = decoder.written;
+                    total_body_seen = decoder.total_seen;
+                    truncated = decoder.truncated;
+                } else {
+                    let rem = match content_length {
+                        Some(cl) => cl.saturating_sub(total_body_seen),
+                        None => n,
+                    };
+                    let take = n.min(rem);
+                    let space = out_body.len().saturating_sub(body_len);
+                    let copy_n = take.min(space);
+                    if copy_n > 0 {
+                        out_body[body_len..body_len + copy_n].copy_from_slice(&recv_tmp[..copy_n]);
+                        body_len += copy_n;
+                    }
+                    total_body_seen += take;
+                    if copy_n < take {
+                        truncated = true;
+                    }
+                }
+            }
+            Err(e) => {
+                adapter.tcp.abort(adapter.stack, adapter.io);
+                return Err(HttpError::Tls(e));
+            }
+        }
+    }
+
+    tls.send_close_notify(&mut adapter, tls_scratch);
+    let _ = adapter.tcp.close(adapter.stack, adapter.io, adapter.polls_per_try, adapter.max_retries);
 
     Ok(HttpResponseInfo {
         status_code,

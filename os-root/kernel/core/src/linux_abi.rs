@@ -1513,6 +1513,7 @@ pub fn map_net_err_to_linux(err: NetServiceError) -> i64 {
         NetServiceError::NoFreeSocket => LINUX_ENOBUFS,
         NetServiceError::PermissionDenied => LINUX_EACCES,
         NetServiceError::AlreadyConnected => LINUX_EISCONN,
+        NetServiceError::TlsFailed | NetServiceError::TlsCertVerifyFailed => LINUX_EIO,
     }
 }
 

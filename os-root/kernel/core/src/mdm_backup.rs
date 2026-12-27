@@ -704,6 +704,219 @@ impl BackupBundle {
         }
     }
 
+    /// 單一封包最大明文長度上限（80B 表頭 + 16×46B 圖示 + 35B 桌布頭 + 512B 桌布 + 32B 摘要 = 1,395 B）
+    pub const MAX_SINGLE_BLOB_BYTES: usize = 2048;
+
+    /// 將 `BackupBundle` 編碼為跨架構小端序單一二進位封包（供 TLS 1.3 加密雲端備份同步使用）
+    pub fn encode_single_blob(&self, out: &mut [u8]) -> Result<usize, BackupError> {
+        if self.magic != BACKUP_MAGIC {
+            return Err(BackupError::InvalidMagic);
+        }
+        if self.version != BACKUP_FORMAT_VERSION {
+            return Err(BackupError::UnsupportedVersion(self.version));
+        }
+        let s = &self.snapshot;
+        if s.desktop_layout.icon_count > MAX_DESKTOP_ICONS || s.wallpaper.data_len > MAX_WALLPAPER_BYTES {
+            return Err(BackupError::SchemaMismatch);
+        }
+        if !s.wallpaper.verify_integrity() {
+            return Err(BackupError::ChecksumMismatch);
+        }
+        let expected = s.compute_digest();
+        if !ct_eq_32(&expected, &self.bundle_digest_b3) {
+            return Err(BackupError::ChecksumMismatch);
+        }
+
+        const HDR_LEN: usize = 80;
+        const ICON_LEN: usize = 46;
+        let wp_len = s.wallpaper.data_len;
+        let total = HDR_LEN + s.desktop_layout.icon_count * ICON_LEN + 1 + 2 + 32 + wp_len + 32;
+        if out.len() < total {
+            return Err(BackupError::TruncatedBundle);
+        }
+
+        out[..total].fill(0);
+        out[0..8].copy_from_slice(&self.magic);
+        out[8..10].copy_from_slice(&self.version.to_le_bytes());
+        out[10..18].copy_from_slice(&s.backup_id.to_le_bytes());
+        out[18..26].copy_from_slice(&s.created_epoch.to_le_bytes());
+        out[26..34].copy_from_slice(&s.settings.locale_code);
+        out[34..36].copy_from_slice(&s.settings.ui_scale_percent.to_le_bytes());
+        out[36..40].copy_from_slice(&s.settings.auto_lock_seconds.to_le_bytes());
+        out[40] = s.settings.notifications_enabled as u8;
+        out[41] = s.settings.font_smoothing as u8;
+        out[42] = s.personalization.theme as u8;
+        out[43..46].copy_from_slice(&s.personalization.accent_rgb);
+        out[46] = s.personalization.show_seconds_on_clock as u8;
+        out[47] = s.personalization.dock_auto_hide as u8;
+        out[48..52].copy_from_slice(&s.desktop_layout.screen_width.to_le_bytes());
+        out[52..56].copy_from_slice(&s.desktop_layout.screen_height.to_le_bytes());
+        out[56..58].copy_from_slice(&s.desktop_layout.grid_cols.to_le_bytes());
+        out[58..60].copy_from_slice(&s.desktop_layout.grid_rows.to_le_bytes());
+        out[60] = s.desktop_layout.active_workspace;
+        out[61] = s.desktop_layout.icon_count as u8;
+        out[62..65].copy_from_slice(&s.personalization.primary_rgb);
+        out[65] = s.desktop_layout.profile_tag as u8;
+        out[66..78].copy_from_slice(&s.settings.dialect_code);
+        out[78] = s.settings.dictate_to_standard_written as u8;
+        out[79] = s.personalization.visual_effects.to_bits();
+
+        let mut off = HDR_LEN;
+        for i in 0..s.desktop_layout.icon_count {
+            let ic = &s.desktop_layout.icons[i];
+            out[off] = ic.occupied as u8;
+            out[off + 1..off + 3].copy_from_slice(&ic.grid_col.to_le_bytes());
+            out[off + 3..off + 5].copy_from_slice(&ic.grid_row.to_le_bytes());
+            out[off + 5..off + 9].copy_from_slice(&ic.x_px.to_le_bytes());
+            out[off + 9..off + 13].copy_from_slice(&ic.y_px.to_le_bytes());
+            out[off + 13] = ic.label_len.min(MAX_LABEL_BYTES) as u8;
+            out[off + 14..off + 46].copy_from_slice(&ic.label);
+            off += ICON_LEN;
+        }
+
+        out[off] = s.wallpaper.fit as u8;
+        off += 1;
+        out[off..off + 2].copy_from_slice(&(wp_len as u16).to_le_bytes());
+        off += 2;
+        out[off..off + 32].copy_from_slice(&s.wallpaper.asset_id_b3);
+        off += 32;
+        out[off..off + wp_len].copy_from_slice(&s.wallpaper.data[..wp_len]);
+        off += wp_len;
+        out[off..off + 32].copy_from_slice(&self.bundle_digest_b3);
+        off += 32;
+        Ok(off)
+    }
+
+    /// 由單一二進位封包解碼並驗證 `BackupBundle`（不含任何執行期 PID / 控制碼）
+    pub fn decode_single_blob(raw: &[u8]) -> Result<Self, BackupError> {
+        const HDR_LEN: usize = 80;
+        const ICON_LEN: usize = 46;
+        if raw.len() < HDR_LEN + 1 + 2 + 32 + 32 {
+            return Err(BackupError::TruncatedBundle);
+        }
+        let mut magic = [0u8; 8];
+        magic.copy_from_slice(&raw[0..8]);
+        if magic != BACKUP_MAGIC {
+            return Err(BackupError::InvalidMagic);
+        }
+        let version = u16::from_le_bytes([raw[8], raw[9]]);
+        if version != BACKUP_FORMAT_VERSION {
+            return Err(BackupError::UnsupportedVersion(version));
+        }
+        let icon_count = raw[61] as usize;
+        if icon_count > MAX_DESKTOP_ICONS {
+            return Err(BackupError::SchemaMismatch);
+        }
+        let wp_hdr_off = HDR_LEN + icon_count * ICON_LEN;
+        if raw.len() < wp_hdr_off + 1 + 2 + 32 + 32 {
+            return Err(BackupError::TruncatedBundle);
+        }
+        let wp_fit = decode_wallpaper_fit(raw[wp_hdr_off]).ok_or(BackupError::SchemaMismatch)?;
+        let wp_len = u16::from_le_bytes([raw[wp_hdr_off + 1], raw[wp_hdr_off + 2]]) as usize;
+        if wp_len > MAX_WALLPAPER_BYTES {
+            return Err(BackupError::SchemaMismatch);
+        }
+        let total = wp_hdr_off + 1 + 2 + 32 + wp_len + 32;
+        if raw.len() != total {
+            return Err(BackupError::TruncatedBundle);
+        }
+
+        let mut settings = SystemSettingsState::new();
+        settings.locale_code.copy_from_slice(&raw[26..34]);
+        settings.ui_scale_percent = u16::from_le_bytes([raw[34], raw[35]]);
+        settings.auto_lock_seconds = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
+        settings.notifications_enabled = raw[40] != 0;
+        settings.font_smoothing = raw[41] != 0;
+        settings.dialect_code.copy_from_slice(&raw[66..78]);
+        settings.dictate_to_standard_written = raw[78] != 0;
+
+        let mut personalization = PersonalizationState::new();
+        personalization.theme = decode_theme_mode(raw[42]).ok_or(BackupError::SchemaMismatch)?;
+        personalization.accent_rgb.copy_from_slice(&raw[43..46]);
+        personalization.show_seconds_on_clock = raw[46] != 0;
+        personalization.dock_auto_hide = raw[47] != 0;
+        personalization.primary_rgb.copy_from_slice(&raw[62..65]);
+        personalization.visual_effects = VisualEffectsConfig::from_bits(raw[79]);
+
+        let mut desktop_layout = DesktopLayoutState::new(
+            u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]),
+            u32::from_le_bytes([raw[52], raw[53], raw[54], raw[55]]),
+        );
+        desktop_layout.grid_cols = u16::from_le_bytes([raw[56], raw[57]]);
+        desktop_layout.grid_rows = u16::from_le_bytes([raw[58], raw[59]]);
+        desktop_layout.active_workspace = raw[60];
+        desktop_layout.profile_tag =
+            LayoutProfileTag::from_u8(raw[65]).ok_or(BackupError::SchemaMismatch)?;
+        desktop_layout.icon_count = icon_count;
+
+        let mut off = HDR_LEN;
+        for i in 0..icon_count {
+            let label_len = raw[off + 13] as usize;
+            if label_len > MAX_LABEL_BYTES {
+                return Err(BackupError::SchemaMismatch);
+            }
+            let mut label = [0u8; MAX_LABEL_BYTES];
+            label.copy_from_slice(&raw[off + 14..off + 46]);
+            desktop_layout.icons[i] = DesktopIconSlot {
+                occupied: raw[off] != 0,
+                grid_col: u16::from_le_bytes([raw[off + 1], raw[off + 2]]),
+                grid_row: u16::from_le_bytes([raw[off + 3], raw[off + 4]]),
+                x_px: i32::from_le_bytes([raw[off + 5], raw[off + 6], raw[off + 7], raw[off + 8]]),
+                y_px: i32::from_le_bytes([
+                    raw[off + 9],
+                    raw[off + 10],
+                    raw[off + 11],
+                    raw[off + 12],
+                ]),
+                label_len,
+                label,
+            };
+            off += ICON_LEN;
+        }
+
+        let mut asset_id_b3 = [0u8; 32];
+        asset_id_b3.copy_from_slice(&raw[wp_hdr_off + 3..wp_hdr_off + 35]);
+        let mut wp_data = [0u8; MAX_WALLPAPER_BYTES];
+        let wp_data_off = wp_hdr_off + 35;
+        wp_data[..wp_len].copy_from_slice(&raw[wp_data_off..wp_data_off + wp_len]);
+        let wallpaper = WallpaperAsset {
+            fit: wp_fit,
+            asset_id_b3,
+            data_len: wp_len,
+            data: wp_data,
+        };
+        if !wallpaper.verify_integrity() {
+            return Err(BackupError::ChecksumMismatch);
+        }
+
+        let mut bundle_digest_b3 = [0u8; 32];
+        bundle_digest_b3.copy_from_slice(&raw[wp_data_off + wp_len..total]);
+
+        let snapshot = SystemBackupSnapshot {
+            backup_id: u64::from_le_bytes([
+                raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], raw[16], raw[17],
+            ]),
+            created_epoch: u64::from_le_bytes([
+                raw[18], raw[19], raw[20], raw[21], raw[22], raw[23], raw[24], raw[25],
+            ]),
+            settings,
+            personalization,
+            desktop_layout,
+            wallpaper,
+        };
+        let recomputed = snapshot.compute_digest();
+        if !ct_eq_32(&recomputed, &bundle_digest_b3) {
+            return Err(BackupError::ChecksumMismatch);
+        }
+
+        Ok(Self {
+            magic,
+            version,
+            snapshot,
+            bundle_digest_b3,
+        })
+    }
+
     pub fn verify_and_restore(
         &self,
         target_display_width: u32,

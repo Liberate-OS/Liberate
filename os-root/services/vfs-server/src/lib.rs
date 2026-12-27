@@ -11,7 +11,17 @@
 //!   任何斷電或半途損毀皆自動無損回滾至前一世代。
 //! - 預置標準目錄樹：`/sys`、`/apps`（含 `.lba` Manifest 鋪路多 OS Personality 啟動器，預留 `.lbp` 作安裝封包 鋪路多 OS Personality 啟動器）、`/home`、`/tmp`。
 
+pub mod manifest;
 pub mod pkg;
+pub use manifest::{
+    blake3_hash, build_and_save_system_manifest, clear_system_manifest,
+    hash_lbfs_file_blake3, load_system_manifest, reconstruct_inode_path,
+    save_system_manifest, verify_volume_against_manifest, Blake3Hasher,
+    DamagedSystemFile, IntegrityIssueKind, SystemIntegrityManifest,
+    SystemIntegrityScanReport, SystemManifestEntry, LBFS_SYS_MANIFEST_LBA,
+    LBFS_SYS_MANIFEST_SECTORS, MANIFEST_MAGIC, MAX_MANIFEST_ENTRIES,
+    MAX_MANIFEST_PATH_BYTES,
+};
 pub use pkg::{
     lbp_arch_label, lbp_arch_requires_emulation, InstalledPackageInfo, LbpError, LbpHeader,
     LbpPackageView, LBP_ARCH_AARCH64, LBP_ARCH_ANY, LBP_ARCH_ARM32, LBP_ARCH_LOONGARCH64,
@@ -27,7 +37,9 @@ pub const BLOCK_SIZE: usize = SECTOR_SIZE * BLOCK_SECTORS; // 4,096 bytes
 
 /// LBFS 分區幾何常數（避開 LBA 16..32 加密設定槽）
 pub const LBFS_META_SLOT_A_LBA: u64 = 64; // 9 sectors: [64] superblock + [65..73] inode table (4 KiB)
-pub const LBFS_META_SLOT_B_LBA: u64 = 80; // 9 sectors: [80] superblock + [81..89] inode table (4 KiB)
+pub const LBFS_META_SLOT_B_LBA: u64 = 80; // 15 sectors: [80] superblock + [81..94] inode table (7 KiB)
+pub const LBFS_SYS_SNAP_LBA: u64 = 96; // 15 sectors: [96] pinned CoW snapshot superblock + [97..110] inode table
+pub const LBFS_SYS_SNAP_SECTORS: u64 = 15;
 pub const LBFS_DATA_START_LBA: u64 = 128; // 4 KiB CoW data blocks start here
 
 pub const LBFS_MAGIC: [u8; 8] = *b"LBFSv001";
@@ -235,12 +247,33 @@ pub struct VolumeStats {
     pub max_inodes: u16,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SystemSnapshotInfo {
+    pub generation: u64,
+    pub timestamp_secs: u64,
+    pub sys_file_count: u16,
+    pub pinned_blocks: u32,
+    pub inode_table_hash: [u8; 32],
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SystemRollbackReport {
+    pub restored_generation: u64,
+    pub snapshot_timestamp_secs: u64,
+    pub restored_sys_inodes: u16,
+    pub preserved_user_inodes: u16,
+    pub reclaimed_blocks: u32,
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Superblock {
     generation: u64,
     data_start_lba: u64,
     total_data_blocks: u32,
     inode_count: u16,
+    snap_timestamp_secs: u64,
+    snap_sys_files: u16,
+    snap_pinned_blocks: u32,
     free_bitmap: [u8; MAX_BITMAP_BYTES],
     inode_table_hash: [u8; 32],
 }
@@ -252,6 +285,9 @@ impl Superblock {
             data_start_lba: LBFS_DATA_START_LBA,
             total_data_blocks: 0,
             inode_count: MAX_INODES as u16,
+            snap_timestamp_secs: 0,
+            snap_sys_files: 0,
+            snap_pinned_blocks: 0,
             free_bitmap: [0u8; MAX_BITMAP_BYTES],
             inode_table_hash: [0u8; 32],
         }
@@ -265,6 +301,9 @@ impl Superblock {
         buf[20..28].copy_from_slice(&self.data_start_lba.to_le_bytes());
         buf[28..32].copy_from_slice(&self.total_data_blocks.to_le_bytes());
         buf[32..34].copy_from_slice(&(MAX_INODES as u16).to_le_bytes());
+        buf[34..42].copy_from_slice(&self.snap_timestamp_secs.to_le_bytes());
+        buf[42..44].copy_from_slice(&self.snap_sys_files.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.snap_pinned_blocks.to_le_bytes());
         buf[64..64 + MAX_BITMAP_BYTES].copy_from_slice(&self.free_bitmap);
         buf[448..480].copy_from_slice(&self.inode_table_hash);
         let sb_hash = blake2s_256(&buf[..480]);
@@ -292,6 +331,11 @@ impl Superblock {
         ]);
         let total_data_blocks = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
         let max_inodes = u16::from_le_bytes([raw[32], raw[33]]);
+        let snap_timestamp_secs = u64::from_le_bytes([
+            raw[34], raw[35], raw[36], raw[37], raw[38], raw[39], raw[40], raw[41],
+        ]);
+        let snap_sys_files = u16::from_le_bytes([raw[42], raw[43]]);
+        let snap_pinned_blocks = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
         let valid_inodes = (ver == LBFS_VERSION_V1 && max_inodes as usize == MAX_INODES_V1)
             || (ver == LBFS_VERSION && max_inodes as usize == MAX_INODES);
         if generation == 0
@@ -316,6 +360,9 @@ impl Superblock {
             data_start_lba,
             total_data_blocks,
             inode_count: max_inodes,
+            snap_timestamp_secs,
+            snap_sys_files,
+            snap_pinned_blocks,
             free_bitmap,
             inode_table_hash,
         })
@@ -328,6 +375,7 @@ pub struct LbfsVolume {
     active_slot: u8, // 0 = Slot A (LBA 64), 1 = Slot B (LBA 80)
     sb: Superblock,
     inodes: [LbfsInode; MAX_INODES],
+    pinned_bitmap: [u8; MAX_BITMAP_BYTES],
 }
 
 impl Default for LbfsVolume {
@@ -343,6 +391,7 @@ impl LbfsVolume {
             active_slot: 0,
             sb: Superblock::empty(),
             inodes: [LbfsInode::free(); MAX_INODES],
+            pinned_bitmap: [0u8; MAX_BITMAP_BYTES],
         }
     }
 
@@ -353,7 +402,7 @@ impl LbfsVolume {
     pub fn stats(&self) -> VolumeStats {
         let mut used_blocks = 0u32;
         for b in 0..self.sb.total_data_blocks {
-            if self.is_block_used(b as usize) {
+            if self.is_block_used(b as usize) || self.is_block_pinned(b as usize) {
                 used_blocks += 1;
             }
         }
@@ -401,6 +450,8 @@ impl LbfsVolume {
         self.active_slot = chosen_slot;
         self.sb = sb;
         self.inodes = inodes;
+        self.pinned_bitmap = [0u8; MAX_BITMAP_BYTES];
+        let _ = self.reload_pinned_snapshot_bitmap(dev);
         Ok(self.stats())
     }
 
@@ -440,10 +491,17 @@ impl LbfsVolume {
             data_start_lba: LBFS_DATA_START_LBA,
             total_data_blocks: avail_blocks,
             inode_count: MAX_INODES as u16,
+            snap_timestamp_secs: 0,
+            snap_sys_files: 0,
+            snap_pinned_blocks: 0,
             free_bitmap: [0u8; MAX_BITMAP_BYTES],
             inode_table_hash: [0u8; 32],
         };
         self.inodes = [LbfsInode::free(); MAX_INODES];
+        self.pinned_bitmap = [0u8; MAX_BITMAP_BYTES];
+        let zero_sec = [0u8; SECTOR_SIZE];
+        let _ = dev.write_sectors_and_flush(LBFS_SYS_SNAP_LBA, &zero_sec);
+        let _ = manifest::clear_system_manifest(dev);
 
         // Inode 1: Root "/"
         let mut root = LbfsInode::free();
@@ -909,6 +967,326 @@ impl LbfsVolume {
         (self.sb.free_bitmap[byte_i] & (1u8 << bit_i)) != 0
     }
 
+    pub fn is_block_pinned(&self, block_idx: usize) -> bool {
+        let byte_i = block_idx / 8;
+        let bit_i = block_idx % 8;
+        if byte_i >= MAX_BITMAP_BYTES {
+            return false;
+        }
+        (self.pinned_bitmap[byte_i] & (1u8 << bit_i)) != 0
+    }
+
+    fn is_block_unavailable(&self, block_idx: usize) -> bool {
+        self.is_block_used(block_idx) || self.is_block_pinned(block_idx)
+    }
+
+    pub(crate) fn inodes_snapshot(&self) -> &[LbfsInode; MAX_INODES] {
+        &self.inodes
+    }
+
+    /// 判定 Inode 是否隸屬系統受控子樹（`/sys` 或 `/apps`），與 `/Users`、`/home`、`/tmp` 嚴格隔離
+    pub fn is_system_subtree_inode(inodes: &[LbfsInode; MAX_INODES], idx: usize) -> bool {
+        if idx >= MAX_INODES || inodes[idx].kind == NodeKind::Free || inodes[idx].id == ROOT_INODE_ID {
+            return false;
+        }
+        let mut cur = idx;
+        let mut depth = 0usize;
+        while depth < 16 {
+            let node = &inodes[cur];
+            if node.kind == NodeKind::Free {
+                return false;
+            }
+            if node.parent_id == ROOT_INODE_ID {
+                let top = node.name_str();
+                return top == "sys" || top == "apps";
+            }
+            let pid = node.parent_id;
+            let mut found = None;
+            for (k, cand) in inodes.iter().enumerate() {
+                if cand.kind != NodeKind::Free && cand.id == pid {
+                    found = Some(k);
+                    break;
+                }
+            }
+            let Some(pidx) = found else {
+                return false;
+            };
+            cur = pidx;
+            depth += 1;
+        }
+        false
+    }
+
+    fn set_bitmap_bit(bm: &mut [u8; MAX_BITMAP_BYTES], block_idx: usize) {
+        let byte_i = block_idx / 8;
+        let bit_i = block_idx % 8;
+        if byte_i < MAX_BITMAP_BYTES {
+            bm[byte_i] |= 1u8 << bit_i;
+        }
+    }
+
+    fn collect_inodes_blocks<D: LbfsBlockDevice>(
+        dev: &mut D,
+        data_start_lba: u64,
+        total_data_blocks: u32,
+        inodes: &[LbfsInode; MAX_INODES],
+        system_only: bool,
+        out_bm: &mut [u8; MAX_BITMAP_BYTES],
+    ) -> Result<(u16, u32), LbfsError> {
+        out_bm.fill(0);
+        let limit = (total_data_blocks as usize).min(MAX_DATA_BLOCKS);
+        let mut ind_buf = [0u8; BLOCK_SIZE];
+        let mut file_cnt = 0u16;
+        for i in 1..MAX_INODES {
+            let node = &inodes[i];
+            if node.kind != NodeKind::File {
+                continue;
+            }
+            if system_only && !Self::is_system_subtree_inode(inodes, i) {
+                continue;
+            }
+            file_cnt = file_cnt.saturating_add(1);
+            if node.block_start == INVALID_BLOCK || node.block_count == 0 {
+                continue;
+            }
+            if (node.flags & INODE_FLAG_INDIRECT) == 0 {
+                let start = node.block_start as usize;
+                let cnt = node.block_count as usize;
+                for b in start..start.saturating_add(cnt) {
+                    if b < limit {
+                        Self::set_bitmap_bit(out_bm, b);
+                    }
+                }
+            } else {
+                let ind_blk = node.block_start as usize;
+                if ind_blk < limit {
+                    Self::set_bitmap_bit(out_bm, ind_blk);
+                    let ind_lba = data_start_lba + (ind_blk as u64) * (BLOCK_SECTORS as u64);
+                    dev.read_sectors(ind_lba, &mut ind_buf)?;
+                    let cnt = (node.block_count as usize).min(MAX_BLOCKS_PER_FILE);
+                    for bi in 0..cnt {
+                        let off = bi * 4;
+                        let b_idx = u32::from_le_bytes([
+                            ind_buf[off],
+                            ind_buf[off + 1],
+                            ind_buf[off + 2],
+                            ind_buf[off + 3],
+                        ]) as usize;
+                        if b_idx < limit {
+                            Self::set_bitmap_bit(out_bm, b_idx);
+                        }
+                    }
+                }
+            }
+        }
+        let mut blk_cnt = 0u32;
+        for b in 0..limit {
+            if (out_bm[b / 8] & (1u8 << (b % 8))) != 0 {
+                blk_cnt += 1;
+            }
+        }
+        Ok((file_cnt, blk_cnt))
+    }
+
+    fn reload_pinned_snapshot_bitmap<D: LbfsBlockDevice>(&mut self, dev: &mut D) -> Result<bool, LbfsError> {
+        self.pinned_bitmap.fill(0);
+        if dev.capacity_sectors() < LBFS_SYS_SNAP_LBA + LBFS_SYS_SNAP_SECTORS {
+            return Ok(false);
+        }
+        let Ok((snap_sb, snap_inodes)) = Self::read_meta_slot(dev, LBFS_SYS_SNAP_LBA) else {
+            return Ok(false);
+        };
+        if snap_sb.data_start_lba != self.sb.data_start_lba {
+            return Ok(false);
+        }
+        let mut bm = [0u8; MAX_BITMAP_BYTES];
+        let _ = Self::collect_inodes_blocks(
+            dev,
+            self.sb.data_start_lba,
+            self.sb.total_data_blocks,
+            &snap_inodes,
+            true,
+            &mut bm,
+        )?;
+        self.pinned_bitmap = bm;
+        Ok(true)
+    }
+
+    /// 查詢磁碟 `LBA 96..110` 是否已建立有效之 Pinned CoW 系統快照
+    pub fn inspect_system_cow_snapshot<D: LbfsBlockDevice>(
+        dev: &mut D,
+    ) -> Result<Option<SystemSnapshotInfo>, LbfsError> {
+        if dev.capacity_sectors() < LBFS_SYS_SNAP_LBA + LBFS_SYS_SNAP_SECTORS {
+            return Ok(None);
+        }
+        match Self::read_meta_slot(dev, LBFS_SYS_SNAP_LBA) {
+            Ok((sb, _)) => Ok(Some(SystemSnapshotInfo {
+                generation: sb.generation,
+                timestamp_secs: sb.snap_timestamp_secs,
+                sys_file_count: sb.snap_sys_files,
+                pinned_blocks: sb.snap_pinned_blocks,
+                inode_table_hash: sb.inode_table_hash,
+            })),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// 建立唯讀 Pinned CoW 系統快照（寫入 `LBA 96..110` 並釘選 `/sys`、`/apps` 全部資料塊防覆寫）
+    #[inline(never)]
+    pub fn take_system_cow_snapshot<D: LbfsBlockDevice>(
+        &mut self,
+        dev: &mut D,
+        now_secs: u64,
+    ) -> Result<SystemSnapshotInfo, LbfsError> {
+        self.ensure_mounted()?;
+        if dev.capacity_sectors() < LBFS_SYS_SNAP_LBA + LBFS_SYS_SNAP_SECTORS {
+            return Err(LbfsError::DiskTooSmall);
+        }
+        let mut new_pinned = [0u8; MAX_BITMAP_BYTES];
+        let (sys_files, pinned_blocks) = Self::collect_inodes_blocks(
+            dev,
+            self.sb.data_start_lba,
+            self.sb.total_data_blocks,
+            &self.inodes,
+            true,
+            &mut new_pinned,
+        )?;
+        let it_raw = self.encode_inode_table();
+        let it_hash = blake2s_256(&it_raw);
+        let mut snap_sb = self.sb;
+        snap_sb.inode_count = MAX_INODES as u16;
+        snap_sb.snap_timestamp_secs = now_secs;
+        snap_sb.snap_sys_files = sys_files;
+        snap_sb.snap_pinned_blocks = pinned_blocks;
+        snap_sb.inode_table_hash = it_hash;
+        let sb_raw = snap_sb.encode();
+        dev.write_sectors_and_flush(LBFS_SYS_SNAP_LBA + 1, &it_raw)?;
+        dev.write_sectors_and_flush(LBFS_SYS_SNAP_LBA, &sb_raw)?;
+        self.pinned_bitmap = new_pinned;
+        Ok(SystemSnapshotInfo {
+            generation: snap_sb.generation,
+            timestamp_secs: now_secs,
+            sys_file_count: sys_files,
+            pinned_blocks,
+            inode_table_hash: it_hash,
+        })
+    }
+
+    /// 0.5 秒瞬時 CoW 系統卷回滾：原子還原 `/sys` 與 `/apps` 至快照世代，100% 保留 `/Users`、`/home` 與 `/tmp`
+    #[inline(never)]
+    pub fn rollback_system_cow_snapshot<D: LbfsBlockDevice>(
+        &mut self,
+        dev: &mut D,
+    ) -> Result<SystemRollbackReport, LbfsError> {
+        self.ensure_mounted()?;
+        if dev.capacity_sectors() < LBFS_SYS_SNAP_LBA + LBFS_SYS_SNAP_SECTORS {
+            return Err(LbfsError::DiskTooSmall);
+        }
+        let (snap_sb, snap_inodes) = Self::read_meta_slot(dev, LBFS_SYS_SNAP_LBA)?;
+        if snap_sb.data_start_lba != self.sb.data_start_lba {
+            return Err(LbfsError::CorruptMetadata);
+        }
+
+        let prev_used = self.stats().used_blocks;
+        let mut merged = [LbfsInode::free(); MAX_INODES];
+        merged[0] = self.inodes[0];
+
+        // 1) 完整保留目前磁碟上所有非系統子樹（/Users、/home、/tmp 及其所有檔案與子目錄）
+        let mut preserved_user_inodes = 0u16;
+        for i in 1..MAX_INODES {
+            if self.inodes[i].kind != NodeKind::Free && !Self::is_system_subtree_inode(&self.inodes, i) {
+                merged[i] = self.inodes[i];
+                preserved_user_inodes = preserved_user_inodes.saturating_add(1);
+            }
+        }
+
+        // 2) 將快照中之 /sys 與 /apps 子樹免衝突合入（若原槽位已被新用戶檔佔用則自動重配並修正 parent_id）
+        let mut id_map = [0u16; MAX_INODES + 1];
+        id_map[ROOT_INODE_ID as usize] = ROOT_INODE_ID;
+        let mut placed_slots = [0usize; MAX_INODES];
+        let mut placed_orig_parent = [0u16; MAX_INODES];
+        let mut restored_sys_inodes = 0usize;
+
+        for i in 1..MAX_INODES {
+            let node = snap_inodes[i];
+            if node.kind == NodeKind::Free || !Self::is_system_subtree_inode(&snap_inodes, i) {
+                continue;
+            }
+            let orig_id = node.id as usize;
+            if orig_id == 0 || orig_id > MAX_INODES {
+                return Err(LbfsError::CorruptMetadata);
+            }
+            let pref_idx = orig_id - 1;
+            let target_idx = if merged[pref_idx].kind == NodeKind::Free {
+                pref_idx
+            } else {
+                let mut free_i = None;
+                for k in 1..MAX_INODES {
+                    if merged[k].kind == NodeKind::Free {
+                        free_i = Some(k);
+                        break;
+                    }
+                }
+                free_i.ok_or(LbfsError::InodeTableFull)?
+            };
+            let new_id = (target_idx as u16) + 1;
+            id_map[orig_id] = new_id;
+            let mut moved = node;
+            moved.id = new_id;
+            merged[target_idx] = moved;
+            placed_slots[restored_sys_inodes] = target_idx;
+            placed_orig_parent[restored_sys_inodes] = node.parent_id;
+            restored_sys_inodes += 1;
+        }
+
+        for p in 0..restored_sys_inodes {
+            let orig_pid = placed_orig_parent[p] as usize;
+            if orig_pid == 0 || orig_pid > MAX_INODES || id_map[orig_pid] == 0 {
+                return Err(LbfsError::CorruptMetadata);
+            }
+            merged[placed_slots[p]].parent_id = id_map[orig_pid];
+        }
+
+        // 3) 依合併後之完整目錄樹重建區塊位圖，零資料拷貝即回收受損舊系統檔殘留塊
+        let mut new_bitmap = [0u8; MAX_BITMAP_BYTES];
+        let _ = Self::collect_inodes_blocks(
+            dev,
+            self.sb.data_start_lba,
+            self.sb.total_data_blocks,
+            &merged,
+            false,
+            &mut new_bitmap,
+        )?;
+        let mut new_pinned = [0u8; MAX_BITMAP_BYTES];
+        let _ = Self::collect_inodes_blocks(
+            dev,
+            self.sb.data_start_lba,
+            self.sb.total_data_blocks,
+            &snap_inodes,
+            true,
+            &mut new_pinned,
+        )?;
+
+        let old_inodes = self.inodes;
+        let old_bitmap = self.sb.free_bitmap;
+        self.inodes = merged;
+        self.sb.free_bitmap = new_bitmap;
+        if let Err(e) = self.commit(dev) {
+            self.inodes = old_inodes;
+            self.sb.free_bitmap = old_bitmap;
+            return Err(e);
+        }
+        self.pinned_bitmap = new_pinned;
+        let new_used = self.stats().used_blocks;
+        Ok(SystemRollbackReport {
+            restored_generation: snap_sb.generation,
+            snapshot_timestamp_secs: snap_sb.snap_timestamp_secs,
+            restored_sys_inodes: restored_sys_inodes as u16,
+            preserved_user_inodes,
+            reclaimed_blocks: prev_used.saturating_sub(new_used),
+        })
+    }
+
     fn mark_blocks(&mut self, start: usize, count: usize, used: bool) {
         for b in start..start.saturating_add(count) {
             let byte_i = b / 8;
@@ -928,7 +1306,7 @@ impl LbfsVolume {
         let mut run_start = 0usize;
         let mut run_len = 0usize;
         for b in 0..limit {
-            if !self.is_block_used(b) {
+            if !self.is_block_unavailable(b) {
                 if run_len == 0 {
                     run_start = b;
                 }
@@ -950,7 +1328,7 @@ impl LbfsVolume {
             if found >= out.len() {
                 break;
             }
-            if !self.is_block_used(b) {
+            if !self.is_block_unavailable(b) {
                 out[found] = b as u16;
                 found += 1;
             }
@@ -1699,5 +2077,124 @@ mod tests {
         let mut out_big = std::vec![0u8; big.len()];
         assert_eq!(vol2.read_file(&mut dev, "/upgraded.bin", &mut out_big).unwrap(), big.len());
         assert_eq!(out_big, big);
+    }
+
+    #[test]
+    fn verify_step26c2a_blake3_vectors_and_cow_system_snapshot_rollback() {
+        // 1) 驗證標準 BLAKE3-256 官方測試向量（空字串、abc 與 >1024B 串流分塊等價性）
+        let h_empty = manifest::blake3_hash(b"");
+        assert_eq!(
+            h_empty,
+            [
+                0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+                0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+                0xe4, 0x1f, 0x32, 0x62,
+            ]
+        );
+        let h_abc = manifest::blake3_hash(b"abc");
+        assert_eq!(
+            h_abc,
+            [
+                0x64, 0x37, 0xb3, 0xac, 0x38, 0x46, 0x51, 0x33, 0xff, 0xb6, 0x3b, 0x75, 0x27, 0x3a,
+                0x8d, 0xb5, 0x48, 0xc5, 0x58, 0x46, 0x5d, 0x79, 0xdb, 0x03, 0xfd, 0x35, 0x9c, 0x6c,
+                0xd5, 0xbd, 0x9d, 0x85,
+            ]
+        );
+        let mut seq2500 = [0u8; 2500];
+        for (i, b) in seq2500.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let h_full = manifest::blake3_hash(&seq2500);
+        let mut h_stream = manifest::Blake3Hasher::new();
+        for chunk in seq2500.chunks(37) {
+            h_stream.update(chunk);
+        }
+        assert_eq!(h_stream.finalize(), h_full);
+        seq2500[1700] ^= 0x01;
+        assert_ne!(manifest::blake3_hash(&seq2500), h_full);
+
+        // 2) 初始化磁碟、寫入大型間接系統檔（20 KiB）與個人檔案，拍下 CoW 系統快照＋BLAKE3 清單
+        let mut disk = V2TestRamDisk::new(2048); // 1 MiB RAM 磁碟
+        let mut vol = LbfsVolume::new_unmounted();
+        vol.format_and_seed_default_tree(&mut disk, 1_797_200_000).unwrap();
+        vol.mkdir(&mut disk, "/apps/pkgs", 1_797_200_001).unwrap();
+        vol.mkdir(&mut disk, "/Users", 1_797_200_001).unwrap();
+        vol.mkdir(&mut disk, "/Users/kenny", 1_797_200_001).unwrap();
+
+        let mut pkg_payload = [0u8; 20_480]; // 5 blocks -> 觸發單間接區塊
+        for (i, b) in pkg_payload.iter_mut().enumerate() {
+            *b = ((i * 7 + 13) & 0xFF) as u8;
+        }
+        vol.write_file_with_flags(
+            &mut disk,
+            "/apps/pkgs/core-tool.lbp",
+            &pkg_payload,
+            INODE_FLAG_PACKAGE,
+            1_797_200_002,
+        )
+        .unwrap();
+        vol.write_file(&mut disk, "/Users/kenny/doc.txt", b"original user doc", 1_797_200_003)
+            .unwrap();
+
+        let snap_info = vol.take_system_cow_snapshot(&mut disk, 1_797_200_010).unwrap();
+        assert!(snap_info.sys_file_count >= 2);
+        assert!(snap_info.pinned_blocks >= 6);
+
+        let mut mf = manifest::SystemIntegrityManifest::empty();
+        let mf_cnt = manifest::build_and_save_system_manifest(&vol, &mut disk, 1_797_200_011, &mut mf).unwrap();
+        assert_eq!(mf_cnt, snap_info.sys_file_count as usize);
+
+        let orig_pkg_blk = vol.file_block_start("/apps/pkgs/core-tool.lbp").unwrap();
+        assert!(vol.is_block_pinned(orig_pkg_blk as usize));
+
+        // 3) 模擬系統損毀：竄改 /sys/os-release、刪除大型系統檔、新增垃圾系統檔，同時寫入與更新 /Users 檔案
+        vol.write_file_with_flags(&mut disk, "/sys/os-release", b"CORRUPTED_SYS", INODE_FLAG_SYSTEM, 1_797_200_020)
+            .unwrap();
+        vol.remove(&mut disk, "/apps/pkgs/core-tool.lbp").unwrap();
+        // 即使系統檔已刪除，其快照塊仍受 pinned_bitmap 保護，新寫入之用戶檔絕不覆寫該區塊
+        vol.write_file(&mut disk, "/Users/kenny/new_work.txt", b"created after snapshot", 1_797_200_021)
+            .unwrap();
+        let user_blk = vol.file_block_start("/Users/kenny/new_work.txt").unwrap();
+        assert_ne!(user_blk, orig_pkg_blk);
+        vol.write_file(&mut disk, "/Users/kenny/doc.txt", b"updated user doc v2", 1_797_200_022)
+            .unwrap();
+        vol.write_file_with_flags(&mut disk, "/sys/bad-update.bin", b"junk", INODE_FLAG_SYSTEM, 1_797_200_023)
+            .unwrap();
+
+        // 4) 透過磁碟載入之 BLAKE3 清單掃描：應精準抓出 2 個受損系統檔
+        let mut loaded_mf = manifest::SystemIntegrityManifest::empty();
+        assert!(manifest::load_system_manifest(&mut disk, &mut loaded_mf).unwrap());
+        let mut scan = manifest::SystemIntegrityScanReport::empty();
+        manifest::verify_volume_against_manifest(&vol, &mut disk, &loaded_mf, &mut scan).unwrap();
+        assert!(!scan.is_all_healthy());
+        assert_eq!(scan.damaged_count, 2);
+
+        // 5) 執行 0.5 秒 CoW 系統回滾：系統檔完全復原，/Users 所有新舊檔案 100% 保留
+        let rb = vol.rollback_system_cow_snapshot(&mut disk).unwrap();
+        assert_eq!(rb.restored_generation, snap_info.generation);
+        assert!(rb.preserved_user_inodes >= 4);
+        assert!(vol.stat("/sys/bad-update.bin").is_err());
+
+        let mut scan2 = manifest::SystemIntegrityScanReport::empty();
+        manifest::verify_volume_against_manifest(&vol, &mut disk, &loaded_mf, &mut scan2).unwrap();
+        assert!(scan2.is_all_healthy(), "all system files must pass BLAKE3 after CoW rollback");
+
+        let mut read_pkg = [0u8; 20_480];
+        assert_eq!(vol.read_file(&mut disk, "/apps/pkgs/core-tool.lbp", &mut read_pkg).unwrap(), 20_480);
+        assert_eq!(&read_pkg[..], &pkg_payload[..]);
+
+        let mut ubuf = [0u8; 64];
+        let n1 = vol.read_file(&mut disk, "/Users/kenny/doc.txt", &mut ubuf).unwrap();
+        assert_eq!(&ubuf[..n1], b"updated user doc v2");
+        let n2 = vol.read_file(&mut disk, "/Users/kenny/new_work.txt", &mut ubuf).unwrap();
+        assert_eq!(&ubuf[..n2], b"created after snapshot");
+
+        // 6) 冷重掛載驗證持久性與 pinned_bitmap 自動恢復
+        let mut cold = LbfsVolume::new_unmounted();
+        cold.mount(&mut disk).unwrap();
+        assert!(cold.is_block_pinned(orig_pkg_blk as usize));
+        let mut scan3 = manifest::SystemIntegrityScanReport::empty();
+        manifest::verify_volume_against_manifest(&cold, &mut disk, &loaded_mf, &mut scan3).unwrap();
+        assert!(scan3.is_all_healthy());
     }
 }

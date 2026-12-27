@@ -1994,6 +1994,7 @@ pub const USER_NET_RPC_MAX_NAME: usize = 96;
 pub const USER_NET_MAX_TCP_SOCKETS: usize = 8;
 
 pub const NET_RPC_FLAG_NONBLOCK: u16 = 1 << 0;
+pub const NET_RPC_FLAG_HTTP_TLS: u16 = 1 << 2;
 pub const NET_TCP_POLL_CONNECTED: u16 = 1 << 0;
 pub const NET_TCP_POLL_READABLE: u16 = 1 << 1;
 pub const NET_TCP_POLL_WRITABLE: u16 = 1 << 2;
@@ -2042,6 +2043,8 @@ pub const NET_RPC_ERR_IN_PROGRESS: i32 = -16;
 pub const NET_RPC_ERR_NO_FREE_SOCKET: i32 = -17;
 pub const NET_RPC_ERR_PERM_DENIED: i32 = -18;
 pub const NET_RPC_ERR_ALREADY_CONN: i32 = -19;
+pub const NET_RPC_ERR_TLS_FAILED: i32 = -20;
+pub const NET_RPC_ERR_TLS_CERT_VERIFY: i32 = -21;
 
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

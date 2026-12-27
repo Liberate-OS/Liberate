@@ -20,6 +20,7 @@ pub const IP_PROTO_UDP: u8 = 17;
 pub mod dhcp;
 pub mod tcp;
 pub mod http;
+pub mod tls13;
 
 pub use dhcp::{
     encode_dhcp_request, parse_dhcp_reply, DhcpError, DhcpLease, ParsedDhcpReply,
@@ -30,7 +31,13 @@ pub use tcp::{
     tcp_ipv4_checksum, TcpClient, TcpError, TcpPollEvent,
     TcpState, TCP_HEADER_LEN, TCP_MSS, TCP_RX_BUF_BYTES,
 };
+pub use tls13::{
+    Tls13Client, Tls13ClientConfig, Tls13Scratch, TlsError, TlsTransport,
+    TlsVerifyPolicy, HTTPS_DEFAULT_PORT, TLS_SUITE_AES_128_GCM_SHA256,
+    TLS_SUITE_CHACHA20_POLY1305_SHA256,
+};
 pub use http::{
+    https_get_ip, parse_web_url, ParsedWebUrl,
     http_get_ip, parse_http_response_head, parse_http_url, ChunkedDecoder, HttpError,
     HttpResponseInfo, ParsedHttpUrl, HTTP_DEFAULT_PORT, HTTP_MAX_HEADER_BYTES,
     HTTP_MAX_REQ_BYTES,

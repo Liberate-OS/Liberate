@@ -4,6 +4,14 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod recovery_img;
+pub use recovery_img::{
+    current_target_rec_arch_id, rec_arch_name, RecoveryEntryMeta, RecoveryImageError,
+    RecoveryImageSummary, RecoveryImageView, RECOVERY_IMG_MAGIC, REC_ARCH_AARCH64,
+    REC_ARCH_ANY, REC_ARCH_HEXAGON, REC_ARCH_LOONGARCH64, REC_ARCH_RISCV32,
+    REC_ARCH_RISCV64, REC_ARCH_S390X, REC_ARCH_X86_64,
+};
+
 use core::fmt::Write;
 
 use abi::branding::{LiberatePalette, RgbaColor};

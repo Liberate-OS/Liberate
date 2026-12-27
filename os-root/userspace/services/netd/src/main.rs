@@ -20,16 +20,18 @@ use liberate_sdk::{
     NET_RPC_ERR_DHCP_NAK, NET_RPC_ERR_DNS_FAILED, NET_RPC_ERR_HTTP_BAD_RESP,
     NET_RPC_ERR_IN_PROGRESS, NET_RPC_ERR_INVALID_ARG, NET_RPC_ERR_INVALID_STATE,
     NET_RPC_ERR_LINK_DOWN, NET_RPC_ERR_NO_FREE_SOCKET, NET_RPC_ERR_NO_NIC,
-    NET_RPC_ERR_PERM_DENIED, NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TX_FAILED,
+    NET_RPC_ERR_PERM_DENIED, NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TLS_CERT_VERIFY,
+    NET_RPC_ERR_TLS_FAILED, NET_RPC_ERR_TX_FAILED,
     NET_RPC_ERR_WOULD_BLOCK, NET_RPC_FLAG_NONBLOCK, NET_RPC_OK, NET_TCP_POLL_CLOSED,
     NET_TCP_POLL_CONNECTED, NET_TCP_POLL_CONNECTING, NET_TCP_POLL_EOF,
     NET_TCP_POLL_READABLE, NET_TCP_POLL_WRITABLE, USER_NET_MAX_TCP_SOCKETS,
     USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME, USER_NET_RPC_HEADER_BYTES,
 };
 use services_net_stack::{
-    http_get_ip, parse_http_url, poll_tcp_pool_budget, poll_tcp_pool_once, DhcpError,
-    DhcpLease, HttpError, Ipv4Config, NetFrameIo, NetStack, NetStackError, NicLinkInfo,
-    TcpClient, TcpError, HTTP_MAX_REQ_BYTES,
+    http_get_ip, https_get_ip, parse_web_url, poll_tcp_pool_budget, poll_tcp_pool_once,
+    DhcpError, DhcpLease, HttpError, Ipv4Config, NetFrameIo, NetStack, NetStackError,
+    NicLinkInfo, TcpClient, TcpError, Tls13ClientConfig, Tls13Scratch, TlsError,
+    HTTP_MAX_REQ_BYTES,
 };
 
 /// 非零 `.data` 區段標記（確保產生標準三段式 W^X PT_LOAD：RX .text / R .rodata / RW .data+.bss）
@@ -91,6 +93,9 @@ fn map_http_err(e: HttpError) -> i32 {
         | HttpError::HeaderTooLarge
         | HttpError::InvalidChunkedEncoding => NET_RPC_ERR_HTTP_BAD_RESP,
         HttpError::Tcp(t) => map_tcp_err(t),
+        HttpError::Tls(TlsError::Transport(t)) => map_tcp_err(t),
+        HttpError::Tls(TlsError::CertificateVerifyFailed) => NET_RPC_ERR_TLS_CERT_VERIFY,
+        HttpError::Tls(_) => NET_RPC_ERR_TLS_FAILED,
     }
 }
 
@@ -241,6 +246,7 @@ pub struct NetDaemon {
     dhcp_lease: Option<DhcpLease>,
     req_scratch: [u8; SCRATCH_BYTES],
     rep_scratch: [u8; REP_SCRATCH_BYTES],
+    tls_scratch: Tls13Scratch,
     handled_requests: u64,
 }
 
@@ -253,6 +259,7 @@ impl NetDaemon {
             dhcp_lease: None,
             req_scratch: [0u8; SCRATCH_BYTES],
             rep_scratch: [0u8; REP_SCRATCH_BYTES],
+            tls_scratch: Tls13Scratch::new(),
             handled_requests: 0,
         }
     }
@@ -917,7 +924,7 @@ impl LiberateNetService for NetDaemon {
                             } else {
                                 (req.max_out_len as usize).min(REP_SCRATCH_BYTES)
                             };
-                            match parse_http_url(url_str) {
+                            match parse_web_url(url_str) {
                                 Ok(parsed) => {
                                     let resolved = match parsed.literal_ipv4 {
                                         Some(ip) => Ok(ip),
@@ -925,19 +932,40 @@ impl LiberateNetService for NetDaemon {
                                     };
                                     match resolved {
                                         Ok(server_ip) => {
-                                            let r = http_get_ip(
-                                                &mut self.stack,
-                                                &mut self.tcp_clients[free_idx],
-                                                &mut nic_io,
-                                                server_ip,
-                                                parsed.host,
-                                                parsed.port,
-                                                parsed.path,
-                                                &mut self.rep_scratch[..want],
-                                                start_ms,
-                                                max_polls,
-                                                retries,
-                                            );
+                                            let r = if parsed.tls {
+                                                let tls_cfg = Tls13ClientConfig::default_client();
+                                                let res = https_get_ip(
+                                                    &mut self.stack,
+                                                    &mut self.tcp_clients[free_idx],
+                                                    &mut self.tls_scratch,
+                                                    &tls_cfg,
+                                                    &mut nic_io,
+                                                    server_ip,
+                                                    parsed.host,
+                                                    parsed.port,
+                                                    parsed.path,
+                                                    &mut self.rep_scratch[..want],
+                                                    start_ms,
+                                                    max_polls,
+                                                    retries,
+                                                );
+                                                self.tls_scratch.reset();
+                                                res
+                                            } else {
+                                                http_get_ip(
+                                                    &mut self.stack,
+                                                    &mut self.tcp_clients[free_idx],
+                                                    &mut nic_io,
+                                                    server_ip,
+                                                    parsed.host,
+                                                    parsed.port,
+                                                    parsed.path,
+                                                    &mut self.rep_scratch[..want],
+                                                    start_ms,
+                                                    max_polls,
+                                                    retries,
+                                                )
+                                            };
                                             self.tcp_clients[free_idx].reset();
                                             match r {
                                                 Ok(info) => {
@@ -950,7 +978,9 @@ impl LiberateNetService for NetDaemon {
                                                     resp.dst_port = parsed.port;
                                                     resp.data_len = info.body_len as u32;
                                                     resp.max_out_len = info.total_body_seen as u32;
-                                                    resp.flags = (if info.truncated { 1 } else { 0 }) | (if info.chunked { 2 } else { 0 });
+                                                    resp.flags = (if info.truncated { 1 } else { 0 })
+                                                        | (if info.chunked { 2 } else { 0 })
+                                                        | (if parsed.tls { 4 } else { 0 });
                                                     resp.rtt_ms = end_ms.saturating_sub(start_ms) as u32;
                                                 }
                                                 Err(e) => {

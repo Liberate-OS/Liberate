@@ -451,6 +451,20 @@ for pfile in "build/pkgs/$ARCH"/*.lbp; do
 done
 
 
+REC_MOD_LINE=""
+if [[ "${RECOVERY_IMG:-1}" == "1" ]]; then
+  REC_IMG_PATH="build/recovery/$ARCH/recovery.img"
+  if [[ ! -f "$REC_IMG_PATH" || "${RECOVERY_REPACK:-0}" == "1" ]]; then
+    python3 build-tools/pack-recovery-img.py --arch "$ARCH" --out "$REC_IMG_PATH" --pkgs-dir "build/pkgs/$ARCH"
+  else
+    python3 build-tools/pack-recovery-img.py --verify "$REC_IMG_PATH" --arch "$ARCH"
+  fi
+  mmd -i "$PART_IMG" "::/recovery" 2>/dev/null || true
+  mcopy -o -i "$PART_IMG" "$REC_IMG_PATH" "::/recovery/recovery.img"
+  REC_MOD_LINE="
+    module_path: boot():/recovery/recovery.img"
+fi
+
 cat << CONF > build/limine.conf
 timeout: 0
 serial: yes
@@ -459,7 +473,7 @@ verbose: yes
 /Liberate (LB Kernel v0.1 - $ARCH) (C) HKERX
     protocol: limine
     path: boot():/$KERNEL_NAME
-    resolution: 1024x768x32${FONT_MOD_LINES}${PKG_MOD_LINES}
+    resolution: 1024x768x32${FONT_MOD_LINES}${PKG_MOD_LINES}${REC_MOD_LINE}
 CONF
 
 mcopy -o -i "$PART_IMG" build/limine.conf "::/limine.conf"

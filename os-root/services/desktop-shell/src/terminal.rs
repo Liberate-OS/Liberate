@@ -123,6 +123,7 @@ pub enum VfsShellOp {
     KmsCrashTerm,
     KmsCmdTerm,
     IdentityCmdTerm,
+    CloudSyncCmdTerm,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -400,8 +401,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 60] = [
-    "help", "sessions", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 64] = [
+    "help", "sessions", "snapshot", "sys-heal", "cloud-backup", "cloud-restore", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff", "crash-test",
 ];
@@ -1239,6 +1240,38 @@ impl TerminalState {
                 }
                 TerminalKeyOutcome::Redraw
             }
+            "snapshot" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::CloudSyncCmdTerm,
+                    "snapshot",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "sys-heal" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::CloudSyncCmdTerm,
+                    "sys-heal",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "cloud-backup" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::CloudSyncCmdTerm,
+                    "cloud-backup",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "cloud-restore" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::CloudSyncCmdTerm,
+                    "cloud-restore",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
             "net-caps" => {
                 self.queue_net_caps_cmd(rest);
                 TerminalKeyOutcome::Redraw
@@ -1509,7 +1542,9 @@ impl TerminalState {
                     );
                     return false;
                 }
-                if target.len() >= 7 && target.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+                if (target.len() >= 7 && target.as_bytes()[..7].eq_ignore_ascii_case(b"http://"))
+                    || (target.len() >= 8 && target.as_bytes()[..8].eq_ignore_ascii_case(b"https://"))
+                {
                     return self.queue_pkg_fetch(target, ctx);
                 }
                 if !ctx.live_vfs_active {
@@ -1739,10 +1774,14 @@ impl TerminalState {
                 None => (raw_url, ""),
             },
         };
-        if clean_url.len() < 8 || !clean_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        let is_http = clean_url.len() >= 8
+            && clean_url.as_bytes()[..7].eq_ignore_ascii_case(b"http://");
+        let is_https = clean_url.len() >= 9
+            && clean_url.as_bytes()[..8].eq_ignore_ascii_case(b"https://");
+        if !is_http && !is_https {
             self.push_text(
                 TermLineTone::Error,
-                "pkg fetch: URL must start with http://",
+                "pkg fetch: URL must start with http:// or https://",
             );
             return false;
         }
@@ -2468,5 +2507,74 @@ mod tests {
         let _ = term.execute_current_input(&ctx);
         let r2 = term.take_pending_vfs_request().expect("gpu-crash request");
         assert_eq!(r2.op, VfsShellOp::GpuCrashTerm);
+    }
+
+    #[test]
+    fn verify_step26c1_terminal_https_routing() {
+        let mut term = TerminalState::new();
+        let mut ctx = TerminalRuntimeView::default();
+        ctx.live_vfs_active = true;
+
+        let _ = term.paste_str("http-get https://10.0.2.2:8443/help.html");
+        let _ = term.execute_current_input(&ctx);
+        let req1 = term
+            .take_pending_vfs_request()
+            .expect("https http-get must queue");
+        assert_eq!(req1.op, VfsShellOp::NetHttpGetTerm);
+        assert_eq!(req1.data_bytes(), b"https://10.0.2.2:8443/help.html");
+
+        assert!(term.cmd_pkg(
+            "fetch https://10.0.2.2:8443/app.lbp 0123456789abcdef",
+            &ctx,
+        ));
+        let req2 = term
+            .take_pending_vfs_request()
+            .expect("https pkg fetch must queue");
+        assert_eq!(req2.op, VfsShellOp::PkgFetchTerm);
+        assert_eq!(req2.path_str(), "0123456789abcdef");
+        assert_eq!(req2.data_bytes(), b"https://10.0.2.2:8443/app.lbp");
+
+        assert!(term.cmd_pkg(
+            "install https://10.0.2.2:8443/app.lbp#blake3=fedcba98",
+            &ctx,
+        ));
+        let req3 = term
+            .take_pending_vfs_request()
+            .expect("https pkg install must route to PkgFetchTerm");
+        assert_eq!(req3.op, VfsShellOp::PkgFetchTerm);
+        assert_eq!(req3.path_str(), "fedcba98");
+        assert_eq!(req3.data_bytes(), b"https://10.0.2.2:8443/app.lbp");
+    }
+
+    #[test]
+    fn verify_step26c2c_terminal_snapshot_heal_and_cloud_sync_cmds() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+
+        for (cmd, expected_sub, expected_arg) in [
+            ("snapshot status", "snapshot", "status"),
+            ("snapshot take", "snapshot", "take"),
+            ("snapshot rollback", "snapshot", "rollback"),
+            ("sys-heal scan", "sys-heal", "scan"),
+            (
+                "cloud-backup https://10.0.2.2:8443/backup.bin",
+                "cloud-backup",
+                "https://10.0.2.2:8443/backup.bin",
+            ),
+            (
+                "cloud-restore https://10.0.2.2:8443/backup.bin",
+                "cloud-restore",
+                "https://10.0.2.2:8443/backup.bin",
+            ),
+        ] {
+            let _ = term.paste_str(cmd);
+            let _ = term.execute_current_input(&ctx);
+            let req = term
+                .take_pending_vfs_request()
+                .expect("cloud sync command must queue VfsShellRequest");
+            assert_eq!(req.op, VfsShellOp::CloudSyncCmdTerm);
+            assert_eq!(req.path_str(), expected_sub);
+            assert_eq!(req.data_bytes(), expected_arg.as_bytes());
+        }
     }
 }

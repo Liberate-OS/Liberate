@@ -180,7 +180,6 @@ enum BrowserStatus {
     Ready,
     Connecting,
     PageLoaded,
-    HttpsUnsupported,
     ConnectionFailed,
     InvalidAddress,
 }
@@ -191,37 +190,32 @@ impl BrowserStatus {
             (LocaleId::ZhHk, Self::Ready) => "內建說明已就緒",
             (LocaleId::ZhHk, Self::Connecting) => "正在連線載入網頁...",
             (LocaleId::ZhHk, Self::PageLoaded) => "網頁載入完成",
-            (LocaleId::ZhHk, Self::HttpsUnsupported) => "目前暫不支援加密網頁連線，請使用 http:// 網址或點選左側說明",
             (LocaleId::ZhHk, Self::ConnectionFailed) => "無法載入網頁，您仍可點選左側項目查閱內建說明",
-            (LocaleId::ZhHk, Self::InvalidAddress) => "網址格式不正確，請輸入 http:// 開頭的網址或選擇左側項目",
+            (LocaleId::ZhHk, Self::InvalidAddress) => "網址格式不正確，請輸入 http:// 或 https:// 開頭的網址",
 
             (LocaleId::ZhCn, Self::Ready) => "内置说明已就绪",
             (LocaleId::ZhCn, Self::Connecting) => "正在连接加载网页...",
             (LocaleId::ZhCn, Self::PageLoaded) => "网页加载完成",
-            (LocaleId::ZhCn, Self::HttpsUnsupported) => "当前暂不支持加密网页连接，请使用 http:// 网址或点选左侧说明",
             (LocaleId::ZhCn, Self::ConnectionFailed) => "无法加载网页，您仍可点选左侧项目查阅内置说明",
-            (LocaleId::ZhCn, Self::InvalidAddress) => "网址格式不正确，请输入 http:// 开头的网址或选择左侧项目",
+            (LocaleId::ZhCn, Self::InvalidAddress) => "网址格式不正确，请输入 http:// 或 https:// 开头的网址",
 
             (LocaleId::JaJp, Self::Ready) => "内蔵ヘルプを表示しています",
             (LocaleId::JaJp, Self::Connecting) => "ページを読み込んでいます...",
             (LocaleId::JaJp, Self::PageLoaded) => "ページの読み込みが完了しました",
-            (LocaleId::JaJp, Self::HttpsUnsupported) => "暗号化通信にはまだ対応していません。http:// または左側の項目をご利用ください",
             (LocaleId::JaJp, Self::ConnectionFailed) => "ページを読み込めませんでした。左側の内蔵ヘルプは引き続き閲覧できます",
-            (LocaleId::JaJp, Self::InvalidAddress) => "アドレスが正しくありません。http:// から始まる URL を入力してください",
+            (LocaleId::JaJp, Self::InvalidAddress) => "アドレスが正しくありません。http:// または https:// から始まる URL を入力してください",
 
             (LocaleId::KoKr, Self::Ready) => "내장 설명이 준비되었습니다",
             (LocaleId::KoKr, Self::Connecting) => "웹 페이지를 불러오는 중...",
             (LocaleId::KoKr, Self::PageLoaded) => "웹 페이지를 불러왔습니다",
-            (LocaleId::KoKr, Self::HttpsUnsupported) => "보안 연결은 아직 지원되지 않습니다. http:// 주소나 왼쪽 항목을 이용해 주십시오",
             (LocaleId::KoKr, Self::ConnectionFailed) => "페이지를 불러올 수 없습니다. 왼쪽의 내장 설명은 계속 볼 수 있습니다",
-            (LocaleId::KoKr, Self::InvalidAddress) => "주소 형식이 올바르지 않습니다. http:// 로 시작하는 주소를 입력해 주십시오",
+            (LocaleId::KoKr, Self::InvalidAddress) => "주소 형식이 올바르지 않습니다. http:// 또는 https:// 로 시작하는 주소를 입력해 주십시오",
 
             (LocaleId::EnUs, Self::Ready) => "Built-in help ready",
             (LocaleId::EnUs, Self::Connecting) => "Loading web page...",
             (LocaleId::EnUs, Self::PageLoaded) => "Web page loaded",
-            (LocaleId::EnUs, Self::HttpsUnsupported) => "Encrypted web links are not available yet; use http:// or the left menu",
             (LocaleId::EnUs, Self::ConnectionFailed) => "Could not load page. Built-in help topics remain available on the left",
-            (LocaleId::EnUs, Self::InvalidAddress) => "Invalid address. Enter an http:// URL or select a topic on the left",
+            (LocaleId::EnUs, Self::InvalidAddress) => "Invalid address. Enter an http:// or https:// URL or select a topic on the left",
         }
     }
 }
@@ -477,15 +471,10 @@ impl HelpBrowserState {
             return HelpBrowserAction::Redraw;
         }
 
-        if trimmed.starts_with("http://") {
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             self.pending_http_fetch = true;
             self.status = BrowserStatus::Connecting;
             return HelpBrowserAction::RequestHttpGet;
-        }
-
-        if trimmed.starts_with("https://") {
-            self.status = BrowserStatus::HttpsUnsupported;
-            return HelpBrowserAction::Redraw;
         }
 
         self.status = BrowserStatus::InvalidAddress;
@@ -1244,7 +1233,7 @@ static ZH_HK_SUPPORT: &[DocLine] = &[
     DocLine::h1("通過瀏覽器查閱說明"),
     DocLine::p("您可以隨時拖曳此視窗的標題列，一邊閱讀操作說明、一邊使用其他修復工具。"),
     DocLine::h2("瀏覽線上支援網頁"),
-    DocLine::li("若電腦已連接網絡，可於上方網址列輸入 http:// 開頭的支援網址並按「前往」。"),
+    DocLine::li("若電腦已連接網絡，可於上方網址列輸入 http:// 或 https:// 開頭的支援網址並按「前往」。"),
     DocLine::li("未連接網絡時，仍可隨時點選左側項目查閱所有內建說明。"),
     DocLine::h2("遇到系統錯誤畫面時的處理建議"),
     DocLine::li("系統軟件故障（深藍灰畫面）：建議先執行「自動系統修復」；若剛更改過設定，可嘗試「資料還原」。"),
@@ -1416,6 +1405,12 @@ mod tests {
         assert_eq!(
             browser.take_pending_http_url(),
             Some("http://10.0.2.2:8080/help.html")
+        );
+        browser.set_url_str("https://10.0.2.2:8443/help.html");
+        assert_eq!(browser.navigate_current_url(), HelpBrowserAction::RequestHttpGet);
+        assert_eq!(
+            browser.take_pending_http_url(),
+            Some("https://10.0.2.2:8443/help.html")
         );
 
         browser.apply_http_response(

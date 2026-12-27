@@ -13,7 +13,8 @@ use abi::ipc_proto::{
     NET_RPC_ERR_DNS_FAILED, NET_RPC_ERR_HTTP_BAD_RESP, NET_RPC_ERR_IN_PROGRESS,
     NET_RPC_ERR_INVALID_ARG, NET_RPC_ERR_INVALID_STATE, NET_RPC_ERR_LINK_DOWN,
     NET_RPC_ERR_NO_FREE_SOCKET, NET_RPC_ERR_NO_NIC, NET_RPC_ERR_PERM_DENIED,
-    NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TX_FAILED, NET_RPC_ERR_WOULD_BLOCK,
+    NET_RPC_ERR_TIMEOUT, NET_RPC_ERR_TLS_CERT_VERIFY, NET_RPC_ERR_TLS_FAILED,
+    NET_RPC_ERR_TX_FAILED, NET_RPC_ERR_WOULD_BLOCK, NET_RPC_FLAG_HTTP_TLS,
     NET_RPC_FLAG_NONBLOCK, NET_RPC_OK, NET_TCP_POLL_CLOSED, NET_TCP_POLL_CONNECTED,
     NET_TCP_POLL_CONNECTING, NET_TCP_POLL_EOF, NET_TCP_POLL_READABLE, NET_TCP_POLL_WRITABLE,
     USER_NET_MAX_TCP_SOCKETS, USER_NET_NIC_HEADER_BYTES, USER_NET_NIC_MAX_FRAME,
@@ -62,6 +63,8 @@ pub enum NetServiceError {
     NoFreeSocket,
     PermissionDenied,
     AlreadyConnected,
+    TlsFailed,
+    TlsCertVerifyFailed,
     ServiceFault(&'static str),
 }
 
@@ -85,6 +88,8 @@ fn rpc_status_to_net_err(status: i32) -> NetServiceError {
         NET_RPC_ERR_NO_FREE_SOCKET => NetServiceError::NoFreeSocket,
         NET_RPC_ERR_PERM_DENIED => NetServiceError::PermissionDenied,
         NET_RPC_ERR_ALREADY_CONN => NetServiceError::AlreadyConnected,
+        NET_RPC_ERR_TLS_FAILED => NetServiceError::TlsFailed,
+        NET_RPC_ERR_TLS_CERT_VERIFY => NetServiceError::TlsCertVerifyFailed,
         _ => NetServiceError::BadProtocol,
     }
 }
@@ -237,12 +242,31 @@ pub struct NetTcpConnectOutcome {
     pub poll_flags: u16,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NetHttpMethod {
+    Get,
+    Put,
+    Post,
+}
+
+impl NetHttpMethod {
+    pub const fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Get => b"GET",
+            Self::Put => b"PUT",
+            Self::Post => b"POST",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetHttpStreamOutcome {
     pub status_code: u16,
     pub server_ip: [u8; 4],
     pub port: u16,
     pub chunked: bool,
+    pub tls: bool,
+    pub peer_cert_sha256: Option<[u8; 32]>,
     pub body: alloc::vec::Vec<u8>,
     pub blake3_digest: [u8; 32],
     pub rtt_ms: u32,
@@ -276,6 +300,7 @@ pub struct NetHttpOutcome {
     pub total_body_seen: usize,
     pub truncated: bool,
     pub chunked: bool,
+    pub tls: bool,
     pub rtt_ms: u32,
 }
 
@@ -1545,7 +1570,8 @@ impl NetServiceSupervisor {
         Ok(rep.result_u32)
     }
 
-    /// 階段 19B-1：基於多槽位 TCP 池之分塊串流 HTTP/1.1 下載器（支援超過單次 SHM 上限之大型 `.lbp` 套件、`chunked` 編碼與增量 BLAKE3 雜湊）
+    /// 階段 19B-1 / 26C-1：基於多槽位 TCP 池之分塊串流 HTTP/1.1 與 TLS 1.3 HTTPS 下載器
+    /// （支援超過單次 SHM 上限之大型 `.lbp` 套件、`chunked` 編碼與增量 BLAKE3 雜湊）
     #[allow(clippy::too_many_arguments)]
     pub fn http_get_streaming<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
         &mut self,
@@ -1557,16 +1583,81 @@ impl NetServiceSupervisor {
         backend: &mut B,
         alloc: &mut A,
     ) -> Result<NetHttpStreamOutcome, NetServiceError> {
+        let cfg = services_net_stack::Tls13ClientConfig::default_client();
+        self.http_get_streaming_with_tls::<H, A, B>(
+            url,
+            max_body_bytes,
+            &cfg,
+            now_ms,
+            polls_per_try,
+            max_retries,
+            backend,
+            alloc,
+        )
+    }
+
+    /// 階段 26C-1：支援指定 `Tls13ClientConfig`（含葉端憑證 SHA-256 釘選）之串流 HTTP/HTTPS 下載器
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_get_streaming_with_tls<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        url: &str,
+        max_body_bytes: usize,
+        tls_cfg: &services_net_stack::Tls13ClientConfig,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetHttpStreamOutcome, NetServiceError> {
+        self.http_request_streaming_with_tls::<H, A, B>(
+            NetHttpMethod::Get,
+            url,
+            None,
+            max_body_bytes,
+            tls_cfg,
+            now_ms,
+            polls_per_try,
+            max_retries,
+            backend,
+            alloc,
+        )
+    }
+
+    /// 階段 26C-2B：支援 GET / PUT / POST 與二進位請求本文之 TLS 1.3 串流 HTTP/HTTPS 傳輸引擎
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_request_streaming_with_tls<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        method: NetHttpMethod,
+        url: &str,
+        req_body: Option<&[u8]>,
+        max_body_bytes: usize,
+        tls_cfg: &services_net_stack::Tls13ClientConfig,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetHttpStreamOutcome, NetServiceError> {
+        use alloc::boxed::Box;
         use alloc::vec::Vec;
+        use services_net_stack::tls13::{
+            Sha256, Tls13Client, Tls13Scratch, TlsError, TlsTransport, HTTPS_DEFAULT_PORT,
+        };
+
         let trimmed = url.trim();
         let no_frag = match trimmed.find('#') {
             Some(idx) => &trimmed[..idx],
             None => trimmed,
         };
-        if no_frag.len() < 8 || !no_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
-            return Err(NetServiceError::InvalidArg);
-        }
-        let rest = &no_frag[7..];
+        let (is_tls, rest, default_port) =
+            if no_frag.len() >= 9 && no_frag.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+                (true, &no_frag[8..], HTTPS_DEFAULT_PORT)
+            } else if no_frag.len() >= 8 && no_frag.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+            {
+                (false, &no_frag[7..], 80u16)
+            } else {
+                return Err(NetServiceError::InvalidArg);
+            };
         if rest.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err(NetServiceError::InvalidArg);
         }
@@ -1589,7 +1680,7 @@ impl NetServiceSupervisor {
                 }
                 (h, p)
             }
-            None => (authority, 80u16),
+            None => (authority, default_port),
         };
         if host.is_empty() || host.len() > 96 {
             return Err(NetServiceError::InvalidArg);
@@ -1608,11 +1699,70 @@ impl NetServiceSupervisor {
             if idx == 4 { Some(out) } else { None }
         }
 
+        struct SupTcpTlsTransport<'a, H: ArchHal, A: FrameAllocator, B: NetNicBackend> {
+            sup: &'a mut NetServiceSupervisor,
+            conn: NetTcpConn,
+            polls_per_try: u32,
+            max_retries: u16,
+            backend: &'a mut B,
+            alloc: &'a mut A,
+            _hal: PhantomData<H>,
+        }
+
+        impl<H: ArchHal, A: FrameAllocator, B: NetNicBackend> TlsTransport
+            for SupTcpTlsTransport<'_, H, A, B>
+        {
+            type Error = NetServiceError;
+
+            fn tls_send_all(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+                let mut off = 0usize;
+                while off < data.len() {
+                    let take = (data.len() - off).min(4096);
+                    self.sup.tcp_send_for_owner::<H, A, B>(
+                        0,
+                        self.conn,
+                        &data[off..off + take],
+                        false,
+                        self.polls_per_try,
+                        self.max_retries,
+                        self.backend,
+                        self.alloc,
+                    )?;
+                    off += take;
+                }
+                Ok(())
+            }
+
+            fn tls_recv(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                let cap = buf.len().min(4096);
+                self.sup
+                    .tcp_recv_for_owner::<H, A, B>(
+                        0,
+                        self.conn,
+                        &mut buf[..cap],
+                        false,
+                        self.polls_per_try,
+                        self.backend,
+                        self.alloc,
+                    )
+                    .map(|o| o.data_len)
+            }
+        }
+
+        fn map_tls_stream_err(e: TlsError<NetServiceError>) -> NetServiceError {
+            match e {
+                TlsError::Transport(ne) => ne,
+                TlsError::CertificateVerifyFailed => NetServiceError::TlsCertVerifyFailed,
+                _ => NetServiceError::TlsFailed,
+            }
+        }
+
         let start_ms = backend.query_info().map(|i| i.now_ms).unwrap_or(now_ms);
         let server_ip = match parse_ipv4_lit(host) {
             Some(ip) => ip,
             None => {
-                self.dns_query_a::<H, A, B>(host, start_ms, polls_per_try, backend, alloc)?.resolved_ipv4
+                self.dns_query_a::<H, A, B>(host, start_ms, polls_per_try, backend, alloc)?
+                    .resolved_ipv4
             }
         };
 
@@ -1630,23 +1780,101 @@ impl NetServiceSupervisor {
             )?
             .conn;
 
-        let mut req_bytes = Vec::with_capacity(128 + path.len() + host.len());
-        req_bytes.extend_from_slice(b"GET ");
+        let mut tls_state: Option<(Tls13Client, Box<Tls13Scratch>)> = None;
+        let mut peer_cert_sha256: Option<[u8; 32]> = None;
+
+        if is_tls {
+            let mut scratch = Box::new(Tls13Scratch::new());
+            let mut seed_raw = [0u8; 32];
+            seed_raw[0..6].copy_from_slice(&self.cached_status().mac);
+            seed_raw[6..10].copy_from_slice(&server_ip);
+            seed_raw[10..12].copy_from_slice(&conn.local_port.to_le_bytes());
+            seed_raw[12..16].copy_from_slice(&conn.handle.to_le_bytes());
+            seed_raw[16..24].copy_from_slice(&start_ms.to_le_bytes());
+            let seed_digest = Sha256::hash(&seed_raw);
+
+            let tls_res = {
+                let mut tr = SupTcpTlsTransport::<H, A, B> {
+                    sup: self,
+                    conn,
+                    polls_per_try,
+                    max_retries,
+                    backend,
+                    alloc,
+                    _hal: PhantomData,
+                };
+                Tls13Client::connect(&mut tr, &mut scratch, host, tls_cfg, &seed_digest, start_ms)
+                    .map_err(map_tls_stream_err)
+            };
+            match tls_res {
+                Ok(client) => {
+                    peer_cert_sha256 = client.peer_leaf_cert_sha256();
+                    tls_state = Some((client, scratch));
+                }
+                Err(e) => {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(e);
+                }
+            }
+        }
+
+        let body_slice = req_body.unwrap_or(&[]);
+        let mut req_bytes = Vec::with_capacity(192 + path.len() + host.len() + body_slice.len());
+        req_bytes.extend_from_slice(method.as_bytes());
+        req_bytes.extend_from_slice(b" ");
         req_bytes.extend_from_slice(path.as_bytes());
         req_bytes.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         req_bytes.extend_from_slice(host.as_bytes());
-        req_bytes.extend_from_slice(b"\r\nUser-Agent: LiberateOS/19B\r\nConnection: close\r\n\r\n");
+        if port != default_port {
+            use core::fmt::Write;
+            let mut pbuf = alloc::string::String::new();
+            let _ = write!(pbuf, ":{}", port);
+            req_bytes.extend_from_slice(pbuf.as_bytes());
+        }
+        req_bytes.extend_from_slice(b"\r\nUser-Agent: LiberateOS/0.1\r\n");
+        if !body_slice.is_empty() || matches!(method, NetHttpMethod::Put | NetHttpMethod::Post) {
+            use core::fmt::Write;
+            let mut cl_buf = alloc::string::String::new();
+            let _ = write!(
+                cl_buf,
+                "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+                body_slice.len()
+            );
+            req_bytes.extend_from_slice(cl_buf.as_bytes());
+        }
+        req_bytes.extend_from_slice(b"Connection: close\r\n\r\n");
+        if !body_slice.is_empty() {
+            req_bytes.extend_from_slice(body_slice);
+        }
 
-        if let Err(e) = self.tcp_send_for_owner::<H, A, B>(
-            0,
-            conn,
-            &req_bytes,
-            false,
-            polls_per_try,
-            max_retries,
-            backend,
-            alloc,
-        ) {
+        let send_res = if let Some((ref mut client, ref mut scratch)) = tls_state {
+            let mut tr = SupTcpTlsTransport::<H, A, B> {
+                sup: self,
+                conn,
+                polls_per_try,
+                max_retries,
+                backend,
+                alloc,
+                _hal: PhantomData,
+            };
+            client
+                .send_all(&mut tr, scratch, &req_bytes)
+                .map_err(map_tls_stream_err)
+        } else {
+            self.tcp_send_for_owner::<H, A, B>(
+                0,
+                conn,
+                &req_bytes,
+                false,
+                polls_per_try,
+                max_retries,
+                backend,
+                alloc,
+            )
+            .map(|_| ())
+        };
+        if let Err(e) = send_res {
             let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
             return Err(e);
         }
@@ -1661,22 +1889,39 @@ impl NetServiceSupervisor {
                 let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
                 return Err(NetServiceError::HttpBadResponse);
             }
-            match self.tcp_recv_for_owner::<H, A, B>(
-                0,
-                conn,
-                &mut rx_chunk,
-                false,
-                polls_per_try,
-                backend,
-                alloc,
-            ) {
-                Ok(out) => {
-                    if out.data_len == 0 {
-                        let _ = self
-                            .tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
-                        return Err(NetServiceError::HttpBadResponse);
-                    }
-                    hdr_buf.extend_from_slice(&rx_chunk[..out.data_len]);
+            let recv_n = if let Some((ref mut client, ref mut scratch)) = tls_state {
+                let mut tr = SupTcpTlsTransport::<H, A, B> {
+                    sup: self,
+                    conn,
+                    polls_per_try,
+                    max_retries,
+                    backend,
+                    alloc,
+                    _hal: PhantomData,
+                };
+                client
+                    .recv(&mut tr, scratch, &mut rx_chunk)
+                    .map_err(map_tls_stream_err)
+            } else {
+                self.tcp_recv_for_owner::<H, A, B>(
+                    0,
+                    conn,
+                    &mut rx_chunk,
+                    false,
+                    polls_per_try,
+                    backend,
+                    alloc,
+                )
+                .map(|o| o.data_len)
+            };
+            match recv_n {
+                Ok(0) => {
+                    let _ =
+                        self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
+                    return Err(NetServiceError::HttpBadResponse);
+                }
+                Ok(n) => {
+                    hdr_buf.extend_from_slice(&rx_chunk[..n]);
                 }
                 Err(e) => {
                     let _ =
@@ -1711,7 +1956,11 @@ impl NetServiceSupervisor {
             }
         };
 
-        let mut content_length: Option<usize> = None;
+        let mut content_length: Option<usize> = if status_code == 204 || status_code == 304 {
+            Some(0)
+        } else {
+            None
+        };
         let mut is_chunked = false;
         for line in lines {
             if let Some(colon) = line.find(':') {
@@ -1883,9 +2132,13 @@ impl NetServiceSupervisor {
         let initial_body = &hdr_buf[hdr_end + 4..];
         if !initial_body.is_empty() {
             if is_chunked {
-                if let Err(e) =
-                    feed_chunked_bytes(&mut cphase, initial_body, &mut body, &mut hasher, max_body_bytes)
-                {
+                if let Err(e) = feed_chunked_bytes(
+                    &mut cphase,
+                    initial_body,
+                    &mut body,
+                    &mut hasher,
+                    max_body_bytes,
+                ) {
                     let _ =
                         self.tcp_close_for_owner::<H, A, B>(0, conn, true, 16, 1, backend, alloc);
                     return Err(e);
@@ -1914,34 +2167,52 @@ impl NetServiceSupervisor {
                 }
             }
 
-            match self.tcp_recv_for_owner::<H, A, B>(
-                0,
-                conn,
-                &mut rx_chunk,
-                false,
-                polls_per_try,
-                backend,
-                alloc,
-            ) {
-                Ok(out) => {
-                    if out.data_len == 0 {
-                        if is_chunked && cphase != ChunkPhase::Done {
+            let recv_n = if let Some((ref mut client, ref mut scratch)) = tls_state {
+                let mut tr = SupTcpTlsTransport::<H, A, B> {
+                    sup: self,
+                    conn,
+                    polls_per_try,
+                    max_retries,
+                    backend,
+                    alloc,
+                    _hal: PhantomData,
+                };
+                client
+                    .recv(&mut tr, scratch, &mut rx_chunk)
+                    .map_err(map_tls_stream_err)
+            } else {
+                self.tcp_recv_for_owner::<H, A, B>(
+                    0,
+                    conn,
+                    &mut rx_chunk,
+                    false,
+                    polls_per_try,
+                    backend,
+                    alloc,
+                )
+                .map(|o| o.data_len)
+            };
+
+            match recv_n {
+                Ok(0) => {
+                    if is_chunked && cphase != ChunkPhase::Done {
+                        let _ = self.tcp_close_for_owner::<H, A, B>(
+                            0, conn, true, 16, 1, backend, alloc,
+                        );
+                        return Err(NetServiceError::HttpBadResponse);
+                    }
+                    if let Some(cl) = content_length {
+                        if body.len() < cl {
                             let _ = self.tcp_close_for_owner::<H, A, B>(
                                 0, conn, true, 16, 1, backend, alloc,
                             );
                             return Err(NetServiceError::HttpBadResponse);
                         }
-                        if let Some(cl) = content_length {
-                            if body.len() < cl {
-                                let _ = self.tcp_close_for_owner::<H, A, B>(
-                                    0, conn, true, 16, 1, backend, alloc,
-                                );
-                                return Err(NetServiceError::HttpBadResponse);
-                            }
-                        }
-                        break;
                     }
-                    let slice = &rx_chunk[..out.data_len];
+                    break;
+                }
+                Ok(n) => {
+                    let slice = &rx_chunk[..n];
                     if is_chunked {
                         if let Err(e) = feed_chunked_bytes(
                             &mut cphase,
@@ -1978,6 +2249,19 @@ impl NetServiceSupervisor {
             }
         }
 
+        if let Some((ref mut client, ref mut scratch)) = tls_state {
+            let mut tr = SupTcpTlsTransport::<H, A, B> {
+                sup: self,
+                conn,
+                polls_per_try,
+                max_retries,
+                backend,
+                alloc,
+                _hal: PhantomData,
+            };
+            client.send_close_notify(&mut tr, scratch);
+        }
+
         let _ = self.tcp_close_for_owner::<H, A, B>(0, conn, false, 64, 2, backend, alloc);
         let end_ms = backend.query_info().map(|i| i.now_ms).unwrap_or(start_ms);
         let blake3_digest = hasher.finalize();
@@ -1987,6 +2271,8 @@ impl NetServiceSupervisor {
             server_ip,
             port,
             chunked: is_chunked,
+            tls: is_tls,
+            peer_cert_sha256,
             body,
             blake3_digest,
             rtt_ms: end_ms.saturating_sub(start_ms) as u32,
@@ -2036,6 +2322,7 @@ impl NetServiceSupervisor {
             total_body_seen: rep.max_out_len as usize,
             truncated: (rep.flags & 1) != 0,
             chunked: (rep.flags & 2) != 0,
+            tls: (rep.flags & NET_RPC_FLAG_HTTP_TLS) != 0,
             rtt_ms: rep.rtt_ms,
         })
     }

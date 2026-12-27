@@ -634,6 +634,16 @@ fn collect_font_modules(hhdm_offset: usize) -> ([BootFontModule; 4], usize) {
     (out, count)
 }
 
+fn is_recovery_img_module(path_bytes: &[u8]) -> bool {
+    let Ok(s) = core::str::from_utf8(path_bytes) else {
+        return false;
+    };
+    let Some(leaf) = s.trim().rsplit(['/', ':']).next() else {
+        return false;
+    };
+    leaf.eq_ignore_ascii_case("recovery.img")
+}
+
 fn extract_lbp_leaf_filename(path_bytes: &[u8]) -> Option<&str> {
     let s = core::str::from_utf8(path_bytes).ok()?.trim();
     let leaf = s.rsplit(['/', ':']).next()?;
@@ -680,9 +690,15 @@ fn collect_and_register_package_modules(hhdm_offset: usize) -> usize {
             path_len += 1;
         }
         let path_bytes = unsafe { core::slice::from_raw_parts(f.path, path_len) };
-        let Some(leaf_name) = extract_lbp_leaf_filename(path_bytes) else {
-            continue;
+        let is_rec_img = is_recovery_img_module(path_bytes);
+        let leaf_lbp = if is_rec_img {
+            None
+        } else {
+            extract_lbp_leaf_filename(path_bytes)
         };
+        if !is_rec_img && leaf_lbp.is_none() {
+            continue;
+        }
         let len = f.size as usize;
         let addr_val = f.address as usize;
         let virt = if addr_val >= hhdm_offset {
@@ -695,8 +711,14 @@ fn collect_and_register_package_modules(hhdm_offset: usize) -> usize {
         }
         // SAFETY: Limine 保證載入之 boot module 記憶體於整個核心生命週期有效且唯讀（且已標為 KernelAndModules）
         let slice: &'static [u8] = unsafe { core::slice::from_raw_parts(virt as *const u8, len) };
-        if kernel_core::register_boot_lbp_module(leaf_name, slice) {
-            staged += 1;
+        if is_rec_img {
+            if kernel_core::register_boot_recovery_image(slice).is_ok() {
+                staged += 1;
+            }
+        } else if let Some(leaf_name) = leaf_lbp {
+            if kernel_core::register_boot_lbp_module(leaf_name, slice) {
+                staged += 1;
+            }
         }
     }
     staged

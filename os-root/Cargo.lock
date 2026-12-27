@@ -42,6 +42,7 @@ dependencies = [
  "services-drv-virtio-net",
  "services-font",
  "services-i18n",
+ "services-net-stack",
  "services-vfs-server",
  "services-virtio-core",
 ]
