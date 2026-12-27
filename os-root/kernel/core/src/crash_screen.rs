@@ -148,6 +148,12 @@ pub fn mark_boot_stage_completed() {
     RECOVERY_BOOT_ARMED.store(false, Ordering::Release);
 }
 
+/// 作業系統級軟重啟時重置啟動階段標記
+#[inline]
+pub fn reset_boot_stage_for_warm_restart() {
+    BOOT_STAGE_ACTIVE.store(true, Ordering::Release);
+}
+
 #[inline]
 pub fn is_boot_stage_active() -> bool {
     BOOT_STAGE_ACTIVE.load(Ordering::Acquire)

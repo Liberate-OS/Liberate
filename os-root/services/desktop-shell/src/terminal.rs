@@ -386,6 +386,8 @@ pub struct TerminalState {
     cwd_len: usize,
     pending_vfs_req: Option<VfsShellRequest>,
     pending_crash_test: Option<u8>,
+    pending_recovery_reboot: bool,
+    pending_hard_reboot: bool,
     secret_mode: SecretPromptMode,
     secret_buf: [u8; 48],
     secret_len: usize,
@@ -421,6 +423,8 @@ impl TerminalState {
             cwd_len: 1,
             pending_vfs_req: None,
             pending_crash_test: None,
+            pending_recovery_reboot: false,
+            pending_hard_reboot: false,
             secret_mode: SecretPromptMode::None,
             secret_buf: [0u8; 48],
             secret_len: 0,
@@ -456,6 +460,20 @@ impl TerminalState {
     #[inline]
     pub fn take_pending_crash_test(&mut self) -> Option<u8> {
         self.pending_crash_test.take()
+    }
+
+    #[inline]
+    pub fn take_pending_recovery_reboot(&mut self) -> bool {
+        let v = self.pending_recovery_reboot;
+        self.pending_recovery_reboot = false;
+        v
+    }
+
+    #[inline]
+    pub fn take_pending_hard_reboot(&mut self) -> bool {
+        let v = self.pending_hard_reboot;
+        self.pending_hard_reboot = false;
+        v
     }
 
     pub fn take_pending_vfs_request(&mut self) -> Option<VfsShellRequest> {
@@ -991,7 +1009,22 @@ impl TerminalState {
                 TerminalKeyOutcome::Redraw
             }
             "reboot" => {
-                self.push_text(TermLineTone::Accent, "Restarting Liberate (flushing disk)...");
+                let arg = rest.trim();
+                if matches!(arg, "recovery" | "setup" | "repair") {
+                    self.push_text(
+                        TermLineTone::Accent,
+                        "Restarting into Liberate Setup & Repair (flushing disk)...",
+                    );
+                    self.pending_recovery_reboot = true;
+                } else if matches!(arg, "--hard" | "-f" | "firmware") {
+                    self.push_text(
+                        TermLineTone::Accent,
+                        "Requesting hardware cold reset (flushing disk)...",
+                    );
+                    self.pending_hard_reboot = true;
+                } else {
+                    self.push_text(TermLineTone::Accent, "Restarting Liberate (flushing disk)...");
+                }
                 TerminalKeyOutcome::RedrawAndReboot
             }
             "poweroff" | "shutdown" => {

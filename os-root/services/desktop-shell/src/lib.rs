@@ -1326,6 +1326,8 @@ pub struct LiberateDesktopShell {
     security_ui: security_ui::SecurityAndIdentityUi,
     pending_power_action: ShellPowerAction,
     pending_crash_test: Option<u8>,
+    pending_recovery_reboot: bool,
+    pending_hard_reboot: bool,
     wall_clock_unix_secs: u64,
     tz_offset_min: i16,
     clock_use_24h: bool,
@@ -1486,6 +1488,8 @@ impl LiberateDesktopShell {
             security_ui: security_ui::SecurityAndIdentityUi::new(),
             pending_power_action: ShellPowerAction::None,
             pending_crash_test: None,
+            pending_recovery_reboot: false,
+            pending_hard_reboot: false,
             wall_clock_unix_secs: 0,
             tz_offset_min: 480,
             clock_use_24h: false,
@@ -1810,6 +1814,12 @@ impl LiberateDesktopShell {
         }
         if let Some(mode) = self.terminals[self.active_term_slot].take_pending_crash_test() {
             self.pending_crash_test = Some(mode);
+        }
+        if self.terminals[self.active_term_slot].take_pending_recovery_reboot() {
+            self.pending_recovery_reboot = true;
+        }
+        if self.terminals[self.active_term_slot].take_pending_hard_reboot() {
+            self.pending_hard_reboot = true;
         }
     }
 
@@ -8269,6 +8279,20 @@ impl LiberateDesktopShell {
     #[inline]
     pub fn take_crash_test_request(&mut self) -> Option<u8> {
         self.pending_crash_test.take()
+    }
+
+    #[inline]
+    pub fn take_recovery_reboot_request(&mut self) -> bool {
+        let v = self.pending_recovery_reboot;
+        self.pending_recovery_reboot = false;
+        v
+    }
+
+    #[inline]
+    pub fn take_hard_reboot_request(&mut self) -> bool {
+        let v = self.pending_hard_reboot;
+        self.pending_hard_reboot = false;
+        v
     }
 
     #[inline]

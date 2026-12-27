@@ -12,11 +12,49 @@ use crate::virtio_gpu::{
     live_gpu_dimensions, live_gpu_is_active, present_scene_to_live_virtio_gpu,
 };
 use abi::branding::{RgbColor, RgbaColor};
+use abi::ipc_proto::InputEventMsg;
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_hal::ArchHal;
 use services_compositor::{measure_text_width, DirtyRegionSet, Rect, SceneBuilder};
 use services_i18n::LocaleId;
 
 const XP_BLACK: RgbColor = RgbColor::rgb(0x00, 0x00, 0x00);
+
+static BOOT_F8_RECOVERY_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 讀取並清除開機期間是否曾按下 F8 進入安裝及修復工具
+#[inline]
+pub fn take_boot_f8_recovery_requested() -> bool {
+    BOOT_F8_RECOVERY_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// 供單元測試模擬開機期間按下 F8
+#[inline]
+pub fn request_boot_f8_recovery() {
+    BOOT_F8_RECOVERY_REQUESTED.store(true, Ordering::Release);
+}
+
+fn poll_f8_during_boot_splash<H: ArchHal>() -> bool {
+    let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 16];
+    let n = crate::virtio_bus::poll_all_live_virtio_inputs::<H>((0, 0), &mut msgs);
+    for msg in &msgs[..n] {
+        if let InputEventMsg::KeyInput {
+            keycode,
+            pressed: true,
+            ..
+        } = *msg
+        {
+            if keycode == recovery_repair_wizard::KEY_F8 {
+                BOOT_F8_RECOVERY_REQUESTED.store(true, Ordering::Release);
+                H::debug_write_str(
+                    "[RECOVERY] F8 detected during startup; opening Liberate Setup & Repair.\n",
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
 
 // Windows XP 經典膠囊槽與固定離散格網（15 個獨立槽位，每次跳動精準前進 1 格）
 const TRACK_W: u32 = 220;
@@ -193,7 +231,11 @@ pub fn render_xp_boot_splash_frame<H: ArchHal>(step: u32, full_screen: bool) -> 
 /// 進入桌面主迴圈前播放經典逐格跳動進度動畫（95ms／格，完整走過一輪 19 拍約 1.8 秒）
 #[inline(never)]
 pub fn play_xp_boot_splash_transition<H: ArchHal>() {
+    let _ = poll_f8_during_boot_splash::<H>();
     if !render_xp_boot_splash_frame::<H>(0, true) {
+        return;
+    }
+    if BOOT_F8_RECOVERY_REQUESTED.load(Ordering::Acquire) {
         return;
     }
 
@@ -203,8 +245,14 @@ pub fn play_xp_boot_splash_transition<H: ArchHal>() {
             let t0 = monotonic_micros();
             let mut spins = 0u32;
             while monotonic_micros().saturating_sub(t0) < 95_000 && spins < 6_000_000 {
+                if (spins & 0x0FFF) == 0 && poll_f8_during_boot_splash::<H>() {
+                    return;
+                }
                 core::hint::spin_loop();
                 spins += 1;
+            }
+            if poll_f8_during_boot_splash::<H>() {
+                return;
             }
             let _ = render_xp_boot_splash_frame::<H>(step, false);
         }

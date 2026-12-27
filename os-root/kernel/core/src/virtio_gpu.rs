@@ -848,6 +848,46 @@ pub fn live_gpu_is_active() -> bool {
     LIVE_VIRTIO_GPU.lock().is_some()
 }
 
+/// 將 VirtIO-GPU Queue 0 與常駐 `.bss` 顯存重新綁回微核心
+/// （供作業系統級軟重啟播放開機進度畫面及安全關機後備畫面使用，零額外實體頁分配）
+#[inline(never)]
+pub fn rebind_live_virtio_gpu_to_kernel<H: ArchHal>() -> bool {
+    let mut gpu_slot = LIVE_VIRTIO_GPU.lock();
+    let backing = LIVE_GPU_BACKING.lock();
+    let Some(ref mut bound) = *gpu_slot else {
+        return false;
+    };
+    let ext_count = backing.extent_count;
+    if ext_count == 0 || ext_count > MAX_GPU_EXTENTS {
+        return false;
+    }
+    let ctrl_pa = bound.ctrl_dma_phys;
+    bound.driver = VirtioGpuDriver::new();
+    let init_ok = H::with_phys_frame_mut(ctrl_pa, 12, |slice| {
+        let Ok(page_arr) = <&mut [u8; 4096]>::try_from(slice) else {
+            return false;
+        };
+        page_arr.fill(0);
+        bound.driver.init_device(&mut bound.transport, page_arr, ctrl_pa).is_ok()
+    })
+    .unwrap_or(false);
+    if !init_ok {
+        return false;
+    }
+    gpu_setup_2d_scanout_nonreentrant::<H, KernelVirtioTransport>(
+        &mut bound.driver,
+        &mut bound.transport,
+        ctrl_pa,
+        bound.scanout_id,
+        bound.resource_id,
+        bound.width,
+        bound.height,
+        &backing.extents[..ext_count],
+        GPU_SYNC_POLL_LIMIT,
+    )
+    .is_ok()
+}
+
 pub fn live_gpu_dimensions() -> Option<(u32, u32)> {
     LIVE_VIRTIO_GPU.lock().as_ref().map(|g| (g.width, g.height))
 }

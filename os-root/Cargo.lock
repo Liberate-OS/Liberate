@@ -31,6 +31,8 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "kernel-hal",
+ "recovery-help-browser",
+ "recovery-repair-wizard",
  "services-compositor",
  "services-crypto-kms",
  "services-desktop-shell",
@@ -56,6 +58,30 @@ name = "limine"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29363c0f37e66e18575fadf7141c56ee7ea04ae5fecbeb25eff303f77af203a9"
+
+[[package]]
+name = "recovery-help-browser"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "services-compositor",
+ "services-font",
+ "services-i18n",
+ "services-ui-kit",
+]
+
+[[package]]
+name = "recovery-repair-wizard"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "recovery-help-browser",
+ "services-compositor",
+ "services-font",
+ "services-i18n",
+ "services-ui-kit",
+ "services-vfs-server",
+]
 
 [[package]]
 name = "services-compositor"

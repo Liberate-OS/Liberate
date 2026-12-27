@@ -19,6 +19,8 @@ members = [
     "services/drv-virtio-net",
     "services/net-stack",
     "services/crypto-kms",
+    "recovery-env/help-browser",
+    "recovery-env/repair-wizard",
 ]
 
 [workspace.package]

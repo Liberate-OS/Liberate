@@ -3950,6 +3950,18 @@ impl UserWindowProcessManager {
     }
 
     /// 完整終止並 100% 回收指定視窗行程之頁表、VMAR 與全部實體頁（供關閉視窗或 Crash 隔離使用）
+    /// 終止所有執行中之用戶態視窗行程並回收其頁表與實體頁（供作業系統級軟重啟使用）
+    pub fn shutdown_all_and_reclaim<H: ArchHal, A: FrameAllocator>(
+        &mut self,
+        alloc: &mut A,
+    ) -> usize {
+        let mut reclaimed = 0usize;
+        for slot_idx in 0..self.procs.len() {
+            reclaimed += self.reclaim_slot::<H, A>(slot_idx, alloc);
+        }
+        reclaimed
+    }
+
     pub fn terminate_and_reclaim<H: ArchHal, A: FrameAllocator>(
         &mut self,
         window_id: u32,

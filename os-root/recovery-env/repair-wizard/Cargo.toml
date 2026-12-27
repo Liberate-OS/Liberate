@@ -1,0 +1,14 @@
+[package]
+name = "recovery-repair-wizard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+services-compositor = { path = "../../services/compositor" }
+services-font = { path = "../../services/font" }
+services-i18n = { path = "../../services/i18n" }
+services-ui-kit = { path = "../../services/ui-kit" }
+services-vfs-server = { path = "../../services/vfs-server" }
+recovery-help-browser = { path = "../help-browser" }

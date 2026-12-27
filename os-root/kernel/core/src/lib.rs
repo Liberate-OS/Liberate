@@ -626,11 +626,19 @@ pub fn kernel_main<H: ArchHal>(handoff: &BootHandOff<'_>) -> ! {
     crash_screen::install_fatal_trap_hook::<H>();
     kernel_bootstrap_once::<H>(handoff);
     // 所有開機自檢與 [READY] 訊息輸出完畢後，正式由合成器接管顯存刷出純淨無殘留 Log 之 Liberate 桌面
-    boot_splash::play_xp_boot_splash_transition::<H>();
-    let _ = shell_boot::init_live_liberate_desktop_in_bss::<H>(handoff);
     loop {
-        shell_boot::tick_live_liberate_desktop_in_bss::<H>();
-        core::hint::spin_loop();
+        boot_splash::play_xp_boot_splash_transition::<H>();
+        let _ = shell_boot::init_live_liberate_desktop_in_bss::<H>(handoff);
+        loop {
+            shell_boot::tick_live_liberate_desktop_in_bss::<H>();
+            if shell_boot::take_pending_warm_os_restart() {
+                H::debug_write_str(
+                    "[POWER] Warm OS restart — reloading Liberate boot splash & session...\n",
+                );
+                break;
+            }
+            core::hint::spin_loop();
+        }
     }
 }
 

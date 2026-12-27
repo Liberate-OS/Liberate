@@ -342,6 +342,12 @@ pub struct LiveDesktopSession {
     pub session_mgr: crate::session_mgr::SessionManager,
     parked_desktop_workspaces:
         alloc::vec::Vec<([u8; 16], services_desktop_shell::ParkedDesktopWorkspace)>,
+    recovery_wizard:
+        Option<alloc::boxed::Box<recovery_repair_wizard::RepairWizardState>>,
+    recovery_screen_dims: (u32, u32),
+    recovery_shift_down: bool,
+    recovery_snapshot_seeded: bool,
+    pending_warm_os_restart: bool,
 }
 
 pub const MAX_BOOT_LBP_MODULES: usize = 16;
@@ -8276,11 +8282,697 @@ impl LiveDesktopSession {
                 return;
             }
         }
+        let _ = crate::virtio_gpu::rebind_live_virtio_gpu_to_kernel::<H>();
         let _ = crate::boot_splash::render_safe_power_off_frame::<H>(locale);
+    }
+
+
+    /// 是否已排程作業系統級軟重啟
+    #[inline]
+    pub const fn is_warm_os_restart_scheduled(&self) -> bool {
+        self.pending_warm_os_restart
+    }
+
+    /// 執行 Windows 95 式作業系統級軟重啟前之 VirtIO-GPU 核心佇列重綁與全數用戶態頁框回收
+    #[inline(never)]
+    pub fn teardown_for_warm_os_restart<H: ArchHal>(&mut self) {
+        self.flush_persisted_if_dirty::<H>();
+
+        // 先將 VirtIO-GPU 硬體佇列重綁回核心，再釋放 sys-gpud 共享記憶體頁至 PMM
+        if self.use_virtio_gpu && live_gpu_is_active() {
+            let _ = crate::virtio_gpu::rebind_live_virtio_gpu_to_kernel::<H>();
+        }
+
+        if has_global_pmm() {
+            let mut pmm_alloc = GlobalPmmFrameAlloc::<H>::new();
+            let _ = self.sandbox_mgr.shutdown_all_and_reclaim::<H, _>(&mut pmm_alloc);
+            let _ = self.vfs_sup.shutdown_and_free_all::<H, _>(&mut pmm_alloc);
+            let _ = self.net_sup.shutdown_and_free_all::<H, _>(&mut pmm_alloc);
+            let _ = self.kms_sup.shutdown_and_free_all::<H, _>(&mut pmm_alloc);
+            let _ = self.gpu_sup.shutdown_and_free_all::<H, _>(&mut pmm_alloc);
+        }
+        self.gpu_sup_scanout_bound = false;
+        self.gpu_sup_boot_attempted = false;
+        self.vfs_sup_boot_attempted = false;
+        self.net_sup_boot_attempted = false;
+        self.kms_sup_boot_attempted = false;
+        self.lbfs_mounted = false;
+
+        // 清空殘留按鍵／滑鼠放開事件，令緊接播放之開機進度畫面只接收新按下之 F8
+        let mut drain = [InputEventMsg::PointerMove { x: 0, y: 0 }; 32];
+        for _ in 0..4 {
+            if poll_all_live_virtio_inputs::<H>((0, 0), &mut drain) == 0 {
+                break;
+            }
+        }
+        let _ = crate::boot_splash::take_boot_f8_recovery_requested();
+        crate::crash_screen::reset_boot_stage_for_warm_restart();
+    }
+
+    /// 檢查目前工作階段是否處於「Liberate 安裝及修復工具」畫面
+    #[inline]
+    pub fn is_in_recovery_mode(&self) -> bool {
+        self.recovery_wizard.is_some()
+    }
+
+    /// 取得目前「Liberate 安裝及修復工具」狀態唯讀參考（供整合測試與狀態查詢）
+    #[inline]
+    pub fn recovery_wizard_state(&self) -> Option<&recovery_repair_wizard::RepairWizardState> {
+        self.recovery_wizard.as_deref()
+    }
+
+    fn refresh_recovery_disk_probe_with_dev<D: BlockDeviceIo>(
+        &mut self,
+        wiz: &mut recovery_repair_wizard::RepairWizardState,
+        dev: &mut D,
+    ) {
+        self.disk_sectors = dev.capacity_sectors();
+        let mut adapter = LbfsBlkAdapter(dev);
+        let summary = recovery_repair_wizard::probe_disk_status(&mut adapter, &mut self.lbfs);
+        wiz.update_disk_probe(summary);
+    }
+
+    fn shutdown_vfsd_for_recovery_disk_mutation<H: ArchHal>(&mut self) {
+        if self.vfs_sup.is_online() && has_global_pmm() {
+            let mut pmm_alloc = GlobalPmmFrameAlloc::<H>::new();
+            let _ = self.vfs_sup.shutdown_and_free_all::<H, _>(&mut pmm_alloc);
+        }
+        self.vfs_sup_boot_attempted = false;
+        self.lbfs_mounted = false;
+        self.boot_pkgs_synced = false;
+        self.lbfs_bins_seeded = false;
+    }
+
+    fn seed_staged_packages_into_volume<D: services_vfs_server::LbfsBlockDevice>(
+        vol: &mut LbfsVolume,
+        dev: &mut D,
+        now_s: u64,
+    ) -> Result<usize, services_vfs_server::LbfsError> {
+        let mut fixed = 0usize;
+        let _ = vol.ensure_default_app_manifests(dev, now_s);
+        let (mods, mod_cnt) = *BOOT_LBP_MODULES.lock();
+        if mod_cnt > 0 {
+            if vol.stat("/apps").is_err() {
+                vol.mkdir(dev, "/apps", now_s)?;
+                fixed += 1;
+            }
+            if vol.stat("/apps/pkgs").is_err() {
+                vol.mkdir(dev, "/apps/pkgs", now_s)?;
+                fixed += 1;
+            }
+            for m in &mods[..mod_cnt] {
+                let fname = m.name_str();
+                if fname.is_empty() || m.bytes.len() < 32 || fname.starts_with("sys-") {
+                    continue;
+                }
+                let dst = alloc::format!("/apps/pkgs/{}", fname);
+                let need_write = match vol.stat(&dst) {
+                    Ok(st) => {
+                        st.kind != services_vfs_server::NodeKind::File
+                            || (st.size_bytes as usize) != m.bytes.len()
+                    }
+                    Err(_) => true,
+                };
+                if need_write {
+                    vol.write_file_with_flags(
+                        dev,
+                        &dst,
+                        m.bytes,
+                        services_vfs_server::INODE_FLAG_PACKAGE,
+                        now_s,
+                    )?;
+                    fixed += 1;
+                }
+            }
+        }
+        Ok(fixed)
+    }
+
+    fn save_clean_boot_snapshot_anchor_if_needed<H: ArchHal, D: BlockDeviceIo>(
+        &mut self,
+        dev: &mut D,
+    ) {
+        if self.recovery_snapshot_seeded
+            || self.recovery_wizard.is_some()
+            || self.persisted.mdm_locked
+            || self.persisted.pending_recovery_boot
+            || self.persisted.boot_fail_streak > 0
+        {
+            return;
+        }
+        if dev.capacity_sectors() <= recovery_repair_wizard::SNAPSHOT_ANCHOR_LBA {
+            return;
+        }
+        const SNAPSHOT_PRINCIPAL: [u8; 16] = *b"LB-RECOVERY-SNAP";
+        let mut clean_rec = self.capture_active_user_profile_record();
+        clean_rec.boot_fail_streak = 0;
+        clean_rec.pending_recovery_boot = false;
+        let sealed = clean_rec.seal_user_profile_bytes(&self.active_volume_key, &SNAPSHOT_PRINCIPAL);
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        let mut adapter = LbfsBlkAdapter(dev);
+        if recovery_repair_wizard::save_recovery_snapshot_anchor(&mut adapter, now_s, &sealed).is_ok() {
+            self.recovery_snapshot_seeded = true;
+        }
+    }
+
+    /// 切換進入「Liberate 安裝及修復工具」圖形環境
+    #[inline(never)]
+    pub fn enter_recovery_mode<H: ArchHal>(
+        &mut self,
+        reason: recovery_repair_wizard::RecoveryEntryReason,
+    ) {
+        if let Some(dims) = crate::crash_screen::probe_crash_display_dims() {
+            self.recovery_screen_dims = dims;
+        }
+        let (w, h) = self.recovery_screen_dims;
+        let locale = self.shell.language_profile().written;
+        let mut wiz = alloc::boxed::Box::new(recovery_repair_wizard::RepairWizardState::new(
+            w,
+            h,
+            locale,
+            reason,
+        ));
+        wiz.set_visual_effects(self.shell.visual_effects());
+        self.last_frame_us = 0;
+        if live_blk_capacity_sectors() > 0 {
+            let mut live_dev = LiveVirtioBlkIo::<H>::new();
+            self.refresh_recovery_disk_probe_with_dev(&mut wiz, &mut live_dev);
+        }
+        self.recovery_wizard = Some(wiz);
+        self.recovery_shift_down = false;
+        self.dirty.mark_full();
+    }
+
+    /// 離開安裝及修復工具並返回正常 Liberate 桌面（自動重新同步檔案系統與語言設定）
+    #[inline(never)]
+    pub fn exit_recovery_mode_to_desktop<H: ArchHal>(&mut self) {
+        if let Some(wiz) = self.recovery_wizard.take() {
+            let mut lp = self.shell.language_profile();
+            if lp.written != wiz.locale() {
+                lp.written = wiz.locale();
+                self.shell.set_language_profile(lp, &mut self.dirty);
+                self.persisted.lang_profile = lp;
+            }
+        }
+        self.persisted.boot_fail_streak = 0;
+        self.persisted.pending_recovery_boot = false;
+        self.persist_dirty = true;
+        self.flush_persisted_if_dirty::<H>();
+        self.lbfs_mounted = false;
+        self.boot_pkgs_synced = false;
+        self.lbfs_bins_seeded = false;
+        self.dirty.mark_full();
+    }
+
+    /// 於給定區塊裝置上執行單一「Liberate 安裝及修復工具」指令（供實機 VirtIO-Blk 與單元測試共用）
+    #[inline(never)]
+    pub fn execute_recovery_command_on_device<H: ArchHal, D: BlockDeviceIo>(
+        &mut self,
+        wiz: &mut recovery_repair_wizard::RepairWizardState,
+        cmd: recovery_repair_wizard::WizardCommand,
+        dev: &mut D,
+    ) {
+        use recovery_repair_wizard::WizardCommand;
+        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+        match cmd {
+            WizardCommand::None | WizardCommand::Redraw => {}
+            WizardCommand::ExecuteDataRestore => {
+                const SNAPSHOT_PRINCIPAL: [u8; 16] = *b"LB-RECOVERY-SNAP";
+                let mut raw = [0u8; recovery_repair_wizard::MAX_SNAPSHOT_PAYLOAD_BYTES];
+                let mut restored = None;
+                {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    if let Ok(Some((_ts, len))) =
+                        recovery_repair_wizard::load_recovery_snapshot_anchor(&mut adapter, &mut raw)
+                    {
+                        restored = PersistedSystemRecord::unseal_user_profile_bytes(
+                            &raw[..len],
+                            &self.active_volume_key,
+                            &SNAPSHOT_PRINCIPAL,
+                        );
+                    }
+                }
+                let mut rec = restored.unwrap_or_else(|| {
+                    let mut d = PersistedSystemRecord::new_defaults();
+                    d.lang_profile.written = wiz.locale();
+                    d
+                });
+                rec.boot_fail_streak = 0;
+                rec.pending_recovery_boot = false;
+                rec.mdm_locked = false;
+                self.apply_persisted_record(rec);
+                self.persist_dirty = true;
+                if dev.capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
+                    let _ = commit_record_atomic_to_disk(
+                        dev,
+                        &self.active_volume_key,
+                        &self.persisted,
+                        &[],
+                    );
+                    self.persist_dirty = false;
+                }
+                wiz.set_locale(self.shell.language_profile().written);
+                self.refresh_recovery_disk_probe_with_dev(wiz, dev);
+                wiz.notify_restore_completed();
+            }
+            WizardCommand::ExecuteAutoRepair => {
+                self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                let res = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    recovery_repair_wizard::perform_auto_system_repair(
+                        &mut adapter,
+                        &mut self.lbfs,
+                        now_s,
+                        |vol, d, ts| Self::seed_staged_packages_into_volume(vol, d, ts),
+                    )
+                };
+                match res {
+                    Ok(fixed) => {
+                        self.persisted.boot_fail_streak = 0;
+                        self.persisted.pending_recovery_boot = false;
+                        self.persist_dirty = true;
+                        self.refresh_recovery_disk_probe_with_dev(wiz, dev);
+                        wiz.notify_repair_completed(fixed);
+                    }
+                    Err(e) => wiz.notify_disk_error(e),
+                }
+            }
+            WizardCommand::ExecuteInstall(strategy) => {
+                let was_blank = wiz.disk_summary().is_blank_or_unformatted();
+                self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                let res = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    recovery_repair_wizard::perform_install_liberate(
+                        &mut adapter,
+                        &mut self.lbfs,
+                        strategy,
+                        now_s,
+                        |vol, d, ts| Self::seed_staged_packages_into_volume(vol, d, ts),
+                    )
+                };
+                match res {
+                    Ok(_) => {
+                        self.persisted.boot_fail_streak = 0;
+                        self.persisted.pending_recovery_boot = false;
+                        self.persisted.lang_profile.written = wiz.locale();
+                        if dev.capacity_sectors() >= MIN_PERSIST_DISK_SECTORS {
+                            let _ = commit_record_atomic_to_disk(
+                                dev,
+                                &self.active_volume_key,
+                                &self.persisted,
+                                &[],
+                            );
+                        }
+                        self.recovery_snapshot_seeded = false;
+                        self.save_clean_boot_snapshot_anchor_if_needed::<H, D>(dev);
+                        self.refresh_recovery_disk_probe_with_dev(wiz, dev);
+                        wiz.notify_install_completed(was_blank, strategy);
+                    }
+                    Err(e) => wiz.notify_disk_error(e),
+                }
+            }
+            WizardCommand::ExecuteDiskCheckAndRepair => {
+                self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                let res = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    recovery_repair_wizard::perform_disk_check_and_repair(
+                        &mut adapter,
+                        &mut self.lbfs,
+                        now_s,
+                    )
+                };
+                match res {
+                    Ok(fixed) => {
+                        self.refresh_recovery_disk_probe_with_dev(wiz, dev);
+                        wiz.notify_disk_check_completed(fixed);
+                    }
+                    Err(e) => wiz.notify_disk_error(e),
+                }
+            }
+            WizardCommand::ExecuteDiskEraseAndFormat => {
+                self.shutdown_vfsd_for_recovery_disk_mutation::<H>();
+                let res = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    recovery_repair_wizard::perform_disk_erase_and_format(
+                        &mut adapter,
+                        &mut self.lbfs,
+                        now_s,
+                    )
+                };
+                match res {
+                    Ok(()) => {
+                        self.refresh_recovery_disk_probe_with_dev(wiz, dev);
+                        wiz.notify_disk_format_completed();
+                    }
+                    Err(e) => wiz.notify_disk_error(e),
+                }
+            }
+            WizardCommand::RequestHttpHelpFetch => {
+                let mut url_copy = [0u8; recovery_help_browser::MAX_URL_BYTES];
+                let mut url_len = 0usize;
+                if let Some(u) = wiz.help_browser.take_pending_http_url() {
+                    url_len = u.len().min(url_copy.len());
+                    url_copy[..url_len].copy_from_slice(&u.as_bytes()[..url_len]);
+                }
+                let url_str = core::str::from_utf8(&url_copy[..url_len]).unwrap_or("");
+                if url_str.is_empty() || !self.net_sup.is_online() {
+                    wiz.help_browser.apply_http_error(
+                        "網絡服務尚未就緒，請確認電腦網絡連線或點選左側查閱內建說明。",
+                    );
+                } else {
+                    let now_ms = monotonic_micros() / 1000;
+                    let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(now_ms);
+                    let mut body = alloc::vec![0u8; recovery_help_browser::MAX_HTTP_DOC_BYTES];
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalPmmFrameAlloc<H>> {
+                        explicit: None,
+                        _hal: core::marker::PhantomData,
+                    };
+                    match self.net_sup.http_get::<H, _, _>(
+                        url_str,
+                        &mut body,
+                        now_ms,
+                        2048,
+                        3,
+                        &mut live_net,
+                        &mut rt_alloc,
+                    ) {
+                        Ok(rep) => {
+                            wiz.help_browser
+                                .apply_http_response(rep.status_code, &body[..rep.body_len]);
+                        }
+                        Err(_) => {
+                            wiz.help_browser.apply_http_error(
+                                "無法載入指定網頁，您仍可點選左側項目查閱所有內建說明。",
+                            );
+                        }
+                    }
+                }
+            }
+            WizardCommand::ContinueToDesktop
+            | WizardCommand::RebootSystem
+            | WizardCommand::ShutdownSystem => {}
+        }
+    }
+
+    const fn recovery_evdev_to_ascii(keycode: u16, shift: bool) -> Option<u8> {
+        match (keycode, shift) {
+            (2, false) => Some(b'1'),
+            (3, false) => Some(b'2'),
+            (4, false) => Some(b'3'),
+            (5, false) => Some(b'4'),
+            (6, false) => Some(b'5'),
+            (7, false) => Some(b'6'),
+            (8, false) => Some(b'7'),
+            (9, false) => Some(b'8'),
+            (10, false) => Some(b'9'),
+            (11, false) => Some(b'0'),
+            (12, false) => Some(b'-'),
+            (12, true) => Some(b'_'),
+            (13, false) => Some(b'='),
+            (13, true) => Some(b'+'),
+            (16, s) => Some(if s { b'Q' } else { b'q' }),
+            (17, s) => Some(if s { b'W' } else { b'w' }),
+            (18, s) => Some(if s { b'E' } else { b'e' }),
+            (19, s) => Some(if s { b'R' } else { b'r' }),
+            (20, s) => Some(if s { b'T' } else { b't' }),
+            (21, s) => Some(if s { b'Y' } else { b'y' }),
+            (22, s) => Some(if s { b'U' } else { b'u' }),
+            (23, s) => Some(if s { b'I' } else { b'i' }),
+            (24, s) => Some(if s { b'O' } else { b'o' }),
+            (25, s) => Some(if s { b'P' } else { b'p' }),
+            (30, s) => Some(if s { b'A' } else { b'a' }),
+            (31, s) => Some(if s { b'S' } else { b's' }),
+            (32, s) => Some(if s { b'D' } else { b'd' }),
+            (33, s) => Some(if s { b'F' } else { b'f' }),
+            (34, s) => Some(if s { b'G' } else { b'g' }),
+            (35, s) => Some(if s { b'H' } else { b'h' }),
+            (36, s) => Some(if s { b'J' } else { b'j' }),
+            (37, s) => Some(if s { b'K' } else { b'k' }),
+            (38, s) => Some(if s { b'L' } else { b'l' }),
+            (39, false) => Some(b';'),
+            (39, true) => Some(b':'),
+            (44, s) => Some(if s { b'Z' } else { b'z' }),
+            (45, s) => Some(if s { b'X' } else { b'x' }),
+            (46, s) => Some(if s { b'C' } else { b'c' }),
+            (47, s) => Some(if s { b'V' } else { b'v' }),
+            (48, s) => Some(if s { b'B' } else { b'b' }),
+            (49, s) => Some(if s { b'N' } else { b'n' }),
+            (50, s) => Some(if s { b'M' } else { b'm' }),
+            (52, false) => Some(b'.'),
+            (53, false) => Some(b'/'),
+            (53, true) => Some(b'?'),
+            _ => None,
+        }
+    }
+
+    /// 透過局部髒矩形 (`self.dirty`)、預烘焙 `WALLPAPER_CACHE` 與 `sys-gpud` 呈現安裝及修復工具畫面
+    #[inline(never)]
+    fn present_recovery_dirty_frame<H: ArchHal>(
+        &mut self,
+        wiz: &recovery_repair_wizard::RepairWizardState,
+    ) -> usize {
+        if self.use_virtio_gpu && live_gpu_is_active() {
+            self.ensure_user_gpud_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+            let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, 224);
+            wiz.render_scene(&mut scene);
+
+            let gpud_res = if self.gpu_sup.is_online() {
+                struct GlobalOnlyGpuAlloc;
+                impl FrameAllocator for GlobalOnlyGpuAlloc {
+                    fn alloc_frame_4k(&mut self) -> Option<kernel_hal::PhysAddr> {
+                        None
+                    }
+                    fn free_frame_4k(&mut self, _: kernel_hal::PhysAddr) {}
+                }
+                let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalOnlyGpuAlloc> {
+                    explicit: None,
+                    _hal: core::marker::PhantomData,
+                };
+                let mut cache = WALLPAPER_CACHE.lock();
+                crate::virtio_gpu::with_live_virtio_gpu_transport_and_backing(|gpu, backing| {
+                    let mut be =
+                        crate::gpu_sup::VirtioTransportGpuBackend::new(&mut gpu.transport);
+                    if !self.gpu_sup_scanout_bound || !self.gpu_sup.cached_status().scanout_ready {
+                        if self
+                            .gpu_sup
+                            .init_and_setup_scanout::<H, _, _>(
+                                &mut rt_alloc,
+                                &mut be,
+                                backing,
+                                gpu.width,
+                                gpu.height,
+                            )
+                            .is_ok()
+                        {
+                            self.gpu_sup_scanout_bound = true;
+                        }
+                    }
+                    if self.gpu_sup_scanout_bound {
+                        self.gpu_sup
+                            .present_scene_via_gpud::<H, _, _>(
+                                &mut rt_alloc,
+                                &mut be,
+                                backing,
+                                &scene,
+                                &self.dirty,
+                                &mut cache,
+                            )
+                            .ok()
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+            } else {
+                None
+            };
+
+            let n = if let Some(flushed) = gpud_res {
+                self.check_and_announce_gpud_recovery::<H>();
+                flushed as usize
+            } else {
+                let mut cache = WALLPAPER_CACHE.lock();
+                present_scene_to_live_virtio_gpu::<H>(&scene, &self.dirty, &mut cache).unwrap_or(0)
+                    as usize
+            };
+            self.dirty.clear();
+            return n;
+        }
+
+        let fbm = FRAMEBUFFER_MGR.lock();
+        if !fbm.is_mapped() {
+            self.dirty.clear();
+            return 0;
+        }
+        let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, 224);
+        wiz.render_scene(&mut scene);
+        let mut sink = KernelWcFramebufferSink::<H>::new(&fbm);
+        let mut wp_cache = WALLPAPER_CACHE.lock();
+        let strips = scene
+            .present_dirty_with_cache(&self.dirty, &mut sink, &mut wp_cache)
+            .unwrap_or(0);
+        self.dirty.clear();
+        strips
+    }
+
+    #[inline(never)]
+    fn tick_recovery_mode<H: ArchHal>(&mut self) -> usize {
+        use abi::ipc_proto::TouchPhase;
+        use recovery_repair_wizard::WizardCommand;
+
+        let now_us = monotonic_micros();
+        if self.last_frame_us == 0 || now_us.saturating_sub(self.last_frame_us) >= 25_000 {
+            self.ensure_user_netd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+            if self.net_sup.is_online() {
+                let now_ms = now_us / 1000;
+                let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(now_ms);
+                let mut rt_alloc = SvcRuntimeAlloc::<H, GlobalPmmFrameAlloc<H>> {
+                    explicit: None,
+                    _hal: core::marker::PhantomData,
+                };
+                self.net_sup
+                    .poll_background_if_due::<H, _, _>(now_ms, &mut live_net, &mut rt_alloc);
+            }
+        }
+
+        let (w, h) = self.recovery_screen_dims;
+        let Some(mut wiz) = self.recovery_wizard.take() else {
+            return 0;
+        };
+        wiz.set_screen_bounds(w, h);
+
+        let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 32];
+        let n = poll_all_live_virtio_inputs::<H>(wiz.cursor_pos(), &mut msgs);
+        let mut exit_action: Option<WizardCommand> = None;
+        let mut immediate_flush = self.last_frame_us == 0;
+
+        for msg in &msgs[..n] {
+            let mut pending_cmd = WizardCommand::None;
+            match *msg {
+                InputEventMsg::PointerMove { x, y } => {
+                    wiz.handle_pointer_move_dirty(x, y, &mut self.dirty);
+                }
+                InputEventMsg::PointerButton {
+                    button,
+                    pressed,
+                    x,
+                    y,
+                } => {
+                    wiz.handle_pointer_move_dirty(x, y, &mut self.dirty);
+                    if button == 0 {
+                        if pressed {
+                            pending_cmd = wiz.handle_pointer_down_dirty(x, y, &mut self.dirty);
+                            immediate_flush = true;
+                        } else {
+                            wiz.handle_pointer_up();
+                        }
+                    }
+                }
+                InputEventMsg::TouchContact { phase, x, y, .. } => {
+                    wiz.handle_pointer_move_dirty(x, y, &mut self.dirty);
+                    match phase {
+                        TouchPhase::Began => {
+                            pending_cmd = wiz.handle_pointer_down_dirty(x, y, &mut self.dirty);
+                            immediate_flush = true;
+                        }
+                        TouchPhase::Moved => {}
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            wiz.handle_pointer_up();
+                        }
+                    }
+                }
+                InputEventMsg::KeyInput {
+                    keycode,
+                    modifiers,
+                    pressed,
+                } => {
+                    if keycode == 42 || keycode == 54 {
+                        self.recovery_shift_down = pressed;
+                    } else if pressed {
+                        let shift = self.recovery_shift_down || (modifiers & 0x01) != 0;
+                        let ascii = Self::recovery_evdev_to_ascii(keycode, shift);
+                        pending_cmd = wiz.handle_key_press_dirty(keycode, ascii, &mut self.dirty);
+                        immediate_flush = true;
+                    }
+                }
+                _ => {}
+            }
+
+            match pending_cmd {
+                WizardCommand::None | WizardCommand::Redraw => {}
+                WizardCommand::ContinueToDesktop
+                | WizardCommand::RebootSystem
+                | WizardCommand::ShutdownSystem => {
+                    exit_action = Some(pending_cmd);
+                    break;
+                }
+                other => {
+                    let mut live_dev = LiveVirtioBlkIo::<H>::new();
+                    self.execute_recovery_command_on_device::<H, _>(&mut wiz, other, &mut live_dev);
+                    if matches!(other, WizardCommand::RequestHttpHelpFetch) {
+                        self.dirty.mark_dirty(wiz.help_browser.window_rect());
+                    } else {
+                        self.dirty.mark_dirty(wiz.main_window_dirty_rect());
+                    }
+                    immediate_flush = true;
+                }
+            }
+        }
+
+        if let Some(act) = exit_action {
+            self.recovery_wizard = Some(wiz);
+            match act {
+                WizardCommand::ContinueToDesktop => {
+                    self.exit_recovery_mode_to_desktop::<H>();
+                    return 1;
+                }
+                WizardCommand::RebootSystem => {
+                    self.exit_recovery_mode_to_desktop::<H>();
+                    #[cfg(not(target_os = "none"))]
+                    system_power_action(SystemPowerAction::Reboot);
+                    self.pending_warm_os_restart = true;
+                    return 1;
+                }
+                WizardCommand::ShutdownSystem => {
+                    self.exit_recovery_mode_to_desktop::<H>();
+                    system_power_action(SystemPowerAction::Shutdown);
+                    self.present_safe_power_off_screen::<H>();
+                    self.dirty.clear();
+                    #[cfg(target_os = "none")]
+                    {
+                        H::timer_stop();
+                        loop {
+                            H::wait_for_interrupt();
+                        }
+                    }
+                    #[cfg(not(target_os = "none"))]
+                    return 0;
+                }
+                _ => return 0,
+            }
+        }
+
+        let frame_due = immediate_flush
+            || cfg!(test)
+            || now_us.saturating_sub(self.last_frame_us) >= 16_000;
+
+        if frame_due && (!self.dirty.is_empty() || wiz.has_pending_visual_delta()) {
+            wiz.commit_frame_dirty(&mut self.dirty);
+            let flushed = self.present_recovery_dirty_frame::<H>(&wiz);
+            self.last_frame_us = now_us.max(1);
+            self.recovery_wizard = Some(wiz);
+            return flushed.max(1);
+        }
+
+        self.recovery_wizard = Some(wiz);
+        0
     }
 
     #[inline(never)]
     pub fn tick<H: ArchHal>(&mut self) -> usize {
+        if self.recovery_wizard.is_some() {
+            return self.tick_recovery_mode::<H>();
+        }
         let mut msgs = [InputEventMsg::PointerMove { x: 0, y: 0 }; 32];
         let n = poll_all_live_virtio_inputs::<H>(self.shell.cursor_pos(), &mut msgs);
         if n > 0 {
@@ -8333,6 +9025,7 @@ impl LiveDesktopSession {
         }
         if self.lbfs_mounted {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
+            self.save_clean_boot_snapshot_anchor_if_needed::<H, _>(&mut live_dev);
             self.process_vfs_requests_with_hal::<H, _>(&mut live_dev);
         }
         if self.persist_dirty {
@@ -8395,15 +9088,30 @@ impl LiveDesktopSession {
         }
 
         let pwr = self.shell.take_power_action();
+        let want_recovery_reboot = self.shell.take_recovery_reboot_request();
+        let want_hard_reboot = self.shell.take_hard_reboot_request();
         if pwr != ShellPowerAction::None {
+            if pwr == ShellPowerAction::Reboot && want_recovery_reboot {
+                self.persisted.pending_recovery_boot = true;
+                self.persisted.boot_fail_streak = 0;
+                WARM_RESTART_INTO_RECOVERY.store(true, core::sync::atomic::Ordering::Release);
+            }
             self.persist_dirty = true;
             self.flush_persisted_if_dirty::<H>();
-            let hal_act = match pwr {
-                ShellPowerAction::Reboot => SystemPowerAction::Reboot,
-                ShellPowerAction::Shutdown => SystemPowerAction::Shutdown,
-                ShellPowerAction::None => SystemPowerAction::None,
-            };
-            system_power_action(hal_act);
+            if pwr == ShellPowerAction::Reboot {
+                if want_hard_reboot {
+                    system_power_action(SystemPowerAction::Reboot);
+                } else {
+                    #[cfg(not(target_os = "none"))]
+                    system_power_action(SystemPowerAction::Reboot);
+                }
+                // 全架構劃一執行 Windows 95 式作業系統級軟重啟
+                self.pending_warm_os_restart = true;
+                #[cfg(target_os = "none")]
+                return 0;
+            } else {
+                system_power_action(SystemPowerAction::Shutdown);
+            }
             if pwr == ShellPowerAction::Shutdown {
                 H::debug_write_str(
                     "[POWER] Hardware auto power-off unavailable; displaying safe power-off screen.\n",
@@ -8743,6 +9451,11 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             user_profiles_cache: alloc::vec::Vec::new(),
             session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
             parked_desktop_workspaces: alloc::vec::Vec::new(),
+            recovery_wizard: None,
+            recovery_screen_dims: (1024, 768),
+            recovery_shift_down: false,
+            recovery_snapshot_seeded: false,
+            pending_warm_os_restart: false,
         use_virtio_gpu: has_hw_gpu,
     };
 
@@ -8761,7 +9474,34 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         session.last_rtc_sec = base_secs;
         let _ = session.shell.update_wall_clock(base_secs, &mut session.dirty);
     }
-    session.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+    session.recovery_screen_dims = (w, h);
+    crate::crash_screen::sync_boot_recovery_state(
+        session.persisted.boot_fail_streak,
+        session.persisted.pending_recovery_boot,
+    );
+    let f8_pressed = crate::boot_splash::take_boot_f8_recovery_requested();
+    let streak_armed = session.persisted.boot_fail_streak
+        >= crate::crash_screen::RECOVERY_AUTO_BOOT_THRESHOLD;
+    let pending_rec = session.persisted.pending_recovery_boot
+        || WARM_RESTART_INTO_RECOVERY.swap(false, core::sync::atomic::Ordering::AcqRel);
+    if f8_pressed || streak_armed || pending_rec {
+        let reason = if f8_pressed {
+            recovery_repair_wizard::RecoveryEntryReason::ManualF8
+        } else if streak_armed {
+            recovery_repair_wizard::RecoveryEntryReason::ConsecutiveBootFailures
+        } else {
+            recovery_repair_wizard::RecoveryEntryReason::TerminalRequest
+        };
+        if streak_armed || pending_rec {
+            session.persisted.boot_fail_streak = 0;
+            session.persisted.pending_recovery_boot = false;
+            session.persist_dirty = true;
+            session.flush_persisted_if_dirty::<H>();
+        }
+        session.enter_recovery_mode::<H>(reason);
+    } else {
+        session.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
+    }
     session.sync_security_ui_state();
     Some(session)
 }
@@ -8856,6 +9596,11 @@ pub fn start_custom_virtio_gpu_desktop(
             user_profiles_cache: alloc::vec::Vec::new(),
             session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
             parked_desktop_workspaces: alloc::vec::Vec::new(),
+            recovery_wizard: None,
+            recovery_screen_dims: (1024, 768),
+            recovery_shift_down: false,
+            recovery_snapshot_seeded: false,
+            pending_warm_os_restart: false,
         use_virtio_gpu: true,
         rtc_boot_unix_secs: read_hardware_rtc_unix_secs(),
         rtc_boot_mono_us: monotonic_micros(),
@@ -8864,10 +9609,21 @@ pub fn start_custom_virtio_gpu_desktop(
 }
 
 static LIVE_DESKTOP_SESSION: SpinLock<Option<LiveDesktopSession>> = SpinLock::new(None);
+static PENDING_WARM_OS_RESTART: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static WARM_RESTART_INTO_RECOVERY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// 讀取並清除是否已觸發作業系統級軟重啟（由 `kernel_main` 主迴圈接手重播開機畫面並重建工作階段）
+#[inline]
+pub fn take_pending_warm_os_restart() -> bool {
+    PENDING_WARM_OS_RESTART.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
 
 /// 於 `.bss` 靜態槽位內初始化桌面工作階段（避免大型 `LiveDesktopSession` 結構體佔用裸機啟動堆疊）
 #[inline(never)]
 pub fn init_live_liberate_desktop_in_bss<H: ArchHal>(handoff: &BootHandOff<'_>) -> bool {
+    PENDING_WARM_OS_RESTART.store(false, core::sync::atomic::Ordering::Release);
     let sess = build_live_liberate_desktop_no_tick::<H>(handoff);
     let ok = sess.is_some();
     if sess.is_some() {
@@ -8880,9 +9636,22 @@ pub fn init_live_liberate_desktop_in_bss<H: ArchHal>(handoff: &BootHandOff<'_>) 
 /// 驅動常駐 `.bss` 之桌面工作階段單次事件與局部髒矩形刷幀
 #[inline(never)]
 pub fn tick_live_liberate_desktop_in_bss<H: ArchHal>() {
-    let mut guard = LIVE_DESKTOP_SESSION.lock();
-    if let Some(ref mut sess) = *guard {
-        let _ = sess.tick::<H>();
+    let mut do_warm_restart = false;
+    {
+        let mut guard = LIVE_DESKTOP_SESSION.lock();
+        if let Some(ref mut sess) = *guard {
+            let _ = sess.tick::<H>();
+            if sess.pending_warm_os_restart {
+                sess.teardown_for_warm_os_restart::<H>();
+                do_warm_restart = true;
+            }
+        }
+        if do_warm_restart {
+            *guard = None;
+        }
+    }
+    if do_warm_restart {
+        PENDING_WARM_OS_RESTART.store(true, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -15328,4 +16097,109 @@ mod tests {
             .expect("close admin server");
     }
 
+
+    #[test]
+    fn verify_step26b_recovery_f8_blank_disk_auto_install_and_data_restore() {
+        let _guard = BOOT_LBP_TEST_MUTEX.lock().unwrap();
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 16, 1);
+        assert!(!session.is_in_recovery_mode());
+
+        // 1. 進入「Liberate 安裝及修復工具」並掛上全新空白未分割／未格式化 RAM 磁碟
+        session.enter_recovery_mode::<MockHal>(
+            recovery_repair_wizard::RecoveryEntryReason::ManualF8,
+        );
+        assert!(session.is_in_recovery_mode());
+
+        struct MemBlkIo(alloc::vec::Vec<[u8; 512]>);
+        impl BlockDeviceIo for MemBlkIo {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = dst.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    dst[i * 512..(i + 1) * 512].copy_from_slice(&self.0[s + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), services_drv_virtio_blk::BlkError> {
+                let cnt = src.len() / 512;
+                let s = start_lba as usize;
+                for i in 0..cnt {
+                    self.0[s + i].copy_from_slice(&src[i * 512..(i + 1) * 512]);
+                }
+                Ok(())
+            }
+        }
+
+        let mut blank_disk = MemBlkIo(alloc::vec![[0u8; 512]; 512]);
+        let mut wiz = session.recovery_wizard.take().unwrap();
+        session.refresh_recovery_disk_probe_with_dev(&mut wiz, &mut blank_disk);
+        assert!(wiz.disk_summary().is_blank_or_unformatted());
+
+        // 2. 在未分割空白硬碟上直接執行「安裝 Liberate」，驗證自動完成分割與格式化並寫入還原點
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteInstall(
+                recovery_repair_wizard::InstallStrategy::EraseEntireDisk,
+            ),
+            &mut blank_disk,
+        );
+        assert!(wiz.disk_summary().filesystem_valid);
+        assert!(wiz.disk_summary().primary_pt_valid);
+        assert!(wiz.disk_summary().snapshot_available);
+
+        // 3. 更改語系後執行「資料還原」，驗證系統設定回滾至安裝完成時的正常狀態
+        session.shell.set_language_profile(
+            services_i18n::LanguageProfile::new(
+                services_i18n::LocaleId::EnUs,
+                services_i18n::DialectId::EnUsGeneral,
+            ),
+            &mut session.dirty,
+        );
+        session.execute_recovery_command_on_device::<MockHal, _>(
+            &mut wiz,
+            recovery_repair_wizard::WizardCommand::ExecuteDataRestore,
+            &mut blank_disk,
+        );
+        assert_eq!(
+            session.shell.language_profile().written,
+            services_i18n::LocaleId::ZhHk
+        );
+
+        session.recovery_wizard = Some(wiz);
+        session.exit_recovery_mode_to_desktop::<MockHal>();
+        assert!(!session.is_in_recovery_mode());
+    }
+
+    #[test]
+    fn verify_step26b_warm_os_restart_from_recovery_and_desktop() {
+        let _guard = BOOT_LBP_TEST_MUTEX.lock().unwrap();
+        let _ = take_pending_warm_os_restart();
+
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 512, 16, 1);
+        session.enter_recovery_mode::<MockHal>(
+            recovery_repair_wizard::RecoveryEntryReason::ManualF8,
+        );
+        assert!(session.is_in_recovery_mode());
+
+        // 點擊「安裝及修復工具」主畫面左下角「重新啟動」按鈕
+        let wb = session.recovery_wizard_state().unwrap().main_window_rect();
+        let restart_x = (wb.x + 60) as i32;
+        let restart_y = (wb.y + wb.h - 34) as i32;
+        {
+            let mut wiz = session.recovery_wizard.take().unwrap();
+            let cmd = wiz.handle_pointer_down(restart_x, restart_y);
+            assert_eq!(cmd, recovery_repair_wizard::WizardCommand::RebootSystem);
+            session.recovery_wizard = Some(wiz);
+        }
+
+        // 模擬執行軟重啟切換與資源卸載，確認不阻塞並乾淨完成清理
+        session.exit_recovery_mode_to_desktop::<MockHal>();
+        session.pending_warm_os_restart = true;
+        assert!(session.is_warm_os_restart_scheduled());
+        session.teardown_for_warm_os_restart::<MockHal>();
+        assert!(!session.is_in_recovery_mode());
+    }
 }

@@ -18,3 +18,5 @@ kernel-hal = { workspace = true }
 services-vfs-server = { path = "../../services/vfs-server" }
 services-font = { path = "../../services/font" }
 services-crypto-kms = { path = "../../services/crypto-kms" }
+recovery-help-browser = { path = "../../recovery-env/help-browser" }
+recovery-repair-wizard = { path = "../../recovery-env/repair-wizard" }
