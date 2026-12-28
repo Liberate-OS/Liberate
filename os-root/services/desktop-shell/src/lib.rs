@@ -1239,6 +1239,43 @@ struct DragState {
     press_y: i32,
 }
 
+fn wrap_mono_text_ranges(
+    s: &str,
+    first_max_w: u32,
+    cont_max_w: u32,
+    out: &mut [(u16, u16)],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    if s.is_empty() {
+        out[0] = (0, 0);
+        return 1;
+    }
+    let mut count = 0usize;
+    let mut start = 0usize;
+    let total_len = s.len();
+    while start < total_len && count < out.len() {
+        let max_w = if count == 0 { first_max_w } else { cont_max_w }.max(8);
+        let mut end = start;
+        for (rel_idx, ch) in s[start..].char_indices() {
+            let cand_end = start + rel_idx + ch.len_utf8();
+            let w = measure_mono_text_width(&s[start..cand_end], 1);
+            if w > max_w {
+                if end == start {
+                    end = cand_end;
+                }
+                break;
+            }
+            end = cand_end;
+        }
+        out[count] = (start as u16, end as u16);
+        count += 1;
+        start = end;
+    }
+    count
+}
+
 pub struct LiberateDesktopShell {
     surface: DisplaySurfaceInfo,
     modalities: InputModalityMask,
@@ -10526,16 +10563,67 @@ impl LiberateDesktopShell {
 
                             let lh = line_height_for_scale(1);
                             let row_step = (lh + 3).max(17);
+                            let px = term_box.x + 10;
+                            let inner_w = term_box.w.saturating_sub(20).max(32);
                             let inner_h = term_box.h.saturating_sub(14);
                             let max_total_rows = (inner_h / row_step).max(1) as usize;
-                            // 主流無框流式終端機：保留最末 1 行作即時輸入提示，緊貼歷史輸出正下方
-                            let max_hist_rows = max_total_rows.saturating_sub(1);
                             let term_inst = &self.terminals[instance_slot.min(self.terminals.len() - 1)];
+
+                            // 1) 先將當前提示符與輸入列按視窗寬度自動折行（確保長指令與游標永遠可見）
+                            let prompt_prefix = term_inst.prompt_prefix();
+                            let prefix_w = measure_mono_text_width(prompt_prefix, 1);
+                            let input_s = term_inst.display_input_str();
+                            let first_in_w = inner_w.saturating_sub(prefix_w).max(16);
+                            let mut in_ranges = [(0u16, 0u16); 16];
+                            let mut in_count =
+                                wrap_mono_text_ranges(input_s, first_in_w, inner_w, &mut in_ranges);
+                            if in_count > 0 && in_count < in_ranges.len() {
+                                let (ls, le) = in_ranges[in_count - 1];
+                                let last_seg = &input_s[ls as usize..le as usize];
+                                let last_x = if in_count == 1 { px + prefix_w } else { px };
+                                if last_x + measure_mono_text_width(last_seg, 1) + 12 > px + inner_w {
+                                    let end_pos = input_s.len() as u16;
+                                    in_ranges[in_count] = (end_pos, end_pos);
+                                    in_count += 1;
+                                }
+                            }
+                            let vis_in_start = in_count.saturating_sub(max_total_rows);
+                            let vis_in_rows = in_count.saturating_sub(vis_in_start);
+                            let max_hist_rows = max_total_rows.saturating_sub(vis_in_rows);
+
+                            // 2) 將歷史輸出逐行按視窗寬度自動折行，透過固定環形緩衝取最末可視列
+                            let mut hist_ring = [(0u8, 0u16, 0u16); 96];
+                            let mut ring_head = 0usize;
+                            let mut ring_len = 0usize;
                             let total = term_inst.line_count();
-                            let start_idx = total.saturating_sub(max_hist_rows);
-                            let vis_hist = total.saturating_sub(start_idx);
-                            for (row_i, line_idx) in (start_idx..total).enumerate() {
+                            let mut tmp_ranges = [(0u16, 0u16); 16];
+                            for line_idx in 0..total {
                                 if let Some(line) = term_inst.line(line_idx) {
+                                    let n_seg = wrap_mono_text_ranges(
+                                        line.as_str(),
+                                        inner_w,
+                                        inner_w,
+                                        &mut tmp_ranges,
+                                    );
+                                    for &(s, e) in &tmp_ranges[..n_seg] {
+                                        let item = (line_idx as u8, s, e);
+                                        if ring_len < hist_ring.len() {
+                                            hist_ring[(ring_head + ring_len) % hist_ring.len()] = item;
+                                            ring_len += 1;
+                                        } else {
+                                            hist_ring[ring_head] = item;
+                                            ring_head = (ring_head + 1) % hist_ring.len();
+                                        }
+                                    }
+                                }
+                            }
+
+                            let vis_hist = ring_len.min(max_hist_rows);
+                            let hist_skip = ring_len.saturating_sub(vis_hist);
+                            for row_i in 0..vis_hist {
+                                let (line_idx, s, e) =
+                                    hist_ring[(ring_head + hist_skip + row_i) % hist_ring.len()];
+                                if let Some(line) = term_inst.line(line_idx as usize) {
                                     let fg = match line.tone {
                                         TermLineTone::Normal => LiberatePalette::PURE_WHITE,
                                         TermLineTone::Prompt => LiberatePalette::SECONDARY,
@@ -10543,55 +10631,69 @@ impl LiberateDesktopShell {
                                         TermLineTone::Muted => LiberatePalette::SURFACE_MIST,
                                         TermLineTone::Error => LiberatePalette::ALERT_CRIMSON,
                                     };
+                                    let seg = &line.as_str()[s as usize..e as usize];
                                     let ly = term_box.y + 8 + (row_i as u32) * row_step;
-                                    scene.text_mono_rgba(
-                                        term_box.x + 10,
-                                        ly,
-                                        1,
-                                        line.as_str(),
-                                        RgbaColor::from_rgb(fg, body_a),
-                                    );
+                                    if !seg.is_empty() {
+                                        scene.text_mono_rgba(
+                                            px,
+                                            ly,
+                                            1,
+                                            seg,
+                                            RgbaColor::from_rgb(fg, body_a),
+                                        );
+                                    }
                                 }
                             }
 
-                            let prompt_prefix = term_inst.prompt_prefix();
-                            let prefix_w = measure_mono_text_width(prompt_prefix, 1);
-                            let px = term_box.x + 10;
-                            let py = term_box.y + 8 + (vis_hist as u32) * row_step;
-                            scene.text_mono_rgba(
-                                px,
-                                py,
-                                1,
-                                prompt_prefix,
-                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
-                            );
-                            let input_s = term_inst.display_input_str();
-                            let input_x = px + prefix_w;
-                            if !input_s.is_empty() {
-                                scene.text_mono_rgba(
-                                    input_x,
-                                    py,
-                                    1,
-                                    input_s,
-                                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-                                );
-                            }
-                            let cur_x = (input_x + measure_mono_text_width(input_s, 1) + 2)
-                                .min(term_box.right().saturating_sub(14));
-                            let cur_r = Rect::new(cur_x, py + 1, 8, lh.saturating_sub(2).max(12));
-                            if is_focused {
-                                scene.rounded_rect(
-                                    cur_r,
-                                    2,
-                                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(235)),
-                                );
-                            } else {
-                                scene.rounded_border(
-                                    cur_r,
-                                    2,
-                                    1,
-                                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(130)),
-                                );
+                            // 3) 繪製自動折行後的輸入列與即時游標
+                            for (offset_i, in_row_idx) in (vis_in_start..in_count).enumerate() {
+                                let ry = term_box.y + 8 + ((vis_hist + offset_i) as u32) * row_step;
+                                let (s, e) = in_ranges[in_row_idx];
+                                let seg = &input_s[s as usize..e as usize];
+                                let text_x = if in_row_idx == 0 {
+                                    scene.text_mono_rgba(
+                                        px,
+                                        ry,
+                                        1,
+                                        prompt_prefix,
+                                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
+                                    );
+                                    px + prefix_w
+                                } else {
+                                    px
+                                };
+                                if !seg.is_empty() {
+                                    scene.text_mono_rgba(
+                                        text_x,
+                                        ry,
+                                        1,
+                                        seg,
+                                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                                    );
+                                }
+                                if in_row_idx + 1 == in_count {
+                                    let cur_x = (text_x + measure_mono_text_width(seg, 1) + 2)
+                                        .min(term_box.right().saturating_sub(12));
+                                    let cur_r =
+                                        Rect::new(cur_x, ry + 1, 8, lh.saturating_sub(2).max(12));
+                                    if is_focused {
+                                        scene.rounded_rect(
+                                            cur_r,
+                                            2,
+                                            RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(235)),
+                                        );
+                                    } else {
+                                        scene.rounded_border(
+                                            cur_r,
+                                            2,
+                                            1,
+                                            RgbaColor::from_rgb(
+                                                LiberatePalette::SURFACE_MIST,
+                                                ba(130),
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -14422,4 +14524,20 @@ name.en-US=Arch Paint
         assert_eq!(sh.pop_security_action(), Some(ShellSecurityAction::DisableDeveloperMode));
     }
 
+
+    #[test]
+    fn verify_step26c3_terminal_soft_wrap_ranges_long_input_and_output() {
+        let sample = "cloud-backup https://10.0.2.2:8443/backup/profile.bin 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut ranges = [(0u16, 0u16); 16];
+        let n = wrap_mono_text_ranges(sample, 160, 240, &mut ranges);
+        assert!(n >= 3, "long command must soft-wrap into multiple visual rows");
+        let mut reconstructed = [0u8; 256];
+        let mut pos = 0usize;
+        for &(s, e) in &ranges[..n] {
+            let seg = &sample[s as usize..e as usize];
+            reconstructed[pos..pos + seg.len()].copy_from_slice(seg.as_bytes());
+            pos += seg.len();
+        }
+        assert_eq!(&reconstructed[..pos], sample.as_bytes());
+    }
 }

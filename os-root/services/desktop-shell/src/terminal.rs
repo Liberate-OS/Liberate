@@ -6,9 +6,9 @@ use abi::ipc_proto::{HardwarePerfTier, VisualEffectsConfig};
 use core::fmt::{self, Write};
 use services_i18n::{InputMethodId, LanguageProfile};
 
-pub const MAX_TERM_LINES: usize = 14;
-pub const MAX_LINE_BYTES: usize = 72;
-pub const MAX_INPUT_BYTES: usize = 56;
+pub const MAX_TERM_LINES: usize = 18;
+pub const MAX_LINE_BYTES: usize = 192;
+pub const MAX_INPUT_BYTES: usize = 240;
 pub const MAX_HISTORY: usize = 4;
 pub const MAX_TMP_FILES: usize = 6;
 pub const MAX_TMP_NAME: usize = 20;
@@ -2576,5 +2576,30 @@ mod tests {
             assert_eq!(req.path_str(), expected_sub);
             assert_eq!(req.data_bytes(), expected_arg.as_bytes());
         }
+    }
+
+    #[test]
+    fn verify_step26c3_terminal_long_command_with_64_hex_pin_not_truncated() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(pin.len(), 64);
+
+        let cmd = "cloud-backup https://10.0.2.2:8443/backup/profile.bin 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(cmd.len() > 110);
+        let pasted = term.paste_str(cmd);
+        assert_eq!(pasted, cmd.len(), "long command with 64-hex PIN must not be truncated");
+        assert_eq!(term.input_str(), cmd);
+
+        let _ = term.execute_current_input(&ctx);
+        let req = term
+            .take_pending_vfs_request()
+            .expect("cloud-backup must queue VfsShellRequest");
+        assert_eq!(req.op, VfsShellOp::CloudSyncCmdTerm);
+        assert_eq!(req.path_str(), "cloud-backup");
+        let arg_str = core::str::from_utf8(req.data_bytes()).unwrap();
+        let mut parts = arg_str.split_ascii_whitespace();
+        assert_eq!(parts.next(), Some("https://10.0.2.2:8443/backup/profile.bin"));
+        assert_eq!(parts.next(), Some(pin));
     }
 }
