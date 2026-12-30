@@ -17,7 +17,7 @@ use crate::vmm::MapPerms;
 /// 未映射之 Win32 Thunk 陷阱位址區間（每槽 16 位元組，最多 64 個 API 綁定）
 pub const WIN32_THUNK_BASE: u64 = 0x00FF_0000;
 pub const WIN32_THUNK_STRIDE: u64 = 16;
-pub const MAX_WIN32_THUNKS: usize = 64;
+pub const MAX_WIN32_THUNKS: usize = 512;
 pub const WIN32_THUNK_END: u64 = WIN32_THUNK_BASE + (MAX_WIN32_THUNKS as u64) * WIN32_THUNK_STRIDE;
 
 pub const WIN32_INVALID_HANDLE_VALUE: u64 = u64::MAX;

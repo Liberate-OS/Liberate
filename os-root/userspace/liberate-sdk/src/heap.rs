@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::syscall::{USER_ABI_HEAP_SIZE, USER_ABI_HEAP_VADDR};
 
-const MAX_FREE_SLOTS: usize = 128;
+const MAX_FREE_SLOTS: usize = 256;
 const MIN_BLOCK_ALIGN: usize = 8;
 
 #[derive(Copy, Clone)]

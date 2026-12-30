@@ -1,6 +1,8 @@
 // kernel/core/src/vmm.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 use kernel_hal::{ArchHal, ArchMmuMode, HalError, PhysAddr};
 
 pub const PAGE_4K: u64 = 4096;
@@ -14,7 +16,6 @@ pub const VMM_TEST_ALIAS_B: u64 = 0xFFFF_FFFF_C002_0000;
 
 pub const MAX_VMOS: usize = 16;
 pub const MAX_FRAMES_PER_VMO: usize = 8;
-const MAX_VMAR_MAPPINGS: usize = 32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VmmError {
@@ -69,6 +70,7 @@ impl PageGranule {
 pub struct MapPerms(u16);
 
 impl MapPerms {
+    pub const NONE: Self = Self(0);
     pub const READ: Self = Self(1 << 0);
     pub const WRITE_COMBINE: Self = Self(1 << 6);
     pub const WRITE: Self = Self(1 << 1);
@@ -102,32 +104,22 @@ impl VmarFlags {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VmoId(pub usize);
 
-#[derive(Copy, Clone)]
 struct VmoSlot {
     in_use: bool,
     frame_count: usize,
-    frames: [PhysAddr; MAX_FRAMES_PER_VMO],
+    frames: alloc::vec::Vec<PhysAddr>,
 }
 
-impl VmoSlot {
-    const fn empty() -> Self {
-        Self {
-            in_use: false,
-            frame_count: 0,
-            frames: [0; MAX_FRAMES_PER_VMO],
-        }
-    }
-}
 
-/// 虛擬記憶體物件表（同一 VMO 可多重映射至多個虛擬位址 Aliasing）
+/// 虛擬記憶體物件表（同一 VMO 可多重映射至多個虛擬位址 Aliasing，動態容量無硬上限）
 pub struct VmoTable {
-    slots: [VmoSlot; MAX_VMOS],
+    slots: alloc::vec::Vec<VmoSlot>,
 }
 
 impl VmoTable {
     pub const fn new() -> Self {
         Self {
-            slots: [VmoSlot::empty(); MAX_VMOS],
+            slots: alloc::vec::Vec::new(),
         }
     }
 
@@ -135,12 +127,12 @@ impl VmoTable {
         for slot in &mut self.slots {
             slot.in_use = false;
             slot.frame_count = 0;
-            slot.frames.fill(0);
+            slot.frames.clear();
         }
     }
 
     pub fn create_from_frames(&mut self, frames: &[PhysAddr]) -> Result<VmoId, VmmError> {
-        if frames.is_empty() || frames.len() > MAX_FRAMES_PER_VMO {
+        if frames.is_empty() {
             return Err(VmmError::InvalidVmo);
         }
         for &p in frames {
@@ -148,17 +140,23 @@ impl VmoTable {
                 return Err(VmmError::Unaligned);
             }
         }
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if !slot.in_use {
-                slot.in_use = true;
-                slot.frame_count = frames.len();
-                for (j, &p) in frames.iter().enumerate() {
-                    slot.frames[j] = p;
-                }
-                return Ok(VmoId(i));
-            }
+        if let Some(i) = self.slots.iter().position(|s| !s.in_use) {
+            let slot = &mut self.slots[i];
+            slot.in_use = true;
+            slot.frame_count = frames.len();
+            slot.frames.clear();
+            slot.frames.extend_from_slice(frames);
+            return Ok(VmoId(i));
         }
-        Err(VmmError::TableFull)
+        let i = self.slots.len();
+        let mut vec = alloc::vec::Vec::with_capacity(frames.len());
+        vec.extend_from_slice(frames);
+        self.slots.push(VmoSlot {
+            in_use: true,
+            frame_count: frames.len(),
+            frames: vec,
+        });
+        Ok(VmoId(i))
     }
 
     pub fn frame_at(&self, id: VmoId, page_index: usize) -> Result<PhysAddr, VmmError> {
@@ -198,7 +196,7 @@ impl VmoTable {
         }
         slot.in_use = false;
         slot.frame_count = 0;
-        slot.frames.fill(0);
+        slot.frames.clear();
         Ok(count)
     }
 }
@@ -243,7 +241,7 @@ pub struct Vmar {
     base: u64,
     size: u64,
     flags: VmarFlags,
-    mappings: [VmarMapping; MAX_VMAR_MAPPINGS],
+    mappings: alloc::vec::Vec<VmarMapping>,
 }
 
 impl Vmar {
@@ -252,7 +250,7 @@ impl Vmar {
             base,
             size,
             flags,
-            mappings: [VmarMapping::empty(); MAX_VMAR_MAPPINGS],
+            mappings: alloc::vec::Vec::new(),
         }
     }
 
@@ -260,15 +258,7 @@ impl Vmar {
         self.base = base;
         self.size = size;
         self.flags = flags;
-        for m in &mut self.mappings {
-            m.active = false;
-            m.vaddr = 0;
-            m.len = 0;
-            m.vmo_id = VmoId(0);
-            m.vmo_offset = 0;
-            m.granule = PageGranule::Page4K;
-            m.perms = MapPerms::READ;
-        }
+        self.mappings.clear();
     }
 
     /// 將連續實體顯存區間以 Write-Combining (嚴格 W^X) 掛載進使用者 VMAR（不消耗 4 頁 VmoSlot 上限）
@@ -298,11 +288,13 @@ impl Vmar {
         if vaddr == 0 && !self.flags.contains(VmarFlags::ALLOW_ZERO_PAGE) {
             return Err(VmmError::InvalidVmo);
         }
-        let slot_idx = self
-            .mappings
-            .iter()
-            .position(|m| !m.active)
-            .ok_or(VmmError::OutOfMemory)?;
+        let slot_idx = if let Some(pos) = self.mappings.iter().position(|m| !m.active) {
+            pos
+        } else {
+            let pos = self.mappings.len();
+            self.mappings.push(VmarMapping::empty());
+            pos
+        };
         let pages = (len / PAGE_4K) as usize;
         let wc_perms = perms.union(MapPerms::WRITE_COMBINE);
         map_contiguous_wc_pages::<H, A>(
@@ -378,11 +370,13 @@ impl Vmar {
             return Err(VmmError::Overlap);
         }
 
-        let slot_idx = self
-            .mappings
-            .iter()
-            .position(|m| !m.active)
-            .ok_or(VmmError::TableFull)?;
+        let slot_idx = if let Some(pos) = self.mappings.iter().position(|m| !m.active) {
+            pos
+        } else {
+            let pos = self.mappings.len();
+            self.mappings.push(VmarMapping::empty());
+            pos
+        };
 
         let total_4k_pages = (len / PAGE_4K) as usize;
         let base_page_idx = (vmo_offset / PAGE_4K) as usize;
@@ -452,11 +446,13 @@ impl Vmar {
         if self.overlaps(vaddr, end) {
             return Err(VmmError::Overlap);
         }
-        let slot_idx = self
-            .mappings
-            .iter()
-            .position(|m| !m.active)
-            .ok_or(VmmError::TableFull)?;
+        let slot_idx = if let Some(pos) = self.mappings.iter().position(|m| !m.active) {
+            pos
+        } else {
+            let pos = self.mappings.len();
+            self.mappings.push(VmarMapping::empty());
+            pos
+        };
 
         for (i, &paddr) in frames.iter().enumerate() {
             let page_va = vaddr + (i as u64) * PAGE_4K;
@@ -1043,6 +1039,133 @@ impl PageTableWalker {
                 // IBM Z Page Table Entry: I (IBM bit 53 = 0x400) == 0 表示有效
                 if (pte & 0x400) != 0 { None } else { Some(pte & 0xFFFF_FFFF_FFFF_F000) }
             }
+        }
+    }
+
+    /// 由硬體葉節點 PTE 還原權限位元（供動態 `brk`/`mmap`/`mprotect` 跨頁檢核使用）
+    pub fn decode_leaf_perms(mode: ArchMmuMode, pte: u64) -> Option<MapPerms> {
+        match mode {
+            ArchMmuMode::X86_64 { nx_enabled, .. } => {
+                if (pte & 1) == 0 {
+                    return None;
+                }
+                let mut p = MapPerms::READ;
+                if (pte & (1 << 1)) != 0 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                if (pte & (1 << 2)) != 0 {
+                    p = p.union(MapPerms::USER);
+                }
+                if !nx_enabled || (pte & (1u64 << 63)) == 0 {
+                    p = p.union(MapPerms::EXEC);
+                }
+                Some(p)
+            }
+            ArchMmuMode::Aarch64 { .. } => {
+                if (pte & 0b11) != 0b11 {
+                    return None;
+                }
+                let mut p = MapPerms::READ;
+                let ap = (pte >> 6) & 0b11;
+                let is_user = ap == 0b01 || ap == 0b11;
+                if is_user {
+                    p = p.union(MapPerms::USER);
+                }
+                if ap == 0b00 || ap == 0b01 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                let xn = if is_user {
+                    (pte & (1u64 << 54)) != 0
+                } else {
+                    (pte & (1u64 << 53)) != 0
+                };
+                if !xn {
+                    p = p.union(MapPerms::EXEC);
+                }
+                Some(p)
+            }
+            ArchMmuMode::Riscv64 { .. } | ArchMmuMode::Riscv32Sv32 => {
+                if (pte & 1) == 0 || (pte & 0b1110) == 0 {
+                    return None;
+                }
+                let mut p = MapPerms::NONE;
+                if (pte & (1 << 1)) != 0 {
+                    p = p.union(MapPerms::READ);
+                }
+                if (pte & (1 << 2)) != 0 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                if (pte & (1 << 3)) != 0 {
+                    p = p.union(MapPerms::EXEC);
+                }
+                if (pte & (1 << 4)) != 0 {
+                    p = p.union(MapPerms::USER);
+                }
+                Some(p)
+            }
+            ArchMmuMode::LoongArch64 { .. } => {
+                if (pte & 1) == 0 {
+                    return None;
+                }
+                let mut p = MapPerms::NONE;
+                if (pte & (1u64 << 61)) == 0 {
+                    p = p.union(MapPerms::READ);
+                }
+                if (pte & (1u64 << 8)) != 0 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                if ((pte >> 2) & 0b11) == 0b11 {
+                    p = p.union(MapPerms::USER);
+                }
+                if (pte & (1u64 << 62)) == 0 {
+                    p = p.union(MapPerms::EXEC);
+                }
+                Some(p)
+            }
+            ArchMmuMode::X86_32 => {
+                if (pte & 1) == 0 {
+                    return None;
+                }
+                let mut p = MapPerms::READ.union(MapPerms::EXEC);
+                if (pte & (1 << 1)) != 0 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                if (pte & (1 << 2)) != 0 {
+                    p = p.union(MapPerms::USER);
+                }
+                Some(p)
+            }
+            ArchMmuMode::S390xDat { .. } => {
+                if (pte & 0x400) != 0 {
+                    return None;
+                }
+                let mut p = MapPerms::USER.union(MapPerms::READ).union(MapPerms::EXEC);
+                if (pte & 0x200) == 0 {
+                    p = p.union(MapPerms::WRITE);
+                }
+                Some(p)
+            }
+        }
+    }
+
+    /// 查詢動態高區（`>= 0x00D4_0000` 且 `< user_space_limit`）之使用者態頁表有效權限
+    pub fn lookup_dynamic_user_perms<H: ArchHal>(
+        root_paddr: PhysAddr,
+        mode: ArchMmuMode,
+        vaddr: u64,
+    ) -> Option<MapPerms> {
+        const DYN_MIN_VA: u64 =
+            abi::ipc_proto::USER_ABI_HEAP_VADDR + abi::ipc_proto::USER_ABI_HEAP_SIZE;
+        let limit = crate::usermode::user_space_limit_for_mode(mode);
+        if root_paddr == 0 || vaddr < DYN_MIN_VA || vaddr >= limit {
+            return None;
+        }
+        let tr = Self::translate::<H>(root_paddr, mode, vaddr).ok()?;
+        let perms = Self::decode_leaf_perms(mode, tr.raw_pte)?;
+        if perms.contains(MapPerms::USER) {
+            Some(perms)
+        } else {
+            None
         }
     }
 

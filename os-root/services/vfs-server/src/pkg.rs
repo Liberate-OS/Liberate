@@ -11,7 +11,7 @@ use core::fmt::Write;
 
 use crate::{
     blake2s_256, ct_eq_32, DirEntry, LbfsBlockDevice, LbfsError, LbfsVolume, NodeKind,
-    INODE_FLAG_APP_MANIFEST, INODE_FLAG_PACKAGE, MAX_FILE_BYTES, MAX_NAME_BYTES,
+    INODE_FLAG_APP_MANIFEST, INODE_FLAG_PACKAGE, MAX_FILE_BYTES,
 };
 
 pub const LBP_MAGIC: [u8; 4] = *b"LBP1";
@@ -20,6 +20,7 @@ pub const LBP_HEADER_BYTES: usize = 128;
 pub const LBP_TRAILER_BYTES: usize = 32;
 pub const LBP_MAX_ID_BYTES: usize = 32;
 pub const LBP_MAX_VER_BYTES: usize = 16;
+pub const LBP_MAX_BIN_NAME_BYTES: usize = 39;
 pub const LBP_MAX_MANIFEST_BYTES: usize = 4096;
 
 pub const LBP_ARCH_ANY: u16 = 0;
@@ -108,7 +109,7 @@ pub struct LbpHeader {
     pub bin_name_len: u8,
     pub pkg_id: [u8; LBP_MAX_ID_BYTES],
     pub pkg_ver: [u8; LBP_MAX_VER_BYTES],
-    pub bin_name: [u8; MAX_NAME_BYTES],
+    pub bin_name: [u8; LBP_MAX_BIN_NAME_BYTES],
     pub manifest_len: u32,
     pub binary_len: u32,
 }
@@ -125,7 +126,7 @@ impl LbpHeader {
     }
 
     pub fn bin_name_str(&self) -> &str {
-        let n = (self.bin_name_len as usize).min(MAX_NAME_BYTES);
+        let n = (self.bin_name_len as usize).min(LBP_MAX_BIN_NAME_BYTES);
         core::str::from_utf8(&self.bin_name[..n]).unwrap_or("")
     }
 }
@@ -291,7 +292,7 @@ fn validate_manifest_policy(
                 return Err(LbpError::ManifestExecViolation);
             }
             let leaf = &val["/apps/bin/".len()..];
-            if !is_safe_ident(leaf, MAX_NAME_BYTES) {
+            if !is_safe_ident(leaf, LBP_MAX_BIN_NAME_BYTES) {
                 return Err(LbpError::ManifestExecViolation);
             }
             if binary_len > 0 && leaf != bin_name {
@@ -328,10 +329,10 @@ pub fn encode_lbp_package(
         return Err(LbpError::InvalidVersionString);
     }
     if binary.is_empty() {
-        if !bin_name.is_empty() && !is_safe_ident(bin_name, MAX_NAME_BYTES) {
+        if !bin_name.is_empty() && !is_safe_ident(bin_name, LBP_MAX_BIN_NAME_BYTES) {
             return Err(LbpError::InvalidBinaryName);
         }
-    } else if !is_safe_ident(bin_name, MAX_NAME_BYTES) {
+    } else if !is_safe_ident(bin_name, LBP_MAX_BIN_NAME_BYTES) {
         return Err(LbpError::InvalidBinaryName);
     }
     if binary.len() > MAX_FILE_BYTES {
@@ -412,7 +413,7 @@ pub fn parse_and_verify_lbp(raw: &[u8], host_arch_id: u16) -> Result<LbpPackageV
     if pkg_ver_len == 0 || pkg_ver_len > LBP_MAX_VER_BYTES {
         return Err(LbpError::InvalidVersionString);
     }
-    if bin_name_len > MAX_NAME_BYTES {
+    if bin_name_len > LBP_MAX_BIN_NAME_BYTES {
         return Err(LbpError::InvalidBinaryName);
     }
 
@@ -434,7 +435,7 @@ pub fn parse_and_verify_lbp(raw: &[u8], host_arch_id: u16) -> Result<LbpPackageV
         return Err(LbpError::InvalidVersionString);
     }
 
-    let mut bin_name = [0u8; MAX_NAME_BYTES];
+    let mut bin_name = [0u8; LBP_MAX_BIN_NAME_BYTES];
     bin_name[..bin_name_len].copy_from_slice(&raw[64..64 + bin_name_len]);
     let bin_name_s =
         core::str::from_utf8(&bin_name[..bin_name_len]).map_err(|_| LbpError::InvalidBinaryName)?;
@@ -450,10 +451,10 @@ pub fn parse_and_verify_lbp(raw: &[u8], host_arch_id: u16) -> Result<LbpPackageV
     if expected_total != raw.len() {
         return Err(LbpError::Truncated);
     }
-    if binary_len > 0 && !is_safe_ident(bin_name_s, MAX_NAME_BYTES) {
+    if binary_len > 0 && !is_safe_ident(bin_name_s, LBP_MAX_BIN_NAME_BYTES) {
         return Err(LbpError::InvalidBinaryName);
     }
-    if binary_len == 0 && bin_name_len > 0 && !is_safe_ident(bin_name_s, MAX_NAME_BYTES) {
+    if binary_len == 0 && bin_name_len > 0 && !is_safe_ident(bin_name_s, LBP_MAX_BIN_NAME_BYTES) {
         return Err(LbpError::InvalidBinaryName);
     }
 
@@ -776,7 +777,7 @@ impl LbfsVolume {
         dev: &mut D,
         out: &mut [InstalledPackageInfo],
     ) -> Result<usize, LbpError> {
-        let mut entries = [DirEntry::empty(); 32];
+        let mut entries = alloc::vec![DirEntry::empty(); 256];
         let n = match self.list_dir("/apps/pkgs", &mut entries) {
             Ok(n) => n,
             Err(LbfsError::NotFound) => return Ok(0),

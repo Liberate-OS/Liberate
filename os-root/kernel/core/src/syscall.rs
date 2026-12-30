@@ -1,6 +1,8 @@
 // kernel/core/src/syscall.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 use crate::cspace::{transfer_cap, CSpace, CapError, CapHandle, CapObject, CapRights};
 use crate::sched::{
     IpcMessage, IpcRecvOutcome, IpcSendOutcome, PersonalityKind, SchedError, Scheduler,
@@ -127,36 +129,34 @@ fn map_vmm_err(e: VmmError) -> i64 {
 
 /// 免動態堆之預配實體頁池（供 User-Mode Pager 於 Trap 期間即時執行 VmoCreate 與頁表配置）
 pub struct RuntimeFramePool {
-    frames: [PhysAddr; RUNTIME_POOL_FRAMES],
-    used: [bool; RUNTIME_POOL_FRAMES],
+    frames: alloc::vec::Vec<PhysAddr>,
+    used: alloc::vec::Vec<bool>,
     total: usize,
 }
 
 impl RuntimeFramePool {
     pub const fn new() -> Self {
         Self {
-            frames: [0; RUNTIME_POOL_FRAMES],
-            used: [false; RUNTIME_POOL_FRAMES],
+            frames: alloc::vec::Vec::new(),
+            used: alloc::vec::Vec::new(),
             total: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        self.frames.fill(0);
-        self.used.fill(false);
+        self.frames.clear();
+        self.used.clear();
         self.total = 0;
     }
 
     pub fn seed_from<A: FrameAllocator>(&mut self, alloc: &mut A, count: usize) -> usize {
-        let target = count.min(RUNTIME_POOL_FRAMES.saturating_sub(self.total));
         let mut added = 0usize;
-        for _ in 0..target {
+        for _ in 0..count {
             let Some(paddr) = alloc.alloc_frame_4k() else {
                 break;
             };
-            let idx = self.total;
-            self.frames[idx] = paddr;
-            self.used[idx] = false;
+            self.frames.push(paddr);
+            self.used.push(false);
             self.total += 1;
             added += 1;
         }

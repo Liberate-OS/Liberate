@@ -31,12 +31,12 @@ use abi::ipc_proto::{
     NET_IPC_MODE_READY_WAIT, NET_IPC_MODE_REPLY_WAIT, NET_SVC_CAP_NIC_EP,
     NET_SVC_CAP_RPC_EP, USER_GPU_HW_SHM_SIZE, USER_GPU_HW_SHM_VADDR, USER_GPU_RPC_SHM_SIZE,
     USER_GPU_RPC_SHM_VADDR, VFS_RPC_OK, VFS_SVC_CAP_BLK_EP, VFS_SVC_CAP_RPC_EP,
-    VFS_WIRE_DIR_ENTRY_BYTES,
+    VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END, VFS_WIRE_DIR_ENTRY_BYTES,
     VFS_WIRE_INSTALLED_PKG_BYTES,
 };
 use abi::TrapReason;
 use kernel_hal::sync::SpinLock;
-use kernel_hal::{ArchHal, ArchVmarProfile, PhysAddr, UserContext, UserRunOutcome, UserSyscallAction};
+use kernel_hal::{ArchHal, PhysAddr, UserContext, UserRunOutcome, UserSyscallAction};
 use services_vfs_server::pkg::{parse_and_verify_lbp, LBP_ARCH_ANY};
 use services_vfs_server::{
     DirEntry, InstalledPackageInfo, LbfsBlockDevice, LbfsError, LbpError, NodeKind, VolumeStats,
@@ -46,9 +46,9 @@ use services_vfs_server::{
 use crate::binfmt::BinaryFormatRegistry;
 use crate::cspace::{CSpace, CapObject, CapRights};
 use crate::rv64_exec::{step_rv64_service_slice, Rv64AddrSpace, Rv64CpuState, RV64_SLICE_INSN_BUDGET};
-use crate::sandbox_win::{MAX_SANDBOX_IMAGE_PAGES, MAX_SANDBOX_MAPPED_RUNS, SandboxMappedRun};
+use crate::sandbox_win::{MAX_SANDBOX_IMAGE_PAGES, SandboxMappedRun};
 use crate::syscall::{SyscallId, E_BADCAP, E_INVAL};
-use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE, USER_SPACE_SIZE};
+use crate::usermode::{create_isolated_user_pt, USER_SPACE_BASE};
 use crate::vmm::{FrameAllocator, MapPerms, PageTableWalker, Vmar, VmarFlags, PAGE_4K};
 
 pub const SERVICE_STACK_PAGES: usize = 16; // 64 KiB NX 服務堆疊（容納零 Heap LBFS 7KiB Inode Table 緩衝與 s390x 160B 頁框）
@@ -268,6 +268,11 @@ fn wire_to_dir_entry(w: &VfsWireDirEntry) -> DirEntry {
         2 => NodeKind::File,
         _ => NodeKind::Free,
     };
+    let mut name = [0u8; services_vfs_server::MAX_NAME_BYTES];
+    let n = (w.name_len as usize)
+        .min(w.name.len())
+        .min(services_vfs_server::MAX_NAME_BYTES);
+    name[..n].copy_from_slice(&w.name[..n]);
     DirEntry {
         id: w.id,
         parent_id: w.parent_id,
@@ -275,8 +280,8 @@ fn wire_to_dir_entry(w: &VfsWireDirEntry) -> DirEntry {
         flags: w.flags,
         size_bytes: w.size_bytes,
         mtime_secs: w.mtime_secs,
-        name_len: w.name_len,
-        name: w.name,
+        name_len: n as u8,
+        name,
     }
 }
 
@@ -438,7 +443,7 @@ pub(crate) struct ServiceProcessInstance {
     pub ctx: UserContext,
     pub rv64_cpu: Option<Rv64CpuState>,
     pub image_frames: Vec<PhysAddr>,
-    pub mapped_runs: [SandboxMappedRun; MAX_SANDBOX_MAPPED_RUNS],
+    pub mapped_runs: Vec<SandboxMappedRun>,
     pub mapped_run_count: usize,
     pub stack_frames: [PhysAddr; SERVICE_STACK_PAGES],
     pub heap_frames: [PhysAddr; USER_ABI_HEAP_PAGES],
@@ -642,8 +647,7 @@ pub(crate) fn spawn_headless_service_and_drive_to_ready<H: ArchHal, A: FrameAllo
             }
         };
 
-        let vmar_ceiling = (USER_SPACE_BASE + USER_SPACE_SIZE)
-            .min(ArchVmarProfile::for_mmu_mode(mode).user_vmar_max_limit);
+        let vmar_ceiling = crate::usermode::user_space_limit_for_mode(mode);
         if USER_VFS_BLK_SHM_VADDR + (USER_VFS_BLK_SHM_SIZE as u64) > vmar_ceiling {
             return Err("service SHM exceeds architecture VMAR ceiling");
         }
@@ -767,12 +771,12 @@ pub(crate) fn spawn_headless_service_and_drive_to_ready<H: ArchHal, A: FrameAllo
             }
         };
 
-        let mut vmar = Vmar::new(USER_SPACE_BASE, USER_SPACE_SIZE, VmarFlags::NONE);
+        let mut vmar = Vmar::new(USER_SPACE_BASE, vmar_ceiling, VmarFlags::NONE);
         let user_rw = MapPerms::USER.union(MapPerms::READ).union(MapPerms::WRITE);
         let sup_ro = MapPerms::READ; // Supervisor-only 防護哨兵頁
 
         let mut image_frames: Vec<PhysAddr> = Vec::with_capacity(seg_page_map.len());
-        let mut mapped_runs = [SandboxMappedRun::empty(); MAX_SANDBOX_MAPPED_RUNS];
+        let mut mapped_runs: Vec<SandboxMappedRun> = Vec::new();
         let mut mapped_run_count = 0usize;
         let mut cur_run_base = 0u64;
         let mut cur_run_perms = MapPerms::READ;
@@ -787,27 +791,26 @@ pub(crate) fn spawn_headless_service_and_drive_to_ready<H: ArchHal, A: FrameAllo
                 cur_run_frames.push(pa);
             } else {
                 if !cur_run_frames.is_empty() {
-                    if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
-                        || vmar
-                            .map_frame_slice::<H, A>(
-                                &cur_run_frames,
-                                cur_run_base,
-                                cur_run_perms,
-                                pt_root,
-                                mode,
-                                alloc,
-                            )
-                            .is_err()
+                    if vmar
+                        .map_frame_slice::<H, A>(
+                            &cur_run_frames,
+                            cur_run_base,
+                            cur_run_perms,
+                            pt_root,
+                            mode,
+                            alloc,
+                        )
+                        .is_err()
                     {
                         cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
                         return Err("map vfsd PT_LOAD run failed");
                     }
-                    mapped_runs[mapped_run_count] = SandboxMappedRun {
+                    mapped_runs.push(SandboxMappedRun {
                         base_vaddr: cur_run_base,
                         page_count: cur_run_frames.len(),
                         perms: cur_run_perms,
-                    };
-                    mapped_run_count += 1;
+                    });
+                    mapped_run_count = mapped_runs.len();
                     cur_run_frames.clear();
                 }
                 cur_run_base = va;
@@ -816,27 +819,26 @@ pub(crate) fn spawn_headless_service_and_drive_to_ready<H: ArchHal, A: FrameAllo
             }
         }
         if !cur_run_frames.is_empty() {
-            if mapped_run_count >= MAX_SANDBOX_MAPPED_RUNS
-                || vmar
-                    .map_frame_slice::<H, A>(
-                        &cur_run_frames,
-                        cur_run_base,
-                        cur_run_perms,
-                        pt_root,
-                        mode,
-                        alloc,
-                    )
-                    .is_err()
+            if vmar
+                .map_frame_slice::<H, A>(
+                    &cur_run_frames,
+                    cur_run_base,
+                    cur_run_perms,
+                    pt_root,
+                    mode,
+                    alloc,
+                )
+                .is_err()
             {
                 cleanup_partial(&seg_page_map, &stack_frames, &heap_frames, guard_frame, pt_root, Some(&mut vmar), alloc);
                 return Err("map vfsd final PT_LOAD run failed");
             }
-            mapped_runs[mapped_run_count] = SandboxMappedRun {
+            mapped_runs.push(SandboxMappedRun {
                 base_vaddr: cur_run_base,
                 page_count: cur_run_frames.len(),
                 perms: cur_run_perms,
-            };
-            mapped_run_count += 1;
+            });
+            mapped_run_count = mapped_runs.len();
         }
 
         let map_ok = vmar
@@ -1584,26 +1586,95 @@ impl VfsServiceSupervisor {
         out: &mut [DirEntry],
         now_secs: u64,
     ) -> Result<usize, LbfsError> {
-        let mut req = VfsRpcHeader::new_request(VfsRpcOp::ListDir, 0, now_secs);
-        if !req.set_path(path) {
-            return Err(LbfsError::InvalidPath);
-        }
-        let resp = self
-            .call_rpc_with_auto_restart::<H, A, D>(alloc, dev, req, &[])
-            .map_err(|_| LbfsError::IoError)?;
-        if resp.status != VFS_RPC_OK {
-            return Err(rpc_status_to_lbfs_err(resp.status));
-        }
-        let cnt = (resp.result_u32 as usize).min(out.len());
-        let mut raw = [0u8; VFS_WIRE_DIR_ENTRY_BYTES];
-        for (i, slot) in out[..cnt].iter_mut().enumerate() {
-            let off = USER_VFS_RPC_HEADER_BYTES + i * VFS_WIRE_DIR_ENTRY_BYTES;
-            read_shm_bytes::<H>(&self.rpc_shm_frames, off, &mut raw)
+        if out.is_empty() {
+            let mut req = VfsRpcHeader::new_request(VfsRpcOp::ListDir, 0, now_secs);
+            if !req.set_path(path) {
+                return Err(LbfsError::InvalidPath);
+            }
+            req.offset = 0;
+            req.max_out_len = 0;
+            let resp = self
+                .call_rpc_with_auto_restart::<H, A, D>(alloc, dev, req, &[])
                 .map_err(|_| LbfsError::IoError)?;
-            let wire = VfsWireDirEntry::decode(&raw).ok_or(LbfsError::IoError)?;
-            *slot = wire_to_dir_entry(&wire);
+            if resp.status != VFS_RPC_OK {
+                return Err(rpc_status_to_lbfs_err(resp.status));
+            }
+            return Ok(0);
         }
-        Ok(cnt)
+
+        let mut filled = 0usize;
+        let mut raw = [0u8; VFS_WIRE_DIR_ENTRY_BYTES];
+        while filled < out.len() {
+            let mut req = VfsRpcHeader::new_request(VfsRpcOp::ListDir, 0, now_secs);
+            if !req.set_path(path) {
+                return Err(LbfsError::InvalidPath);
+            }
+            req.offset = filled as u32;
+            req.max_out_len = (out.len() - filled) as u32;
+            let resp = self
+                .call_rpc_with_auto_restart::<H, A, D>(alloc, dev, req, &[])
+                .map_err(|_| LbfsError::IoError)?;
+            if resp.status != VFS_RPC_OK {
+                return Err(rpc_status_to_lbfs_err(resp.status));
+            }
+            let got = (resp.result_u32 as usize).min(out.len() - filled);
+            for i in 0..got {
+                let off = USER_VFS_RPC_HEADER_BYTES + i * VFS_WIRE_DIR_ENTRY_BYTES;
+                read_shm_bytes::<H>(&self.rpc_shm_frames, off, &mut raw)
+                    .map_err(|_| LbfsError::IoError)?;
+                let wire = VfsWireDirEntry::decode(&raw).ok_or(LbfsError::IoError)?;
+                out[filled + i] = wire_to_dir_entry(&wire);
+            }
+            filled += got;
+            let total = resp.max_out_len as usize;
+            if got == 0 || filled >= total {
+                break;
+            }
+        }
+        Ok(filled)
+    }
+
+    pub fn list_dir_vec<H: ArchHal, A: FrameAllocator, D: LbfsBlockDevice>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+        path: &str,
+        now_secs: u64,
+    ) -> Result<Vec<DirEntry>, LbfsError> {
+        let mut items = Vec::new();
+        let mut raw = [0u8; VFS_WIRE_DIR_ENTRY_BYTES];
+        let mut cursor = 0usize;
+        loop {
+            let mut req = VfsRpcHeader::new_request(VfsRpcOp::ListDir, 0, now_secs);
+            if !req.set_path(path) {
+                return Err(LbfsError::InvalidPath);
+            }
+            req.offset = cursor as u32;
+            req.max_out_len = 0;
+            let resp = self
+                .call_rpc_with_auto_restart::<H, A, D>(alloc, dev, req, &[])
+                .map_err(|_| LbfsError::IoError)?;
+            if resp.status != VFS_RPC_OK {
+                return Err(rpc_status_to_lbfs_err(resp.status));
+            }
+            let got = resp.result_u32 as usize;
+            let total = resp.max_out_len as usize;
+            if items.is_empty() && total > 0 {
+                items.reserve(total.min(MAX_INODES));
+            }
+            for i in 0..got {
+                let off = USER_VFS_RPC_HEADER_BYTES + i * VFS_WIRE_DIR_ENTRY_BYTES;
+                read_shm_bytes::<H>(&self.rpc_shm_frames, off, &mut raw)
+                    .map_err(|_| LbfsError::IoError)?;
+                let wire = VfsWireDirEntry::decode(&raw).ok_or(LbfsError::IoError)?;
+                items.push(wire_to_dir_entry(&wire));
+            }
+            cursor += got;
+            if got == 0 || cursor >= total {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     pub fn read_file_range<H: ArchHal, A: FrameAllocator, D: LbfsBlockDevice>(
@@ -1667,6 +1738,79 @@ impl VfsServiceSupervisor {
         self.read_file_range::<H, A, D>(alloc, dev, path, 0, out, now_secs)
     }
 
+    pub fn write_file_range_with_flags<H: ArchHal, A: FrameAllocator, D: LbfsBlockDevice>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+        path: &str,
+        offset: usize,
+        data: &[u8],
+        flags: u8,
+        truncate_at_end: bool,
+        now_secs: u64,
+    ) -> Result<(u16, u32), LbfsError> {
+        let end = offset.checked_add(data.len()).ok_or(LbfsError::FileTooLarge)?;
+        if end > MAX_FILE_BYTES {
+            return Err(LbfsError::FileTooLarge);
+        }
+        if data.is_empty() {
+            let mut req = VfsRpcHeader::new_request(VfsRpcOp::WriteFileRange, 0, now_secs);
+            if !req.set_path(path) {
+                return Err(LbfsError::InvalidPath);
+            }
+            req.offset = offset as u32;
+            req.data_len = 0;
+            req.flags = (flags as u16)
+                | if truncate_at_end {
+                    VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END
+                } else {
+                    0
+                };
+            let resp = self
+                .call_rpc_with_auto_restart::<H, A, D>(alloc, dev, req, &[])
+                .map_err(|_| LbfsError::IoError)?;
+            if resp.status != VFS_RPC_OK {
+                return Err(rpc_status_to_lbfs_err(resp.status));
+            }
+            return Ok((resp.result_u32 as u16, resp.max_out_len));
+        }
+
+        let mut sent = 0usize;
+        let mut last_ino = 0u16;
+        let mut last_sz = 0u32;
+        while sent < data.len() {
+            let chunk_len = (data.len() - sent).min(USER_VFS_RPC_MAX_DATA);
+            let is_last = sent + chunk_len == data.len();
+            let mut req = VfsRpcHeader::new_request(VfsRpcOp::WriteFileRange, 0, now_secs);
+            if !req.set_path(path) {
+                return Err(LbfsError::InvalidPath);
+            }
+            req.offset = (offset + sent) as u32;
+            req.data_len = chunk_len as u32;
+            req.flags = (flags as u16)
+                | if is_last && truncate_at_end {
+                    VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END
+                } else {
+                    0
+                };
+            let resp = self
+                .call_rpc_with_auto_restart::<H, A, D>(
+                    alloc,
+                    dev,
+                    req,
+                    &data[sent..sent + chunk_len],
+                )
+                .map_err(|_| LbfsError::IoError)?;
+            if resp.status != VFS_RPC_OK {
+                return Err(rpc_status_to_lbfs_err(resp.status));
+            }
+            last_ino = resp.result_u32 as u16;
+            last_sz = resp.max_out_len;
+            sent += chunk_len;
+        }
+        Ok((last_ino, last_sz))
+    }
+
     pub fn write_file_with_flags<H: ArchHal, A: FrameAllocator, D: LbfsBlockDevice>(
         &mut self,
         alloc: &mut A,
@@ -1677,7 +1821,10 @@ impl VfsServiceSupervisor {
         now_secs: u64,
     ) -> Result<u16, LbfsError> {
         if data.len() > USER_VFS_RPC_MAX_DATA {
-            return Err(LbfsError::FileTooLarge);
+            let (ino, _) = self.write_file_range_with_flags::<H, A, D>(
+                alloc, dev, path, 0, data, flags, true, now_secs,
+            )?;
+            return Ok(ino);
         }
         let mut req = VfsRpcHeader::new_request(VfsRpcOp::WriteFile, 0, now_secs);
         if !req.set_path(path) {
@@ -1923,7 +2070,7 @@ mod tests {
     #[test]
     fn verify_step18a3_real_userspace_vfsd_elf_ipc_24k_rw_and_pf_crash_restart_zero_leak() {
         let raw_lbp = load_real_riscv64_vfsd_lbp();
-        let mut alloc = RecyclingTestAlloc::new(0x0900_0000);
+        let mut alloc = RecyclingTestAlloc::new(0x6600_0000);
         let mut disk = Box::new(RamBlockDisk::<1024>::new());
         let mut sup = VfsServiceSupervisor::new();
 
@@ -2057,7 +2204,7 @@ mod tests {
     #[test]
     fn verify_step18a3_mid_request_unexpected_fault_auto_replays_rpc_transparently() {
         let raw_lbp = load_real_riscv64_vfsd_lbp();
-        let mut alloc = RecyclingTestAlloc::new(0x0980_0000);
+        let mut alloc = RecyclingTestAlloc::new(0x6800_0000);
         let mut disk = Box::new(RamBlockDisk::<1024>::new());
         let mut sup = VfsServiceSupervisor::new();
 
@@ -2098,6 +2245,112 @@ mod tests {
         assert_eq!(&out[..n], msg);
         assert_eq!(sup.active_pid(), Some(2));
         assert_eq!(sup.restart_count(), 1);
+
+        let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_step27a2b_real_vfsd_streaming_200k_long_path_255b_name_and_paginated_ls() {
+        let raw_lbp = load_real_riscv64_vfsd_lbp();
+        let mut alloc = RecyclingTestAlloc::new(0x6C00_0000);
+        struct HeapBlockDisk(Vec<[u8; SECTOR_SIZE]>);
+        impl LbfsBlockDevice for HeapBlockDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), LbfsError> {
+                if dst.len() % SECTOR_SIZE != 0 {
+                    return Err(LbfsError::IoError);
+                }
+                let n = dst.len() / SECTOR_SIZE;
+                let s = start_lba as usize;
+                if s + n > self.0.len() {
+                    return Err(LbfsError::IoError);
+                }
+                for i in 0..n {
+                    dst[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE].copy_from_slice(&self.0[s + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), LbfsError> {
+                if src.len() % SECTOR_SIZE != 0 {
+                    return Err(LbfsError::IoError);
+                }
+                let n = src.len() / SECTOR_SIZE;
+                let s = start_lba as usize;
+                if s + n > self.0.len() {
+                    return Err(LbfsError::IoError);
+                }
+                for i in 0..n {
+                    self.0[s + i].copy_from_slice(&src[i * SECTOR_SIZE..(i + 1) * SECTOR_SIZE]);
+                }
+                Ok(())
+            }
+        }
+        let mut disk = Box::new(HeapBlockDisk(alloc::vec![[0u8; SECTOR_SIZE]; 4096])); // 2 MiB heap-backed disk
+        let mut sup = VfsServiceSupervisor::new();
+
+        sup.boot_from_lbp_bytes::<MockHal, _>(&raw_lbp, &mut alloc)
+            .expect("boot real vfsd v2");
+        sup.mount_or_format::<MockHal, _, _>(&mut alloc, &mut *disk, 1_798_100_000)
+            .expect("mount_or_format v3 via IPC");
+
+        sup.mkdir::<MockHal, _, _>(&mut alloc, &mut *disk, "/home/workspace", 1_798_100_001)
+            .unwrap();
+        sup.mkdir::<MockHal, _, _>(
+            &mut alloc,
+            &mut *disk,
+            "/home/workspace/very-deep-project-directory-for-stage27a2b-verification",
+            1_798_100_001,
+        )
+        .unwrap();
+        let long_name = alloc::format!("{}-stage27a2b.bin", "f".repeat(180));
+        let long_path = alloc::format!(
+            "/home/workspace/very-deep-project-directory-for-stage27a2b-verification/{}",
+            long_name
+        );
+        assert!(long_path.len() > 250);
+
+        let mut big_200k = alloc::vec![0u8; 200 * 1024];
+        for (i, b) in big_200k.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        sup.write_file::<MockHal, _, _>(&mut alloc, &mut *disk, &long_path, &big_200k, 1_798_100_002)
+            .expect("stream-write 200 KiB over VFS RPC v2");
+
+        let st = sup
+            .stat::<MockHal, _, _>(&mut alloc, &mut *disk, &long_path, 1_798_100_003)
+            .expect("stat long path");
+        assert_eq!(st.name_str(), long_name.as_str());
+        assert_eq!(st.size_bytes as usize, big_200k.len());
+
+        let mut read_back = alloc::vec![0u8; big_200k.len()];
+        let got = sup
+            .read_file::<MockHal, _, _>(
+                &mut alloc,
+                &mut *disk,
+                &long_path,
+                &mut read_back,
+                1_798_100_004,
+            )
+            .expect("read back 200 KiB");
+        assert_eq!(got, big_200k.len());
+        assert_eq!(read_back, big_200k);
+
+        sup.mkdir::<MockHal, _, _>(&mut alloc, &mut *disk, "/tmp/paged", 1_798_100_005)
+            .unwrap();
+        for i in 0..150usize {
+            let p = alloc::format!("/tmp/paged/item-{:03}.txt", i);
+            sup.write_file::<MockHal, _, _>(&mut alloc, &mut *disk, &p, b"ok", 1_798_100_006)
+                .unwrap();
+        }
+        let all = sup
+            .list_dir_vec::<MockHal, _, _>(&mut alloc, &mut *disk, "/tmp/paged", 1_798_100_007)
+            .expect("paginated list_dir_vec");
+        assert_eq!(all.len(), 150);
+        assert_eq!(all[0].name_str(), "item-000.txt");
+        assert_eq!(all[149].name_str(), "item-149.txt");
 
         let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live_frames(), 0);

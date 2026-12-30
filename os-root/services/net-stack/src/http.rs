@@ -4,8 +4,8 @@
 use crate::{parse_ipv4, NetFrameIo, NetStack, TcpClient, TcpError};
 
 pub const HTTP_DEFAULT_PORT: u16 = 80;
-pub const HTTP_MAX_HEADER_BYTES: usize = 1024;
-pub const HTTP_MAX_REQ_BYTES: usize = 512;
+pub const HTTP_MAX_HEADER_BYTES: usize = 8192;
+pub const HTTP_MAX_REQ_BYTES: usize = 2048;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HttpError {

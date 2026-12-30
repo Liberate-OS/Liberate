@@ -162,8 +162,8 @@ PYPACK
   if [[ "$VIRTIO_BLK_MODE" == "1" ]]; then
     mkdir -p "$(dirname "$LIBERATE_DISK_IMG")"
     if [[ ! -f "$LIBERATE_DISK_IMG" ]]; then
-      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=32768 2>/dev/null
-      echo "[QEMU] Created persistent 16 MiB LBFS v2 VirtIO disk image: $LIBERATE_DISK_IMG"
+      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=131072 2>/dev/null
+      echo "[QEMU] Created persistent 64 MiB LBFS v3 VirtIO disk image: $LIBERATE_DISK_IMG"
     fi
     MMIO_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-device,drive=lbdisk0)
   fi
@@ -254,8 +254,8 @@ PYPACK
   if [[ "$VIRTIO_BLK_MODE" == "1" ]]; then
     mkdir -p "$(dirname "$LIBERATE_DISK_IMG")"
     if [[ ! -f "$LIBERATE_DISK_IMG" ]]; then
-      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=32768 2>/dev/null
-      echo "[QEMU] Created persistent 16 MiB LBFS v2 VirtIO disk image: $LIBERATE_DISK_IMG"
+      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=131072 2>/dev/null
+      echo "[QEMU] Created persistent 64 MiB LBFS v3 VirtIO disk image: $LIBERATE_DISK_IMG"
     fi
     MMIO_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-device,drive=lbdisk0)
   fi
@@ -347,8 +347,8 @@ PYPACK
   if [[ "$VIRTIO_BLK_MODE" == "1" ]]; then
     mkdir -p "$(dirname "$LIBERATE_DISK_IMG")"
     if [[ ! -f "$LIBERATE_DISK_IMG" ]]; then
-      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=32768 2>/dev/null
-      echo "[QEMU] Created persistent 16 MiB LBFS v2 VirtIO-CCW disk image: $LIBERATE_DISK_IMG"
+      dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=131072 2>/dev/null
+      echo "[QEMU] Created persistent 64 MiB LBFS v3 VirtIO-CCW disk image: $LIBERATE_DISK_IMG"
     fi
     CCW_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-ccw,drive=lbdisk0,devno=fe.0.0001)
   fi
@@ -550,8 +550,8 @@ MMIO_BLK_ARGS=()
 if [[ "$VIRTIO_BLK_MODE" == "1" ]]; then
   mkdir -p "$(dirname "$LIBERATE_DISK_IMG")"
   if [[ ! -f "$LIBERATE_DISK_IMG" ]]; then
-    dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=32768 2>/dev/null
-    echo "[QEMU] Created persistent 16 MiB LBFS v2 VirtIO disk image: $LIBERATE_DISK_IMG"
+    dd if=/dev/zero of="$LIBERATE_DISK_IMG" bs=512 count=131072 2>/dev/null
+    echo "[QEMU] Created persistent 64 MiB LBFS v3 VirtIO disk image: $LIBERATE_DISK_IMG"
   fi
   X64_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-pci,drive=lbdisk0,disable-legacy=on)
   MMIO_BLK_ARGS=(-drive "if=none,id=lbdisk0,format=raw,file=$LIBERATE_DISK_IMG" -device virtio-blk-device,drive=lbdisk0)
@@ -588,7 +588,9 @@ elif [[ "$ARCH" == "x86_64" ]]; then
     -serial stdio
 elif [[ "$ARCH" == "aarch64" ]]; then
   echo "==> [3/3] 啟動 QEMU ($ARCH - UEFI GOP / ramfb 模式)..."
-  cp -f "$QEMU_SHARE/edk2-arm-vars.fd" build/edk2-arm-vars.fd
+  ARM_VARS="$QEMU_SHARE/edk2-aarch64-vars.fd"
+  [[ ! -f "$ARM_VARS" ]] && ARM_VARS="$QEMU_SHARE/edk2-arm-vars.fd"
+  cp -f "$ARM_VARS" build/edk2-arm-vars.fd
   HVF_FLAGS=(-cpu cortex-a72)
   if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" && "${USE_TCG:-0}" != "1" ]]; then
     HVF_FLAGS=(-accel hvf -cpu host)

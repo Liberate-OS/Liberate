@@ -35,7 +35,7 @@ const REL_PATH: usize = MAILBOX_OFF_VFS_PATH - VFS_IPC_REGION_OFFSET;
 const REL_DATA: usize = MAILBOX_OFF_VFS_DATA - VFS_IPC_REGION_OFFSET;
 
 /// 單檔案最大安全上限（與微核心 `MAX_LINUX_FILE_BYTES` 對齊）
-pub const MAX_FS_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_FS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FsError {
@@ -192,50 +192,100 @@ pub fn stat_with<T: VfsIpcTransport>(transport: &mut T, path: &str) -> Result<Fi
     })
 }
 
-/// 列出指定受控目錄（例如 `"/home"` 或 `"/tmp"`）之所有項目
+/// 列出指定受控目錄（例如 `"/home"` 或 `"/tmp"`）之所有項目（自動多頁游標分頁，突破單頁信箱上限）
 pub fn list_dir_with<T: VfsIpcTransport>(
     transport: &mut T,
     path: &str,
 ) -> Result<Vec<DirEntry>, FsError> {
     let mut region = vec![0u8; VFS_IPC_REGION_LEN];
-    prepare_request(&mut region, VFS_IPC_OP_LIST, path, 0, 0, &[])?;
-    let ret = transport.transact(&mut region);
-    let (dlen, _, _) = check_status(&region, ret)?;
-    let take = dlen.min(MAILBOX_VFS_DATA_CAP);
-    let text = core::str::from_utf8(&region[REL_DATA..REL_DATA + take])
-        .map_err(|_| FsError::InvalidUtf8)?;
-
     let mut out = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() {
-            continue;
+    let mut cursor = 0usize;
+
+    loop {
+        prepare_request(&mut region, VFS_IPC_OP_LIST, path, cursor as u32, 0, &[])?;
+        let ret = transport.transact(&mut region);
+        let (dlen, total_u32, _) = check_status(&region, ret)?;
+        let take = dlen.min(MAILBOX_VFS_DATA_CAP);
+        let text = core::str::from_utf8(&region[REL_DATA..REL_DATA + take])
+            .map_err(|_| FsError::InvalidUtf8)?;
+
+        let mut page_count = 0usize;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, ' ');
+            let Some(kind_tok) = parts.next() else {
+                continue;
+            };
+            let Some(size_tok) = parts.next() else {
+                continue;
+            };
+            let Some(name_tok) = parts.next() else {
+                continue;
+            };
+            if name_tok.is_empty() {
+                continue;
+            }
+            let kind = if kind_tok == "D" {
+                FsEntryKind::Dir
+            } else {
+                FsEntryKind::File
+            };
+            let size_bytes = size_tok.parse::<u64>().unwrap_or(0);
+            out.push(DirEntry {
+                name: String::from(name_tok),
+                kind,
+                size_bytes,
+            });
+            page_count += 1;
         }
-        let mut parts = line.splitn(3, ' ');
-        let Some(kind_tok) = parts.next() else {
-            continue;
-        };
-        let Some(size_tok) = parts.next() else {
-            continue;
-        };
-        let Some(name_tok) = parts.next() else {
-            continue;
-        };
-        if name_tok.is_empty() {
-            continue;
+        cursor = cursor.saturating_add(page_count);
+        let total = total_u32 as usize;
+        if page_count == 0 || total == 0 || cursor >= total {
+            break;
         }
-        let kind = if kind_tok == "D" {
-            FsEntryKind::Dir
-        } else {
-            FsEntryKind::File
-        };
-        let size_bytes = size_tok.parse::<u64>().unwrap_or(0);
-        out.push(DirEntry {
-            name: String::from(name_tok),
-            kind,
-            size_bytes,
-        });
     }
     Ok(out)
+}
+
+/// 階段 27A-2c：串流分塊讀取（最高單次 `MAILBOX_VFS_DATA_CAP` 位元組），回傳 `(實讀數, 檔案總長度)`
+pub fn read_chunk_with<T: VfsIpcTransport>(
+    transport: &mut T,
+    path: &str,
+    offset: u32,
+    out: &mut [u8],
+) -> Result<(usize, u32), FsError> {
+    let mut region = vec![0u8; VFS_IPC_REGION_LEN];
+    prepare_request(&mut region, VFS_IPC_OP_READ, path, offset, 0, &[])?;
+    let ret = transport.transact(&mut region);
+    let (dlen, total_u32, _) = check_status(&region, ret)?;
+    let take = dlen.min(MAILBOX_VFS_DATA_CAP).min(out.len());
+    out[..take].copy_from_slice(&region[REL_DATA..REL_DATA + take]);
+    Ok((take, total_u32))
+}
+
+/// 階段 27A-2c：串流分塊寫入（單次不超過 `MAILBOX_VFS_DATA_CAP` 位元組），回傳 `(實寫數, 寫入後總長度)`
+pub fn write_chunk_with<T: VfsIpcTransport>(
+    transport: &mut T,
+    path: &str,
+    offset: u32,
+    data: &[u8],
+    truncate_at_end: bool,
+) -> Result<(usize, u32), FsError> {
+    if data.len() > MAILBOX_VFS_DATA_CAP {
+        return Err(FsError::InvalidInput);
+    }
+    let mut region = vec![0u8; VFS_IPC_REGION_LEN];
+    let flags = if truncate_at_end {
+        VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END
+    } else {
+        0
+    };
+    prepare_request(&mut region, VFS_IPC_OP_WRITE, path, offset, flags, data)?;
+    let ret = transport.transact(&mut region);
+    let (written, total_u32, _) = check_status(&region, ret)?;
+    Ok((written, total_u32))
 }
 
 /// 完整讀取指定受控檔案之原始位元組（自動 2 KiB 分塊讀取，最高支援 64 KiB）

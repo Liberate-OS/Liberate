@@ -1333,10 +1333,10 @@ mod tests {
     fn alloc_test_backing(w: u32, h: u32, alloc: &mut TestGpuAlloc) -> GpuBackingStore {
         let pages_needed = ((w as usize) * (h as usize) * 4 + 4095) / 4096;
         let mut backing = GpuBackingStore::new();
-        for i in 0..pages_needed {
+        for _ in 0..pages_needed {
             let pa = alloc.alloc_frame_4k().unwrap();
             MockHal::with_phys_frame_mut(pa, 12, |s| s.fill(0)).unwrap();
-            backing.pages[i] = pa;
+            backing.pages.push(pa);
         }
         backing.page_count = pages_needed;
         backing.sort_pages_ascending();

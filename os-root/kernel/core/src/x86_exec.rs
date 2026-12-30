@@ -170,12 +170,26 @@ impl<'a, H: ArchHal, S: Rv64AddrSpace> SwTlb<'a, H, S> {
     }
 
     #[inline]
+    fn flush(&mut self) {
+        self.entries = [SwTlbEntry::empty(); SW_TLB_SLOTS];
+        self.icache_valid = false;
+    }
+
+    #[inline]
     fn translate(&mut self, vaddr: u64, req: MapPerms) -> Result<(PhysAddr, usize), u64> {
         let vpn = vaddr >> 12;
         let idx = (vpn as usize) & (SW_TLB_SLOTS - 1);
         let entry = &mut self.entries[idx];
         if !entry.valid || entry.vpn != vpn {
-            let perms = self.space.lookup_perms(vaddr).ok_or(vaddr)?;
+            let perms = match self.space.lookup_perms(vaddr) {
+                Some(p) => p,
+                None => PageTableWalker::lookup_dynamic_user_perms::<H>(
+                    self.space.pt_root(),
+                    H::mmu_mode(),
+                    vaddr,
+                )
+                .ok_or(vaddr)?,
+            };
             let tr = PageTableWalker::translate::<H>(self.space.pt_root(), H::mmu_mode(), vaddr)
                 .map_err(|_| vaddr)?;
             *entry = SwTlbEntry {
@@ -309,7 +323,15 @@ impl<H: ArchHal, S: Rv64AddrSpace> UserMemAccess for X86LinuxMemView<'_, H, S> {
         let mut done = 0usize;
         while done < dst.len() {
             let cur = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
-            let perms = self.space.lookup_perms(cur).ok_or(LINUX_EFAULT)?;
+            let perms = match self.space.lookup_perms(cur) {
+                Some(p) => p,
+                None => PageTableWalker::lookup_dynamic_user_perms::<H>(
+                    self.space.pt_root(),
+                    mode,
+                    cur,
+                )
+                .ok_or(LINUX_EFAULT)?,
+            };
             if !perms.contains(MapPerms::USER) || !perms.contains(MapPerms::READ) {
                 return Err(LINUX_EFAULT);
             }
@@ -332,7 +354,15 @@ impl<H: ArchHal, S: Rv64AddrSpace> UserMemAccess for X86LinuxMemView<'_, H, S> {
         let mut done = 0usize;
         while done < src.len() {
             let cur = vaddr.checked_add(done as u64).ok_or(LINUX_EFAULT)?;
-            let perms = self.space.lookup_perms(cur).ok_or(LINUX_EFAULT)?;
+            let perms = match self.space.lookup_perms(cur) {
+                Some(p) => p,
+                None => PageTableWalker::lookup_dynamic_user_perms::<H>(
+                    self.space.pt_root(),
+                    mode,
+                    cur,
+                )
+                .ok_or(LINUX_EFAULT)?,
+            };
             if !perms.contains(MapPerms::USER) || !perms.contains(MapPerms::WRITE) {
                 return Err(LINUX_EFAULT);
             }
@@ -1301,9 +1331,13 @@ pub fn step_x86_slice_with_net<
                         space,
                         _hal: core::marker::PhantomData,
                     };
-                    match dispatch_linux_syscall_with_net(
+                    let outcome = dispatch_linux_syscall_with_net(
                         linux_ctx, cspace, 4, nr, args, host_tick, &mem_view, vfs, net,
-                    ) {
+                    );
+                    if linux_ctx.take_vm_tlb_dirty() {
+                        tlb.flush();
+                    }
+                    match outcome {
                         LinuxSyscallOutcome::Continue(ret) => {
                             cpu.regs[0] = (ret as u32) as u64;
                             continue;
@@ -1338,9 +1372,13 @@ pub fn step_x86_slice_with_net<
                             space,
                             _hal: core::marker::PhantomData,
                         };
-                        match dispatch_linux_syscall_with_net(
+                        let outcome = dispatch_linux_syscall_with_net(
                             linux_ctx, cspace, 1, nr, args, host_tick, &mem_view, vfs, net,
-                        ) {
+                        );
+                        if linux_ctx.take_vm_tlb_dirty() {
+                            tlb.flush();
+                        }
+                        match outcome {
                             LinuxSyscallOutcome::Continue(ret) => {
                                 cpu.regs[0] = ret as u64;
                                 continue;
@@ -1414,9 +1452,13 @@ pub fn step_x86_slice_with_net<
                                 space,
                                 _hal: core::marker::PhantomData,
                             };
-                            match dispatch_linux_syscall_with_net(
+                            let outcome = dispatch_linux_syscall_with_net(
                                 linux_ctx, cspace, 1, nr, args, host_tick, &mem_view, vfs, net,
-                            ) {
+                            );
+                            if linux_ctx.take_vm_tlb_dirty() {
+                                tlb.flush();
+                            }
+                            match outcome {
                                 LinuxSyscallOutcome::Continue(ret) => {
                                     cpu.regs[0] = ret as u64;
                                     continue;

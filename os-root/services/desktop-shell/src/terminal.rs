@@ -3,16 +3,20 @@
 
 use crate::ShellSystemTelemetry;
 use abi::ipc_proto::{HardwarePerfTier, VisualEffectsConfig};
+use abi::DynamicQuotaBudget;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use services_i18n::{InputMethodId, LanguageProfile};
 
-pub const MAX_TERM_LINES: usize = 18;
-pub const MAX_LINE_BYTES: usize = 192;
-pub const MAX_INPUT_BYTES: usize = 240;
-pub const MAX_HISTORY: usize = 4;
-pub const MAX_TMP_FILES: usize = 6;
-pub const MAX_TMP_NAME: usize = 20;
-pub const MAX_TMP_DATA: usize = 96;
+pub const MAX_TERM_LINES: usize = 2048;
+pub const MAX_LINE_BYTES: usize = 16 * 1024;
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+pub const MAX_HISTORY: usize = 256;
+pub const MAX_TMP_FILES: usize = 256;
+pub const MAX_TMP_NAME: usize = 255;
+pub const MAX_TMP_DATA: usize = 64 * 1024;
 
 /// Linux Evdev 常用鍵碼常數（對應 VirtIO-Keyboard 傳入之 keycode）
 pub const KEY_ESC: u16 = 1;
@@ -24,7 +28,9 @@ pub const KEY_RIGHTSHIFT: u16 = 54;
 pub const KEY_SPACE: u16 = 57;
 pub const KEY_KPENTER: u16 = 96;
 pub const KEY_UP: u16 = 103;
+pub const KEY_PAGE_UP: u16 = 104;
 pub const KEY_DOWN: u16 = 108;
+pub const KEY_PAGE_DOWN: u16 = 109;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -36,9 +42,9 @@ pub enum TermLineTone {
     Error = 4,
 }
 
-pub const MAX_TERM_VFS_ENTRIES: usize = 24;
-pub const MAX_TERM_VFS_PATH: usize = 96;
-pub const MAX_TERM_PREVIEW_BYTES: usize = 512;
+pub const MAX_TERM_VFS_ENTRIES: usize = 256;
+pub const MAX_TERM_VFS_PATH: usize = 1024;
+pub const MAX_TERM_PREVIEW_BYTES: usize = 64 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VfsEntryKind {
@@ -46,13 +52,12 @@ pub enum VfsEntryKind {
     File,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VfsEntrySnapshot {
     pub kind: VfsEntryKind,
     pub flags: u8,
     pub size_bytes: u32,
-    pub name_len: u8,
-    pub name: [u8; 40],
+    pub name: String,
 }
 
 impl VfsEntrySnapshot {
@@ -61,26 +66,25 @@ impl VfsEntrySnapshot {
             kind: VfsEntryKind::File,
             flags: 0,
             size_bytes: 0,
-            name_len: 0,
-            name: [0u8; 40],
+            name: String::new(),
         }
     }
 
     pub fn from_name(kind: VfsEntryKind, flags: u8, size_bytes: u32, s: &str) -> Self {
-        let mut out = Self::empty();
-        out.kind = kind;
-        out.flags = flags;
-        out.size_bytes = size_bytes;
-        let b = s.as_bytes();
-        let n = b.len().min(40);
-        out.name[..n].copy_from_slice(&b[..n]);
-        out.name_len = n as u8;
-        out
+        let mut end = s.len().min(255);
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            kind,
+            flags,
+            size_bytes,
+            name: String::from(&s[..end]),
+        }
     }
 
     pub fn name_str(&self) -> &str {
-        let n = (self.name_len as usize).min(40);
-        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+        &self.name
     }
 }
 
@@ -126,14 +130,12 @@ pub enum VfsShellOp {
     CloudSyncCmdTerm,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VfsShellRequest {
     pub op: VfsShellOp,
     pub from_terminal: bool,
-    pub path_len: u16,
-    pub path: [u8; MAX_TERM_VFS_PATH],
-    pub data_len: u16,
-    pub data: [u8; MAX_TERM_PREVIEW_BYTES],
+    pub path: String,
+    pub data: Vec<u8>,
 }
 
 impl VfsShellRequest {
@@ -141,24 +143,23 @@ impl VfsShellRequest {
         Self {
             op: VfsShellOp::None,
             from_terminal: false,
-            path_len: 0,
-            path: [0u8; MAX_TERM_VFS_PATH],
-            data_len: 0,
-            data: [0u8; MAX_TERM_PREVIEW_BYTES],
+            path: String::new(),
+            data: Vec::new(),
         }
     }
 
     pub fn new(op: VfsShellOp, p: &str, d: &[u8]) -> Self {
-        let mut req = Self::empty();
-        req.op = op;
-        let pb = p.as_bytes();
-        let plen = pb.len().min(MAX_TERM_VFS_PATH);
-        req.path[..plen].copy_from_slice(&pb[..plen]);
-        req.path_len = plen as u16;
+        let mut pend = p.len().min(MAX_TERM_VFS_PATH);
+        while pend > 0 && !p.is_char_boundary(pend) {
+            pend -= 1;
+        }
         let dlen = d.len().min(MAX_TERM_PREVIEW_BYTES);
-        req.data[..dlen].copy_from_slice(&d[..dlen]);
-        req.data_len = dlen as u16;
-        req
+        Self {
+            op,
+            from_terminal: false,
+            path: String::from(&p[..pend]),
+            data: d[..dlen].to_vec(),
+        }
     }
 
     pub fn from_terminal(op: VfsShellOp, p: &str, d: &[u8]) -> Self {
@@ -168,13 +169,15 @@ impl VfsShellRequest {
     }
 
     pub fn path_str(&self) -> &str {
-        let n = (self.path_len as usize).min(MAX_TERM_VFS_PATH);
-        core::str::from_utf8(&self.path[..n]).unwrap_or("/")
+        if self.path.is_empty() {
+            "/"
+        } else {
+            &self.path
+        }
     }
 
     pub fn data_bytes(&self) -> &[u8] {
-        let n = (self.data_len as usize).min(MAX_TERM_PREVIEW_BYTES);
-        &self.data[..n]
+        &self.data
     }
 }
 
@@ -269,46 +272,57 @@ impl Default for TerminalRuntimeView {
     }
 }
 
-/// 固定容量零配置 UTF-8 安全輸出列
-#[derive(Copy, Clone, Debug)]
+/// 動態配置 UTF-8 安全輸出列（防 OOM 上限由 `MAX_LINE_BYTES` / `DynamicQuotaBudget` 保護）
+#[derive(Clone, Debug)]
 pub struct TermLine {
     pub tone: TermLineTone,
-    len: u8,
-    bytes: [u8; MAX_LINE_BYTES],
+    text: String,
 }
 
 impl TermLine {
     pub const fn empty() -> Self {
         Self {
             tone: TermLineTone::Normal,
-            len: 0,
-            bytes: [0u8; MAX_LINE_BYTES],
+            text: String::new(),
         }
     }
 
     pub const fn with_tone(tone: TermLineTone) -> Self {
         Self {
             tone,
-            len: 0,
-            bytes: [0u8; MAX_LINE_BYTES],
+            text: String::new(),
         }
     }
 
     pub fn as_str(&self) -> &str {
-        let n = (self.len as usize).min(MAX_LINE_BYTES);
-        core::str::from_utf8(&self.bytes[..n]).unwrap_or("")
+        &self.text
     }
 
     pub fn push_str_trunc(&mut self, s: &str) {
-        let mut tmp = [0u8; 4];
-        for ch in s.chars() {
-            let enc = ch.encode_utf8(&mut tmp).as_bytes();
-            let cur = self.len as usize;
-            if cur + enc.len() > MAX_LINE_BYTES {
-                break;
+        self.push_str_capped(s, MAX_LINE_BYTES);
+    }
+
+    pub fn push_str_capped(&mut self, s: &str, max_bytes: usize) {
+        let avail = max_bytes.saturating_sub(self.text.len());
+        if avail == 0 || s.is_empty() {
+            return;
+        }
+        let mut take = s.len().min(avail);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        if take > 0 {
+            self.text.push_str(&s[..take]);
+        }
+    }
+
+    pub fn truncate_bytes(&mut self, max_bytes: usize) {
+        if self.text.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !self.text.is_char_boundary(end) {
+                end -= 1;
             }
-            self.bytes[cur..cur + enc.len()].copy_from_slice(enc);
-            self.len = (cur + enc.len()) as u8;
+            self.text.truncate(end);
         }
     }
 }
@@ -320,51 +334,19 @@ impl Write for TermLine {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct TmpVfsFile {
-    active: bool,
-    name_len: u8,
-    name: [u8; MAX_TMP_NAME],
-    data_len: u8,
-    data: [u8; MAX_TMP_DATA],
+    name: String,
+    data: String,
 }
 
 impl TmpVfsFile {
-    const fn empty() -> Self {
-        Self {
-            active: false,
-            name_len: 0,
-            name: [0u8; MAX_TMP_NAME],
-            data_len: 0,
-            data: [0u8; MAX_TMP_DATA],
-        }
-    }
-
     fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..(self.name_len as usize).min(MAX_TMP_NAME)]).unwrap_or("")
-    }
-
-    fn data_str(&self) -> &str {
-        core::str::from_utf8(&self.data[..(self.data_len as usize).min(MAX_TMP_DATA)]).unwrap_or("")
+        &self.name
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-struct HistorySlot {
-    len: u8,
-    bytes: [u8; MAX_INPUT_BYTES],
-}
-
-impl HistorySlot {
-    const fn empty() -> Self {
-        Self {
-            len: 0,
-            bytes: [0u8; MAX_INPUT_BYTES],
-        }
-    }
-}
-
-/// 內建終端機完整狀態機（滾動緩衝、即時編輯列、雙 Shift 解碼、歷史紀錄與 `/tmp` 暫存 VFS）
+/// 內建終端機完整狀態機（動態滾動緩衝、即時編輯列、雙 Shift 解碼、歷史紀錄與 `/tmp` 暫存 VFS）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SecretPromptMode {
     None,
@@ -373,18 +355,19 @@ enum SecretPromptMode {
 
 #[derive(Clone)]
 pub struct TerminalState {
-    lines: [TermLine; MAX_TERM_LINES],
-    line_count: usize,
-    input: [u8; MAX_INPUT_BYTES],
-    input_len: usize,
+    lines: VecDeque<TermLine>,
+    max_lines: usize,
+    max_line_bytes: usize,
+    max_input_bytes: usize,
+    max_history: usize,
+    scroll_back_rows: usize,
+    input: String,
     left_shift: bool,
     right_shift: bool,
-    history: [HistorySlot; MAX_HISTORY],
-    history_count: usize,
+    history: VecDeque<String>,
     history_cursor: Option<usize>,
-    tmp_files: [TmpVfsFile; MAX_TMP_FILES],
-    cwd: [u8; MAX_TERM_VFS_PATH],
-    cwd_len: usize,
+    tmp_files: Vec<TmpVfsFile>,
+    cwd: String,
     pending_vfs_req: Option<VfsShellRequest>,
     pending_crash_test: Option<u8>,
     pending_recovery_reboot: bool,
@@ -409,19 +392,21 @@ const BUILTIN_CMDS: [&str; 64] = [
 
 impl TerminalState {
     pub fn new() -> Self {
+        let budget = DynamicQuotaBudget::default();
         let mut st = Self {
-            lines: [TermLine::empty(); MAX_TERM_LINES],
-            line_count: 0,
-            input: [0u8; MAX_INPUT_BYTES],
-            input_len: 0,
+            lines: VecDeque::new(),
+            max_lines: budget.terminal_scrollback_lines,
+            max_line_bytes: budget.terminal_line_max_bytes,
+            max_input_bytes: budget.terminal_input_max_bytes,
+            max_history: budget.terminal_history_entries,
+            scroll_back_rows: 0,
+            input: String::new(),
             left_shift: false,
             right_shift: false,
-            history: [HistorySlot::empty(); MAX_HISTORY],
-            history_count: 0,
+            history: VecDeque::new(),
             history_cursor: None,
-            tmp_files: [TmpVfsFile::empty(); MAX_TMP_FILES],
-            cwd: { let mut b = [0u8; MAX_TERM_VFS_PATH]; b[0] = b'/'; b },
-            cwd_len: 1,
+            tmp_files: Vec::new(),
+            cwd: String::from("/"),
             pending_vfs_req: None,
             pending_crash_test: None,
             pending_recovery_reboot: false,
@@ -439,23 +424,57 @@ impl TerminalState {
         st
     }
 
+    pub fn apply_quota_budget(&mut self, budget: DynamicQuotaBudget) {
+        self.max_lines = budget.terminal_scrollback_lines.max(64);
+        self.max_line_bytes = budget.terminal_line_max_bytes.max(1024);
+        self.max_input_bytes = budget.terminal_input_max_bytes.max(1024);
+        self.max_history = budget.terminal_history_entries.max(16);
+        while self.lines.len() > self.max_lines {
+            self.lines.pop_front();
+        }
+        while self.history.len() > self.max_history {
+            self.history.pop_front();
+        }
+    }
+
+    #[inline]
+    pub fn scroll_back_rows(&self) -> usize {
+        self.scroll_back_rows
+    }
+
+    pub fn set_scroll_back_rows(&mut self, rows: usize) {
+        self.scroll_back_rows = rows;
+    }
 
     /// 關閉終端機視窗後徹底重設本次工作階段（清空歷史輸出、輸入列與工作目錄）
     pub fn reset_session(&mut self) {
+        let (ml, mlb, mib, mh) = (
+            self.max_lines,
+            self.max_line_bytes,
+            self.max_input_bytes,
+            self.max_history,
+        );
         *self = Self::new();
+        self.max_lines = ml;
+        self.max_line_bytes = mlb;
+        self.max_input_bytes = mib;
+        self.max_history = mh;
     }
 
     pub fn cwd_str(&self) -> &str {
-        core::str::from_utf8(&self.cwd[..self.cwd_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("/")
+        if self.cwd.is_empty() {
+            "/"
+        } else {
+            &self.cwd
+        }
     }
 
     pub fn set_cwd(&mut self, p: &str) {
-        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let mut norm = alloc::vec![0u8; MAX_TERM_VFS_PATH];
         let n = services_vfs_server::normalize_path("/", p, &mut norm).unwrap_or(1);
-        self.cwd.fill(0);
-        let take = n.min(MAX_TERM_VFS_PATH);
-        self.cwd[..take].copy_from_slice(&norm[..take]);
-        self.cwd_len = take;
+        let s = core::str::from_utf8(&norm[..n]).unwrap_or("/");
+        self.cwd.clear();
+        self.cwd.push_str(s);
     }
 
     #[inline]
@@ -491,19 +510,15 @@ impl TerminalState {
     }
 
     pub fn line_count(&self) -> usize {
-        self.line_count
+        self.lines.len()
     }
 
     pub fn line(&self, idx: usize) -> Option<&TermLine> {
-        if idx < self.line_count {
-            Some(&self.lines[idx])
-        } else {
-            None
-        }
+        self.lines.get(idx)
     }
 
     pub fn input_str(&self) -> &str {
-        core::str::from_utf8(&self.input[..self.input_len]).unwrap_or("")
+        &self.input
     }
 
     pub fn is_secret_prompt_active(&self) -> bool {
@@ -537,117 +552,93 @@ impl TerminalState {
     }
 
     pub fn clear_output(&mut self) {
-        self.line_count = 0;
+        self.lines.clear();
+        self.scroll_back_rows = 0;
     }
 
     pub fn clear_input(&mut self) -> bool {
-        if self.input_len == 0 {
+        if self.input.is_empty() {
             return false;
         }
-        self.input_len = 0;
+        self.input.clear();
         self.history_cursor = None;
+        self.scroll_back_rows = 0;
         true
     }
 
-    /// 將系統剪貼簿純文字貼入終端機當前輸入列（過濾換行與非可列印控制字元）
+    /// 將系統剪貼簿純文字貼入終端機當前輸入列（支援 UTF-8 並過濾控制字元）
     pub fn paste_str(&mut self, text: &str) -> usize {
         let mut added = 0usize;
-        for b in text.bytes() {
-            if self.input_len >= MAX_INPUT_BYTES {
-                break;
-            }
-            if b == b'\r' || b == b'\n' {
-                if added > 0 && self.input[self.input_len - 1] != b' ' {
-                    self.input[self.input_len] = b' ';
-                    self.input_len += 1;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                if added > 0 && !self.input.ends_with(' ') && self.input.len() + 1 <= self.max_input_bytes {
+                    self.input.push(' ');
                     added += 1;
                 }
                 continue;
             }
-            if (0x20..=0x7E).contains(&b) {
-                self.input[self.input_len] = b;
-                self.input_len += 1;
-                added += 1;
+            if !ch.is_control() {
+                let clen = ch.len_utf8();
+                if self.input.len() + clen > self.max_input_bytes {
+                    break;
+                }
+                self.input.push(ch);
+                added += clen;
             }
         }
         if added > 0 {
             self.history_cursor = None;
+            self.scroll_back_rows = 0;
         }
         added
     }
 
     pub fn last_line_str(&self) -> &str {
-        if self.line_count == 0 {
-            ""
-        } else {
-            self.lines[self.line_count - 1].as_str()
-        }
+        self.lines.back().map(|l| l.as_str()).unwrap_or("")
     }
 
-    pub fn push_line(&mut self, line: TermLine) {
-        if self.line_count < MAX_TERM_LINES {
-            self.lines[self.line_count] = line;
-            self.line_count += 1;
-        } else {
-            let mut i = 0usize;
-            while i + 1 < MAX_TERM_LINES {
-                self.lines[i] = self.lines[i + 1];
-                i += 1;
-            }
-            self.lines[MAX_TERM_LINES - 1] = line;
+    pub fn push_line(&mut self, mut line: TermLine) {
+        line.truncate_bytes(self.max_line_bytes);
+        while self.lines.len() >= self.max_lines {
+            self.lines.pop_front();
         }
+        self.lines.push_back(line);
     }
 
     pub fn push_text(&mut self, tone: TermLineTone, text: &str) {
         let mut line = TermLine::with_tone(tone);
-        line.push_str_trunc(text);
+        line.push_str_capped(text, self.max_line_bytes);
         self.push_line(line);
     }
 
     fn record_history(&mut self) {
-        if self.input_len == 0 {
+        if self.input.is_empty() {
             return;
         }
         // 避免連續重複紀錄相同指令
-        if self.history_count > 0 {
-            let last = &self.history[self.history_count - 1];
-            if (last.len as usize) == self.input_len
-                && last.bytes[..self.input_len] == self.input[..self.input_len]
-            {
+        if let Some(last) = self.history.back() {
+            if last.as_str() == self.input.as_str() {
                 return;
             }
         }
-        let mut slot = HistorySlot::empty();
-        slot.len = self.input_len as u8;
-        slot.bytes[..self.input_len].copy_from_slice(&self.input[..self.input_len]);
-
-        if self.history_count < MAX_HISTORY {
-            self.history[self.history_count] = slot;
-            self.history_count += 1;
-        } else {
-            let mut i = 0usize;
-            while i + 1 < MAX_HISTORY {
-                self.history[i] = self.history[i + 1];
-                i += 1;
-            }
-            self.history[MAX_HISTORY - 1] = slot;
+        while self.history.len() >= self.max_history {
+            self.history.pop_front();
         }
+        self.history.push_back(self.input.clone());
     }
 
     fn load_history_slot(&mut self, idx: usize) {
-        if idx < self.history_count {
-            let slot = self.history[idx];
-            let n = (slot.len as usize).min(MAX_INPUT_BYTES);
-            self.input[..n].copy_from_slice(&slot.bytes[..n]);
-            self.input_len = n;
+        if let Some(slot) = self.history.get(idx) {
+            self.input.clear();
+            self.input.push_str(slot);
         }
     }
 
     fn try_tab_complete(&mut self) -> bool {
-        if self.input_len == 0 || self.input[..self.input_len].contains(&b' ') {
+        if self.input.is_empty() || self.input.contains(' ') {
             return false;
         }
-        let prefix = self.input_str();
+        let prefix = self.input.as_str();
         let mut matched: Option<&str> = None;
         for &cmd in &BUILTIN_CMDS {
             if cmd.starts_with(prefix) {
@@ -658,10 +649,9 @@ impl TerminalState {
             }
         }
         if let Some(full) = matched {
-            let b = full.as_bytes();
-            let take = b.len().min(MAX_INPUT_BYTES);
-            self.input[..take].copy_from_slice(&b[..take]);
-            self.input_len = take;
+            self.input.clear();
+            self.input.push_str(full);
+            self.scroll_back_rows = 0;
             return true;
         }
         false
@@ -741,19 +731,41 @@ impl TerminalState {
 
         match keycode {
             KEY_ENTER | KEY_KPENTER => self.execute_current_input(ctx),
+            KEY_PAGE_UP => {
+                let cap = self.lines.len().saturating_mul(8).max(64);
+                let next = self.scroll_back_rows.saturating_add(6).min(cap);
+                if next != self.scroll_back_rows {
+                    self.scroll_back_rows = next;
+                    TerminalKeyOutcome::Redraw
+                } else {
+                    TerminalKeyOutcome::Ignored
+                }
+            }
+            KEY_PAGE_DOWN => {
+                if self.scroll_back_rows > 0 {
+                    self.scroll_back_rows = self.scroll_back_rows.saturating_sub(6);
+                    TerminalKeyOutcome::Redraw
+                } else {
+                    TerminalKeyOutcome::Ignored
+                }
+            }
             KEY_BACKSPACE => {
-                if self.input_len > 0 {
-                    self.input_len -= 1;
+                if self.input.pop().is_some() {
                     self.history_cursor = None;
+                    self.scroll_back_rows = 0;
                     TerminalKeyOutcome::Redraw
                 } else {
                     TerminalKeyOutcome::Ignored
                 }
             }
             KEY_ESC => {
-                if self.input_len > 0 {
-                    self.input_len = 0;
+                if !self.input.is_empty() {
+                    self.input.clear();
                     self.history_cursor = None;
+                    self.scroll_back_rows = 0;
+                    TerminalKeyOutcome::Redraw
+                } else if self.scroll_back_rows > 0 {
+                    self.scroll_back_rows = 0;
                     TerminalKeyOutcome::Redraw
                 } else {
                     TerminalKeyOutcome::Ignored
@@ -767,38 +779,40 @@ impl TerminalState {
                 }
             }
             KEY_UP => {
-                if self.history_count == 0 {
+                if self.history.is_empty() {
                     return TerminalKeyOutcome::Ignored;
                 }
                 let next_idx = match self.history_cursor {
-                    None => self.history_count - 1,
+                    None => self.history.len() - 1,
                     Some(cur) => cur.saturating_sub(1),
                 };
                 self.history_cursor = Some(next_idx);
                 self.load_history_slot(next_idx);
+                self.scroll_back_rows = 0;
                 TerminalKeyOutcome::Redraw
             }
             KEY_DOWN => {
                 let Some(cur) = self.history_cursor else {
                     return TerminalKeyOutcome::Ignored;
                 };
-                if cur + 1 < self.history_count {
+                if cur + 1 < self.history.len() {
                     let next_idx = cur + 1;
                     self.history_cursor = Some(next_idx);
                     self.load_history_slot(next_idx);
                 } else {
                     self.history_cursor = None;
-                    self.input_len = 0;
+                    self.input.clear();
                 }
+                self.scroll_back_rows = 0;
                 TerminalKeyOutcome::Redraw
             }
             _ => {
                 let shift = self.left_shift || self.right_shift || ((modifiers & 0x01) != 0);
                 if let Some(ch) = evdev_to_ascii(keycode, shift) {
-                    if self.input_len < MAX_INPUT_BYTES {
-                        self.input[self.input_len] = ch;
-                        self.input_len += 1;
+                    if self.input.len() < self.max_input_bytes {
+                        self.input.push(ch as char);
                         self.history_cursor = None;
+                        self.scroll_back_rows = 0;
                         return TerminalKeyOutcome::Redraw;
                     }
                 }
@@ -809,14 +823,11 @@ impl TerminalState {
 
     /// 執行當前輸入緩衝區內之指令（供 `KEY_ENTER` 與 `NavAction::Confirm` 共用）
     pub fn execute_current_input(&mut self, ctx: &TerminalRuntimeView) -> TerminalKeyOutcome {
-        let mut cmd_copy = [0u8; MAX_INPUT_BYTES];
-        let cmd_len = self.input_len;
-        cmd_copy[..cmd_len].copy_from_slice(&self.input[..cmd_len]);
         self.record_history();
-        self.input_len = 0;
+        let raw = core::mem::take(&mut self.input);
         self.history_cursor = None;
+        self.scroll_back_rows = 0;
 
-        let raw = core::str::from_utf8(&cmd_copy[..cmd_len]).unwrap_or("");
         let trimmed = raw.trim();
 
         let mut prompt_line = TermLine::with_tone(TermLineTone::Prompt);
@@ -1898,17 +1909,13 @@ impl TerminalState {
             }
             "/tmp" => {
                 let mut line = TermLine::with_tone(TermLineTone::Normal);
-                let mut count = 0usize;
-                for f in &self.tmp_files {
-                    if f.active {
-                        if count > 0 {
-                            line.push_str_trunc("   ");
-                        }
-                        line.push_str_trunc(f.name_str());
-                        count += 1;
+                for (count, f) in self.tmp_files.iter().enumerate() {
+                    if count > 0 {
+                        line.push_str_trunc("   ");
                     }
+                    line.push_str_trunc(f.name_str());
                 }
-                if count == 0 {
+                if self.tmp_files.is_empty() {
                     self.push_text(TermLineTone::Muted, "(empty -- use 'write <name> <text>')");
                 } else {
                     self.push_line(line);
@@ -2059,18 +2066,18 @@ impl TerminalState {
             }
             _ => {
                 let name = strip_tmp_prefix(path.trim());
-                let mut found_tmp = [0u8; MAX_TMP_DATA];
-                let mut found_len = 0usize;
-                if let Some(f) = self.tmp_files.iter().find(|f| f.active && f.name_str() == name) {
-                    let db = f.data_str().as_bytes();
-                    found_len = db.len().min(MAX_TMP_DATA);
-                    found_tmp[..found_len].copy_from_slice(&db[..found_len]);
-                }
-                if found_len > 0 {
-                    self.push_text(
-                        TermLineTone::Normal,
-                        core::str::from_utf8(&found_tmp[..found_len]).unwrap_or(""),
-                    );
+                let found_data = self
+                    .tmp_files
+                    .iter()
+                    .find(|f| f.name_str() == name)
+                    .map(|f| f.data.clone());
+                if let Some(data) = found_data {
+                    for tline in data.lines() {
+                        self.push_text(TermLineTone::Normal, tline);
+                    }
+                    if data.is_empty() {
+                        self.push_text(TermLineTone::Normal, "");
+                    }
                 } else {
                     let mut err = TermLine::with_tone(TermLineTone::Error);
                     let _ = write!(err, "cat: '{}' not found", path.trim());
@@ -2106,32 +2113,33 @@ impl TerminalState {
             self.push_text(TermLineTone::Error, "usage: write <filename> <text>");
             return;
         }
-        let target_slot = self
-            .tmp_files
-            .iter()
-            .position(|f| f.active && f.name_str() == name)
-            .or_else(|| self.tmp_files.iter().position(|f| !f.active));
+        let mut ntake = name.len().min(MAX_TMP_NAME);
+        while ntake > 0 && !name.is_char_boundary(ntake) {
+            ntake -= 1;
+        }
+        let mut dtake = content.len().min(MAX_TMP_DATA);
+        while dtake > 0 && !content.is_char_boundary(dtake) {
+            dtake -= 1;
+        }
+        let clean_name = &name[..ntake];
+        let clean_data = &content[..dtake];
 
-        let Some(slot) = target_slot else {
-            self.push_text(TermLineTone::Error, "write: /tmp full (max 6 files)");
-            return;
-        };
-
-        let nb = name.as_bytes();
-        let ntake = nb.len().min(MAX_TMP_NAME);
-        let db = content.as_bytes();
-        let dtake = db.len().min(MAX_TMP_DATA);
-
-        let mut f = TmpVfsFile::empty();
-        f.active = true;
-        f.name_len = ntake as u8;
-        f.name[..ntake].copy_from_slice(&nb[..ntake]);
-        f.data_len = dtake as u8;
-        f.data[..dtake].copy_from_slice(&db[..dtake]);
-        self.tmp_files[slot] = f;
+        if let Some(existing) = self.tmp_files.iter_mut().find(|f| f.name_str() == clean_name) {
+            existing.data.clear();
+            existing.data.push_str(clean_data);
+        } else {
+            if self.tmp_files.len() >= MAX_TMP_FILES {
+                self.push_text(TermLineTone::Error, "write: /tmp file quota reached");
+                return;
+            }
+            self.tmp_files.push(TmpVfsFile {
+                name: String::from(clean_name),
+                data: String::from(clean_data),
+            });
+        }
 
         let mut ok = TermLine::with_tone(TermLineTone::Accent);
-        let _ = write!(ok, "wrote {} bytes -> /tmp/{}", dtake, self.tmp_files[slot].name_str());
+        let _ = write!(ok, "wrote {} bytes -> /tmp/{}", dtake, clean_name);
         self.push_line(ok);
     }
 
@@ -2153,12 +2161,8 @@ impl TerminalState {
         }
 
         let name = strip_tmp_prefix(raw);
-        if let Some(slot) = self
-            .tmp_files
-            .iter()
-            .position(|f| f.active && f.name_str() == name)
-        {
-            self.tmp_files[slot] = TmpVfsFile::empty();
+        if let Some(slot) = self.tmp_files.iter().position(|f| f.name_str() == name) {
+            self.tmp_files.remove(slot);
             let mut ok = TermLine::with_tone(TermLineTone::Muted);
             let _ = write!(ok, "removed /tmp/{}", name);
             self.push_line(ok);
@@ -2465,8 +2469,8 @@ mod tests {
 
         let run_line = |t: &mut TerminalState, line: &str| -> TerminalKeyOutcome {
             let b = line.as_bytes();
-            t.input[..b.len()].copy_from_slice(b);
-            t.input_len = b.len() as usize;
+            t.input.clear();
+            t.input.push_str(core::str::from_utf8(b).unwrap_or(""));
             t.execute_current_input(&ctx)
         };
 
@@ -2601,5 +2605,44 @@ mod tests {
         let mut parts = arg_str.split_ascii_whitespace();
         assert_eq!(parts.next(), Some("https://10.0.2.2:8443/backup/profile.bin"));
         assert_eq!(parts.next(), Some(pin));
+    }
+
+    #[test]
+    fn verify_step27a1_terminal_dynamic_scrollback_long_input_and_page_scroll() {
+        let mut term = TerminalState::new();
+        let ctx = TerminalRuntimeView::default();
+
+        // 1) 超過 256 行歷史輸出與超長單行不截斷（驗證 2048 行預設回看）
+        for i in 0..600usize {
+            let msg = alloc::format!("line-{:04}: {}", i, "X".repeat(300));
+            term.push_text(TermLineTone::Normal, &msg);
+        }
+        assert!(term.line_count() >= 600);
+        assert!(term.last_line_str().len() > 300);
+
+        // 2) PageUp / PageDown 捲動回看與輸入時自動回底
+        let _ = term.handle_key_input(KEY_PAGE_UP, 0, true, &ctx);
+        assert!(term.scroll_back_rows() > 0);
+        let _ = term.handle_key_input(KEY_PAGE_DOWN, 0, true, &ctx);
+        assert_eq!(term.scroll_back_rows(), 0);
+
+        // 3) 4 KiB 超長指令貼上與歷史記憶（遠超舊 240B 與 4 條上限）
+        let long_arg = "a".repeat(4096);
+        let long_cmd = alloc::format!("echo {}", long_arg);
+        assert_eq!(term.paste_str(&long_cmd), long_cmd.len());
+        assert_eq!(term.input_str().len(), long_cmd.len());
+        let _ = term.execute_current_input(&ctx);
+        assert!(term.last_line_str().len() >= 4096);
+
+        for i in 0..20usize {
+            let c = alloc::format!("echo hist-{}", i);
+            term.paste_str(&c);
+            let _ = term.execute_current_input(&ctx);
+        }
+        // 上鍵連按 15 次仍可取回早期紀錄
+        for _ in 0..15 {
+            let _ = term.handle_key_input(KEY_UP, 0, true, &ctx);
+        }
+        assert_eq!(term.input_str(), "echo hist-5");
     }
 }

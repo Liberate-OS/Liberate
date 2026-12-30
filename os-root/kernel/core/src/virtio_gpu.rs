@@ -3,6 +3,8 @@
 // 實作 IOMMU 白名單受控之 BoundVirtioGpu、.bss 實體頁排序合併 Backing Store
 // 與局部髒矩形加速管線 VirtioGpuScanlineSink。
 
+extern crate alloc;
+
 use crate::iommu::IOMMU_GATE;
 use crate::cspace::{CSpace, CapHandle};
 use crate::virtio_bus::{
@@ -26,11 +28,11 @@ use services_virtio_core::{VirtioError, VirtioTransport, VIRTIO_DEV_GPU};
 pub const GPU_SYNC_POLL_LIMIT: u32 = 2_000_000;
 pub const DEFAULT_VIRTIO_GPU_WIDTH: u32 = 1024;
 pub const DEFAULT_VIRTIO_GPU_HEIGHT: u32 = 768;
-pub const MAX_VIRTIO_GPU_WIDTH: u32 = 1920;
-pub const MAX_VIRTIO_GPU_HEIGHT: u32 = 1080;
+pub const MAX_VIRTIO_GPU_WIDTH: u32 = 4096;
+pub const MAX_VIRTIO_GPU_HEIGHT: u32 = 2160;
 
 /// 2048 * 4KB = 8 MiB，完整涵蓋最高 1920x1080x4 (32-bpp B8G8R8X8_UNORM) 畫面緩衝
-pub const MAX_GPU_BACKING_PAGES: usize = 2048;
+pub const MAX_GPU_BACKING_PAGES: usize = 8192;
 /// 經升冪排序合併後之連續實體 DMA 區段上限（符合單頁內聯 ATTACH_BACKING 64 段上限）
 pub const MAX_GPU_EXTENTS: usize = 64;
 /// 單幀精準局部髒矩形佇列容量（超出時自動合併至尾槽包絡矩形，保證零漏畫）
@@ -39,7 +41,7 @@ pub const MAX_QUEUED_DIRTY_RECTS: usize = 24;
 /// 常駐於 `.bss` 之 Backing Framebuffer 實體頁框與連續 DMA 區段表（避免大型陣列佔用核心堆疊）
 pub struct GpuBackingStore {
     pub page_count: usize,
-    pub pages: [PhysAddr; MAX_GPU_BACKING_PAGES],
+    pub pages: alloc::vec::Vec<PhysAddr>,
     pub extent_count: usize,
     pub extents: [GpuMemEntry; MAX_GPU_EXTENTS],
 }
@@ -48,7 +50,7 @@ impl GpuBackingStore {
     pub const fn new() -> Self {
         Self {
             page_count: 0,
-            pages: [0; MAX_GPU_BACKING_PAGES],
+            pages: alloc::vec::Vec::new(),
             extent_count: 0,
             extents: [GpuMemEntry::new(0, 0); MAX_GPU_EXTENTS],
         }
@@ -56,6 +58,7 @@ impl GpuBackingStore {
 
     pub fn clear(&mut self) {
         self.page_count = 0;
+        self.pages.clear();
         self.extent_count = 0;
     }
 
@@ -479,6 +482,8 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
     }
 
     // 2. 分配 Backing 4KB 實體頁、升冪排序並清零（杜絕殘留核心記憶體外洩至 GPU DMA）
+    backing.pages.clear();
+    backing.pages.resize(needed_pages, 0);
     let mut got = 0usize;
     while got < needed_pages {
         if let Some(pa) = alloc.alloc_frame_4k() {
@@ -631,7 +636,7 @@ pub fn release_bound_virtio_gpu_with_store<
         .lock()
         .revoke_domain(cspace, bound.iommu_domain_cap, bound.iommu_domain_id);
     alloc.free_frame_4k(bound.ctrl_dma_phys);
-    let n = backing.page_count.min(MAX_GPU_BACKING_PAGES);
+    let n = backing.page_count.min(backing.pages.len()).min(MAX_GPU_BACKING_PAGES);
     free_allocated_pages(&backing.pages[..n], alloc);
     backing.clear();
 }

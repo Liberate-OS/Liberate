@@ -1050,90 +1050,26 @@ pub mod phys_window {
 // ============================================================================
 #[cfg(not(target_os = "none"))]
 mod mock_ram {
+    extern crate std;
+
     use super::{HalError, PhysAddr};
-    use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::boxed::Box;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
 
-    const MOCK_SLOTS: usize = 8192;
-    const HASH_SIZE: usize = 16384; // 負載因子 <= 0.5，確保 O(1) 探測
-    const HASH_MASK: usize = HASH_SIZE - 1;
-
-    struct MockRamPool {
-        next_slot: usize,
-        buckets: [u16; HASH_SIZE], // 0 = 空桶；非零 = slot_idx + 1
-        tags: [u64; MOCK_SLOTS],
-        frames: [[u8; 4096]; MOCK_SLOTS],
-    }
-
-    struct SyncPool {
-        lock: AtomicBool,
-        data: UnsafeCell<MockRamPool>,
-    }
-
-    unsafe impl Sync for SyncPool {}
-
-    static POOL: SyncPool = SyncPool {
-        lock: AtomicBool::new(false),
-        data: UnsafeCell::new(MockRamPool {
-            next_slot: 0,
-            buckets: [0; HASH_SIZE],
-            tags: [0; MOCK_SLOTS],
-            frames: [[0xAA; 4096]; MOCK_SLOTS],
-        }),
-    };
-
-    struct LockGuard<'a>(&'a AtomicBool);
-    impl Drop for LockGuard<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-
-    #[inline]
-    const fn hash_paddr(paddr: PhysAddr) -> usize {
-        (((paddr >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 50) as usize & HASH_MASK
-    }
+    static POOL: OnceLock<Mutex<HashMap<PhysAddr, Box<[u8; 4096]>>>> = OnceLock::new();
 
     pub fn with_frame<R, F>(paddr: PhysAddr, f: F) -> Result<R, HalError>
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        while POOL
-            .lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let _guard = LockGuard(&POOL.lock);
-
-        let pool = unsafe { &mut *POOL.data.get() };
-        let mut h = hash_paddr(paddr);
-        let slot_idx = loop {
-            let entry = pool.buckets[h];
-            if entry == 0 {
-                if pool.next_slot >= MOCK_SLOTS {
-                    return Err(HalError::HardwareFault);
-                }
-                let idx = pool.next_slot;
-                pool.next_slot += 1;
-                pool.tags[idx] = paddr;
-                pool.frames[idx] = if paddr == 0x0010_0000 {
-                    [0x00; 4096]
-                } else {
-                    [0xAA; 4096]
-                };
-                pool.buckets[h] = (idx + 1) as u16;
-                break idx;
-            }
-            let idx = (entry - 1) as usize;
-            if pool.tags[idx] == paddr {
-                break idx;
-            }
-            h = (h + 1) & HASH_MASK;
-        };
-
-        Ok(f(&mut pool.frames[slot_idx]))
+        let mtx = POOL.get_or_init(|| Mutex::new(HashMap::with_capacity(4096)));
+        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let frame = guard.entry(paddr).or_insert_with(|| {
+            let fill = if paddr == 0x0010_0000 { 0x00u8 } else { 0xAAu8 };
+            Box::new([fill; 4096])
+        });
+        Ok(f(&mut **frame))
     }
 }
 

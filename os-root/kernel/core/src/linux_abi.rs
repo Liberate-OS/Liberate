@@ -48,6 +48,22 @@ pub const LINUX_ECONNREFUSED: i64 = -111;
 pub const LINUX_EHOSTUNREACH: i64 = -113;
 pub const LINUX_EALREADY: i64 = -114;
 pub const LINUX_EINPROGRESS: i64 = -115;
+pub const LINUX_EEXIST: i64 = -17;
+
+pub const PROT_NONE: u64 = 0x0;
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
+
+pub const MAP_SHARED: u64 = 0x01;
+pub const MAP_PRIVATE: u64 = 0x02;
+pub const MAP_FIXED: u64 = 0x10;
+pub const MAP_ANONYMOUS: u64 = 0x20;
+pub const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+
+/// 低區 ELF 沙盒之動態 `brk` 上限（保留 `0x00FF_0000` Win32 Thunk 區間）與動態 `mmap` 起點
+pub const DYN_LOW_BRK_MAX_VADDR: u64 = 0x0000_0000_00FE_0000;
+pub const DYN_DEFAULT_MMAP_BASE: u64 = 0x0000_0000_0200_0000;
 
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_CLOEXEC: u64 = 0o2000000;
@@ -104,10 +120,10 @@ pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 
-pub const MAX_PROCESS_FDS: usize = 16;
-pub const MAX_LINUX_PATH_LEN: usize = 128;
-pub const MAX_LINUX_FILE_BYTES: usize = 64 * 1024;
-pub const MAX_CONSOLE_RING_BYTES: usize = 2048;
+pub const MAX_PROCESS_FDS: usize = 1024;
+pub const MAX_LINUX_PATH_LEN: usize = 1024;
+pub const MAX_LINUX_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONSOLE_RING_BYTES: usize = 65_536;
 
 /// 沙盒行程系統呼叫分流模式（確保既有的 Liberate 原生程式與真實 Linux ABI 程式零衝突）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -132,6 +148,9 @@ pub enum LinuxSyscallOp {
     Fstat,
     Lseek,
     Brk,
+    Mmap,
+    Munmap,
+    Mprotect,
     Writev,
     Fcntl,
     Ioctl,
@@ -180,6 +199,9 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             5 => LinuxSyscallOp::Fstat,
             7 => LinuxSyscallOp::Poll,
             8 => LinuxSyscallOp::Lseek,
+            9 => LinuxSyscallOp::Mmap,
+            10 => LinuxSyscallOp::Mprotect,
+            11 => LinuxSyscallOp::Munmap,
             12 => LinuxSyscallOp::Brk,
             16 => LinuxSyscallOp::Ioctl,
             20 => LinuxSyscallOp::Writev,
@@ -215,8 +237,8 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             436 => LinuxSyscallOp::CloseRange,
             _ => LinuxSyscallOp::Unknown(nr),
         },
-        // AArch64 (2)、RISC-V 64 (3)、RISC-V 32 (6)、LoongArch64 (9) 與 s390x (10)
-        2 | 3 | 6 | 9 | 10 => match nr {
+        // AArch64 (2)、RISC-V 64 (3)、RISC-V 32 (6)、LoongArch64 (9)、s390x (10) 與 Hexagon (15)
+        2 | 3 | 6 | 9 | 10 | 15 => match nr {
             17 => LinuxSyscallOp::GetCwd,
             25 => LinuxSyscallOp::Fcntl,
             29 => LinuxSyscallOp::Ioctl,
@@ -254,7 +276,12 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             208 => LinuxSyscallOp::SetSockOpt,
             209 => LinuxSyscallOp::GetSockOpt,
             210 => LinuxSyscallOp::Shutdown,
+            91 if arch_id == 10 => LinuxSyscallOp::Munmap,
+            125 if arch_id == 10 => LinuxSyscallOp::Mprotect,
             214 => LinuxSyscallOp::Brk,
+            215 => LinuxSyscallOp::Munmap,
+            222 => LinuxSyscallOp::Mmap,
+            226 => LinuxSyscallOp::Mprotect,
             278 => LinuxSyscallOp::GetRandom,
             359 if arch_id == 10 => LinuxSyscallOp::Socket,
             361 if arch_id == 10 => LinuxSyscallOp::Bind,
@@ -277,7 +304,11 @@ pub const fn decode_linux_syscall(arch_id: u8, nr: u64) -> LinuxSyscallOp {
             3 => LinuxSyscallOp::Read,
             4 => LinuxSyscallOp::Write,
             6 => LinuxSyscallOp::Close,
+            45 => LinuxSyscallOp::Brk,
             54 => LinuxSyscallOp::Ioctl,
+            91 => LinuxSyscallOp::Munmap,
+            125 => LinuxSyscallOp::Mprotect,
+            192 => LinuxSyscallOp::Mmap,
             55 => LinuxSyscallOp::Fcntl,
             102 => LinuxSyscallOp::SocketCall,
             146 => LinuxSyscallOp::Writev,
@@ -324,13 +355,13 @@ pub trait UserMemAccess {
 pub struct SandboxDirEntry {
     pub is_dir: bool,
     pub size_bytes: u64,
-    pub name: [u8; 64],
+    pub name: [u8; 255],
     pub name_len: usize,
 }
 
 impl SandboxDirEntry {
     pub fn from_name(is_dir: bool, size_bytes: u64, name_str: &str) -> Self {
-        let mut name = [0u8; 64];
+        let mut name = [0u8; 255];
         let b = name_str.as_bytes();
         let n = b.len().min(name.len());
         name[..n].copy_from_slice(&b[..n]);
@@ -351,6 +382,48 @@ pub trait SandboxVfsBackend {
     fn vfs_read_file(&mut self, canonical_path: &str) -> Result<Vec<u8>, i64>;
     fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64>;
     fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64>;
+
+    /// 階段 27A-2c：分塊串流讀取指定區間，回傳 `(實讀位元組數, 檔案總長度)`
+    fn vfs_read_file_range(
+        &mut self,
+        canonical_path: &str,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(usize, u64), i64> {
+        let bytes = self.vfs_read_file(canonical_path)?;
+        let total = bytes.len();
+        if offset >= total || out.is_empty() {
+            return Ok((0, total as u64));
+        }
+        let n = (total - offset).min(out.len());
+        out[..n].copy_from_slice(&bytes[offset..offset + n]);
+        Ok((n, total as u64))
+    }
+
+    /// 階段 27A-2c：分塊串流寫入指定區間，回傳寫入後檔案總長度
+    fn vfs_write_file_range(
+        &mut self,
+        canonical_path: &str,
+        offset: usize,
+        data: &[u8],
+        truncate_at_end: bool,
+    ) -> Result<u64, i64> {
+        let end_off = offset.checked_add(data.len()).ok_or(LINUX_EINVAL)?;
+        if offset == 0 && truncate_at_end {
+            self.vfs_write_file(canonical_path, data)?;
+            return Ok(data.len() as u64);
+        }
+        let mut existing = self.vfs_read_file(canonical_path).unwrap_or_default();
+        if existing.len() < end_off {
+            existing.resize(end_off, 0);
+        }
+        existing[offset..end_off].copy_from_slice(data);
+        if truncate_at_end {
+            existing.truncate(end_off);
+        }
+        self.vfs_write_file(canonical_path, &existing)?;
+        Ok(existing.len() as u64)
+    }
 
     fn vfs_list_dir(&mut self, _canonical_path: &str) -> Result<Vec<SandboxDirEntry>, i64> {
         Err(LINUX_ENOSYS)
@@ -448,6 +521,234 @@ pub trait SandboxNetBackend {
     ) -> Result<([u8; 4], u16, usize), NetServiceError>;
 
     fn net_close_owner(&mut self, owner_pid: u32);
+
+    /// 階段 27A-3b-2：按需配置並清零單一 4 KiB 實體頁框，寫入行程獨立頁表 `pt_root`
+    fn vm_map_zeroed_page(
+        &mut self,
+        _pt_root: kernel_hal::PhysAddr,
+        _vaddr: u64,
+        _perms: crate::vmm::MapPerms,
+    ) -> Result<kernel_hal::PhysAddr, i64> {
+        Err(LINUX_ENOMEM)
+    }
+
+    /// 階段 27A-3b-2：更新已配置動態頁之硬體 PTE 權限（`PROT_NONE` 時卸載葉項但保留頁框）
+    fn vm_protect_page(
+        &mut self,
+        _pt_root: kernel_hal::PhysAddr,
+        _vaddr: u64,
+        _paddr: kernel_hal::PhysAddr,
+        _perms: crate::vmm::MapPerms,
+    ) -> Result<(), i64> {
+        Err(LINUX_ENOMEM)
+    }
+
+    /// 階段 27A-3b-2：自 `pt_root` 卸載動態頁、清零實體框並歸還至 PMM
+    fn vm_unmap_and_free_page(
+        &mut self,
+        _pt_root: kernel_hal::PhysAddr,
+        _vaddr: u64,
+        _paddr: kernel_hal::PhysAddr,
+    ) -> Result<(), i64> {
+        Ok(())
+    }
+
+    /// 回傳宿主機當前 MMU 模式之最大使用者 VMAR 位址上限
+    fn vm_arch_vmar_limit(&self) -> u64 {
+        0x0000_003F_FFFF_F000
+    }
+}
+
+pub fn vm_helper_map_zeroed_page<H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator>(
+    alloc: &mut A,
+    pt_root: kernel_hal::PhysAddr,
+    vaddr: u64,
+    perms: crate::vmm::MapPerms,
+) -> Result<kernel_hal::PhysAddr, i64> {
+    if pt_root == 0 {
+        return Err(LINUX_ENOMEM);
+    }
+    let pa = alloc.alloc_frame_4k().ok_or(LINUX_ENOMEM)?;
+    if H::with_phys_frame_mut(pa, 12, |b| b.fill(0)).is_err() {
+        alloc.free_frame_4k(pa);
+        return Err(LINUX_ENOMEM);
+    }
+    let has_access = perms.contains(crate::vmm::MapPerms::READ)
+        || perms.contains(crate::vmm::MapPerms::WRITE)
+        || perms.contains(crate::vmm::MapPerms::EXEC);
+    if has_access && perms.contains(crate::vmm::MapPerms::USER) {
+        if crate::vmm::PageTableWalker::map_4k::<H, A>(
+            pt_root,
+            H::mmu_mode(),
+            vaddr,
+            pa,
+            perms,
+            alloc,
+        )
+        .is_err()
+        {
+            alloc.free_frame_4k(pa);
+            return Err(LINUX_ENOMEM);
+        }
+    }
+    Ok(pa)
+}
+
+pub fn vm_helper_protect_page<H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator>(
+    alloc: &mut A,
+    pt_root: kernel_hal::PhysAddr,
+    vaddr: u64,
+    paddr: kernel_hal::PhysAddr,
+    perms: crate::vmm::MapPerms,
+) -> Result<(), i64> {
+    if pt_root == 0 || paddr == 0 {
+        return Err(LINUX_EINVAL);
+    }
+    let has_access = perms.contains(crate::vmm::MapPerms::READ)
+        || perms.contains(crate::vmm::MapPerms::WRITE)
+        || perms.contains(crate::vmm::MapPerms::EXEC);
+    if !has_access || !perms.contains(crate::vmm::MapPerms::USER) {
+        let _ = crate::vmm::PageTableWalker::unmap_4k::<H>(pt_root, H::mmu_mode(), vaddr);
+        Ok(())
+    } else {
+        crate::vmm::PageTableWalker::map_4k::<H, A>(
+            pt_root,
+            H::mmu_mode(),
+            vaddr,
+            paddr,
+            perms,
+            alloc,
+        )
+        .map_err(|_| LINUX_ENOMEM)
+    }
+}
+
+pub fn vm_helper_unmap_and_free_page<H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator>(
+    alloc: &mut A,
+    pt_root: kernel_hal::PhysAddr,
+    vaddr: u64,
+    paddr: kernel_hal::PhysAddr,
+) -> Result<(), i64> {
+    if pt_root != 0 {
+        let _ = crate::vmm::PageTableWalker::unmap_4k::<H>(pt_root, H::mmu_mode(), vaddr);
+    }
+    if paddr != 0 {
+        let _ = H::with_phys_frame_mut(paddr, 12, |b| b.fill(0));
+        alloc.free_frame_4k(paddr);
+    }
+    Ok(())
+}
+
+/// 無網路權限但支援真實 4K 頁框配置／映射／回收之沙盒後端（供純本地執行與測試使用）
+pub struct VmOnlyNetBackend<'a, H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator> {
+    pub alloc: &'a mut A,
+    _hal: core::marker::PhantomData<H>,
+}
+
+impl<'a, H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator> VmOnlyNetBackend<'a, H, A> {
+    pub fn new(alloc: &'a mut A) -> Self {
+        Self {
+            alloc,
+            _hal: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<H: kernel_hal::ArchHal, A: crate::vmm::FrameAllocator> SandboxNetBackend
+    for VmOnlyNetBackend<'_, H, A>
+{
+    fn net_tcp_connect(
+        &mut self,
+        _owner_pid: u32,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _nonblocking: bool,
+    ) -> Result<NetTcpConnectOutcome, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_send(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _data: &[u8],
+        _nonblocking: bool,
+    ) -> Result<usize, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_recv(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _out_buf: &mut [u8],
+        _nonblocking: bool,
+    ) -> Result<NetTcpRecvOutcome, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_poll(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+    ) -> Result<NetTcpPollStatus, NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_tcp_close(
+        &mut self,
+        _owner_pid: u32,
+        _conn: NetTcpConn,
+        _nonblocking: bool,
+    ) -> Result<(), NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_udp_exchange(
+        &mut self,
+        _owner_pid: u32,
+        _src_port: u16,
+        _dst_ip: [u8; 4],
+        _dst_port: u16,
+        _payload: &[u8],
+        _out_buf: &mut [u8],
+    ) -> Result<([u8; 4], u16, usize), NetServiceError> {
+        Err(NetServiceError::PermissionDenied)
+    }
+
+    fn net_close_owner(&mut self, _owner_pid: u32) {}
+
+    fn vm_map_zeroed_page(
+        &mut self,
+        pt_root: kernel_hal::PhysAddr,
+        vaddr: u64,
+        perms: crate::vmm::MapPerms,
+    ) -> Result<kernel_hal::PhysAddr, i64> {
+        vm_helper_map_zeroed_page::<H, A>(self.alloc, pt_root, vaddr, perms)
+    }
+
+    fn vm_protect_page(
+        &mut self,
+        pt_root: kernel_hal::PhysAddr,
+        vaddr: u64,
+        paddr: kernel_hal::PhysAddr,
+        perms: crate::vmm::MapPerms,
+    ) -> Result<(), i64> {
+        vm_helper_protect_page::<H, A>(self.alloc, pt_root, vaddr, paddr, perms)
+    }
+
+    fn vm_unmap_and_free_page(
+        &mut self,
+        pt_root: kernel_hal::PhysAddr,
+        vaddr: u64,
+        paddr: kernel_hal::PhysAddr,
+    ) -> Result<(), i64> {
+        vm_helper_unmap_and_free_page::<H, A>(self.alloc, pt_root, vaddr, paddr)
+    }
+
+    fn vm_arch_vmar_limit(&self) -> u64 {
+        crate::usermode::user_space_limit_for_mode(H::mmu_mode())
+    }
 }
 
 pub struct DenyNetBackend;
@@ -649,14 +950,29 @@ enum FdKind {
     },
 }
 
-/// 單一外部行程之 Linux 人格狀態（獨立 FD 表、Heap `brk`、stdout 緩衝與統計）
+/// 階段 27A-3b-2：單一按需配置之 4 KiB 動態虛擬頁追蹤項（涵蓋動態 `brk` 與 `mmap`）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DynMappedPage {
+    pub paddr: kernel_hal::PhysAddr,
+    pub perms: crate::vmm::MapPerms,
+    pub from_brk: bool,
+}
+
+/// 單一外部行程之 Linux 人格狀態（獨立 FD 表、動態 `brk`/`mmap`、stdout 緩衝與統計）
 pub struct LinuxPersonalityState {
     pub pid: u32,
     pub distro: LinuxDistroFlavor,
     pub cwd: String,
+    pub pt_root: kernel_hal::PhysAddr,
     pub brk_current: u64,
     pub brk_min: u64,
+    pub brk_prealloc_end: u64,
     pub brk_max: u64,
+    pub mmap_min_base: u64,
+    pub mmap_cursor: u64,
+    pub mmap_limit: u64,
+    pub dyn_pages: alloc::collections::BTreeMap<u64, DynMappedPage>,
+    pub vm_tlb_dirty: bool,
     pub fs_base_tls: u64,
     pub clear_child_tid: u64,
     pub syscalls_handled: u32,
@@ -669,17 +985,25 @@ pub struct LinuxPersonalityState {
 
 impl LinuxPersonalityState {
     pub fn new(pid: u32, distro: LinuxDistroFlavor) -> Self {
-        let mut fds = alloc::vec![None; MAX_PROCESS_FDS];
+        let mut fds = alloc::vec![None; 16];
         fds[0] = Some(FdKind::Stdin);
         fds[1] = Some(FdKind::Stdout);
         fds[2] = Some(FdKind::Stderr);
+        let prealloc_end = USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE;
         Self {
             pid,
             distro,
             cwd: String::from("/home"),
+            pt_root: 0,
             brk_current: USER_ABI_HEAP_VADDR,
             brk_min: USER_ABI_HEAP_VADDR,
-            brk_max: USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE,
+            brk_prealloc_end: prealloc_end,
+            brk_max: DYN_LOW_BRK_MAX_VADDR,
+            mmap_min_base: DYN_DEFAULT_MMAP_BASE,
+            mmap_cursor: DYN_DEFAULT_MMAP_BASE,
+            mmap_limit: 0x0000_003F_FFFF_F000,
+            dyn_pages: alloc::collections::BTreeMap::new(),
+            vm_tlb_dirty: false,
             fs_base_tls: 0,
             clear_child_tid: 0,
             syscalls_handled: 0,
@@ -689,6 +1013,77 @@ impl LinuxPersonalityState {
             rng_state: 0x16C0_CAFE_BABE_0001u64 ^ ((pid as u64) << 16),
             fds,
         }
+    }
+
+    /// 綁定獨立頁表與動態 `brk`/`mmap` 虛擬位址區間（自動避開高區大型 ELF `PT_LOAD`）
+    pub fn bind_vm_space(
+        &mut self,
+        pt_root: kernel_hal::PhysAddr,
+        high_elf_end: u64,
+        vmar_limit: u64,
+    ) {
+        self.pt_root = pt_root;
+        let eff_limit = vmar_limit.max(DYN_DEFAULT_MMAP_BASE + 0x0100_0000);
+        if high_elf_end <= abi::ipc_proto::USER_ABI_ELF_MAX_VADDR {
+            self.brk_min = USER_ABI_HEAP_VADDR;
+            self.brk_current = USER_ABI_HEAP_VADDR;
+            self.brk_prealloc_end = USER_ABI_HEAP_VADDR + USER_ABI_HEAP_SIZE;
+            self.brk_max = DYN_LOW_BRK_MAX_VADDR;
+            self.mmap_min_base = DYN_DEFAULT_MMAP_BASE;
+        } else {
+            let dyn_brk_base = (high_elf_end.saturating_add(crate::vmm::PAGE_4K).max(0x0100_0000)
+                + 0xFFFF)
+                & !0xFFFF;
+            self.brk_min = dyn_brk_base;
+            self.brk_current = dyn_brk_base;
+            self.brk_prealloc_end = dyn_brk_base;
+            self.brk_max = dyn_brk_base
+                .saturating_add(0x0400_0000)
+                .min(eff_limit / 2)
+                .max(dyn_brk_base);
+            self.mmap_min_base = ((self.brk_max.saturating_add(0x0010_0000) + 0x000F_FFFF)
+                & !0x000F_FFFF)
+                .max(DYN_DEFAULT_MMAP_BASE);
+        }
+        self.mmap_cursor = self.mmap_min_base;
+        self.mmap_limit = eff_limit;
+    }
+
+    #[inline]
+    pub fn lookup_dyn_perms(&self, vaddr: u64) -> Option<crate::vmm::MapPerms> {
+        let page_va = vaddr & !(crate::vmm::PAGE_4K - 1);
+        let dp = self.dyn_pages.get(&page_va)?;
+        if dp.perms.contains(crate::vmm::MapPerms::USER) {
+            Some(dp.perms)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn take_vm_tlb_dirty(&mut self) -> bool {
+        let d = self.vm_tlb_dirty;
+        self.vm_tlb_dirty = false;
+        d
+    }
+
+    fn find_free_mmap_range(&mut self, aligned_len: u64, eff_limit: u64) -> Option<u64> {
+        let page_sz = crate::vmm::PAGE_4K;
+        for start_from in [self.mmap_cursor.max(self.mmap_min_base), self.mmap_min_base] {
+            let mut cand = start_from & !(page_sz - 1);
+            while let Some(cand_end) = cand.checked_add(aligned_len) {
+                if cand_end > eff_limit {
+                    break;
+                }
+                if let Some((&last_occ_va, _)) = self.dyn_pages.range(cand..cand_end).next_back() {
+                    cand = last_occ_va.checked_add(page_sz)?;
+                } else {
+                    self.mmap_cursor = cand_end;
+                    return Some(cand);
+                }
+            }
+        }
+        None
     }
 
     pub fn stdout_str(&self) -> &str {
@@ -713,8 +1108,16 @@ impl LinuxPersonalityState {
         self.console_dirty = true;
     }
 
-    fn alloc_fd_slot(&self) -> Option<usize> {
-        (3..self.fds.len()).find(|&i| self.fds[i].is_none())
+    fn alloc_fd_slot(&mut self) -> Option<usize> {
+        if let Some(i) = (3..self.fds.len()).find(|&i| self.fds[i].is_none()) {
+            return Some(i);
+        }
+        if self.fds.len() >= MAX_PROCESS_FDS {
+            return None;
+        }
+        let idx = self.fds.len();
+        self.fds.push(None);
+        Some(idx)
     }
 
     fn next_prng_byte(&mut self) -> u8 {
@@ -864,14 +1267,407 @@ pub fn dispatch_linux_syscall_with_net<
             _ => LinuxSyscallOutcome::Continue(LINUX_EINVAL),
         },
         LinuxSyscallOp::Brk => {
+            let page_sz = crate::vmm::PAGE_4K;
             let req = args[0];
-            if req == 0 {
+            if req == 0 || req < state.brk_min || req > state.brk_max {
                 return LinuxSyscallOutcome::Continue(state.brk_current as i64);
             }
-            if req >= state.brk_min && req <= state.brk_max {
-                state.brk_current = req;
+            let align_up = |v: u64| -> Option<u64> {
+                if v == 0 {
+                    Some(0)
+                } else {
+                    v.checked_add(page_sz - 1).map(|x| x & !(page_sz - 1))
+                }
+            };
+            let (Some(old_end_raw), Some(new_end_raw)) =
+                (align_up(state.brk_current), align_up(req))
+            else {
+                return LinuxSyscallOutcome::Continue(state.brk_current as i64);
+            };
+            let old_mapped_end = old_end_raw.max(state.brk_prealloc_end);
+            let new_mapped_end = new_end_raw.max(state.brk_prealloc_end);
+            let rw_perms = crate::vmm::MapPerms::USER
+                .union(crate::vmm::MapPerms::READ)
+                .union(crate::vmm::MapPerms::WRITE);
+
+            if new_mapped_end > old_mapped_end {
+                let mut newly_mapped: Vec<(u64, kernel_hal::PhysAddr)> = Vec::new();
+                let mut page_va = old_mapped_end;
+                while page_va < new_mapped_end {
+                    if state.dyn_pages.contains_key(&page_va) {
+                        for (rva, rpa) in newly_mapped {
+                            let _ = net.vm_unmap_and_free_page(state.pt_root, rva, rpa);
+                        }
+                        return LinuxSyscallOutcome::Continue(state.brk_current as i64);
+                    }
+                    let pa = if state.pt_root != 0 {
+                        match net.vm_map_zeroed_page(state.pt_root, page_va, rw_perms) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                for (rva, rpa) in newly_mapped {
+                                    let _ = net.vm_unmap_and_free_page(state.pt_root, rva, rpa);
+                                }
+                                return LinuxSyscallOutcome::Continue(state.brk_current as i64);
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    newly_mapped.push((page_va, pa));
+                    page_va += page_sz;
+                }
+                for (mva, mpa) in newly_mapped {
+                    state.dyn_pages.insert(
+                        mva,
+                        DynMappedPage {
+                            paddr: mpa,
+                            perms: rw_perms,
+                            from_brk: true,
+                        },
+                    );
+                }
+                state.vm_tlb_dirty = true;
+            } else if new_mapped_end < old_mapped_end {
+                let mut page_va = new_mapped_end;
+                while page_va < old_mapped_end {
+                    if let Some(dp) = state.dyn_pages.remove(&page_va) {
+                        let _ = net.vm_unmap_and_free_page(state.pt_root, page_va, dp.paddr);
+                        state.vm_tlb_dirty = true;
+                    }
+                    page_va += page_sz;
+                }
             }
+            state.brk_current = req;
             LinuxSyscallOutcome::Continue(state.brk_current as i64)
+        }
+        LinuxSyscallOp::Mmap => {
+            let page_sz = crate::vmm::PAGE_4K;
+            let addr_hint = args[0];
+            let len = args[1];
+            let prot = args[2];
+            let flags = args[3];
+            if len == 0 {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            let Some(aligned_len) = len.checked_add(page_sz - 1).map(|v| v & !(page_sz - 1)) else {
+                return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+            };
+            let share_mode = flags & (MAP_SHARED | MAP_PRIVATE);
+            if share_mode == 0 || share_mode == (MAP_SHARED | MAP_PRIVATE) {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            if (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            let want_r = (prot & PROT_READ) != 0;
+            let want_w = (prot & PROT_WRITE) != 0;
+            let want_x = (prot & PROT_EXEC) != 0;
+            // 嚴格 W^X 政策：拒絕同時要求可寫與可執行之匿名／檔案映射
+            if want_w && want_x {
+                return LinuxSyscallOutcome::Continue(LINUX_EACCES);
+            }
+            let final_perms = if !want_r && !want_w && !want_x {
+                crate::vmm::MapPerms::NONE
+            } else {
+                let mut p = crate::vmm::MapPerms::USER.union(crate::vmm::MapPerms::READ);
+                if want_w {
+                    p = p.union(crate::vmm::MapPerms::WRITE);
+                }
+                if want_x {
+                    p = p.union(crate::vmm::MapPerms::EXEC);
+                }
+                p
+            };
+
+            let is_anon = (flags & MAP_ANONYMOUS) != 0;
+            let mut file_preload: Vec<u8> = Vec::new();
+            if !is_anon {
+                if (flags & MAP_SHARED) != 0 && want_w {
+                    return LinuxSyscallOutcome::Continue(LINUX_EOPNOTSUPP);
+                }
+                let fd_i32 = args[4] as i32;
+                if fd_i32 < 0 {
+                    return LinuxSyscallOutcome::Continue(LINUX_EBADF);
+                }
+                let byte_off_opt = if matches!(arch_id, 4 | 6 | 15) {
+                    args[5].checked_mul(page_sz)
+                } else {
+                    Some(args[5])
+                };
+                let Some(file_off) = byte_off_opt else {
+                    return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+                };
+                if (file_off & (page_sz - 1)) != 0 {
+                    return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+                }
+                let src_bytes: &[u8] = match state.fds.get(fd_i32 as usize).and_then(|s| s.as_ref())
+                {
+                    Some(FdKind::VirtualFile { content, .. }) => content.as_slice(),
+                    Some(FdKind::RegularFile { readable, data, .. }) => {
+                        if !*readable {
+                            return LinuxSyscallOutcome::Continue(LINUX_EACCES);
+                        }
+                        data.as_slice()
+                    }
+                    _ => return LinuxSyscallOutcome::Continue(LINUX_EBADF),
+                };
+                if let (Ok(off_u), Ok(req_u)) = (usize::try_from(file_off), usize::try_from(len)) {
+                    if off_u < src_bytes.len() {
+                        let copy_n = req_u.min(src_bytes.len() - off_u);
+                        file_preload.extend_from_slice(&src_bytes[off_u..off_u + copy_n]);
+                    }
+                }
+            }
+
+            let arch_cap = if matches!(arch_id, 4 | 6 | 15) {
+                0x0000_0000_BFFF_F000
+            } else {
+                u64::MAX
+            };
+            let eff_limit = state
+                .mmap_limit
+                .min(net.vm_arch_vmar_limit())
+                .min(arch_cap);
+            if aligned_len > eff_limit {
+                return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+            }
+            let Ok(page_count) = usize::try_from(aligned_len / page_sz) else {
+                return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+            };
+
+            let is_fixed = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+            let noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+            let target_va = if is_fixed {
+                if (addr_hint & (page_sz - 1)) != 0 {
+                    return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+                }
+                let Some(end_va) = addr_hint.checked_add(aligned_len) else {
+                    return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+                };
+                if addr_hint < state.mmap_min_base || end_va > eff_limit {
+                    return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+                }
+                if state
+                    .dyn_pages
+                    .range(addr_hint..end_va)
+                    .any(|(_, dp)| dp.from_brk || noreplace)
+                {
+                    let err = if noreplace
+                        && state
+                            .dyn_pages
+                            .range(addr_hint..end_va)
+                            .any(|(_, dp)| !dp.from_brk)
+                    {
+                        LINUX_EEXIST
+                    } else {
+                        LINUX_ENOMEM
+                    };
+                    return LinuxSyscallOutcome::Continue(err);
+                }
+                addr_hint
+            } else {
+                let hint_aligned = addr_hint & !(page_sz - 1);
+                let hint_ok = hint_aligned >= state.mmap_min_base
+                    && hint_aligned
+                        .checked_add(aligned_len)
+                        .map(|end_va| {
+                            end_va <= eff_limit
+                                && state.dyn_pages.range(hint_aligned..end_va).next().is_none()
+                        })
+                        .unwrap_or(false);
+                if hint_ok {
+                    hint_aligned
+                } else {
+                    let Some(found) = state.find_free_mmap_range(aligned_len, eff_limit) else {
+                        return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+                    };
+                    found
+                }
+            };
+
+            if is_fixed && !noreplace {
+                let end_va = target_va + aligned_len;
+                let mut pva = target_va;
+                while pva < end_va {
+                    if let Some(old_dp) = state.dyn_pages.remove(&pva) {
+                        let _ = net.vm_unmap_and_free_page(state.pt_root, pva, old_dp.paddr);
+                    }
+                    pva += page_sz;
+                }
+            }
+
+            let rw_perms = crate::vmm::MapPerms::USER
+                .union(crate::vmm::MapPerms::READ)
+                .union(crate::vmm::MapPerms::WRITE);
+            let setup_perms = if !file_preload.is_empty() {
+                rw_perms
+            } else {
+                final_perms
+            };
+
+            let mut allocated_pages: Vec<(u64, kernel_hal::PhysAddr)> =
+                Vec::with_capacity(page_count);
+            for i in 0..page_count {
+                let pva = target_va + (i as u64) * page_sz;
+                let pa = if state.pt_root != 0 {
+                    match net.vm_map_zeroed_page(state.pt_root, pva, setup_perms) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            for (rva, rpa) in allocated_pages {
+                                let _ = net.vm_unmap_and_free_page(state.pt_root, rva, rpa);
+                            }
+                            return LinuxSyscallOutcome::Continue(e);
+                        }
+                    }
+                } else {
+                    0
+                };
+                allocated_pages.push((pva, pa));
+            }
+
+            for &(pva, pa) in &allocated_pages {
+                state.dyn_pages.insert(
+                    pva,
+                    DynMappedPage {
+                        paddr: pa,
+                        perms: setup_perms,
+                        from_brk: false,
+                    },
+                );
+            }
+
+            if !file_preload.is_empty() {
+                if let Err(e) = mem.write_user_bytes(target_va, &file_preload) {
+                    for (rva, rpa) in allocated_pages {
+                        state.dyn_pages.remove(&rva);
+                        let _ = net.vm_unmap_and_free_page(state.pt_root, rva, rpa);
+                    }
+                    return LinuxSyscallOutcome::Continue(e);
+                }
+                if final_perms != setup_perms {
+                    for &(pva, pa) in &allocated_pages {
+                        if state.pt_root != 0 {
+                            if let Err(e) =
+                                net.vm_protect_page(state.pt_root, pva, pa, final_perms)
+                            {
+                                for &(kva, kpa) in &allocated_pages {
+                                    state.dyn_pages.remove(&kva);
+                                    let _ = net.vm_unmap_and_free_page(state.pt_root, kva, kpa);
+                                }
+                                return LinuxSyscallOutcome::Continue(e);
+                            }
+                        }
+                        if let Some(dp) = state.dyn_pages.get_mut(&pva) {
+                            dp.perms = final_perms;
+                        }
+                    }
+                }
+            }
+
+            state.vm_tlb_dirty = true;
+            LinuxSyscallOutcome::Continue(target_va as i64)
+        }
+        LinuxSyscallOp::Munmap => {
+            let page_sz = crate::vmm::PAGE_4K;
+            let addr = args[0];
+            let len = args[1];
+            if (addr & (page_sz - 1)) != 0 || len == 0 {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            let Some(aligned_len) = len.checked_add(page_sz - 1).map(|v| v & !(page_sz - 1)) else {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            };
+            let Some(end_va) = addr.checked_add(aligned_len) else {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            };
+            let eff_limit = state.mmap_limit.min(net.vm_arch_vmar_limit());
+            if end_va > eff_limit {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            let mut unmapped_any = false;
+            let mut pva = addr;
+            while pva < end_va {
+                let can_unmap = state
+                    .dyn_pages
+                    .get(&pva)
+                    .map(|dp| !dp.from_brk)
+                    .unwrap_or(false);
+                if can_unmap {
+                    if let Some(dp) = state.dyn_pages.remove(&pva) {
+                        let _ = net.vm_unmap_and_free_page(state.pt_root, pva, dp.paddr);
+                        unmapped_any = true;
+                    }
+                }
+                pva += page_sz;
+            }
+            if unmapped_any {
+                state.vm_tlb_dirty = true;
+                if addr >= state.mmap_min_base && addr < state.mmap_cursor {
+                    state.mmap_cursor = addr;
+                }
+            }
+            LinuxSyscallOutcome::Continue(0)
+        }
+        LinuxSyscallOp::Mprotect => {
+            let page_sz = crate::vmm::PAGE_4K;
+            let addr = args[0];
+            let len = args[1];
+            let prot = args[2];
+            if (addr & (page_sz - 1)) != 0 {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            if (prot & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 {
+                return LinuxSyscallOutcome::Continue(LINUX_EINVAL);
+            }
+            let want_r = (prot & PROT_READ) != 0;
+            let want_w = (prot & PROT_WRITE) != 0;
+            let want_x = (prot & PROT_EXEC) != 0;
+            if want_w && want_x {
+                return LinuxSyscallOutcome::Continue(LINUX_EACCES);
+            }
+            if len == 0 {
+                return LinuxSyscallOutcome::Continue(0);
+            }
+            let Some(aligned_len) = len.checked_add(page_sz - 1).map(|v| v & !(page_sz - 1)) else {
+                return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+            };
+            let Some(end_va) = addr.checked_add(aligned_len) else {
+                return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+            };
+            let mut pva = addr;
+            while pva < end_va {
+                if !state.dyn_pages.contains_key(&pva) {
+                    return LinuxSyscallOutcome::Continue(LINUX_ENOMEM);
+                }
+                pva += page_sz;
+            }
+            let new_perms = if !want_r && !want_w && !want_x {
+                crate::vmm::MapPerms::NONE
+            } else {
+                let mut p = crate::vmm::MapPerms::USER.union(crate::vmm::MapPerms::READ);
+                if want_w {
+                    p = p.union(crate::vmm::MapPerms::WRITE);
+                }
+                if want_x {
+                    p = p.union(crate::vmm::MapPerms::EXEC);
+                }
+                p
+            };
+            let mut pva = addr;
+            while pva < end_va {
+                let paddr = state.dyn_pages.get(&pva).unwrap().paddr;
+                if state.pt_root != 0 {
+                    if let Err(e) = net.vm_protect_page(state.pt_root, pva, paddr, new_perms) {
+                        return LinuxSyscallOutcome::Continue(e);
+                    }
+                }
+                if let Some(dp) = state.dyn_pages.get_mut(&pva) {
+                    dp.perms = new_perms;
+                }
+                pva += page_sz;
+            }
+            state.vm_tlb_dirty = true;
+            LinuxSyscallOutcome::Continue(0)
         }
         LinuxSyscallOp::GetCwd => {
             let buf_va = args[0];
@@ -2322,8 +3118,18 @@ fn handle_fcntl(
                     return LINUX_EOPNOTSUPP;
                 }
             };
-            let Some(dst) = (min_fd..state.fds.len()).find(|&i| state.fds[i].is_none()) else {
-                return LINUX_EMFILE;
+            if min_fd >= MAX_PROCESS_FDS {
+                return LINUX_EINVAL;
+            }
+            let dst = if let Some(i) = (min_fd..state.fds.len()).find(|&i| state.fds[i].is_none()) {
+                i
+            } else {
+                let target = min_fd.max(state.fds.len());
+                if target >= MAX_PROCESS_FDS {
+                    return LINUX_EMFILE;
+                }
+                state.fds.resize_with(target + 1, || None);
+                target
             };
             state.fds[dst] = Some(cloned);
             dst as i64
@@ -3157,5 +3963,137 @@ mod tests {
             dispatch_linux_syscall(&mut st, 1, 41, [AF_INET, SOCK_STREAM, 0, 0, 0, 0], 1, &ZeroMem, &mut vfs),
             LinuxSyscallOutcome::Continue(LINUX_EACCES)
         );
+    }
+
+    #[test]
+    fn verify_step27a3b2_seven_arch_mmap_munmap_mprotect_decode_and_wx() {
+        let table: &[(u8, u64, u64, u64, u64)] = &[
+            // (arch_id, nr_brk, nr_mmap, nr_munmap, nr_mprotect)
+            (1, 12, 9, 11, 10),         // x86_64
+            (2, 214, 222, 215, 226),    // aarch64
+            (3, 214, 222, 215, 226),    // riscv64
+            (4, 45, 192, 91, 125),      // x86_32
+            (6, 214, 222, 215, 226),    // riscv32
+            (9, 214, 222, 215, 226),    // loongarch64
+            (10, 214, 222, 91, 125),    // s390x (native munmap=91/mprotect=125 + generic 215/226)
+            (15, 214, 222, 215, 226),   // hexagon
+        ];
+        for &(arch_id, nr_brk, nr_mmap, nr_munmap, nr_mprotect) in table {
+            assert_eq!(decode_linux_syscall(arch_id, nr_brk), LinuxSyscallOp::Brk);
+            assert_eq!(decode_linux_syscall(arch_id, nr_mmap), LinuxSyscallOp::Mmap);
+            assert_eq!(decode_linux_syscall(arch_id, nr_munmap), LinuxSyscallOp::Munmap);
+            assert_eq!(decode_linux_syscall(arch_id, nr_mprotect), LinuxSyscallOp::Mprotect);
+
+            let mem = MockUserMem::new(DYN_DEFAULT_MMAP_BASE, 4096, 16);
+            let mut vfs = MemVfs { files: BTreeMap::new() };
+            let mut st = LinuxPersonalityState::new(99, LinuxDistroFlavor::Debian);
+
+            // W^X 攔截：同時要求 PROT_WRITE | PROT_EXEC 必須遭拒絕 (LINUX_EACCES)
+            assert_eq!(
+                dispatch_linux_syscall(
+                    &mut st,
+                    arch_id,
+                    nr_mmap,
+                    [0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, (-1i32 as u32) as u64, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_EACCES)
+            );
+
+            // 匿名 RW mmap -> mprotect RX -> partial munmap
+            let va = match dispatch_linux_syscall(
+                &mut st,
+                arch_id,
+                nr_mmap,
+                [0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+                1,
+                &mem,
+                &mut vfs,
+            ) {
+                LinuxSyscallOutcome::Continue(v) if v > 0 => v as u64,
+                other => panic!("mmap failed on arch {}: {:?}", arch_id, other),
+            };
+            assert_eq!(va, DYN_DEFAULT_MMAP_BASE);
+            assert_eq!(st.dyn_pages.len(), 2);
+
+            assert_eq!(
+                dispatch_linux_syscall(
+                    &mut st,
+                    arch_id,
+                    nr_mprotect,
+                    [va, 4096, PROT_WRITE | PROT_EXEC, 0, 0, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                ),
+                LinuxSyscallOutcome::Continue(LINUX_EACCES)
+            );
+            assert_eq!(
+                dispatch_linux_syscall(
+                    &mut st,
+                    arch_id,
+                    nr_mprotect,
+                    [va, 4096, PROT_READ | PROT_EXEC, 0, 0, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+            assert!(st.lookup_dyn_perms(va).unwrap().contains(crate::vmm::MapPerms::EXEC));
+            assert!(!st.lookup_dyn_perms(va).unwrap().contains(crate::vmm::MapPerms::WRITE));
+
+            assert_eq!(
+                dispatch_linux_syscall(
+                    &mut st,
+                    arch_id,
+                    nr_munmap,
+                    [va, 4096, 0, 0, 0, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                ),
+                LinuxSyscallOutcome::Continue(0)
+            );
+            assert!(st.lookup_dyn_perms(va).is_none());
+            assert!(st.lookup_dyn_perms(va + 4096).is_some());
+        }
+    }
+
+    #[test]
+    fn verify_step27a4_limits_and_stress_matrix() {
+        use abi::ipc_proto::{USER_NET_MAX_TCP_SOCKETS, USER_NET_RPC_MAX_NAME};
+        assert!(USER_NET_MAX_TCP_SOCKETS >= 64);
+        assert!(USER_NET_RPC_MAX_NAME >= 255);
+        assert!(crate::win32_abi::MAX_WIN32_THUNKS >= 512);
+        assert!(crate::jit_codegen::MAX_JIT_CODE_PAGES >= 32);
+        assert!(crate::virtio_gpu::MAX_GPU_BACKING_PAGES >= 8192);
+        assert!(crate::fb::MAX_FB_MAPPED_PAGES >= 16_384);
+
+        let mut st = LinuxPersonalityState::new(77, LinuxDistroFlavor::Ubuntu);
+        let mem = MockUserMem::new(0x00D0_0000, 4096, 16);
+        let mut vfs = MemVfs { files: BTreeMap::new() };
+        // 驗證高位 fd 經 fcntl(F_DUPFD) 動態擴張至 1024 上限，且越界正確攔截
+        let nr_fcntl = 72u64;
+        for target_fd in [128u64, 256u64, 512u64] {
+            assert_eq!(
+                dispatch_linux_syscall(&mut st, 1, nr_fcntl, [1, F_DUPFD, target_fd, 0, 0, 0], 1, &mem, &mut vfs),
+                LinuxSyscallOutcome::Continue(target_fd as i64)
+            );
+        }
+        assert_eq!(
+            dispatch_linux_syscall(&mut st, 1, nr_fcntl, [1, F_DUPFD, MAX_PROCESS_FDS as u64, 0, 0, 0], 1, &mem, &mut vfs),
+            LinuxSyscallOutcome::Continue(LINUX_EINVAL)
+        );
+        let big_msg = alloc::vec![b'A'; 4096];
+        let mem_big = MockUserMem::new(0x00D0_0000, big_msg.len(), 16);
+        mem_big.put(0x00D0_0000, &big_msg);
+        assert_eq!(
+            dispatch_linux_syscall(&mut st, 1, 1, [512, 0x00D0_0000, 4096, 0, 0, 0], 2, &mem_big, &mut vfs),
+            LinuxSyscallOutcome::Continue(4096)
+        );
+        assert_eq!(st.stdout_buf.len(), 4096);
     }
 }

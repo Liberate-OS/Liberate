@@ -5,8 +5,10 @@ pub use abi::ipc_proto::{
     USER_ABI_ELF_MIN_VADDR, USER_ABI_GUARD_VADDR, USER_ABI_HEAP_PAGES, USER_ABI_HEAP_SIZE,
     USER_ABI_HEAP_VADDR, USER_ABI_INSPECT_CANVAS_BASE, USER_ABI_INSPECT_HEAP_BASE,
     USER_ABI_INSPECT_HEAP_SIZE, USER_ABI_INSPECT_CTRL_BASE, USER_ABI_INSPECT_MAILBOX_BASE, USER_ABI_INSPECT_STACK_TOP,
-    USER_ABI_CTRL_VADDR, USER_ABI_MAILBOX_VADDR, USER_ABI_PAGE_SIZE, USER_ABI_STACK_PAGES, USER_ABI_STACK_SIZE,
-    USER_ABI_STACK_VADDR,
+    AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_FLAGS, AT_GID, AT_HWCAP,
+    AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM, AT_RANDOM, AT_SECURE, AT_UID,
+    USER_ABI_CTRL_VADDR, USER_ABI_MAILBOX_VADDR, USER_ABI_PAGE_SIZE, USER_ABI_STACK_PAGES,
+    USER_ABI_STACK_SIZE, USER_ABI_STACK_VADDR,
 };
 
 pub const SYS_YIELD: u64 = 0;
@@ -186,9 +188,10 @@ pub fn sys_ipc_call(endpoint: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
 
 /// 共享信箱尾部受控 VFS IPC 區間（`0x700..0xFA0`，與 `SandboxWindow` `0x000..0x700` 完全分離）
 pub const VFS_IPC_REGION_OFFSET: usize = abi::ipc_proto::MAILBOX_OFF_VFS_MAGIC;
-pub const VFS_IPC_REGION_LEN: usize =
-    (abi::ipc_proto::MAILBOX_OFF_VFS_DATA + abi::ipc_proto::MAILBOX_VFS_DATA_CAP)
-        - abi::ipc_proto::MAILBOX_OFF_VFS_MAGIC;
+pub const VFS_IPC_PATH_OFFSET: usize = abi::ipc_proto::MAILBOX_OFF_VFS_PATH;
+pub const VFS_IPC_DATA_OFFSET: usize = abi::ipc_proto::MAILBOX_OFF_VFS_DATA;
+pub const VFS_IPC_DATA_CAP: usize = abi::ipc_proto::MAILBOX_VFS_DATA_CAP;
+pub const VFS_IPC_REGION_LEN: usize = (abi::ipc_proto::MAILBOX_OFF_VFS_DATA + abi::ipc_proto::MAILBOX_VFS_DATA_CAP) - VFS_IPC_REGION_OFFSET;
 
 /// 安全封裝受控 VFS IPC 信箱區間交換，讓上層 `liberate_sdk::fs` 維持 `#![forbid(unsafe_code)]`
 pub fn transact_vfs_mailbox_ipc(region: &mut [u8]) -> i64 {

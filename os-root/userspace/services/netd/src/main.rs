@@ -38,7 +38,7 @@ use services_net_stack::{
 static NETD_PROTOCOL_COOKIE: AtomicU32 = AtomicU32::new(0x4E45_5444); // "NETD"
 
 const DEFAULT_PING_PAYLOAD: &[u8] = b"liberate-netd-icmp";
-const SCRATCH_BYTES: usize = 1536;
+const SCRATCH_BYTES: usize = 4096;
 const REP_SCRATCH_BYTES: usize = 8192;
 
 fn map_stack_err(e: NetStackError) -> i32 {

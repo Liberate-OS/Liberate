@@ -5,6 +5,8 @@ pub mod branding;
 #[forbid(unsafe_code)]
 pub mod endian;
 pub mod ipc_proto;
+pub mod quota;
+pub use quota::DynamicQuotaBudget;
 
 use bitflags::bitflags;
 

@@ -13,6 +13,13 @@ use kernel_hal::{ArchHal, PhysAddr, UserRunOutcome, UserSyscallAction};
 
 pub const USER_SPACE_BASE: u64 = 0x0000_0000_0000_0000;
 pub const USER_SPACE_SIZE: u64 = 0x0000_0000_0200_0000;
+/// 依當前架構 MMU 模式取得實際使用者態虛擬位址上限（32-bit ~3 GiB、s390x 512 MiB、64-bit 128 TiB）
+#[inline]
+pub const fn user_space_limit_for_mode(mode: kernel_hal::ArchMmuMode) -> u64 {
+    kernel_hal::ArchVmarProfile::for_mmu_mode(mode).user_vmar_max_limit
+}
+/// 階段 27A-3b：高區間大 ELF / 動態 mmap 起點（16 MiB，與 0x0001_0000..0x00F1_0000 固定區間完全隔離）
+pub const USER_HIGH_DYNAMIC_BASE: u64 = 0x0000_0000_0100_0000;
 pub const USER_PROG_A_VADDR: u64 = 0x0000_0000_0040_0000;
 pub const USER_PROG_B_VADDR: u64 = 0x0000_0000_0040_1000;
 pub const USER_STACK_VADDR: u64 = 0x0000_0000_0080_0000;

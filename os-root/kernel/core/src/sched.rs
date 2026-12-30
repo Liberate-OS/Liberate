@@ -1,6 +1,8 @@
 // kernel/core/src/sched.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 use crate::cspace::{CapHandle, CapRights};
 
 pub const MAX_THREADS: usize = 8;
@@ -162,8 +164,8 @@ pub enum IpcRecvOutcome {
 }
 
 pub struct Scheduler {
-    threads: [ThreadControlBlock; MAX_THREADS],
-    endpoints: [Endpoint; MAX_ENDPOINTS],
+    threads: alloc::vec::Vec<ThreadControlBlock>,
+    endpoints: alloc::vec::Vec<Endpoint>,
     current: Option<u16>,
     total_switches: u64,
     total_ipc_ops: u64,
@@ -172,17 +174,8 @@ pub struct Scheduler {
 impl Scheduler {
     pub const fn new() -> Self {
         Self {
-            threads: [
-                ThreadControlBlock::empty(0),
-                ThreadControlBlock::empty(1),
-                ThreadControlBlock::empty(2),
-                ThreadControlBlock::empty(3),
-                ThreadControlBlock::empty(4),
-                ThreadControlBlock::empty(5),
-                ThreadControlBlock::empty(6),
-                ThreadControlBlock::empty(7),
-            ],
-            endpoints: [Endpoint::empty(); MAX_ENDPOINTS],
+            threads: alloc::vec::Vec::new(),
+            endpoints: alloc::vec::Vec::new(),
             current: None,
             total_switches: 0,
             total_ipc_ops: 0,
@@ -190,24 +183,8 @@ impl Scheduler {
     }
 
     pub fn reset(&mut self) {
-        for (i, t) in self.threads.iter_mut().enumerate() {
-            t.tid = i as u16;
-            t.cspace_id = 0;
-            t.priority = 0;
-            t.quantum = DEFAULT_QUANTUM;
-            t.ticks_executed = 0;
-            t.personality = PersonalityKind::MicrokernelNative;
-            t.fault_ep = None;
-            t.state = ThreadState::Empty;
-            t.arch = ThreadArchState::empty();
-            t.ipc_buf = IpcMessage::empty();
-        }
-        for ep in &mut self.endpoints {
-            ep.active = false;
-            ep.waiting_sender = None;
-            ep.waiting_receiver = None;
-            ep.faulted_waiter = None;
-        }
+        self.threads.clear();
+        self.endpoints.clear();
         self.current = None;
         self.total_switches = 0;
         self.total_ipc_ops = 0;
@@ -220,11 +197,16 @@ impl Scheduler {
         personality: PersonalityKind,
         arch: ThreadArchState,
     ) -> Result<u16, SchedError> {
-        let slot = self
-            .threads
-            .iter()
-            .position(|t| t.state == ThreadState::Empty)
-            .ok_or(SchedError::ThreadTableFull)?;
+        let slot = if let Some(pos) = self.threads.iter().position(|t| t.state == ThreadState::Empty) {
+            pos
+        } else {
+            let tid = self.threads.len();
+            if tid >= (u16::MAX as usize) {
+                return Err(SchedError::ThreadTableFull);
+            }
+            self.threads.push(ThreadControlBlock::empty(tid as u16));
+            tid
+        };
         let tid = slot as u16;
         self.threads[slot] = ThreadControlBlock {
             tid,
@@ -242,11 +224,16 @@ impl Scheduler {
     }
 
     pub fn create_endpoint(&mut self) -> Result<u16, SchedError> {
-        let idx = self
-            .endpoints
-            .iter()
-            .position(|e| !e.active)
-            .ok_or(SchedError::EndpointTableFull)?;
+        let idx = if let Some(pos) = self.endpoints.iter().position(|e| !e.active) {
+            pos
+        } else {
+            let id = self.endpoints.len();
+            if id >= (u16::MAX as usize) {
+                return Err(SchedError::EndpointTableFull);
+            }
+            self.endpoints.push(Endpoint::empty());
+            id
+        };
         self.endpoints[idx] = Endpoint {
             active: true,
             waiting_sender: None,
@@ -280,18 +267,24 @@ impl Scheduler {
 
     /// 優先級 Round-Robin 排程：最高優先級優先；同優先級依循環順序輪替
     pub fn schedule_next(&mut self) -> Option<u16> {
+        let len = self.threads.len();
+        if len == 0 {
+            return None;
+        }
         let prev = self.current;
         if let Some(cur) = prev {
-            if self.threads[cur as usize].state == ThreadState::Running {
-                self.threads[cur as usize].state = ThreadState::Ready;
+            if let Some(t) = self.threads.get_mut(cur as usize) {
+                if t.state == ThreadState::Running {
+                    t.state = ThreadState::Ready;
+                }
             }
         }
 
-        let start = prev.map(|c| (c as usize + 1) % MAX_THREADS).unwrap_or(0);
+        let start = prev.map(|c| (c as usize + 1) % len).unwrap_or(0);
         let mut best: Option<(usize, u8)> = None;
 
-        for offset in 0..MAX_THREADS {
-            let idx = (start + offset) % MAX_THREADS;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
             let t = &self.threads[idx];
             if t.state == ThreadState::Ready {
                 match best {

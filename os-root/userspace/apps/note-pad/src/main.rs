@@ -32,9 +32,9 @@ const CMD_SWITCH_DIR: u16 = 508;
 const CMD_DELETE_NOTE: u16 = 509;
 const CMD_RENAME_BAK: u16 = 510;
 
-const MAX_EDITOR_BYTES: usize = 8192;
-const MAX_UNDO_STEPS: usize = 24;
-const MAX_UNDO_TOTAL_BYTES: usize = 6144;
+const MAX_EDITOR_BYTES: usize = 98_304; // 96 KiB（配合 256 KiB User Heap，解除 8 KiB 舊上限）
+const MAX_UNDO_STEPS: usize = 32;
+const MAX_UNDO_TOTAL_BYTES: usize = 65_536; // 64 KiB Undo 歷史緩衝池
 
 const SIDEBAR_W: u32 = 86;
 const HEADER_H: u32 = 16;
@@ -1129,7 +1129,7 @@ mod tests {
             let plen = rd(0x714) as usize;
             let dlen = rd(0x718) as usize;
             let pbase = 0x720 - VFS_IPC_REGION_OFFSET;
-            let dbase = 0x7A0 - VFS_IPC_REGION_OFFSET;
+            let dbase = liberate_sdk::syscall::VFS_IPC_DATA_OFFSET - VFS_IPC_REGION_OFFSET;
             let path = String::from(core::str::from_utf8(&region[pbase..pbase + plen]).unwrap());
 
             if self.deny_home && (path == "/home" || path.starts_with("/home/")) {

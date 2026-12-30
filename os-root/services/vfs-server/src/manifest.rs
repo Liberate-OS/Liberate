@@ -3,7 +3,7 @@
 
 use crate::{
     ct_eq_32, LbfsBlockDevice, LbfsError, LbfsInode, LbfsVolume, NodeKind, BLOCK_SIZE,
-    LBFS_DATA_START_LBA, MAX_INODES, ROOT_INODE_ID, SECTOR_SIZE,
+    LBFS_DATA_START_LBA, ROOT_INODE_ID, SECTOR_SIZE,
 };
 
 pub const LBFS_SYS_MANIFEST_LBA: u64 = 112;
@@ -510,21 +510,21 @@ impl SystemIntegrityScanReport {
 
 /// 由 Inode 表反推完整絕對路徑（例如 `/apps/pkgs/calc-pad.lbp`）
 pub fn reconstruct_inode_path(
-    inodes: &[LbfsInode; MAX_INODES],
+    inodes: &[LbfsInode],
     idx: usize,
     out: &mut [u8; MAX_MANIFEST_PATH_BYTES],
 ) -> Option<usize> {
-    if idx >= MAX_INODES || inodes[idx].kind == NodeKind::Free {
+    if idx >= inodes.len() || inodes[idx].kind == NodeKind::Free {
         return None;
     }
     if inodes[idx].id == ROOT_INODE_ID {
         out[0] = b'/';
         return Some(1);
     }
-    let mut chain = [0usize; 16];
+    let mut chain = [0usize; 64];
     let mut depth = 0usize;
     let mut cur = idx;
-    while depth < 16 {
+    while depth < 64 {
         let node = &inodes[cur];
         if node.kind == NodeKind::Free {
             return None;
@@ -538,13 +538,17 @@ pub fn reconstruct_inode_path(
         if pid == ROOT_INODE_ID {
             break;
         }
-        let mut parent_idx = None;
-        for (k, cand) in inodes.iter().enumerate() {
-            if cand.kind != NodeKind::Free && cand.id == pid {
-                parent_idx = Some(k);
-                break;
-            }
-        }
+        let fast_idx = (pid as usize).wrapping_sub(1);
+        let parent_idx = if fast_idx < inodes.len()
+            && inodes[fast_idx].kind != NodeKind::Free
+            && inodes[fast_idx].id == pid
+        {
+            Some(fast_idx)
+        } else {
+            inodes
+                .iter()
+                .position(|cand| cand.kind != NodeKind::Free && cand.id == pid)
+        };
         cur = parent_idx?;
     }
     if depth == 0 {
@@ -612,11 +616,11 @@ pub fn build_and_save_system_manifest<D: LbfsBlockDevice>(
 
     let inodes = vol.inodes_snapshot();
     let mut path_buf = [0u8; MAX_MANIFEST_PATH_BYTES];
-    for i in 1..MAX_INODES {
-        if inodes[i].kind != NodeKind::File || !LbfsVolume::is_system_subtree_inode(&inodes, i) {
+    for i in 1..inodes.len() {
+        if inodes[i].kind != NodeKind::File || !LbfsVolume::is_system_subtree_inode(inodes, i) {
             continue;
         }
-        let Some(plen) = reconstruct_inode_path(&inodes, i, &mut path_buf) else {
+        let Some(plen) = reconstruct_inode_path(inodes, i, &mut path_buf) else {
             continue;
         };
         let Ok(pstr) = core::str::from_utf8(&path_buf[..plen]) else {

@@ -1,7 +1,11 @@
 // kernel/core/src/cspace.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 pub const MAX_CAPS_PER_CSPACE: usize = 24;
+pub const MAX_VFS_SCOPE_PREFIX_BYTES: usize = 1024;
+pub const MAX_VFS_CAP_SNAP_PATH: usize = 128;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CapError {
@@ -283,8 +287,8 @@ pub enum CapObject {
     },
     NetAccess(NetCapPolicy),
     VfsDirScope {
-        root_prefix: [u8; 20],
-        prefix_len: u8,
+        scope_id: u16,
+        prefix_len: u16,
     },
 }
 
@@ -312,17 +316,18 @@ impl CapEntry {
 /// 每個進程／OS 人格伺服器獨享之能力空間（CSpace）
 pub struct CSpace {
     cspace_id: u16,
-    entries: [CapEntry; MAX_CAPS_PER_CSPACE],
+    entries: alloc::vec::Vec<CapEntry>,
+    vfs_prefixes: alloc::vec::Vec<alloc::string::String>,
 }
 
-/// 沙盒目錄能力快照（供 `vfs-caps` 查詢與能力稽核）
+/// 沙盒目錄能力快照（供 `vfs-caps` 查詢與能力稽核，支援 128B 長前綴）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VfsCapSnapshot {
     pub handle: CapHandle,
     pub slot: u16,
     pub rights: CapRights,
-    pub root_prefix: [u8; 20],
-    pub prefix_len: u8,
+    pub root_prefix: [u8; MAX_VFS_CAP_SNAP_PATH],
+    pub prefix_len: u16,
 }
 
 impl VfsCapSnapshot {
@@ -331,7 +336,7 @@ impl VfsCapSnapshot {
             handle: CapHandle::NULL,
             slot: 0,
             rights: CapRights::NONE,
-            root_prefix: [0u8; 20],
+            root_prefix: [0u8; MAX_VFS_CAP_SNAP_PATH],
             prefix_len: 0,
         }
     }
@@ -346,30 +351,47 @@ impl CSpace {
     pub const fn new(cspace_id: u16) -> Self {
         Self {
             cspace_id,
-            entries: [CapEntry::empty(); MAX_CAPS_PER_CSPACE],
+            entries: alloc::vec::Vec::new(),
+            vfs_prefixes: alloc::vec::Vec::new(),
         }
     }
 
     pub fn reset(&mut self, cspace_id: u16) {
         self.cspace_id = cspace_id;
-        for e in &mut self.entries {
-            e.active = false;
-            e.generation = 1;
-            e.parent_slot = None;
-            e.rights = CapRights::NONE;
-            e.object = CapObject::Null;
+        self.entries.clear();
+        self.vfs_prefixes.clear();
+    }
+
+    fn resolve_vfs_prefix(&self, scope_id: u16) -> Option<&str> {
+        self.vfs_prefixes.get(scope_id as usize).map(|s| s.as_str())
+    }
+
+    fn intern_vfs_prefix(&mut self, trimmed: &str) -> Result<u16, CapError> {
+        if let Some(pos) = self.vfs_prefixes.iter().position(|s| s.as_str() == trimmed) {
+            return Ok(pos as u16);
         }
+        if self.vfs_prefixes.len() >= (u16::MAX as usize) {
+            return Err(CapError::TableFull);
+        }
+        let id = self.vfs_prefixes.len() as u16;
+        self.vfs_prefixes.push(alloc::string::String::from(trimmed));
+        Ok(id)
     }
 
     pub const fn id(&self) -> u16 {
         self.cspace_id
     }
 
-    fn alloc_slot(&self) -> Result<usize, CapError> {
-        self.entries
-            .iter()
-            .position(|e| !e.active)
-            .ok_or(CapError::TableFull)
+    fn alloc_slot(&mut self) -> Result<usize, CapError> {
+        if let Some(pos) = self.entries.iter().position(|e| !e.active) {
+            return Ok(pos);
+        }
+        if self.entries.len() >= (u16::MAX as usize) {
+            return Err(CapError::TableFull);
+        }
+        let pos = self.entries.len();
+        self.entries.push(CapEntry::empty());
+        Ok(pos)
     }
 
     /// 鑄造根能力（僅核心初始化或建立新內核物件時呼叫）
@@ -422,13 +444,13 @@ impl CSpace {
         let _ = self.lookup(target, CapRights::REVOKE)?;
         let root_slot = target.slot();
 
-        let mut marked = [false; MAX_CAPS_PER_CSPACE];
+        let mut marked = alloc::vec![false; self.entries.len()];
         marked[root_slot] = true;
 
         let mut changed = true;
         while changed {
             changed = false;
-            for i in 0..MAX_CAPS_PER_CSPACE {
+            for i in 0..self.entries.len() {
                 if marked[i] || !self.entries[i].active {
                     continue;
                 }
@@ -460,7 +482,7 @@ impl CSpace {
         self.entries.iter().filter(|e| e.active).count()
     }
 
-    /// 鑄造受控目錄能力根（例如 `"/home"` 或 `"/tmp"`），限定沙盒僅能存取該子樹
+    /// 鑄造受控目錄能力根（支援高達 1024 B 完整正規化長前綴，如 `"/Users/administrator/Documents"`）
     pub fn mint_vfs_dir_scope(
         &mut self,
         root_prefix: &str,
@@ -474,17 +496,16 @@ impl CSpace {
         let bytes = trimmed.as_bytes();
         if bytes.is_empty()
             || bytes[0] != b'/'
-            || bytes.len() > 20
+            || bytes.len() > MAX_VFS_SCOPE_PREFIX_BYTES
             || trimmed.split('/').any(|seg| seg == "..")
         {
             return Err(CapError::PermissionDenied);
         }
-        let mut buf = [0u8; 20];
-        buf[..bytes.len()].copy_from_slice(bytes);
+        let scope_id = self.intern_vfs_prefix(trimmed)?;
         self.mint(
             CapObject::VfsDirScope {
-                root_prefix: buf,
-                prefix_len: bytes.len() as u8,
+                scope_id,
+                prefix_len: bytes.len() as u16,
             },
             rights,
         )
@@ -500,16 +521,15 @@ impl CSpace {
             if !entry.active || !entry.rights.contains(required) {
                 continue;
             }
-            if let CapObject::VfsDirScope {
-                root_prefix,
-                prefix_len,
-            } = entry.object
-            {
-                let plen = (prefix_len as usize).min(root_prefix.len());
+            if let CapObject::VfsDirScope { scope_id, .. } = entry.object {
+                let Some(prefix_s) = self.resolve_vfs_prefix(scope_id) else {
+                    continue;
+                };
+                let prefix = prefix_s.as_bytes();
+                let plen = prefix.len();
                 if plen == 0 {
                     continue;
                 }
-                let prefix = &root_prefix[..plen];
                 if prefix == b"/" {
                     return true;
                 }
@@ -531,31 +551,22 @@ impl CSpace {
         } else {
             root_prefix
         };
-        let target = trimmed.as_bytes();
-        let mut to_revoke = [None; 8];
-        let mut n = 0usize;
+        let mut to_revoke = alloc::vec::Vec::new();
         for (idx, entry) in self.entries.iter().enumerate() {
             if !entry.active {
                 continue;
             }
-            if let CapObject::VfsDirScope {
-                root_prefix: rp,
-                prefix_len,
-            } = entry.object
-            {
-                let plen = (prefix_len as usize).min(rp.len());
-                if &rp[..plen] == target && n < to_revoke.len() {
-                    to_revoke[n] = Some((
+            if let CapObject::VfsDirScope { scope_id, .. } = entry.object {
+                if self.resolve_vfs_prefix(scope_id) == Some(trimmed) {
+                    to_revoke.push((
                         idx,
                         CapHandle::pack(self.cspace_id, idx as u16, entry.generation),
                     ));
-                    n += 1;
                 }
             }
         }
         let mut total = 0usize;
-        for item in to_revoke.into_iter().flatten() {
-            let (idx, h) = item;
+        for (idx, h) in to_revoke {
             if self.entries[idx].active {
                 self.entries[idx].rights = self.entries[idx].rights.union(CapRights::REVOKE);
                 if let Ok(cnt) = self.revoke(h) {
@@ -926,18 +937,21 @@ impl CSpace {
             if !entry.active {
                 continue;
             }
-            if let CapObject::VfsDirScope {
-                root_prefix,
-                prefix_len,
-            } = entry.object
-            {
+            if let CapObject::VfsDirScope { scope_id, .. } = entry.object {
+                let prefix_s = self.resolve_vfs_prefix(scope_id).unwrap_or("");
                 if written < out.len() {
+                    let mut buf = [0u8; MAX_VFS_CAP_SNAP_PATH];
+                    let mut take = prefix_s.len().min(MAX_VFS_CAP_SNAP_PATH);
+                    while take > 0 && !prefix_s.is_char_boundary(take) {
+                        take -= 1;
+                    }
+                    buf[..take].copy_from_slice(&prefix_s.as_bytes()[..take]);
                     out[written] = VfsCapSnapshot {
                         handle: CapHandle::pack(self.cspace_id, idx as u16, entry.generation),
                         slot: idx as u16,
                         rights: entry.rights,
-                        root_prefix,
-                        prefix_len,
+                        root_prefix: buf,
+                        prefix_len: take as u16,
                     };
                 }
                 written += 1;
@@ -948,37 +962,27 @@ impl CSpace {
 
     /// 撤銷此 `CSpace` 內所有 `CapObject::VfsDirScope` 目錄能力
     pub fn revoke_all_vfs_dir_scopes(&mut self) -> usize {
-        let mut prefixes = [([0u8; 20], 0u8); MAX_CAPS_PER_CSPACE];
-        let mut n = 0usize;
+        let mut targets: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
         for entry in &self.entries {
             if !entry.active {
                 continue;
             }
-            if let CapObject::VfsDirScope {
-                root_prefix,
-                prefix_len,
-            } = entry.object
-            {
-                let exists = prefixes[..n]
-                    .iter()
-                    .any(|&(rp, pl)| pl == prefix_len && rp == root_prefix);
-                if !exists && n < prefixes.len() {
-                    prefixes[n] = (root_prefix, prefix_len);
-                    n += 1;
+            if let CapObject::VfsDirScope { scope_id, .. } = entry.object {
+                if let Some(s) = self.resolve_vfs_prefix(scope_id) {
+                    if !targets.iter().any(|t| t.as_str() == s) {
+                        targets.push(alloc::string::String::from(s));
+                    }
                 }
             }
         }
         let mut revoked = 0usize;
-        for &(rp, plen) in &prefixes[..n] {
-            let len = (plen as usize).min(rp.len());
-            if let Ok(s) = core::str::from_utf8(&rp[..len]) {
-                loop {
-                    let cnt = self.revoke_vfs_dir_scope(s);
-                    if cnt == 0 {
-                        break;
-                    }
-                    revoked = revoked.saturating_add(cnt);
+        for s in &targets {
+            loop {
+                let cnt = self.revoke_vfs_dir_scope(s);
+                if cnt == 0 {
+                    break;
                 }
+                revoked = revoked.saturating_add(cnt);
             }
         }
         revoked
@@ -987,7 +991,7 @@ impl CSpace {
     /// 列出此 `CSpace` 內所有有效 `CapObject::NetAccess` 能力快照，回傳有效總數
     pub fn list_net_caps(&self, out: &mut [NetCapSnapshot]) -> usize {
         let mut total = 0usize;
-        for idx in 0..MAX_CAPS_PER_CSPACE {
+        for idx in 0..self.entries.len() {
             let gen_val = self.entries[idx].generation;
             if gen_val == 0 {
                 continue;
@@ -1012,19 +1016,15 @@ impl CSpace {
     }
 
     pub fn find_net_cap_by_slot(&self, slot_idx: usize) -> Option<CapHandle> {
-        let mut snaps = [NetCapSnapshot {
-            handle: CapHandle::NULL,
-            slot: 0,
-            rights: CapRights::NONE,
-            policy: NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 1).unwrap(),
-        }; MAX_CAPS_PER_CSPACE];
-        let n = self.list_net_caps(&mut snaps);
-        for s in &snaps[..n.min(MAX_CAPS_PER_CSPACE)] {
-            if (s.slot as usize) == slot_idx {
-                return Some(s.handle);
-            }
+        let entry = self.entries.get(slot_idx)?;
+        if !entry.active || entry.generation == 0 {
+            return None;
         }
-        None
+        if matches!(entry.object, CapObject::NetAccess(_)) {
+            Some(CapHandle::pack(self.cspace_id, slot_idx as u16, entry.generation))
+        } else {
+            None
+        }
     }
 
     /// 核心監督器強制級聯撤銷指定 `NetAccess` 控制碼（即使該派生子能力本身未帶 `REVOKE` 權限位元）
@@ -1035,7 +1035,7 @@ impl CSpace {
             return Err(CapError::InvalidHandle);
         }
         let slot_idx = target.slot();
-        if slot_idx >= MAX_CAPS_PER_CSPACE {
+        if slot_idx >= self.entries.len() {
             return Err(CapError::InvalidHandle);
         }
         self.entries[slot_idx].rights = self.entries[slot_idx].rights.union(CapRights::REVOKE);
@@ -1045,7 +1045,8 @@ impl CSpace {
     /// 一次撤銷此 `CSpace` 內所有有效 `NetAccess` 網路能力，回傳總撤銷槽位數
     pub fn revoke_all_net_caps(&mut self) -> usize {
         let mut total_revoked = 0usize;
-        for _ in 0..MAX_CAPS_PER_CSPACE {
+        let max_iters = self.entries.len();
+        for _ in 0..max_iters {
             let mut one = [NetCapSnapshot {
                 handle: CapHandle::NULL,
                 slot: 0,
@@ -1257,5 +1258,31 @@ mod tests {
             cs_a.find_net_proto_cap(CapRights::SEND, NetProtoMask::TCP_CONNECT),
             Err(CapError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn verify_step27a2b_cspace_long_vfs_dir_scope_1024b_and_size_invariant() {
+        assert!(core::mem::size_of::<CapObject>() <= 24);
+        let mut cs = CSpace::new(77);
+        let long_dir = "/Users/administrator/Documents/Projects/LiberateOS-2026/Stage27A-LongPrefix";
+        assert!(long_dir.len() > 64);
+
+        let rw = CapRights::READ.union(CapRights::WRITE).union(CapRights::DERIVE);
+        let h = cs.mint_vfs_dir_scope(long_dir, rw).expect("mint long dir scope");
+        let child_h = cs.derive(h, CapRights::READ).expect("derive read-only child");
+        assert!(child_h != CapHandle::NULL);
+
+        let allowed_file = alloc::format!("{}/subdir/report.txt", long_dir);
+        assert!(cs.check_vfs_dir_access(&allowed_file, CapRights::READ.union(CapRights::WRITE)));
+        assert!(!cs.check_vfs_dir_access("/Users/administrator/Documents/Projects/Other/a.txt", CapRights::READ));
+        assert!(!cs.check_vfs_dir_access("/sys/os-release", CapRights::READ));
+
+        let mut snaps = [VfsCapSnapshot::empty(); 4];
+        let cnt = cs.list_vfs_dir_scopes(&mut snaps);
+        assert_eq!(cnt, 2);
+        assert_eq!(snaps[0].prefix_str(), long_dir);
+
+        assert_eq!(cs.revoke_vfs_dir_scope(long_dir), 2);
+        assert!(!cs.check_vfs_dir_access(&allowed_file, CapRights::READ));
     }
 }

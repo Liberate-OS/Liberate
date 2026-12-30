@@ -8,7 +8,7 @@ use crate::{
 
 pub const TCP_HEADER_LEN: usize = 20;
 pub const TCP_MSS: usize = 1460;
-pub const TCP_RX_BUF_BYTES: usize = 8192;
+pub const TCP_RX_BUF_BYTES: usize = 32_768;
 pub const TCP_DEFAULT_RTO_MS: u64 = 40;
 pub const TCP_MAX_RTO_MS: u64 = 4000;
 

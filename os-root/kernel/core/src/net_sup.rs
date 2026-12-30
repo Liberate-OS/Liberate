@@ -333,7 +333,7 @@ pub struct NetServiceSupervisor {
     last_crash: Option<ServiceCrashRecoveryReport>,
     cached_status: NetServiceStatus,
     cached_dhcp_lease: Option<NetDhcpLease>,
-    active_tcp_conns: [Option<NetTcpConn>; USER_NET_MAX_TCP_SOCKETS],
+    active_tcp_conns: alloc::vec::Vec<Option<NetTcpConn>>,
     last_bg_poll_ms: u64,
 }
 
@@ -371,7 +371,7 @@ impl NetServiceSupervisor {
                 handled_requests: 0,
             },
             cached_dhcp_lease: None,
-            active_tcp_conns: [None; USER_NET_MAX_TCP_SOCKETS],
+            active_tcp_conns: alloc::vec::Vec::new(),
             last_bg_poll_ms: 0,
         }
     }
@@ -495,7 +495,7 @@ impl NetServiceSupervisor {
             }
             self.shm_allocated = false;
         }
-        self.active_tcp_conns = [None; USER_NET_MAX_TCP_SOCKETS];
+        self.active_tcp_conns.clear();
         self.cached_dhcp_lease = None;
         self.last_bg_poll_ms = 0;
         freed
@@ -586,7 +586,7 @@ impl NetServiceSupervisor {
     ) -> Result<ServiceCrashRecoveryReport, &'static str> {
         let crashed_pid = self.active_pid().unwrap_or(0);
         // netd 崩潰後既有 TCP 連線狀態失效；必須清除句柄避免跨 PID 誤用
-        self.active_tcp_conns = [None; USER_NET_MAX_TCP_SOCKETS];
+        self.active_tcp_conns.clear();
         let reclaimed = self.reclaim_active_process::<H, A>(alloc);
         self.crash_count = self.crash_count.saturating_add(1);
         let restarted_pid = self.spawn_and_drive_to_ready::<H, A>(alloc)?;
@@ -1236,6 +1236,10 @@ impl NetServiceSupervisor {
                 *slot = Some(conn);
                 return Ok(());
             }
+        }
+        if self.active_tcp_conns.len() < USER_NET_MAX_TCP_SOCKETS {
+            self.active_tcp_conns.push(Some(conn));
+            return Ok(());
         }
         Err(NetServiceError::NoFreeSocket)
     }
@@ -2474,6 +2478,38 @@ impl<'a, H: ArchHal, A: FrameAllocator, B: NetNicBackend> SandboxNetBackend
         let _ = self
             .sup
             .close_owner_sockets::<H, A, B>(owner_pid, self.backend, self.alloc);
+    }
+
+    fn vm_map_zeroed_page(
+        &mut self,
+        pt_root: PhysAddr,
+        vaddr: u64,
+        perms: crate::vmm::MapPerms,
+    ) -> Result<PhysAddr, i64> {
+        crate::linux_abi::vm_helper_map_zeroed_page::<H, A>(self.alloc, pt_root, vaddr, perms)
+    }
+
+    fn vm_protect_page(
+        &mut self,
+        pt_root: PhysAddr,
+        vaddr: u64,
+        paddr: PhysAddr,
+        perms: crate::vmm::MapPerms,
+    ) -> Result<(), i64> {
+        crate::linux_abi::vm_helper_protect_page::<H, A>(self.alloc, pt_root, vaddr, paddr, perms)
+    }
+
+    fn vm_unmap_and_free_page(
+        &mut self,
+        pt_root: PhysAddr,
+        vaddr: u64,
+        paddr: PhysAddr,
+    ) -> Result<(), i64> {
+        crate::linux_abi::vm_helper_unmap_and_free_page::<H, A>(self.alloc, pt_root, vaddr, paddr)
+    }
+
+    fn vm_arch_vmar_limit(&self) -> u64 {
+        crate::usermode::user_space_limit_for_mode(H::mmu_mode())
     }
 }
 

@@ -4,6 +4,10 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use abi::branding::{LiberatePalette, RgbaColor};
 use services_compositor::{measure_styled_text_width, Rect, SceneBuilder, UiIconKind};
 use abi::ipc_proto::VisualEffectsConfig;
@@ -21,10 +25,10 @@ pub const KEY_PAGE_UP: u16 = 104;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_PAGE_DOWN: u16 = 109;
 
-pub const MAX_URL_BYTES: usize = 128;
-pub const MAX_HTTP_DOC_BYTES: usize = 4096;
-const MAX_HTTP_LINES: usize = 96;
-const MAX_HISTORY: usize = 8;
+pub const MAX_URL_BYTES: usize = 2048;
+pub const MAX_HTTP_DOC_BYTES: usize = 256 * 1024;
+const MAX_HTTP_LINES: usize = 4096;
+const MAX_HISTORY: usize = 64;
 
 pub const fn default_recovery_vfx() -> VisualEffectsConfig {
     VisualEffectsConfig {
@@ -266,19 +270,15 @@ pub struct HelpBrowserState {
     vfx: VisualEffectsConfig,
     motion: UiMotionBank,
     mode: PageMode,
-    history: [HelpTopicId; MAX_HISTORY],
-    history_len: usize,
+    history: Vec<HelpTopicId>,
     history_idx: usize,
     scroll_line: usize,
     url_focused: bool,
-    url_buf: [u8; MAX_URL_BYTES],
-    url_len: usize,
+    url: String,
     pending_http_fetch: bool,
     http_status_code: u16,
-    http_body_buf: [u8; MAX_HTTP_DOC_BYTES],
-    http_body_len: usize,
-    http_lines: [(u16, u16); MAX_HTTP_LINES],
-    http_line_count: usize,
+    http_body: Vec<u8>,
+    http_lines: Vec<(usize, usize)>,
     status: BrowserStatus,
 }
 
@@ -289,7 +289,9 @@ impl Default for HelpBrowserState {
 }
 
 impl HelpBrowserState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        let mut history = Vec::with_capacity(8);
+        history.push(HelpTopicId::Overview);
         let mut st = Self {
             visible: false,
             win_x: 122,
@@ -302,34 +304,19 @@ impl HelpBrowserState {
             vfx: default_recovery_vfx(),
             motion: UiMotionBank::new(),
             mode: PageMode::BuiltIn(HelpTopicId::Overview),
-            history: [HelpTopicId::Overview; MAX_HISTORY],
-            history_len: 1,
+            history,
             history_idx: 0,
             scroll_line: 0,
             url_focused: false,
-            url_buf: [0u8; MAX_URL_BYTES],
-            url_len: 0,
+            url: String::from(HelpTopicId::Overview.uri()),
             pending_http_fetch: false,
             http_status_code: 0,
-            http_body_buf: [0u8; MAX_HTTP_DOC_BYTES],
-            http_body_len: 0,
-            http_lines: [(0, 0); MAX_HTTP_LINES],
-            http_line_count: 0,
+            http_body: Vec::new(),
+            http_lines: Vec::new(),
             status: BrowserStatus::Ready,
         };
-        st.set_url_const(HelpTopicId::Overview.uri());
+        st.set_url_str(HelpTopicId::Overview.uri());
         st
-    }
-
-    const fn set_url_const(&mut self, s: &'static str) {
-        let b = s.as_bytes();
-        let n = if b.len() < MAX_URL_BYTES { b.len() } else { MAX_URL_BYTES };
-        let mut i = 0;
-        while i < n {
-            self.url_buf[i] = b[i];
-            i += 1;
-        }
-        self.url_len = n;
     }
 
     fn set_url_str(&mut self, s: &str) {
@@ -338,8 +325,8 @@ impl HelpBrowserState {
         while n > 0 && !s.is_char_boundary(n) {
             n -= 1;
         }
-        self.url_buf[..n].copy_from_slice(&b[..n]);
-        self.url_len = n;
+        self.url.clear();
+        self.url.push_str(&s[..n]);
     }
 
     #[inline]
@@ -392,7 +379,7 @@ impl HelpBrowserState {
 
     #[inline]
     pub fn url_str(&self) -> &str {
-        core::str::from_utf8(&self.url_buf[..self.url_len]).unwrap_or("")
+        &self.url
     }
 
     #[inline]
@@ -439,22 +426,19 @@ impl HelpBrowserState {
         self.set_url_str(topic.uri());
         self.status = BrowserStatus::Ready;
 
-        if self.history_idx + 1 < self.history_len {
-            self.history_len = self.history_idx + 1;
-        }
-        if self.history[self.history_idx] != topic {
-            if self.history_len < MAX_HISTORY {
-                self.history[self.history_len] = topic;
-                self.history_idx = self.history_len;
-                self.history_len += 1;
-            } else {
-                let mut i = 0;
-                while i + 1 < MAX_HISTORY {
-                    self.history[i] = self.history[i + 1];
-                    i += 1;
+        if self.history.is_empty() {
+            self.history.push(topic);
+            self.history_idx = 0;
+        } else {
+            if self.history_idx + 1 < self.history.len() {
+                self.history.truncate(self.history_idx + 1);
+            }
+            if self.history[self.history_idx] != topic {
+                if self.history.len() >= MAX_HISTORY {
+                    self.history.remove(0);
                 }
-                self.history[MAX_HISTORY - 1] = topic;
-                self.history_idx = MAX_HISTORY - 1;
+                self.history.push(topic);
+                self.history_idx = self.history.len() - 1;
             }
         }
     }
@@ -462,9 +446,8 @@ impl HelpBrowserState {
     pub fn navigate_current_url(&mut self) -> HelpBrowserAction {
         self.url_focused = false;
         self.scroll_line = 0;
-        let mut copy = [0u8; MAX_URL_BYTES];
-        copy[..self.url_len].copy_from_slice(&self.url_buf[..self.url_len]);
-        let trimmed = core::str::from_utf8(&copy[..self.url_len]).unwrap_or("").trim();
+        let owned = self.url.clone();
+        let trimmed = owned.trim();
 
         if let Some(topic) = HelpTopicId::from_uri(trimmed) {
             self.open_topic(topic);
@@ -502,14 +485,18 @@ impl HelpBrowserState {
     }
 
     fn sanitize_html_or_text_into_buf(&mut self, raw: &[u8]) {
-        let mut out_len = 0usize;
+        self.http_body.clear();
+        let cap_hint = raw.len().min(MAX_HTTP_DOC_BYTES);
+        if self.http_body.capacity() < cap_hint {
+            self.http_body.reserve(cap_hint - self.http_body.len());
+        }
         let mut in_tag = false;
         let mut tag_name = [0u8; 12];
         let mut tag_len = 0usize;
         let mut last_was_space = false;
 
         let mut i = 0usize;
-        while i < raw.len() && out_len < MAX_HTTP_DOC_BYTES {
+        while i < raw.len() && self.http_body.len() < MAX_HTTP_DOC_BYTES {
             let b = raw[i];
             if b == b'<' {
                 in_tag = true;
@@ -523,11 +510,10 @@ impl HelpBrowserState {
                     if matches!(
                         &tag_name[..tag_len],
                         b"br" | b"br/" | b"p" | b"/p" | b"li" | b"/h1" | b"/h2" | b"/h3" | b"/div" | b"/tr"
-                    ) && out_len < MAX_HTTP_DOC_BYTES
-                        && (out_len == 0 || self.http_body_buf[out_len - 1] != b'\n')
+                    ) && self.http_body.len() < MAX_HTTP_DOC_BYTES
+                        && self.http_body.last() != Some(&b'\n')
                     {
-                        self.http_body_buf[out_len] = b'\n';
-                        out_len += 1;
+                        self.http_body.push(b'\n');
                         last_was_space = false;
                     }
                 } else if tag_len < tag_name.len() && !b.is_ascii_whitespace() {
@@ -543,54 +529,49 @@ impl HelpBrowserState {
                 continue;
             }
             if b == b'\n' {
-                if out_len == 0 || self.http_body_buf[out_len - 1] != b'\n' {
-                    self.http_body_buf[out_len] = b'\n';
-                    out_len += 1;
+                if self.http_body.last() != Some(&b'\n') {
+                    self.http_body.push(b'\n');
                 }
                 last_was_space = false;
             } else if b == b'\t' || b == b' ' {
-                if !last_was_space && out_len < MAX_HTTP_DOC_BYTES {
-                    self.http_body_buf[out_len] = b' ';
-                    out_len += 1;
+                if !last_was_space && self.http_body.len() < MAX_HTTP_DOC_BYTES {
+                    self.http_body.push(b' ');
                     last_was_space = true;
                 }
             } else if (0x20..=0x7E).contains(&b) || b >= 0x80 {
-                self.http_body_buf[out_len] = b;
-                out_len += 1;
+                self.http_body.push(b);
                 last_was_space = false;
             }
             i += 1;
         }
 
-        while out_len > 0 && core::str::from_utf8(&self.http_body_buf[..out_len]).is_err() {
-            out_len -= 1;
+        while !self.http_body.is_empty() && core::str::from_utf8(&self.http_body).is_err() {
+            self.http_body.pop();
         }
-        self.http_body_len = out_len;
         self.rebuild_http_line_index();
     }
 
     fn rebuild_http_line_index(&mut self) {
-        self.http_line_count = 0;
+        self.http_lines.clear();
+        let body_len = self.http_body.len();
         let mut line_start = 0usize;
         let mut i = 0usize;
-        while i <= self.http_body_len && self.http_line_count < MAX_HTTP_LINES {
-            let at_end = i == self.http_body_len;
-            let is_nl = !at_end && self.http_body_buf[i] == b'\n';
+        while i <= body_len && self.http_lines.len() < MAX_HTTP_LINES {
+            let at_end = i == body_len;
+            let is_nl = !at_end && self.http_body[i] == b'\n';
             let span = i.saturating_sub(line_start);
             if at_end || is_nl || span >= 74 {
                 let mut cut = i;
                 if !at_end && !is_nl {
-                    if let Ok(s) = core::str::from_utf8(&self.http_body_buf[line_start..cut]) {
-                        let mut valid = s.len();
-                        while valid > 0 && !s.is_char_boundary(valid) {
-                            valid -= 1;
-                        }
-                        cut = line_start + valid;
+                    while cut > line_start && core::str::from_utf8(&self.http_body[line_start..cut]).is_err() {
+                        cut -= 1;
+                    }
+                    if cut == line_start {
+                        cut = i;
                     }
                 }
                 if cut > line_start || is_nl {
-                    self.http_lines[self.http_line_count] = (line_start as u16, cut as u16);
-                    self.http_line_count += 1;
+                    self.http_lines.push((line_start, cut));
                 }
                 line_start = if is_nl { i + 1 } else { cut };
                 if !at_end && !is_nl {
@@ -604,7 +585,7 @@ impl HelpBrowserState {
     fn current_total_lines(&self, locale: LocaleId) -> usize {
         match self.mode {
             PageMode::BuiltIn(t) => builtin_topic_lines(t, locale).len(),
-            PageMode::HttpDoc => self.http_line_count.max(1),
+            PageMode::HttpDoc => self.http_lines.len().max(1),
         }
     }
 
@@ -665,7 +646,7 @@ impl HelpBrowserState {
             return HelpBrowserAction::Redraw;
         }
         if fwd_box.contains(px, py) {
-            if self.history_idx + 1 < self.history_len {
+            if self.history_idx + 1 < self.history.len() {
                 self.history_idx += 1;
                 let t = self.history[self.history_idx];
                 self.mode = PageMode::BuiltIn(t);
@@ -754,15 +735,12 @@ impl HelpBrowserState {
                 return self.navigate_current_url();
             }
             if key_code == KEY_BACKSPACE {
-                if self.url_len > 0 {
-                    self.url_len -= 1;
-                }
+                self.url.pop();
                 return HelpBrowserAction::Redraw;
             }
             if let Some(ch) = ascii {
-                if (0x21..=0x7E).contains(&ch) && self.url_len < MAX_URL_BYTES {
-                    self.url_buf[self.url_len] = ch;
-                    self.url_len += 1;
+                if (0x21..=0x7E).contains(&ch) && self.url.len() < MAX_URL_BYTES {
+                    self.url.push(ch as char);
                     return HelpBrowserAction::Redraw;
                 }
             }
@@ -877,7 +855,7 @@ impl HelpBrowserState {
         } else {
             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 110)
         };
-        let fwd_fg = if self.history_idx + 1 < self.history_len {
+        let fwd_fg = if self.history_idx + 1 < self.history.len() {
             RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 0xFF)
         } else {
             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 110)
@@ -1067,11 +1045,11 @@ impl HelpBrowserState {
                 }
             }
             PageMode::HttpDoc => {
-                for &(start, end) in self.http_lines[..self.http_line_count].iter().skip(self.scroll_line) {
+                for &(start, end) in self.http_lines.iter().skip(self.scroll_line) {
                     if cur_y + 20 > max_y {
                         break;
                     }
-                    if let Ok(line_s) = core::str::from_utf8(&self.http_body_buf[start as usize..end as usize]) {
+                    if let Ok(line_s) = core::str::from_utf8(&self.http_body[start..end]) {
                         scene.text_styled(
                             doc_x,
                             cur_y,
@@ -1421,5 +1399,30 @@ mod tests {
         let mut scene = SceneBuilder::with_capacity(LiberatePalette::DEEP_CANVAS, 128);
         browser.render_window(&mut scene, LocaleId::ZhHk);
         assert!(scene.command_count() > 12);
+    }
+
+    #[test]
+    fn verify_step27a1_help_browser_dynamic_long_url_and_large_http_doc() {
+        let mut browser = HelpBrowserState::new();
+        let long_url = alloc::format!(
+            "https://liberate-os.com/help/docs/{}?token={}",
+            "segment-".repeat(20),
+            "abcdef0123456789".repeat(8)
+        );
+        assert!(long_url.len() > 256);
+        browser.set_url_str(&long_url);
+        assert_eq!(browser.url_str(), long_url.as_str());
+
+        let mut big_html = String::new();
+        for i in 0..240 {
+            let _ = core::fmt::Write::write_fmt(
+                &mut big_html,
+                format_args!("<p>Liberate Recovery Help Line #{:03}: dynamic alloc document payload</p>", i),
+            );
+        }
+        assert!(big_html.len() > 16 * 1024);
+        browser.apply_http_response(200, big_html.as_bytes());
+        assert!(browser.http_body.len() > 12 * 1024);
+        assert!(browser.http_lines.len() >= 200);
     }
 }

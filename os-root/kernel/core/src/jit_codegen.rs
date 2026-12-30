@@ -15,7 +15,7 @@ use kernel_hal::{ArchHal, PhysAddr, UserContext};
 
 pub const JIT_SLOT_STRIDE: usize = 1024;
 pub const SLOTS_PER_PAGE: usize = (PAGE_4K as usize) / JIT_SLOT_STRIDE; // 每頁 4 個 1KB 槽位
-pub const MAX_JIT_CODE_PAGES: usize = 2;
+pub const MAX_JIT_CODE_PAGES: usize = 32;
 pub const MAX_JIT_SLOTS: usize = SLOTS_PER_PAGE * MAX_JIT_CODE_PAGES;
 
 /// GuestCpuState 固定 #[repr(C)] 欄位偏移（與 jit_ir::GuestCpuState 96-Byte 版面嚴格對齊）

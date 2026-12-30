@@ -4,6 +4,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+use alloc::vec::Vec;
+
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::VisualEffectsConfig;
 use services_compositor::{
@@ -13,7 +16,8 @@ use services_compositor::{
 use services_i18n::LocaleId;
 
 pub const MAX_UI_SLOTS: usize = 40;
-pub const MAX_EXPLORER_ITEMS: usize = 24;
+pub const MAX_DYNAMIC_UI_SLOTS: usize = 256;
+pub const MAX_EXPLORER_ITEMS: usize = 240;
 
 /// 元件互動槽位識別碼（同一視窗內最多 40 個具獨立懸停果凍與按壓回彈物理之互動元件）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -36,53 +40,42 @@ pub struct UiHitEntry<A: Copy> {
 }
 
 pub struct UiHitMap<A: Copy> {
-    entries: [Option<UiHitEntry<A>>; MAX_UI_SLOTS],
-    len: usize,
+    entries: Vec<UiHitEntry<A>>,
 }
 
 impl<A: Copy> UiHitMap<A> {
     pub const fn new() -> Self {
         Self {
-            entries: [None; MAX_UI_SLOTS],
-            len: 0,
+            entries: Vec::new(),
         }
     }
 
     pub fn push(&mut self, slot: WidgetSlotId, rect: Rect, action: A, enabled: bool) {
-        if !rect.is_empty() && self.len < MAX_UI_SLOTS && slot.index() < MAX_UI_SLOTS {
-            self.entries[self.len] = Some(UiHitEntry {
+        if !rect.is_empty() && self.entries.len() < 4096 {
+            self.entries.push(UiHitEntry {
                 slot,
                 rect,
                 action,
                 enabled,
             });
-            self.len += 1;
         }
     }
 
     /// 由後往前（上層覆蓋下層）進行精準座標命中測試
     pub fn hit_test(&self, x: i32, y: i32) -> Option<UiHitEntry<A>> {
-        let mut i = self.len;
-        while i > 0 {
-            i -= 1;
-            if let Some(ent) = self.entries[i] {
-                if ent.enabled && ent.rect.contains_point(x, y) {
-                    return Some(ent);
-                }
+        for ent in self.entries.iter().rev() {
+            if ent.enabled && ent.rect.contains_point(x, y) {
+                return Some(*ent);
             }
         }
         None
     }
 
     pub fn entry_for_slot(&self, slot: WidgetSlotId) -> Option<UiHitEntry<A>> {
-        let mut i = 0;
-        while i < self.len {
-            if let Some(ent) = self.entries[i] {
-                if ent.slot == slot {
-                    return Some(ent);
-                }
+        for ent in &self.entries {
+            if ent.slot == slot {
+                return Some(*ent);
             }
-            i += 1;
         }
         None
     }
@@ -157,7 +150,7 @@ pub struct UiMotionBank {
     pressed_slot: Option<WidgetSlotId>,
     pointer_x: i32,
     pointer_y: i32,
-    slots: [SlotMotion; MAX_UI_SLOTS],
+    slots: Vec<SlotMotion>,
 }
 
 impl Default for UiMotionBank {
@@ -181,7 +174,13 @@ impl UiMotionBank {
             pressed_slot: None,
             pointer_x: 0,
             pointer_y: 0,
-            slots: [SlotMotion::IDLE; MAX_UI_SLOTS],
+            slots: Vec::new(),
+        }
+    }
+
+    fn ensure_slot(&mut self, idx: usize) {
+        if idx < MAX_DYNAMIC_UI_SLOTS && idx >= self.slots.len() {
+            self.slots.resize(idx + 1, SlotMotion::IDLE);
         }
     }
 
@@ -269,13 +268,17 @@ impl UiMotionBank {
         self.pointer_x = x;
         self.pointer_y = y;
         self.hovered_slot = hits.hit_test(x, y).map(|h| h.slot);
+        if let Some(hs) = self.hovered_slot {
+            self.ensure_slot(hs.index());
+        }
         if pressed {
             if self.pressed_slot.is_none() {
                 self.pressed_slot = self.hovered_slot;
             }
             if let Some(ps) = self.pressed_slot {
-                if ps.index() < MAX_UI_SLOTS {
-                    self.slots[ps.index()].press_permille = 1000;
+                self.ensure_slot(ps.index());
+                if let Some(sm) = self.slots.get_mut(ps.index()) {
+                    sm.press_permille = 1000;
                 }
             }
         } else {
@@ -297,16 +300,17 @@ impl UiMotionBank {
             self.seg_pill_spring.snap_to(self.seg_pill_spring.target_px());
             self.drawer_spring.snap_to(self.drawer_spring.target_px());
             self.pane_elapsed_ms = self.pane_duration_ms;
-            let mut i = 0;
-            while i < MAX_UI_SLOTS {
+            if let Some(hs) = self.hovered_slot {
+                self.ensure_slot(hs.index());
+            }
+            for (i, sm) in self.slots.iter_mut().enumerate() {
                 let target_h = if self.hovered_slot == Some(WidgetSlotId(i as u8)) {
                     1000
                 } else {
                     0
                 };
-                self.slots[i].hover_permille = target_h;
-                self.slots[i].press_permille = 0;
-                i += 1;
+                sm.hover_permille = target_h;
+                sm.press_permille = 0;
             }
             return false;
         }
@@ -336,8 +340,14 @@ impl UiMotionBank {
         let hover_fall = (dt * 7).min(1000) as u16;
         let press_decay = (dt * 11).min(1000) as u16;
 
+        if let Some(hs) = self.hovered_slot {
+            self.ensure_slot(hs.index());
+        }
+        if let Some(ps) = self.pressed_slot {
+            self.ensure_slot(ps.index());
+        }
         let mut idx = 0;
-        while idx < MAX_UI_SLOTS {
+        while idx < self.slots.len() {
             let is_hov = self.hovered_slot == Some(WidgetSlotId(idx as u8));
             let is_prs = self.pressed_slot == Some(WidgetSlotId(idx as u8));
             let sm = &mut self.slots[idx];
@@ -374,34 +384,38 @@ impl UiMotionBank {
         {
             return true;
         }
-        let mut i = 0;
-        while i < MAX_UI_SLOTS {
+        if let Some(hs) = self.hovered_slot {
+            if hs.index() >= self.slots.len() {
+                return true;
+            }
+        }
+        for (i, sm) in self.slots.iter().enumerate() {
             let is_hov = self.hovered_slot == Some(WidgetSlotId(i as u8));
             let target_h = if is_hov { 1000 } else { 0 };
-            if self.slots[i].hover_permille != target_h
-                || (self.pressed_slot.is_none() && self.slots[i].press_permille > 0)
+            if sm.hover_permille != target_h
+                || (self.pressed_slot.is_none() && sm.press_permille > 0)
             {
                 return true;
             }
-            i += 1;
         }
         false
     }
 
     pub fn hover_permille(&self, slot: WidgetSlotId) -> u16 {
-        if slot.index() < MAX_UI_SLOTS {
-            self.slots[slot.index()].hover_permille
-        } else {
-            0
-        }
+        self.slots
+            .get(slot.index())
+            .map(|s| s.hover_permille)
+            .unwrap_or(0)
     }
 
     /// 計算指定元件之 Liquid Glass 懸停磁吸與按壓回彈形變參數
     pub fn jelly_for(&self, slot: WidgetSlotId, rect: Rect, vfx: VisualEffectsConfig) -> JellyParams {
-        if slot.index() >= MAX_UI_SLOTS || rect.is_empty() {
+        if rect.is_empty() {
             return JellyParams::IDENTITY;
         }
-        let sm = self.slots[slot.index()];
+        let Some(&sm) = self.slots.get(slot.index()) else {
+            return JellyParams::IDENTITY;
+        };
         if sm.hover_permille == 0 && sm.press_permille == 0 {
             return JellyParams::IDENTITY;
         }
@@ -589,7 +603,7 @@ pub enum ExplorerAction {
     NavigatePlace(u8),
     NavigateBreadcrumb(u16),
     NavigateUp,
-    ClickEntry(u8),
+    ClickEntry(usize),
     ClearSelection,
     SetViewMode(ExplorerViewMode),
     CreateFolder,
@@ -759,6 +773,7 @@ struct BreadcrumbSegment<'a> {
     is_current: bool,
 }
 
+#[allow(dead_code)]
 const EMPTY_CRUMB: BreadcrumbSegment<'static> = BreadcrumbSegment {
     slot: WidgetSlotId(6),
     rect: Rect::EMPTY,
@@ -774,7 +789,7 @@ pub struct ExplorerLayout<'a> {
     pub active_place_idx: usize,
     pub up_btn_rect: Rect,
     pub can_go_up: bool,
-    crumbs: [BreadcrumbSegment<'a>; 4],
+    crumbs: Vec<BreadcrumbSegment<'a>>,
     crumb_count: usize,
     pub seg_track_rect: Rect,
     pub grid_btn_rect: Rect,
@@ -784,7 +799,7 @@ pub struct ExplorerLayout<'a> {
     pub trash_btn_rect: Rect,
     pub can_delete: bool,
     pub canvas_rect: Rect,
-    pub item_rects: [Rect; MAX_EXPLORER_ITEMS],
+    pub item_rects: Vec<Rect>,
     pub visible_items: usize,
     pub drawer_rect: Rect,
     pub hits: UiHitMap<ExplorerAction>,
@@ -808,60 +823,55 @@ fn parse_breadcrumbs<'a>(
     start_x: u32,
     max_right: u32,
     y: u32,
-) -> ([BreadcrumbSegment<'a>; 4], usize) {
-    let mut raw: [(Option<UiIconKind>, &'a str, u16); 6] = [(None, "", 0); 6];
-    let mut rlen;
+) -> (Vec<BreadcrumbSegment<'a>>, usize) {
+    let mut raw: Vec<(Option<UiIconKind>, &'a str, u16)> = Vec::new();
 
     let place_idx = match_active_place(cwd);
     if place_idx < 4 {
         let base_p = PLACES[place_idx].path;
-        raw[0] = (
+        raw.push((
             Some(PLACES[place_idx].icon),
             localized_place_name(locale, place_idx),
-            base_p.len() as u16,
-        );
-        rlen = 1;
+            base_p.len().min(u16::MAX as usize) as u16,
+        ));
         if cwd.len() > base_p.len() {
             let mut pos = base_p.len() + 1;
             let bytes = cwd.as_bytes();
-            while pos < bytes.len() && rlen < 6 {
+            while pos < bytes.len() && raw.len() < 128 {
                 let seg_start = pos;
                 while pos < bytes.len() && bytes[pos] != b'/' {
                     pos += 1;
                 }
                 if pos > seg_start {
-                    raw[rlen] = (None, &cwd[seg_start..pos], pos as u16);
-                    rlen += 1;
+                    raw.push((None, &cwd[seg_start..pos], pos.min(u16::MAX as usize) as u16));
                 }
                 pos += 1;
             }
         }
     } else {
-        raw[0] = (
+        raw.push((
             Some(UiIconKind::HardDrive),
             localized_place_name(locale, 4),
             0,
-        );
-        rlen = 1;
+        ));
         let bytes = cwd.as_bytes();
         let mut pos = 1usize;
-        while pos < bytes.len() && rlen < 6 {
+        while pos < bytes.len() && raw.len() < 128 {
             let seg_start = pos;
             while pos < bytes.len() && bytes[pos] != b'/' {
                 pos += 1;
             }
             if pos > seg_start {
-                raw[rlen] = (None, &cwd[seg_start..pos], pos as u16);
-                rlen += 1;
+                raw.push((None, &cwd[seg_start..pos], pos.min(u16::MAX as usize) as u16));
             }
             pos += 1;
         }
     }
 
-    let first = rlen.saturating_sub(4);
-    let visible = &raw[first..rlen];
-    let mut out = [EMPTY_CRUMB; 4];
-    let mut count = 0usize;
+    // 保留任意深度路徑最末 4 層顯示（槽位 6..=9 與右側按鈕 10..=14 嚴格解耦）
+    let first = raw.len().saturating_sub(4);
+    let visible = &raw[first..];
+    let mut out: Vec<BreadcrumbSegment<'a>> = Vec::with_capacity(visible.len());
     let mut cur_x = start_x;
 
     for (i, &(icon, lbl, end_b)) in visible.iter().enumerate() {
@@ -877,18 +887,18 @@ fn parse_breadcrumbs<'a>(
         let tw = measure_text_width(clipped, 1);
         let pill_w = (16 + icon_extra + tw).clamp(40, max_right.saturating_sub(cur_x));
         let slot = WidgetSlotId((6 + i) as u8);
-        out[count] = BreadcrumbSegment {
+        out.push(BreadcrumbSegment {
             slot,
             rect: Rect::new(cur_x, y, pill_w, 26),
             icon,
             label: clipped,
             target_end_byte: end_b,
             is_current: i + 1 == visible.len(),
-        };
-        count += 1;
+        });
         cur_x = cur_x.saturating_add(pill_w + 14);
     }
 
+    let count = out.len();
     (out, count)
 }
 
@@ -1022,14 +1032,13 @@ pub fn build_explorer_layout<'a>(
         true,
     );
 
-    let mut item_rects = [Rect::EMPTY; MAX_EXPLORER_ITEMS];
-    let mut visible_items = 0usize;
-    let max_entries = model.entries.len().min(MAX_EXPLORER_ITEMS);
+    let mut item_rects: Vec<Rect> = Vec::new();
+    let max_entries = model.entries.len();
 
     match model.view_mode {
         ExplorerViewMode::Grid => {
             let gap = 8u32;
-            let cols = ((canvas_rect.w + gap) / 98).clamp(2, 6);
+            let cols = ((canvas_rect.w + gap) / 98).clamp(2, 16);
             let card_w = (canvas_rect.w.saturating_sub((cols - 1) * gap) / cols).max(74);
             let card_h = 74u32;
 
@@ -1043,12 +1052,11 @@ pub fn build_explorer_layout<'a>(
                 if cr.bottom() > canvas_rect.bottom() {
                     break;
                 }
-                item_rects[idx] = cr;
-                visible_items = idx + 1;
+                item_rects.push(cr);
                 hits.push(
-                    WidgetSlotId((16 + idx) as u8),
+                    WidgetSlotId((16 + idx).min(255) as u8),
                     cr,
-                    ExplorerAction::ClickEntry(idx as u8),
+                    ExplorerAction::ClickEntry(idx),
                     true,
                 );
                 idx += 1;
@@ -1064,18 +1072,18 @@ pub fn build_explorer_layout<'a>(
                 if rr.bottom() > canvas_rect.bottom() {
                     break;
                 }
-                item_rects[idx] = rr;
-                visible_items = idx + 1;
+                item_rects.push(rr);
                 hits.push(
-                    WidgetSlotId((16 + idx) as u8),
+                    WidgetSlotId((16 + idx).min(255) as u8),
                     rr,
-                    ExplorerAction::ClickEntry(idx as u8),
+                    ExplorerAction::ClickEntry(idx),
                     true,
                 );
                 idx += 1;
             }
         }
     }
+    let visible_items = item_rects.len();
 
     ExplorerLayout {
         sidebar_rect,
@@ -1449,7 +1457,7 @@ pub fn render_explorer<'a>(
                 base_r.h,
             );
             let ent = model.entries[idx];
-            let slot = WidgetSlotId((16 + idx) as u8);
+            let slot = WidgetSlotId((16 + idx).min(255) as u8);
             let is_sel = model.selected_idx == Some(idx);
             let hov = motion.hover_permille(slot);
             let jelly = motion.jelly_for(slot, base_r, pane_theme.vfx);
@@ -1802,5 +1810,36 @@ mod tests {
             motion.step_ms(16, vfx);
         }
         assert_eq!(motion.drawer_height_px(), 68);
+    }
+
+    #[test]
+    fn verify_step27a1_ui_kit_dynamic_explorer_and_deep_breadcrumbs() {
+        let deep_cwd = "/Users/kenny/Documents/p1/p2/p3/p4/p5/p6/p7/deep-leaf";
+        let entries: Vec<ExplorerEntryView<'_>> = (0..64)
+            .map(|_| ExplorerEntryView {
+                name: "item.txt",
+                kind: ExplorerItemKind::Document,
+                size_bytes: 128,
+            })
+            .collect();
+        let model = ExplorerModel {
+            locale: LocaleId::EnUs,
+            cwd: deep_cwd,
+            entries: &entries,
+            selected_idx: None,
+            preview_text: "",
+            view_mode: ExplorerViewMode::Grid,
+        };
+        let big_win = Rect::new(0, 0, 1280, 960);
+        let layout = build_explorer_layout(big_win, &model, 30);
+        assert!(layout.visible_items >= 50, "must render >24 items dynamically");
+        assert!(layout.crumb_count >= 2);
+        assert_eq!(layout.crumbs[layout.crumb_count - 1].label, "deep-leaf");
+        let last_r = layout.item_rects[layout.visible_items - 1];
+        let hit = layout.hits.hit_test((last_r.x + 8) as i32, (last_r.y + 8) as i32);
+        assert_eq!(
+            hit.map(|h| h.action),
+            Some(ExplorerAction::ClickEntry(layout.visible_items - 1))
+        );
     }
 }

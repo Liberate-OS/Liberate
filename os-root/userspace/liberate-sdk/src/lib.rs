@@ -388,7 +388,7 @@ mod tests {
                 let plen = rd(0x714) as usize;
                 let dlen = rd(0x718) as usize;
                 let pbase = 0x720 - VFS_IPC_REGION_OFFSET;
-                let dbase = 0x7A0 - VFS_IPC_REGION_OFFSET;
+                let dbase = crate::syscall::VFS_IPC_DATA_OFFSET - VFS_IPC_REGION_OFFSET;
                 let path = String::from(core::str::from_utf8(&region[pbase..pbase + plen]).unwrap());
                 if !path.starts_with("/home") && !path.starts_with("/tmp") {
                     wr(region, 0x708, (-13i32) as u32);
@@ -469,4 +469,140 @@ mod tests {
         assert_eq!(win.initial_open_path(), "/home/target.txt");
     }
 
+
+    #[test]
+    fn verify_step27a2c_sdk_fs_paginated_list_and_80k_streaming() {
+        use abi::ipc_proto::{
+            MAILBOX_OFF_VFS_DATA, MAILBOX_OFF_VFS_DATA_LEN, MAILBOX_OFF_VFS_FLAGS,
+            MAILBOX_OFF_VFS_MAGIC, MAILBOX_OFF_VFS_OFFSET, MAILBOX_OFF_VFS_OP,
+            MAILBOX_OFF_VFS_PATH, MAILBOX_OFF_VFS_PATH_LEN, MAILBOX_OFF_VFS_STATUS,
+            MAILBOX_OFF_VFS_TOTAL_SIZE, MAILBOX_VFS_DATA_CAP, MAILBOX_VFS_PATH_CAP,
+            USER_VFS_IPC_MAGIC,
+            VFS_IPC_ERR_ENOENT, VFS_IPC_KIND_DIR, VFS_IPC_KIND_FILE, VFS_IPC_OK,
+            VFS_IPC_OP_LIST, VFS_IPC_OP_READ, VFS_IPC_OP_WRITE,
+            VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END,
+        };
+        use alloc::collections::BTreeMap;
+        use alloc::string::String;
+        use crate::fs::{list_dir_with, read_bytes_with, write_file_with, VfsIpcTransport};
+
+        struct PagedMockVfs {
+            files: BTreeMap<String, Vec<u8>>,
+            list_calls: usize,
+        }
+        impl VfsIpcTransport for PagedMockVfs {
+            fn transact(&mut self, region: &mut [u8]) -> i64 {
+                let rd = |off: usize| -> u32 {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    u32::from_le_bytes([region[r], region[r + 1], region[r + 2], region[r + 3]])
+                };
+                let wr = |buf: &mut [u8], off: usize, v: u32| {
+                    let r = off - VFS_IPC_REGION_OFFSET;
+                    buf[r..r + 4].copy_from_slice(&v.to_le_bytes());
+                };
+                assert_eq!(rd(MAILBOX_OFF_VFS_MAGIC), USER_VFS_IPC_MAGIC);
+                let op = rd(MAILBOX_OFF_VFS_OP);
+                let flags = rd(MAILBOX_OFF_VFS_FLAGS);
+                let offset = rd(MAILBOX_OFF_VFS_OFFSET) as usize;
+                let plen = rd(MAILBOX_OFF_VFS_PATH_LEN) as usize;
+                let dlen = rd(MAILBOX_OFF_VFS_DATA_LEN) as usize;
+                let pbase = MAILBOX_OFF_VFS_PATH - VFS_IPC_REGION_OFFSET;
+                let dbase = MAILBOX_OFF_VFS_DATA - VFS_IPC_REGION_OFFSET;
+                let path = String::from(core::str::from_utf8(&region[pbase..pbase + plen]).unwrap());
+
+                match op {
+                    VFS_IPC_OP_WRITE => {
+                        let chunk = region[dbase..dbase + dlen].to_vec();
+                        let entry = self.files.entry(path).or_default();
+                        if offset == 0 {
+                            *entry = chunk;
+                        } else {
+                            if entry.len() < offset + dlen {
+                                entry.resize(offset + dlen, 0);
+                            }
+                            entry[offset..offset + dlen].copy_from_slice(&chunk);
+                            if (flags & VFS_IPC_WRITE_FLAG_TRUNCATE_AT_END) != 0 {
+                                entry.truncate(offset + dlen);
+                            }
+                        }
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, dlen as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, entry.len() as u32);
+                        dlen as i64
+                    }
+                    VFS_IPC_OP_READ => {
+                        let Some(data) = self.files.get(&path) else {
+                            wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_ERR_ENOENT as u32);
+                            return VFS_IPC_ERR_ENOENT as i64;
+                        };
+                        let slice = if offset >= data.len() {
+                            &[][..]
+                        } else {
+                            &data[offset..(offset + MAILBOX_VFS_DATA_CAP).min(data.len())]
+                        };
+                        region[dbase..dbase + slice.len()].copy_from_slice(slice);
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, slice.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, data.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_FLAGS, VFS_IPC_KIND_FILE);
+                        slice.len() as i64
+                    }
+                    VFS_IPC_OP_LIST => {
+                        self.list_calls += 1;
+                        let prefix = format!("{}/", path.trim_end_matches('/'));
+                        let matched: Vec<(&String, &Vec<u8>)> = self
+                            .files
+                            .iter()
+                            .filter(|(k, _)| k.starts_with(&prefix))
+                            .collect();
+                        let total = matched.len() as u32;
+                        let mut listing = String::new();
+                        if offset < matched.len() {
+                            for (k, v) in &matched[offset..] {
+                                let name = k.strip_prefix(&prefix).unwrap();
+                                let line = format!("F {} {}\n", v.len(), name);
+                                if listing.len() + line.len() > MAILBOX_VFS_DATA_CAP {
+                                    break;
+                                }
+                                listing.push_str(&line);
+                            }
+                        }
+                        let b = listing.as_bytes();
+                        region[dbase..dbase + b.len()].copy_from_slice(b);
+                        wr(region, MAILBOX_OFF_VFS_STATUS, VFS_IPC_OK as u32);
+                        wr(region, MAILBOX_OFF_VFS_DATA_LEN, b.len() as u32);
+                        wr(region, MAILBOX_OFF_VFS_TOTAL_SIZE, total);
+                        wr(region, MAILBOX_OFF_VFS_FLAGS, VFS_IPC_KIND_DIR);
+                        b.len() as i64
+                    }
+                    _ => -22,
+                }
+            }
+        }
+
+        let mut mock = PagedMockVfs {
+            files: BTreeMap::new(),
+            list_calls: 0,
+        };
+        // 1) 超越舊 64 KiB 上限之 80 KiB 檔案 + >128B 長路徑讀寫
+        let long_path = format!(
+            "/home/documents/projects/liberate-stage27a2c-verification/{}-big80k.bin",
+            "x".repeat(120)
+        );
+        assert!(long_path.len() > 160 && long_path.len() <= MAILBOX_VFS_PATH_CAP);
+        let big_80k: Vec<u8> = (0..(80 * 1024)).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+        assert_eq!(write_file_with(&mut mock, &long_path, &big_80k).unwrap(), big_80k.len());
+        assert_eq!(read_bytes_with(&mut mock, &long_path).unwrap(), big_80k);
+
+        // 2) 建立 90 個檔案（總清單 > 3 KiB > 單頁 MAILBOX_VFS_DATA_CAP）驗證自動分頁 list_dir_with
+        for i in 0..90usize {
+            let p = format!("/home/batch/very-long-batch-entry-file-number-{:03}.txt", i);
+            mock.files.insert(p, alloc::vec![b'a'; 12]);
+        }
+        let entries = list_dir_with(&mut mock, "/home/batch").unwrap();
+        assert_eq!(entries.len(), 90);
+        assert!(mock.list_calls >= 2, "must paginate across multiple VFS IPC calls");
+        assert_eq!(entries[0].name, "very-long-batch-entry-file-number-000.txt");
+        assert_eq!(entries[89].name, "very-long-batch-entry-file-number-089.txt");
+    }
 }

@@ -776,9 +776,9 @@ pub const MAILBOX_OFF_VFS_PATH_LEN: usize = 0x714;
 pub const MAILBOX_OFF_VFS_DATA_LEN: usize = 0x718;
 pub const MAILBOX_OFF_VFS_TOTAL_SIZE: usize = 0x71C;
 pub const MAILBOX_OFF_VFS_PATH: usize = 0x720;
-pub const MAILBOX_VFS_PATH_CAP: usize = 128;        // 0x720..0x7A0
-pub const MAILBOX_OFF_VFS_DATA: usize = 0x7A0;
-pub const MAILBOX_VFS_DATA_CAP: usize = 2048;       // 0x7A0..0xFA0
+pub const MAILBOX_VFS_PATH_CAP: usize = 256;        // 0x720..0x820
+pub const MAILBOX_OFF_VFS_DATA: usize = 0x820;
+pub const MAILBOX_VFS_DATA_CAP: usize = 1984;       // 0x820..0xFE0
 
 pub const VFS_IPC_OP_LIST: u32 = 1;
 pub const VFS_IPC_OP_READ: u32 = 2;
@@ -1118,8 +1118,30 @@ pub const USER_ABI_DEFAULT_CODE_VADDR: u64 = 0x0000_0000_0040_6000;
 pub const USER_ABI_ELF_MAX_VADDR: u64 = 0x0000_0000_007F_0000;
 
 pub const USER_ABI_STACK_VADDR: u64 = 0x0000_0000_0080_0000;
-pub const USER_ABI_STACK_PAGES: usize = 4; // 16 KiB NX User Stack
+pub const USER_ABI_STACK_PAGES: usize = 64; // 256 KiB NX User Stack (0x0080_0000..0x0084_0000)
 pub const USER_ABI_STACK_SIZE: u64 = (USER_ABI_STACK_PAGES as u64) * USER_ABI_PAGE_SIZE;
+
+/// 階段 27A-3b-3：System V ABI 標準啟動棧 Auxiliary Vector (`auxv`) 鍵值常數
+pub const AT_NULL: u64 = 0;
+pub const AT_IGNORE: u64 = 1;
+pub const AT_EXECFD: u64 = 2;
+pub const AT_PHDR: u64 = 3;
+pub const AT_PHENT: u64 = 4;
+pub const AT_PHNUM: u64 = 5;
+pub const AT_PAGESZ: u64 = 6;
+pub const AT_BASE: u64 = 7;
+pub const AT_FLAGS: u64 = 8;
+pub const AT_ENTRY: u64 = 9;
+pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
+pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_PLATFORM: u64 = 15;
+pub const AT_HWCAP: u64 = 16;
+pub const AT_CLKTCK: u64 = 17;
+pub const AT_SECURE: u64 = 23;
+pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
 
 pub const USER_ABI_MAILBOX_VADDR: u64 = 0x0000_0000_0090_0000;
 /// 階段 22A：獨立 4 KiB 沙盒擴展控制頁（啟動參數 initial_open_path 與未來 UTF-8 IME 通道）
@@ -1146,7 +1168,7 @@ pub const USER_ABI_CANVAS_VADDR: u64 = 0x0000_0000_00A0_0000;
 pub const USER_ABI_GUARD_VADDR: u64 = 0x0000_0000_00C0_0000;
 
 pub const USER_ABI_HEAP_VADDR: u64 = 0x0000_0000_00D0_0000;
-pub const USER_ABI_HEAP_PAGES: usize = 8; // 32 KiB 預映射零開銷 NX User Heap
+pub const USER_ABI_HEAP_PAGES: usize = 64; // 256 KiB 預映射 NX User Heap（0x00D0_0000..0x00D4_0000，距離 VFS_BLK_SHM 尚餘 832 KiB）
 pub const USER_ABI_HEAP_SIZE: u64 = (USER_ABI_HEAP_PAGES as u64) * USER_ABI_PAGE_SIZE;
 
 /// `SyscallId::CapInspect (6)` 沙盒執行期幾何查詢子功能碼
@@ -1535,11 +1557,11 @@ pub const fn assess_hardware_visual_tier(
 
 /// 無頭系統服務專用共享 VMO 虛擬位址（低於 16 MiB，相容 32-bit Sv32 與 Big-Endian s390x Segment 0）
 pub const USER_VFS_RPC_SHM_VADDR: u64 = 0x0000_0000_00F0_0000;
-pub const USER_VFS_RPC_SHM_PAGES: usize = 32; // 128 KiB = 256B Header + 130,816B Data Window
+pub const USER_VFS_RPC_SHM_PAGES: usize = 32; // 128 KiB = 1,152B Header (含 1024B 長路徑) + 129,920B Data Window
 pub const USER_VFS_RPC_SHM_SIZE: usize = USER_VFS_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
-pub const USER_VFS_RPC_HEADER_BYTES: usize = 256;
+pub const USER_VFS_RPC_HEADER_BYTES: usize = 1152;
 pub const USER_VFS_RPC_MAX_DATA: usize = USER_VFS_RPC_SHM_SIZE - USER_VFS_RPC_HEADER_BYTES;
-pub const USER_VFS_RPC_MAX_PATH: usize = 128;
+pub const USER_VFS_RPC_MAX_PATH: usize = 1024;
 
 pub const USER_VFS_BLK_SHM_VADDR: u64 = 0x0000_0000_00E1_0000;
 pub const USER_VFS_BLK_SHM_PAGES: usize = 3; // 12 KiB = 64B Header + 8,192B (16 sectors) Data Window
@@ -1560,7 +1582,9 @@ pub const VFS_IPC_MODE_READY_WAIT: u64 = 0; // 服務啟動完成，掛起等待
 pub const VFS_IPC_MODE_REPLY_WAIT: u64 = 1; // 提交當前 RPC 回覆並原子掛起等待下一筆
 
 pub const VFS_RPC_SHM_MAGIC: u32 = 0x4C42_5652; // "LBVR"
-pub const VFS_RPC_SHM_VERSION: u16 = 1;
+pub const VFS_RPC_SHM_VERSION: u16 = 2;
+/// `VfsRpcOp::WriteFileRange` 旗標：低 8 位為 LBFS inode flags，位元 8 表示寫入尾端截斷檔案
+pub const VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END: u16 = 1 << 8;
 
 pub const VFS_BLK_SHM_MAGIC: u32 = 0x4C42_424B; // "LBBK"
 pub const VFS_BLK_SHM_VERSION: u16 = 1;
@@ -1618,6 +1642,8 @@ pub enum VfsRpcOp {
     RemoveLbpPackage = 12,
     Ping = 13,
     InstallLbpBytes = 14,
+    /// 階段 27A-2b：分塊 CoW 串流寫入（`offset` 指定起點，支援超過 128 KiB 單窗之大檔寫入）
+    WriteFileRange = 15,
     /// 故障注入：令 User-Space `vfsd` 故意讀取 `0x00C0_0042` 觸發硬體 MMU `#PF` 以驗證崩潰重啟
     DebugCrash = 0x00FE,
 }
@@ -1639,6 +1665,7 @@ impl VfsRpcOp {
             12 => Some(Self::RemoveLbpPackage),
             13 => Some(Self::Ping),
             14 => Some(Self::InstallLbpBytes),
+            15 => Some(Self::WriteFileRange),
             0x00FE => Some(Self::DebugCrash),
             _ => None,
         }
@@ -1780,7 +1807,8 @@ impl VfsRpcHeader {
     }
 }
 
-pub const VFS_WIRE_DIR_ENTRY_BYTES: usize = 64;
+pub const VFS_WIRE_MAX_NAME_BYTES: usize = 255;
+pub const VFS_WIRE_DIR_ENTRY_BYTES: usize = 288;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VfsWireDirEntry {
@@ -1791,7 +1819,7 @@ pub struct VfsWireDirEntry {
     pub name_len: u8,
     pub size_bytes: u32,
     pub mtime_secs: u64,
-    pub name: [u8; 39],
+    pub name: [u8; VFS_WIRE_MAX_NAME_BYTES],
 }
 
 impl VfsWireDirEntry {
@@ -1804,10 +1832,10 @@ impl VfsWireDirEntry {
         out[2..4].copy_from_slice(&self.parent_id.to_le_bytes());
         out[4] = self.kind;
         out[5] = self.flags;
-        out[6] = self.name_len.min(39);
+        out[6] = self.name_len.min(VFS_WIRE_MAX_NAME_BYTES as u8);
         out[8..12].copy_from_slice(&self.size_bytes.to_le_bytes());
         out[12..20].copy_from_slice(&self.mtime_secs.to_le_bytes());
-        out[20..59].copy_from_slice(&self.name);
+        out[20..20 + VFS_WIRE_MAX_NAME_BYTES].copy_from_slice(&self.name);
         true
     }
 
@@ -1815,14 +1843,14 @@ impl VfsWireDirEntry {
         if raw.len() < VFS_WIRE_DIR_ENTRY_BYTES {
             return None;
         }
-        let mut name = [0u8; 39];
-        name.copy_from_slice(&raw[20..59]);
+        let mut name = [0u8; VFS_WIRE_MAX_NAME_BYTES];
+        name.copy_from_slice(&raw[20..20 + VFS_WIRE_MAX_NAME_BYTES]);
         Some(Self {
             id: u16::from_le_bytes([raw[0], raw[1]]),
             parent_id: u16::from_le_bytes([raw[2], raw[3]]),
             kind: raw[4],
             flags: raw[5],
-            name_len: raw[6].min(39),
+            name_len: raw[6].min(VFS_WIRE_MAX_NAME_BYTES as u8),
             size_bytes: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
             mtime_secs: u64::from_le_bytes([
                 raw[12], raw[13], raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
@@ -1988,10 +2016,10 @@ impl VfsBlkShmHeader {
 pub const USER_NET_RPC_SHM_VADDR: u64 = 0x0000_0000_00E2_0000;
 pub const USER_NET_RPC_SHM_PAGES: usize = 4;
 pub const USER_NET_RPC_SHM_SIZE: usize = USER_NET_RPC_SHM_PAGES * (USER_ABI_PAGE_SIZE as usize);
-pub const USER_NET_RPC_HEADER_BYTES: usize = 256;
+pub const USER_NET_RPC_HEADER_BYTES: usize = 512;
 pub const USER_NET_RPC_MAX_DATA: usize = USER_NET_RPC_SHM_SIZE - USER_NET_RPC_HEADER_BYTES;
-pub const USER_NET_RPC_MAX_NAME: usize = 96;
-pub const USER_NET_MAX_TCP_SOCKETS: usize = 8;
+pub const USER_NET_RPC_MAX_NAME: usize = 255;
+pub const USER_NET_MAX_TCP_SOCKETS: usize = 64;
 
 pub const NET_RPC_FLAG_NONBLOCK: u16 = 1 << 0;
 pub const NET_RPC_FLAG_HTTP_TLS: u16 = 1 << 2;
@@ -2224,7 +2252,7 @@ impl NetRpcHeader {
         let nlen = self.name_len.min(USER_NET_RPC_MAX_NAME as u16);
         shm[0x60..0x62].copy_from_slice(&nlen.to_le_bytes());
         shm[0x64..0x64 + USER_NET_RPC_MAX_NAME].copy_from_slice(&self.name);
-        shm[0xC4..0xC8].copy_from_slice(&self.owner_id.to_le_bytes());
+        shm[0x164..0x168].copy_from_slice(&self.owner_id.to_le_bytes());
         true
     }
 
@@ -2267,7 +2295,7 @@ impl NetRpcHeader {
             rx_packets: u64::from_le_bytes(shm[0x58..0x60].try_into().ok()?),
             name_len,
             name,
-            owner_id: u32::from_le_bytes(shm[0xC4..0xC8].try_into().ok()?),
+            owner_id: u32::from_le_bytes(shm[0x164..0x168].try_into().ok()?),
         })
     }
 }
@@ -3148,7 +3176,7 @@ mod step15b_mailbox_tests {
         assert_eq!(VfsRpcOp::from_u16(dec.op), Some(VfsRpcOp::WriteFile));
         assert_eq!(dec.path_str(), Some("/home/筆記.txt"));
 
-        let mut name = [0u8; 39];
+        let mut name = [0u8; VFS_WIRE_MAX_NAME_BYTES];
         name[..9].copy_from_slice(b"hello.txt");
         let de = VfsWireDirEntry {
             id: 7,
@@ -3219,6 +3247,15 @@ mod step15b_mailbox_tests {
         let dec = NetRpcHeader::read_from_shm(&rpc_shm).expect("valid NetRpcHeader");
         assert_eq!(dec, h);
         assert_eq!(dec.name_str(), "gateway.qemu.local");
+        // verify_step27a4_long_dns_name_roundtrip: 255B RFC 1035 domain + owner_id
+        let long_host = "a".repeat(255);
+        let mut h2 = NetRpcHeader::new_request(NetRpcOp::DnsQueryA, 43, 123_457);
+        h2.owner_id = 0xDEAD_BEEF;
+        assert!(h2.set_name(&long_host));
+        assert!(h2.write_to_shm(&mut rpc_shm));
+        let dec2 = NetRpcHeader::read_from_shm(&rpc_shm).expect("valid 255B NetRpcHeader");
+        assert_eq!(dec2.name_str(), long_host.as_str());
+        assert_eq!(dec2.owner_id, 0xDEAD_BEEF);
         assert_eq!(NetRpcOp::from_u16(dec.op), Some(NetRpcOp::IcmpPing));
 
         let mut nic_shm = [0u8; USER_NET_NIC_HEADER_BYTES + 64];

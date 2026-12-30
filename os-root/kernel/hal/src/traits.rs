@@ -900,10 +900,17 @@ impl ArchVmarProfile {
                 kernel_fixmap_slots: 32,
             }
         } else {
+            let max_limit = match mode {
+                ArchMmuMode::Riscv64 { levels: 3 }
+                | ArchMmuMode::Aarch64 { levels: 3, .. }
+                | ArchMmuMode::LoongArch64 { levels: 3 }
+                | ArchMmuMode::X86_64 { levels: 3, .. } => 0x0000_003F_FFFF_F000, // 39-bit canonical lower half (256 GiB)
+                _ => 0x0000_7FFF_FFFF_F000, // 48-bit canonical lower half (128 TiB)
+            };
             Self {
                 is_32bit: false,
                 user_vmar_base: 0x0000_0000_0000_0000,
-                user_vmar_max_limit: 0x0000_7FFF_FFFF_F000,
+                user_vmar_max_limit: max_limit,
                 kernel_space_base: 0xFFFF_8000_0000_0000,
                 kernel_fb_wc_base: 0xFFFF_FFFF_4000_0000,
                 kernel_timer_mmio_base: 0xFFFF_FFFF_C000_2000,

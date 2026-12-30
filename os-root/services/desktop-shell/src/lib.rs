@@ -14,8 +14,7 @@ use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
 use terminal::{
     unix_secs_to_local_parts, KEY_DOWN, KEY_ESC, KEY_UP, TermLine, TermLineTone,
     TerminalKeyOutcome, TerminalRuntimeView, TerminalState, VfsEntryKind,
-    VfsEntrySnapshot, VfsShellOp, VfsShellRequest, MAX_TERM_PREVIEW_BYTES,
-    MAX_TERM_VFS_ENTRIES, MAX_TERM_VFS_PATH,
+    VfsEntrySnapshot, VfsShellOp, VfsShellRequest, MAX_TERM_VFS_PATH,
 };
 
 use services_ui_kit::{
@@ -42,7 +41,7 @@ use services_i18n::{
     perf_tier_key, tr, DialectId, InputMethodId, LanguageProfile, LocaleId, TextKey,
 };
 
-pub const MAX_EXTERNAL_APPS: usize = 12;
+pub const MAX_EXTERNAL_APPS: usize = usize::MAX;
 pub const MAX_OPEN_WINDOWS: usize = usize::MAX;
 pub const MAX_WINDOW_GHOSTS: usize = 4;
 
@@ -585,103 +584,88 @@ struct TaskbarContextMenu {
     anchor_y: i32,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct FilesInstance {
-    cwd: [u8; MAX_TERM_VFS_PATH],
-    cwd_len: usize,
-    entries: [VfsEntrySnapshot; MAX_TERM_VFS_ENTRIES],
-    entry_count: usize,
+    cwd: alloc::string::String,
+    entries: Vec<VfsEntrySnapshot>,
     selected_idx: Option<usize>,
-    preview: [u8; MAX_TERM_PREVIEW_BYTES],
-    preview_len: usize,
+    preview: Vec<u8>,
     view_mode: ExplorerViewMode,
 }
 
 impl FilesInstance {
     fn new() -> Self {
-        let mut cwd = [0u8; MAX_TERM_VFS_PATH];
-        cwd[0] = b'/';
         Self {
-            cwd,
-            cwd_len: 1,
-            entries: [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES],
-            entry_count: 0,
+            cwd: alloc::string::String::from("/"),
+            entries: Vec::new(),
             selected_idx: None,
-            preview: [0u8; MAX_TERM_PREVIEW_BYTES],
-            preview_len: 0,
+            preview: Vec::new(),
             view_mode: ExplorerViewMode::Grid,
         }
     }
 
     fn reset_to_root(&mut self) {
-        self.cwd.fill(0);
-        self.cwd[0] = b'/';
-        self.cwd_len = 1;
-        self.entries = [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES];
-        self.entry_count = 0;
+        self.cwd.clear();
+        self.cwd.push('/');
+        self.entries.clear();
         self.selected_idx = None;
-        self.preview.fill(0);
-        self.preview_len = 0;
+        self.preview.clear();
         self.view_mode = ExplorerViewMode::Grid;
     }
 
     fn cwd_str(&self) -> &str {
-        core::str::from_utf8(&self.cwd[..self.cwd_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("/")
+        if self.cwd.is_empty() {
+            "/"
+        } else {
+            &self.cwd
+        }
     }
 
     fn set_cwd(&mut self, path: &str) {
-        self.cwd.fill(0);
-        let b = path.as_bytes();
-        let take = b.len().min(MAX_TERM_VFS_PATH);
-        if take == 0 {
-            self.cwd[0] = b'/';
-            self.cwd_len = 1;
+        self.cwd.clear();
+        if path.is_empty() {
+            self.cwd.push('/');
         } else {
-            self.cwd[..take].copy_from_slice(&b[..take]);
-            self.cwd_len = take;
+            let mut take = path.len().min(MAX_TERM_VFS_PATH);
+            while take > 0 && !path.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.cwd.push_str(&path[..take]);
         }
         self.selected_idx = None;
-        self.preview_len = 0;
+        self.preview.clear();
     }
 
     fn preview_str(&self) -> &str {
-        core::str::from_utf8(&self.preview[..self.preview_len.min(MAX_TERM_PREVIEW_BYTES)])
-            .unwrap_or("")
+        core::str::from_utf8(&self.preview).unwrap_or("")
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct TextViewerInstance {
-    path: [u8; MAX_TERM_VFS_PATH],
-    path_len: usize,
-    content: [u8; MAX_TERM_PREVIEW_BYTES],
-    content_len: usize,
+    path: alloc::string::String,
+    content: Vec<u8>,
 }
 
 impl TextViewerInstance {
     const fn empty() -> Self {
         Self {
-            path: [0u8; MAX_TERM_VFS_PATH],
-            path_len: 0,
-            content: [0u8; MAX_TERM_PREVIEW_BYTES],
-            content_len: 0,
+            path: alloc::string::String::new(),
+            content: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
-        self.path.fill(0);
-        self.path_len = 0;
-        self.content.fill(0);
-        self.content_len = 0;
+        self.path.clear();
+        self.content.clear();
     }
 
     fn path_str(&self) -> &str {
-        core::str::from_utf8(&self.path[..self.path_len.min(MAX_TERM_VFS_PATH)]).unwrap_or("")
+        &self.path
     }
 
     fn content_str(&self) -> &str {
-        core::str::from_utf8(&self.content[..self.content_len.min(MAX_TERM_PREVIEW_BYTES)])
-            .unwrap_or("<binary>")
+        core::str::from_utf8(&self.content).unwrap_or("<binary>")
     }
 }
 
@@ -863,13 +847,12 @@ impl SystemAppId {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledExternalApp {
     pub active: bool,
     pub app_id: u16,
     pub origin: AppPersonalityOrigin,
-    pub name_len: u8,
-    pub name: [u8; 24],
+    pub name: alloc::string::String,
 }
 
 impl InstalledExternalApp {
@@ -878,13 +861,12 @@ impl InstalledExternalApp {
             active: false,
             app_id: 0,
             origin: AppPersonalityOrigin::NativeLiberate,
-            name_len: 0,
-            name: [0u8; 24],
+            name: alloc::string::String::new(),
         }
     }
 
     pub fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
+        &self.name
     }
 }
 
@@ -1239,6 +1221,39 @@ struct DragState {
     press_y: i32,
 }
 
+fn wrap_mono_text_ranges_vec(
+    s: &str,
+    first_max_w: u32,
+    cont_max_w: u32,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if s.is_empty() {
+        out.push((0, 0));
+        return out;
+    }
+    let mut start = 0usize;
+    let total_len = s.len();
+    while start < total_len {
+        let max_w = if out.is_empty() { first_max_w } else { cont_max_w }.max(8);
+        let mut end = start;
+        for (rel_idx, ch) in s[start..].char_indices() {
+            let cand_end = start + rel_idx + ch.len_utf8();
+            let w = measure_mono_text_width(&s[start..cand_end], 1);
+            if w > max_w {
+                if end == start {
+                    end = cand_end;
+                }
+                break;
+            }
+            end = cand_end;
+        }
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn wrap_mono_text_ranges(
     s: &str,
     first_max_w: u32,
@@ -1309,8 +1324,7 @@ pub struct LiberateDesktopShell {
     active_top_menu_idx: Option<usize>,
     active_top_menu_items: Vec<MenuSubItem>,
     top_menu_spring: Spring1D,
-    clipboard_buf: [u8; 512],
-    clipboard_len: usize,
+    clipboard: Vec<u8>,
     clipboard_seq: u32,
     pending_menu_commands: Vec<GlobalMenuCommandInvoke>,
     sandbox_slots: Vec<SandboxSurfaceSlot>,
@@ -1331,9 +1345,8 @@ pub struct LiberateDesktopShell {
     ghosts: [WindowTransitionGhost; MAX_WINDOW_GHOSTS],
     z_order: Vec<usize>,
     next_window_id: u32,
-    external_apps: [InstalledExternalApp; MAX_EXTERNAL_APPS],
-    external_app_count: usize,
-    external_from_manifest: [bool; MAX_EXTERNAL_APPS],
+    external_apps: Vec<InstalledExternalApp>,
+    external_from_manifest: Vec<bool>,
     app_registry: AppRegistry,
     pending_registry: Vec<AppRegistryEntry>,
     desktop_apps: Vec<SystemAppId>,
@@ -1465,8 +1478,7 @@ impl LiberateDesktopShell {
             active_top_menu_idx: None,
             active_top_menu_items: Vec::new(),
             top_menu_spring: Spring1D::new_custom(0, 800, 53),
-            clipboard_buf: [0u8; 512],
-            clipboard_len: 0,
+            clipboard: Vec::new(),
             clipboard_seq: 0,
             pending_menu_commands: Vec::new(),
             sandbox_slots: Vec::new(),
@@ -1493,9 +1505,8 @@ impl LiberateDesktopShell {
             ghosts: [WindowTransitionGhost::empty(); MAX_WINDOW_GHOSTS],
             z_order: Vec::new(),
             next_window_id: 1,
-            external_apps: [InstalledExternalApp::empty(); MAX_EXTERNAL_APPS],
-            external_app_count: 0,
-            external_from_manifest: [false; MAX_EXTERNAL_APPS],
+            external_apps: Vec::new(),
+            external_from_manifest: Vec::new(),
             app_registry: AppRegistry::with_bootstrap_defaults(),
             pending_registry: Vec::new(),
             desktop_apps: AppRegistry::with_bootstrap_defaults().desktop_system_apps(),
@@ -1568,6 +1579,10 @@ impl LiberateDesktopShell {
             taskbar_preview_hover_wid: None,
             jelly: JellyBank::new(),
         };
+        let q_budget = sh.quota_budget();
+        for t in &mut sh.terminals {
+            t.apply_quota_budget(q_budget);
+        }
         sh.seed_default_vfs_snapshot();
         sh
     }
@@ -1874,8 +1889,7 @@ impl LiberateDesktopShell {
     }
 
     pub fn vfs_entries_slice(&self) -> &[VfsEntrySnapshot] {
-        let f = self.active_files();
-        &f.entries[..f.entry_count.min(MAX_TERM_VFS_ENTRIES)]
+        &self.active_files().entries
     }
 
     pub fn files_view_mode(&self) -> ExplorerViewMode {
@@ -1922,24 +1936,20 @@ impl LiberateDesktopShell {
     pub fn set_live_vfs_state(&mut self, active: bool, fs_gen: u64, dirty: &mut DirtyRegionSet) {
         self.live_vfs_active = active;
         self.fs_generation = fs_gen;
-        if active && self.active_files().entry_count == 0 {
-            let mut cwd_copy = [0u8; MAX_TERM_VFS_PATH];
-            let clen = self.active_files().cwd_len.min(MAX_TERM_VFS_PATH);
-            cwd_copy[..clen].copy_from_slice(&self.active_files().cwd[..clen]);
-            let cwd_s = core::str::from_utf8(&cwd_copy[..clen]).unwrap_or("/");
-            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ListDir, cwd_s, &[]));
+        if active && self.active_files().entries.is_empty() {
+            let cwd_s = alloc::string::String::from(self.active_files().cwd_str());
+            self.pending_vfs_req = Some(VfsShellRequest::new(VfsShellOp::ListDir, &cwd_s, &[]));
         }
         dirty.mark_full();
     }
 
     fn set_vfs_cwd_internal(&mut self, p: &str) {
-        let mut norm = [0u8; MAX_TERM_VFS_PATH];
+        let mut norm = alloc::vec![0u8; MAX_TERM_VFS_PATH];
         let n = services_vfs_server::normalize_path("/", p, &mut norm).unwrap_or(1);
-        let take = n.min(MAX_TERM_VFS_PATH);
+        let s = core::str::from_utf8(&norm[..n]).unwrap_or("/");
         let f = self.active_files_mut();
-        f.cwd.fill(0);
-        f.cwd[..take].copy_from_slice(&norm[..take]);
-        f.cwd_len = take;
+        f.cwd.clear();
+        f.cwd.push_str(s);
     }
 
     pub fn set_terminal_cwd(&mut self, p: &str) {
@@ -1961,12 +1971,10 @@ impl LiberateDesktopShell {
         dirty: &mut DirtyRegionSet,
     ) {
         self.set_vfs_cwd_internal(dir_path);
-        let n = entries.len().min(MAX_TERM_VFS_ENTRIES);
         {
             let f = self.active_files_mut();
-            f.entries = [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES];
-            f.entries[..n].copy_from_slice(&entries[..n]);
-            f.entry_count = n;
+            f.entries.clear();
+            f.entries.extend_from_slice(entries);
             f.selected_idx = None;
         }
         self.fs_generation = fs_gen;
@@ -1981,12 +1989,12 @@ impl LiberateDesktopShell {
         fs_gen: u64,
         dirty: &mut DirtyRegionSet,
     ) {
-        let n = content.len().min(MAX_TERM_PREVIEW_BYTES);
+        let cap = self.quota_budget().file_preview_max_bytes;
+        let n = content.len().min(cap);
         {
             let f = self.active_files_mut();
-            f.preview.fill(0);
-            f.preview[..n].copy_from_slice(&content[..n]);
-            f.preview_len = n;
+            f.preview.clear();
+            f.preview.extend_from_slice(&content[..n]);
         }
         self.fs_generation = fs_gen;
         self.set_vfs_status(file_path);
@@ -2009,9 +2017,11 @@ impl LiberateDesktopShell {
         fs_gen: u64,
         dirty: &mut DirtyRegionSet,
     ) {
-        let pb = file_path.as_bytes();
-        let plen = pb.len().min(MAX_TERM_VFS_PATH);
-        let clen = content.len().min(MAX_TERM_PREVIEW_BYTES);
+        let mut pend = file_path.len().min(MAX_TERM_VFS_PATH);
+        while pend > 0 && !file_path.is_char_boundary(pend) {
+            pend -= 1;
+        }
+        let clen = content.len().min(self.quota_budget().file_preview_max_bytes);
 
         let existing_win = self.windows.iter().find(|w| {
             w.open
@@ -2037,18 +2047,15 @@ impl LiberateDesktopShell {
         self.active_viewer_slot = v_slot;
         {
             let v = &mut self.viewers[v_slot];
-            v.path.fill(0);
-            v.path[..plen].copy_from_slice(&pb[..plen]);
-            v.path_len = plen;
-            v.content.fill(0);
-            v.content[..clen].copy_from_slice(&content[..clen]);
-            v.content_len = clen;
+            v.path.clear();
+            v.path.push_str(&file_path[..pend]);
+            v.content.clear();
+            v.content.extend_from_slice(&content[..clen]);
         }
         {
             let f = self.active_files_mut();
-            f.preview.fill(0);
-            f.preview[..clen].copy_from_slice(&content[..clen]);
-            f.preview_len = clen;
+            f.preview.clear();
+            f.preview.extend_from_slice(&content[..clen]);
         }
         self.fs_generation = fs_gen;
         self.set_vfs_status(file_path);
@@ -2087,19 +2094,16 @@ impl LiberateDesktopShell {
     }
 
     fn seed_default_vfs_snapshot(&mut self) {
-        let defaults = [
-            VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "apps"),
-            VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "home"),
-            VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "sys"),
-            VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "tmp"),
-        ];
-        self.files_slots[self.active_files_slot].entries[..4].copy_from_slice(&defaults);
-        self.files_slots[self.active_files_slot].entry_count = 4;
-        self.files_slots[self.active_files_slot].selected_idx = None;
+        let f = &mut self.files_slots[self.active_files_slot];
+        f.entries.clear();
+        f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "apps"));
+        f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "home"));
+        f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "sys"));
+        f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "tmp"));
+        f.selected_idx = None;
+        f.preview.clear();
+        f.preview.extend_from_slice(b"Liberate 0.1 (LB Kernel) - LBFSv1");
         self.refresh_files_motion_targets(false);
-        let p = b"Liberate 0.1 (LB Kernel) - LBFSv1";
-        self.files_slots[self.active_files_slot].preview[..p.len()].copy_from_slice(p);
-        self.files_slots[self.active_files_slot].preview_len = p.len();
     }
 
     pub fn submit_vfs_request(&mut self, req: VfsShellRequest, dirty: &mut DirtyRegionSet) {
@@ -2135,35 +2139,29 @@ impl LiberateDesktopShell {
             VfsShellOp::ListDir => {
                 let p = req.path_str();
                 self.set_vfs_cwd_internal(p);
-                let mut list = [VfsEntrySnapshot::empty(); MAX_TERM_VFS_ENTRIES];
-                let mut cnt = 0usize;
+                let mut list: Vec<VfsEntrySnapshot> = Vec::new();
                 match p {
                     "/" => {
                         for name in ["apps", "home", "sys", "tmp"] {
-                            list[cnt] = VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, name);
-                            cnt += 1;
+                            list.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, name));
                         }
                     }
                     "/apps" => {
                         for name in ["files.lba", "security.lba", "settings.lba", "terminal.lba"] {
-                            list[cnt] = VfsEntrySnapshot::from_name(VfsEntryKind::File, 2, 128, name);
-                            cnt += 1;
+                            list.push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 2, 128, name));
                         }
                     }
                     "/home" => {
                         for name in ["README.txt", "notes.txt"] {
-                            list[cnt] = VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 64, name);
-                            cnt += 1;
+                            list.push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 64, name));
                         }
                     }
                     "/sys" => {
-                        list[cnt] = VfsEntrySnapshot::from_name(VfsEntryKind::File, 1, 56, "os-release");
-                        cnt += 1;
+                        list.push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 1, 56, "os-release"));
                     }
                     _ => {}
                 }
                 self.files_slots[self.active_files_slot].entries = list;
-                self.files_slots[self.active_files_slot].entry_count = cnt;
                 self.files_slots[self.active_files_slot].selected_idx = None;
                 self.refresh_files_motion_targets(self.vfx.animations);
             }
@@ -2177,7 +2175,6 @@ impl LiberateDesktopShell {
                     "Liberate LBFSv1 file preview."
                 };
                 let b = sample.as_bytes();
-                let n = b.len().min(MAX_TERM_PREVIEW_BYTES);
                 if req.op == VfsShellOp::ReadFileTerm {
                     for tline in sample.lines() {
                         let mut line = TermLine::with_tone(TermLineTone::Normal);
@@ -2186,46 +2183,43 @@ impl LiberateDesktopShell {
                     }
                 } else if req.op == VfsShellOp::OpenFileViewer {
                     let mut tmp_dirty = DirtyRegionSet::new(self.surface.width, self.surface.height);
-                    self.open_text_viewer_with_content(p, &b[..n], self.fs_generation, &mut tmp_dirty);
+                    self.open_text_viewer_with_content(p, b, self.fs_generation, &mut tmp_dirty);
                 } else {
-                    self.files_slots[self.active_files_slot].preview.fill(0);
-                    self.files_slots[self.active_files_slot].preview[..n].copy_from_slice(&b[..n]);
-                    self.files_slots[self.active_files_slot].preview_len = n;
+                    let f = &mut self.files_slots[self.active_files_slot];
+                    f.preview.clear();
+                    f.preview.extend_from_slice(b);
                 }
             }
             VfsShellOp::MakeDir => {
                 let p = req.path_str();
                 let leaf = p.rsplit('/').next().unwrap_or("dir");
-                if !leaf.is_empty() && self.files_slots[self.active_files_slot].entry_count < MAX_TERM_VFS_ENTRIES {
-                    let __ec = self.files_slots[self.active_files_slot].entry_count;
-                    self.files_slots[self.active_files_slot].entries[__ec] =
-                        VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, leaf);
-                    self.files_slots[self.active_files_slot].entry_count += 1;
+                if !leaf.is_empty() {
+                    self.files_slots[self.active_files_slot]
+                        .entries
+                        .push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, leaf));
                 }
             }
             VfsShellOp::WriteFile => {
                 let p = req.path_str();
                 let leaf = p.rsplit('/').next().unwrap_or("note.txt");
                 let data = req.data_bytes();
-                if !leaf.is_empty() && self.files_slots[self.active_files_slot].entry_count < MAX_TERM_VFS_ENTRIES {
-                    let __ec = self.files_slots[self.active_files_slot].entry_count;
-                    self.files_slots[self.active_files_slot].entries[__ec] =
-                        VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, data.len() as u32, leaf);
-                    self.files_slots[self.active_files_slot].entry_count += 1;
+                if !leaf.is_empty() {
+                    self.files_slots[self.active_files_slot]
+                        .entries
+                        .push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, data.len() as u32, leaf));
                 }
-                let n = data.len().min(MAX_TERM_PREVIEW_BYTES);
-                self.files_slots[self.active_files_slot].preview.fill(0);
-                self.files_slots[self.active_files_slot].preview[..n].copy_from_slice(&data[..n]);
-                self.files_slots[self.active_files_slot].preview_len = n;
+                let cap = self.quota_budget().file_preview_max_bytes;
+                let n = data.len().min(cap);
+                let f = &mut self.files_slots[self.active_files_slot];
+                f.preview.clear();
+                f.preview.extend_from_slice(&data[..n]);
             }
             VfsShellOp::Remove => {
-                if let Some(sel) = self.files_slots[self.active_files_slot].selected_idx {
-                    if sel < self.files_slots[self.active_files_slot].entry_count {
-                        for i in sel..self.files_slots[self.active_files_slot].entry_count - 1 {
-                            self.files_slots[self.active_files_slot].entries[i] = self.files_slots[self.active_files_slot].entries[i + 1];
-                        }
-                        self.files_slots[self.active_files_slot].entry_count -= 1;
-                        self.files_slots[self.active_files_slot].selected_idx = if self.files_slots[self.active_files_slot].entry_count > 0 { Some(0) } else { None };
+                let f = &mut self.files_slots[self.active_files_slot];
+                if let Some(sel) = f.selected_idx {
+                    if sel < f.entries.len() {
+                        f.entries.remove(sel);
+                        f.selected_idx = if !f.entries.is_empty() { Some(0) } else { None };
                     }
                 }
             }
@@ -2252,32 +2246,22 @@ impl LiberateDesktopShell {
         }
     }
 
-    fn build_files_entry_views_for<'a>(
-        &'a self,
-        f_slot: usize,
-        out: &mut [ExplorerEntryView<'a>; MAX_TERM_VFS_ENTRIES],
-    ) -> usize {
+    fn build_files_entry_views_for(&self, f_slot: usize) -> Vec<ExplorerEntryView<'_>> {
         let f = &self.files_slots[f_slot.min(self.files_slots.len() - 1)];
         let cwd = f.cwd_str();
-        let cnt = f.entry_count.min(MAX_TERM_VFS_ENTRIES);
-        let mut i = 0usize;
-        while i < cnt {
-            let e = &f.entries[i];
-            out[i] = ExplorerEntryView {
+        let mut out = Vec::with_capacity(f.entries.len());
+        for e in &f.entries {
+            out.push(ExplorerEntryView {
                 name: e.name_str(),
                 kind: Self::classify_vfs_entry(cwd, e),
                 size_bytes: e.size_bytes,
-            };
-            i += 1;
+            });
         }
-        cnt
+        out
     }
 
-    fn build_files_entry_views<'a>(
-        &'a self,
-        out: &mut [ExplorerEntryView<'a>; MAX_TERM_VFS_ENTRIES],
-    ) -> usize {
-        self.build_files_entry_views_for(self.active_files_idx(), out)
+    fn build_files_entry_views(&self) -> Vec<ExplorerEntryView<'_>> {
+        self.build_files_entry_views_for(self.active_files_idx())
     }
 
     fn open_files_window_rect(&self) -> Option<Rect> {
@@ -2300,39 +2284,26 @@ impl LiberateDesktopShell {
         let cx = self.cursor_x;
         let cy = self.cursor_y;
         let locale = self.lang_profile.written;
-        let selected_idx = self.files_slots[self.active_files_slot].selected_idx;
-        let view_mode = self.files_slots[self.active_files_slot].view_mode;
-
-        let mut cwd_buf = [0u8; MAX_TERM_VFS_PATH];
-        let cwd_len = self.files_slots[self.active_files_slot].cwd_len.min(MAX_TERM_VFS_PATH);
-        cwd_buf[..cwd_len].copy_from_slice(&self.files_slots[self.active_files_slot].cwd[..cwd_len]);
-        let cwd_s = core::str::from_utf8(&cwd_buf[..cwd_len]).unwrap_or("/");
-
-        let entries_copy = self.files_slots[self.active_files_slot].entries;
-        let cnt = self.files_slots[self.active_files_slot].entry_count.min(MAX_TERM_VFS_ENTRIES);
-        let mut views = [ExplorerEntryView {
-            name: "",
-            kind: ExplorerItemKind::Document,
-            size_bytes: 0,
-        }; MAX_TERM_VFS_ENTRIES];
-        let mut i = 0usize;
-        while i < cnt {
-            views[i] = ExplorerEntryView {
-                name: entries_copy[i].name_str(),
-                kind: Self::classify_vfs_entry(cwd_s, &entries_copy[i]),
-                size_bytes: entries_copy[i].size_bytes,
-            };
-            i += 1;
-        }
+        let f_idx = self.active_files_idx();
+        let finst = &self.files_slots[f_idx];
+        let cwd_s = finst.cwd_str();
+        let views: Vec<ExplorerEntryView<'_>> = finst
+            .entries
+            .iter()
+            .map(|e| ExplorerEntryView {
+                name: e.name_str(),
+                kind: Self::classify_vfs_entry(cwd_s, e),
+                size_bytes: e.size_bytes,
+            })
+            .collect();
         let model = ExplorerModel {
             locale,
             cwd: cwd_s,
-            entries: &views[..cnt],
-            selected_idx,
+            entries: &views,
+            selected_idx: finst.selected_idx,
             preview_text: "",
-            view_mode,
+            view_mode: finst.view_mode,
         };
-        let f_idx = self.active_files_idx();
         let _ = sync_explorer_motion(win_r, &model, &mut self.files_motions[f_idx], cx, cy, false, vfx);
     }
 
@@ -2358,39 +2329,26 @@ impl LiberateDesktopShell {
         let cy = self.cursor_y;
         let vfx = self.vfx;
         let locale = self.lang_profile.written;
-        let selected_idx = self.files_slots[self.active_files_slot].selected_idx;
-        let view_mode = self.files_slots[self.active_files_slot].view_mode;
-
-        let mut cwd_buf = [0u8; MAX_TERM_VFS_PATH];
-        let cwd_len = self.files_slots[self.active_files_slot].cwd_len.min(MAX_TERM_VFS_PATH);
-        cwd_buf[..cwd_len].copy_from_slice(&self.files_slots[self.active_files_slot].cwd[..cwd_len]);
-        let cwd_s = core::str::from_utf8(&cwd_buf[..cwd_len]).unwrap_or("/");
-
-        let entries_copy = self.files_slots[self.active_files_slot].entries;
-        let cnt = self.files_slots[self.active_files_slot].entry_count.min(MAX_TERM_VFS_ENTRIES);
-        let mut views = [ExplorerEntryView {
-            name: "",
-            kind: ExplorerItemKind::Document,
-            size_bytes: 0,
-        }; MAX_TERM_VFS_ENTRIES];
-        let mut i = 0usize;
-        while i < cnt {
-            views[i] = ExplorerEntryView {
-                name: entries_copy[i].name_str(),
-                kind: Self::classify_vfs_entry(cwd_s, &entries_copy[i]),
-                size_bytes: entries_copy[i].size_bytes,
-            };
-            i += 1;
-        }
+        let f_idx = self.active_files_idx();
+        let finst = &self.files_slots[f_idx];
+        let cwd_s = finst.cwd_str();
+        let views: Vec<ExplorerEntryView<'_>> = finst
+            .entries
+            .iter()
+            .map(|e| ExplorerEntryView {
+                name: e.name_str(),
+                kind: Self::classify_vfs_entry(cwd_s, e),
+                size_bytes: e.size_bytes,
+            })
+            .collect();
         let model = ExplorerModel {
             locale,
             cwd: cwd_s,
-            entries: &views[..cnt],
-            selected_idx,
+            entries: &views,
+            selected_idx: finst.selected_idx,
             preview_text: "",
-            view_mode,
+            view_mode: finst.view_mode,
         };
-        let f_idx = self.active_files_idx();
         for (mi, m) in self.files_motions.iter_mut().enumerate() {
             if mi != f_idx {
                 m.clear_pointer();
@@ -2414,19 +2372,15 @@ impl LiberateDesktopShell {
         self.sync_files_pointer_hover(false, dirty);
 
         let action = {
-            let mut views = [ExplorerEntryView {
-                name: "",
-                kind: ExplorerItemKind::Document,
-                size_bytes: 0,
-            }; MAX_TERM_VFS_ENTRIES];
-            let cnt = self.build_files_entry_views(&mut views);
+            let views = self.build_files_entry_views();
+            let finst = &self.files_slots[self.active_files_slot];
             let model = ExplorerModel {
                 locale: self.lang_profile.written,
-                cwd: self.files_slots[self.active_files_slot].cwd_str(),
-                entries: &views[..cnt],
-                selected_idx: self.files_slots[self.active_files_slot].selected_idx,
-                preview_text: self.files_slots[self.active_files_slot].preview_str(),
-                view_mode: self.files_slots[self.active_files_slot].view_mode,
+                cwd: finst.cwd_str(),
+                entries: &views,
+                selected_idx: finst.selected_idx,
+                preview_text: finst.preview_str(),
+                view_mode: finst.view_mode,
             };
             hit_test_explorer(win_rect, &model, &self.files_motions[self.active_files_idx()], x, y)
         };
@@ -2440,19 +2394,15 @@ impl LiberateDesktopShell {
                 let target = place_path_for(pidx);
                 if target != self.files_slots[self.active_files_slot].cwd_str() {
                     let old_idx = {
-                        let mut views = [ExplorerEntryView {
-                            name: "",
-                            kind: ExplorerItemKind::Document,
-                            size_bytes: 0,
-                        }; MAX_TERM_VFS_ENTRIES];
-                        let cnt = self.build_files_entry_views(&mut views);
+                        let views = self.build_files_entry_views();
+                        let finst = &self.files_slots[self.active_files_slot];
                         let m = ExplorerModel {
                             locale: self.lang_profile.written,
-                            cwd: self.files_slots[self.active_files_slot].cwd_str(),
-                            entries: &views[..cnt],
-                            selected_idx: self.files_slots[self.active_files_slot].selected_idx,
+                            cwd: finst.cwd_str(),
+                            entries: &views,
+                            selected_idx: finst.selected_idx,
                             preview_text: "",
-                            view_mode: self.files_slots[self.active_files_slot].view_mode,
+                            view_mode: finst.view_mode,
                         };
                         build_explorer_layout(win_rect, &m, self.files_motions[self.active_files_idx()].drawer_height_px())
                             .active_place_idx
@@ -2466,26 +2416,21 @@ impl LiberateDesktopShell {
                 }
             }
             ExplorerAction::NavigateBreadcrumb(end_b) => {
-                let mut target_buf = [0u8; MAX_TERM_VFS_PATH];
-                let tlen = {
-                    let slice = resolve_breadcrumb_slice(self.files_slots[self.active_files_slot].cwd_str(), end_b);
-                    let b = slice.as_bytes();
-                    let n = b.len().min(MAX_TERM_VFS_PATH);
-                    target_buf[..n].copy_from_slice(&b[..n]);
-                    n
-                };
-                let target_s = core::str::from_utf8(&target_buf[..tlen]).unwrap_or("/");
-                if target_s != self.files_slots[self.active_files_slot].cwd_str() {
+                let target_s = alloc::string::String::from(resolve_breadcrumb_slice(
+                    self.files_slots[self.active_files_slot].cwd_str(),
+                    end_b,
+                ));
+                if target_s.as_str() != self.files_slots[self.active_files_slot].cwd_str() {
                     self.files_motions[self.active_files_slot].trigger_pane_transition(-1, self.vfx);
                     self.submit_vfs_request(
-                        VfsShellRequest::new(VfsShellOp::ListDir, target_s, &[]),
+                        VfsShellRequest::new(VfsShellOp::ListDir, &target_s, &[]),
                         dirty,
                     );
                 }
             }
             ExplorerAction::NavigateUp => {
                 if self.files_slots[self.active_files_slot].cwd_str() != "/" {
-                    let mut up = [0u8; MAX_TERM_VFS_PATH];
+                    let mut up = alloc::vec![0u8; MAX_TERM_VFS_PATH];
                     let n = services_vfs_server::normalize_path(self.files_slots[self.active_files_slot].cwd_str(), "..", &mut up)
                         .unwrap_or(1);
                     let pstr = core::str::from_utf8(&up[..n]).unwrap_or("/");
@@ -2512,23 +2457,19 @@ impl LiberateDesktopShell {
                 }
             }
             ExplorerAction::CreateFolder => {
-                let mut dpath = [0u8; MAX_TERM_VFS_PATH];
-                let dn_len = self.next_unique_vfs_child("NewFolder", "", &mut dpath);
-                let pstr = core::str::from_utf8(&dpath[..dn_len]).unwrap_or("/home/NewFolder");
+                let pstr = self.next_unique_vfs_child("NewFolder", "");
                 self.submit_vfs_request(
-                    VfsShellRequest::new(VfsShellOp::MakeDir, pstr, &[]),
+                    VfsShellRequest::new(VfsShellOp::MakeDir, &pstr, &[]),
                     dirty,
                 );
                 self.refresh_files_motion_targets(self.vfx.animations);
             }
             ExplorerAction::CreateDocument => {
-                let mut fpath = [0u8; MAX_TERM_VFS_PATH];
-                let fn_len = self.next_unique_vfs_child("Document", ".txt", &mut fpath);
-                let pstr = core::str::from_utf8(&fpath[..fn_len]).unwrap_or("/home/Document.txt");
+                let pstr = self.next_unique_vfs_child("Document", ".txt");
                 self.submit_vfs_request(
                     VfsShellRequest::new(
                         VfsShellOp::WriteFile,
-                        pstr,
+                        &pstr,
                         b"Liberate Document\nCreated in Amethyst Glass Files.",
                     ),
                     dirty,
@@ -2537,36 +2478,31 @@ impl LiberateDesktopShell {
             }
             ExplorerAction::DeleteSelected => {
                 if let Some(sel) = self.files_slots[self.active_files_slot].selected_idx {
-                    if sel < self.files_slots[self.active_files_slot].entry_count {
-                        let mut target = [0u8; MAX_TERM_VFS_PATH];
-                        let tlen = {
-                            let name = self.files_slots[self.active_files_slot].entries[sel].name_str();
-                            Self::join_vfs_path(self.files_slots[self.active_files_slot].cwd_str(), name, &mut target)
+                    if sel < self.files_slots[self.active_files_slot].entries.len() {
+                        let pstr = {
+                            let finst = &self.files_slots[self.active_files_slot];
+                            Self::join_vfs_path(finst.cwd_str(), finst.entries[sel].name_str())
                         };
-                        let pstr = core::str::from_utf8(&target[..tlen]).unwrap_or("/");
                         self.files_slots[self.active_files_slot].selected_idx = None;
                         self.submit_vfs_request(
-                            VfsShellRequest::new(VfsShellOp::Remove, pstr, &[]),
+                            VfsShellRequest::new(VfsShellOp::Remove, &pstr, &[]),
                             dirty,
                         );
                         self.refresh_files_motion_targets(self.vfx.animations);
                     }
                 }
             }
-            ExplorerAction::ClickEntry(idx_u8) => {
-                let idx = idx_u8 as usize;
-                if idx < self.files_slots[self.active_files_slot].entry_count {
-                    let entry = self.files_slots[self.active_files_slot].entries[idx];
+            ExplorerAction::ClickEntry(idx) => {
+                if idx < self.files_slots[self.active_files_slot].entries.len() {
+                    let entry = self.files_slots[self.active_files_slot].entries[idx].clone();
                     let already_sel = self.files_slots[self.active_files_slot].selected_idx == Some(idx);
                     self.files_slots[self.active_files_slot].selected_idx = Some(idx);
-                    let mut full = [0u8; MAX_TERM_VFS_PATH];
-                    let flen = Self::join_vfs_path(self.files_slots[self.active_files_slot].cwd_str(), entry.name_str(), &mut full);
-                    let pstr = core::str::from_utf8(&full[..flen]).unwrap_or("/");
+                    let pstr = Self::join_vfs_path(self.files_slots[self.active_files_slot].cwd_str(), entry.name_str());
                     if entry.kind == VfsEntryKind::Dir {
                         if already_sel {
                             self.files_motions[self.active_files_slot].trigger_pane_transition(1, self.vfx);
                             self.submit_vfs_request(
-                                VfsShellRequest::new(VfsShellOp::ListDir, pstr, &[]),
+                                VfsShellRequest::new(VfsShellOp::ListDir, &pstr, &[]),
                                 dirty,
                             );
                         } else {
@@ -2578,7 +2514,7 @@ impl LiberateDesktopShell {
                         } else {
                             VfsShellOp::ReadFile
                         };
-                        self.submit_vfs_request(VfsShellRequest::new(op, pstr, &[]), dirty);
+                        self.submit_vfs_request(VfsShellRequest::new(op, &pstr, &[]), dirty);
                         self.refresh_files_motion_targets(self.vfx.animations);
                     }
                     dirty.mark_dirty(Self::window_visual_bounds(win_rect));
@@ -2588,64 +2524,46 @@ impl LiberateDesktopShell {
         true
     }
 
-    fn next_unique_vfs_child(&self, stem: &str, ext: &str, out: &mut [u8; MAX_TERM_VFS_PATH]) -> usize {
-        for idx in 0..32usize {
-            let mut cand = [0u8; 40];
-            let mut pos = 0usize;
-            for &b in stem.as_bytes() {
-                if pos < 36 { cand[pos] = b; pos += 1; }
-            }
-            if idx > 0 {
-                if idx >= 10 && pos < 38 {
-                    cand[pos] = b'0' + ((idx / 10) as u8);
-                    pos += 1;
-                }
-                if pos < 39 {
-                    cand[pos] = b'0' + ((idx % 10) as u8);
-                    pos += 1;
-                }
-            }
-            for &b in ext.as_bytes() {
-                if pos < 40 { cand[pos] = b; pos += 1; }
-            }
-            let cname = core::str::from_utf8(&cand[..pos]).unwrap_or("item");
-            let exists = self.files_slots[self.active_files_slot].entries[..self.files_slots[self.active_files_slot].entry_count]
-                .iter()
-                .any(|e| e.name_str() == cname);
+    fn next_unique_vfs_child(&self, stem: &str, ext: &str) -> alloc::string::String {
+        let finst = &self.files_slots[self.active_files_slot];
+        for idx in 0..1000usize {
+            let cname = if idx == 0 {
+                alloc::format!("{}{}", stem, ext)
+            } else {
+                alloc::format!("{}{}{}", stem, idx, ext)
+            };
+            let exists = finst.entries.iter().any(|e| e.name_str() == cname.as_str());
             if !exists {
-                return Self::join_vfs_path(self.files_slots[self.active_files_slot].cwd_str(), cname, out);
+                return Self::join_vfs_path(finst.cwd_str(), &cname);
             }
         }
-        Self::join_vfs_path(self.files_slots[self.active_files_slot].cwd_str(), "item", out)
+        Self::join_vfs_path(finst.cwd_str(), "item")
     }
 
-    fn join_vfs_path(cwd: &str, name: &str, out: &mut [u8; MAX_TERM_VFS_PATH]) -> usize {
-        let mut raw = [0u8; MAX_TERM_VFS_PATH];
-        let mut pos = 0usize;
-        for b in cwd.as_bytes() {
-            if pos < MAX_TERM_VFS_PATH {
-                raw[pos] = *b;
-                pos += 1;
-            }
+    fn join_vfs_path(cwd: &str, name: &str) -> alloc::string::String {
+        let mut raw = alloc::string::String::with_capacity(cwd.len() + name.len() + 2);
+        raw.push_str(cwd);
+        if !raw.ends_with('/') {
+            raw.push('/');
         }
-        if pos == 0 || raw[pos - 1] != b'/' {
-            if pos < MAX_TERM_VFS_PATH {
-                raw[pos] = b'/';
-                pos += 1;
-            }
-        }
-        for b in name.as_bytes() {
-            if pos < MAX_TERM_VFS_PATH {
-                raw[pos] = *b;
-                pos += 1;
-            }
-        }
-        let rstr = core::str::from_utf8(&raw[..pos]).unwrap_or("/");
-        services_vfs_server::normalize_path("/", rstr, out).unwrap_or(1)
+        raw.push_str(name);
+        let mut out = alloc::vec![0u8; MAX_TERM_VFS_PATH];
+        let n = services_vfs_server::normalize_path("/", &raw, &mut out).unwrap_or(1);
+        alloc::string::String::from(core::str::from_utf8(&out[..n]).unwrap_or("/"))
     }
 
     pub const fn hardware_perf_tier(&self) -> HardwarePerfTier {
         self.perf_tier
+    }
+
+    #[inline]
+    pub const fn usable_ram_mib(&self) -> u32 {
+        self.telemetry.usable_ram_mib
+    }
+
+    #[inline]
+    pub const fn quota_budget(&self) -> abi::DynamicQuotaBudget {
+        abi::DynamicQuotaBudget::for_ram_mib(self.telemetry.usable_ram_mib)
     }
 
     pub fn apply_hardware_assessment(
@@ -3117,8 +3035,8 @@ impl LiberateDesktopShell {
         (self.cursor_x, self.cursor_y)
     }
 
-    pub const fn installed_external_app_count(&self) -> usize {
-        self.external_app_count
+    pub fn installed_external_app_count(&self) -> usize {
+        self.external_apps.len()
     }
 
     pub fn open_window_count(&self) -> usize {
@@ -3147,22 +3065,17 @@ impl LiberateDesktopShell {
         name: &str,
         dirty: &mut DirtyRegionSet,
     ) -> bool {
-        if self.external_app_count >= MAX_EXTERNAL_APPS {
-            return false;
+        let mut take = name.len().min(128);
+        while take > 0 && !name.is_char_boundary(take) {
+            take -= 1;
         }
-        let b = name.as_bytes();
-        let take = b.len().min(24);
-        let mut nbuf = [0u8; 24];
-        nbuf[..take].copy_from_slice(&b[..take]);
-        self.external_apps[self.external_app_count] = InstalledExternalApp {
+        self.external_apps.push(InstalledExternalApp {
             active: true,
             app_id,
             origin,
-            name_len: take as u8,
-            name: nbuf,
-        };
-        self.external_from_manifest[self.external_app_count] = false;
-        self.external_app_count += 1;
+            name: alloc::string::String::from(&name[..take]),
+        });
+        self.external_from_manifest.push(false);
         dirty.mark_full();
         true
     }
@@ -3174,7 +3087,7 @@ impl LiberateDesktopShell {
 
     #[inline]
     pub fn external_app_count(&self) -> usize {
-        self.external_app_count
+        self.external_apps.len()
     }
 
     #[inline]
@@ -3218,7 +3131,17 @@ impl LiberateDesktopShell {
         if self.pending_registry.is_empty() {
             return;
         }
-        let entries = core::mem::take(&mut self.pending_registry);
+        let mut entries = core::mem::take(&mut self.pending_registry);
+        let has_any_system = entries.iter().any(|e| e.system_app.is_some());
+        if !has_any_system && !self.desktop_apps.is_empty() {
+            for existing in self.app_registry.entries() {
+                if existing.system_app.is_some()
+                    && !entries.iter().any(|e| e.id_str() == existing.id_str())
+                {
+                    entries.push(existing.clone());
+                }
+            }
+        }
         self.app_registry = AppRegistry::from_entries(entries);
         self.desktop_apps = self.app_registry.desktop_system_apps();
         if let Some(sel) = self.selected_desktop_icon {
@@ -3228,45 +3151,38 @@ impl LiberateDesktopShell {
         }
 
         // 保留以程式 API 手動註冊之外部 App，僅重新同步來自 `/apps/*.lba` 之外部項目
-        let mut kept = [InstalledExternalApp::empty(); MAX_EXTERNAL_APPS];
-        let mut kept_flags = [false; MAX_EXTERNAL_APPS];
-        let mut kept_n = 0usize;
-        for i in 0..self.external_app_count {
-            if !self.external_from_manifest[i] && self.external_apps[i].active {
-                kept[kept_n] = self.external_apps[i];
-                kept_flags[kept_n] = false;
-                kept_n += 1;
+        let mut kept: Vec<InstalledExternalApp> = Vec::new();
+        let mut kept_flags: Vec<bool> = Vec::new();
+        for (i, ext) in self.external_apps.iter().enumerate() {
+            let from_m = self.external_from_manifest.get(i).copied().unwrap_or(false);
+            if !from_m && ext.active {
+                kept.push(ext.clone());
+                kept_flags.push(false);
             }
         }
 
         let loc = self.locale();
         let mut next_ext_id: u16 = 0x8000;
         for entry in self.app_registry.entries() {
-            if entry.system_app.is_some() || kept_n >= MAX_EXTERNAL_APPS {
+            if entry.system_app.is_some() {
                 continue;
             }
             let disp = entry.display_name(loc);
-            let b = disp.as_bytes();
-            let mut take = b.len().min(24);
+            let mut take = disp.len().min(128);
             while take > 0 && !disp.is_char_boundary(take) {
                 take -= 1;
             }
-            let mut nbuf = [0u8; 24];
-            nbuf[..take].copy_from_slice(&b[..take]);
-            kept[kept_n] = InstalledExternalApp {
+            kept.push(InstalledExternalApp {
                 active: true,
                 app_id: next_ext_id,
                 origin: entry.origin,
-                name_len: take as u8,
-                name: nbuf,
-            };
-            kept_flags[kept_n] = true;
-            kept_n += 1;
+                name: alloc::string::String::from(&disp[..take]),
+            });
+            kept_flags.push(true);
             next_ext_id = next_ext_id.wrapping_add(1);
         }
         self.external_apps = kept;
         self.external_from_manifest = kept_flags;
-        self.external_app_count = kept_n;
         dirty.mark_full();
     }
 
@@ -3389,7 +3305,9 @@ impl LiberateDesktopShell {
         let inst_slot = self.allocate_instance_slot(app);
         match app {
             SystemAppId::Terminal => {
+                let q = self.quota_budget();
                 self.terminals[inst_slot].reset_session();
+                self.terminals[inst_slot].apply_quota_budget(q);
                 self.active_term_slot = inst_slot;
             }
             SystemAppId::Files => {
@@ -3401,14 +3319,10 @@ impl LiberateDesktopShell {
                 } else {
                     let f = &mut self.files_slots[inst_slot];
                     f.reset_to_root();
-                    let defaults = [
-                        VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "home"),
-                        VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "sys"),
-                        VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "apps"),
-                        VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 28, "README.txt"),
-                    ];
-                    f.entries[..4].copy_from_slice(&defaults);
-                    f.entry_count = 4;
+                    f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "home"));
+                    f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "sys"));
+                    f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "apps"));
+                    f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 28, "README.txt"));
                 }
             }
             SystemAppId::TextViewer => {
@@ -4019,35 +3933,18 @@ impl LiberateDesktopShell {
     }
 
     /// 回傳按當前語系筆劃／字母排序之「獨立頂層應用程式」索引清單
-    pub fn start_sorted_standalone_ext_indices(&self) -> ([usize; MAX_EXTERNAL_APPS], usize) {
+    pub fn start_sorted_standalone_ext_indices(&self) -> Vec<usize> {
         let loc = self.locale();
-        let mut out = [0usize; MAX_EXTERNAL_APPS];
-        let mut n = 0usize;
-        let limit = self.external_app_count.min(MAX_EXTERNAL_APPS);
-        for i in 0..limit {
-            if self.external_apps[i].active {
-                out[n] = i;
-                n += 1;
-            }
-        }
-        let mut i = 1usize;
-        while i < n {
-            let cur = out[i];
-            let mut j = i;
-            while j > 0
-                && Self::win81_label_cmp(
-                    loc,
-                    self.external_apps[cur].name_str(),
-                    self.external_apps[out[j - 1]].name_str(),
-                ) == core::cmp::Ordering::Less
-            {
-                out[j] = out[j - 1];
-                j -= 1;
-            }
-            out[j] = cur;
-            i += 1;
-        }
-        (out, n)
+        let mut out: Vec<usize> = self
+            .external_apps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| if a.active { Some(i) } else { None })
+            .collect();
+        out.sort_by(|&a, &b| {
+            Self::win81_label_cmp(loc, self.external_apps[a].name_str(), self.external_apps[b].name_str())
+        });
+        out
     }
 
     /// 回傳指定資料夾組別（0 = 系統工具資料夾, 1 = 安全與防護資料夾）內按當前語系筆劃／字母排好序之應用程式
@@ -5123,9 +5020,9 @@ impl LiberateDesktopShell {
 
         // 1. 收集所有獨立程式（手動註冊外部 App + `/apps/*.lba` 中非資料夾程式），依當前語系拆成獨立字母／筆劃／五十音／初聲分組
         let mut standalone_entries: Vec<(StartBucketKey, StartMenuItemKind)> = Vec::new();
-        let ext_lim = self.external_app_count.min(MAX_EXTERNAL_APPS);
-        for eslot in 0..ext_lim {
-            if self.external_apps[eslot].active && !self.external_from_manifest[eslot] {
+        for eslot in 0..self.external_apps.len() {
+            let from_m = self.external_from_manifest.get(eslot).copied().unwrap_or(false);
+            if self.external_apps[eslot].active && !from_m {
                 let kind = StartMenuItemKind::ManualExternal(eslot);
                 let bkt = Self::start_bucket_for_label(loc, self.start_item_label(kind, loc));
                 standalone_entries.push((bkt, kind));
@@ -5384,19 +5281,20 @@ impl LiberateDesktopShell {
 
     #[inline]
     pub fn clipboard_str(&self) -> &str {
-        let n = self.clipboard_len.min(self.clipboard_buf.len());
-        core::str::from_utf8(&self.clipboard_buf[..n]).unwrap_or("")
+        core::str::from_utf8(&self.clipboard).unwrap_or("")
     }
 
     pub fn set_clipboard(&mut self, text: &str) {
-        let b = text.as_bytes();
-        let mut take = b.len().min(self.clipboard_buf.len());
+        let cap = self.quota_budget().clipboard_max_bytes;
+        let mut take = text.len().min(cap);
         while take > 0 && !text.is_char_boundary(take) {
             take -= 1;
         }
-        self.clipboard_buf.fill(0);
-        self.clipboard_buf[..take].copy_from_slice(&b[..take]);
-        self.clipboard_len = take;
+        for b in self.clipboard.iter_mut() {
+            *b = core::hint::black_box(0u8);
+        }
+        self.clipboard.clear();
+        self.clipboard.extend_from_slice(&text.as_bytes()[..take]);
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1).max(1);
     }
 
@@ -5569,7 +5467,7 @@ impl LiberateDesktopShell {
                     focused_app,
                     Some(SystemAppId::TextViewer | SystemAppId::Files | SystemAppId::Terminal)
                 );
-                let can_paste = focused_app == Some(SystemAppId::Terminal) && self.clipboard_len > 0;
+                let can_paste = focused_app == Some(SystemAppId::Terminal) && !self.clipboard.is_empty();
                 let can_clear = focused_app == Some(SystemAppId::Terminal);
                 out.push(MenuSubItem::with_state(
                     Self::CMD_EDIT_COPY,
@@ -5593,7 +5491,7 @@ impl LiberateDesktopShell {
                     can_clear,
                     false,
                 ));
-                let clip_lbl = if self.clipboard_len == 0 {
+                let clip_lbl = if self.clipboard.is_empty() {
                     t("剪貼簿：空白", "剪贴板：空", "クリップボード：空", "클립보드: 비어 있음", "Clipboard: Empty")
                 } else {
                     t("剪貼簿：已就緒", "剪贴板：已就绪", "クリップボード：保存済", "클립보드: 준비됨", "Clipboard: Ready")
@@ -5603,7 +5501,7 @@ impl LiberateDesktopShell {
                     clip_lbl,
                     "",
                     false,
-                    self.clipboard_len > 0,
+                    !self.clipboard.is_empty(),
                 ));
             }
             // 2: 檢視 (View)
@@ -5881,7 +5779,7 @@ impl LiberateDesktopShell {
             Self::CMD_FILE_NEW_FOLDER => {
                 if focused.map(|w| w.app) == Some(SystemAppId::Files) {
                     let cwd = self.files_slots[self.active_files_slot].cwd_str();
-                    let next_num = self.files_slots[self.active_files_slot].entry_count + 1;
+                    let next_num = self.files_slots[self.active_files_slot].entries.len() + 1;
                     let mut path = alloc::string::String::from(cwd);
                     if !path.ends_with('/') {
                         path.push('/');
@@ -5896,7 +5794,7 @@ impl LiberateDesktopShell {
             Self::CMD_FILE_NEW_DOC => {
                 if focused.map(|w| w.app) == Some(SystemAppId::Files) {
                     let cwd = self.files_slots[self.active_files_slot].cwd_str();
-                    let next_num = self.files_slots[self.active_files_slot].entry_count + 1;
+                    let next_num = self.files_slots[self.active_files_slot].entries.len() + 1;
                     let mut path = alloc::string::String::from(cwd);
                     if !path.ends_with('/') {
                         path.push('/');
@@ -5939,7 +5837,7 @@ impl LiberateDesktopShell {
                     Some(SystemAppId::Files) => {
                         let fi = self.active_files_slot;
                         let copied = if let Some(sel) = self.files_slots[fi].selected_idx {
-                            if sel < self.files_slots[fi].entry_count {
+                            if sel < self.files_slots[fi].entries.len() {
                                 let cwd = self.files_slots[fi].cwd_str();
                                 let name = self.files_slots[fi].entries[sel].name_str();
                                 let mut s = alloc::string::String::from(cwd);
@@ -5970,7 +5868,7 @@ impl LiberateDesktopShell {
                 dirty.mark_full();
             }
             Self::CMD_EDIT_PASTE => {
-                if focused.map(|w| w.app) == Some(SystemAppId::Terminal) && self.clipboard_len > 0 {
+                if focused.map(|w| w.app) == Some(SystemAppId::Terminal) && !self.clipboard.is_empty() {
                     let clip = alloc::string::String::from(self.clipboard_str());
                     let ti = self.active_term_slot;
                     let _ = self.terminals[ti].paste_str(&clip);
@@ -7266,7 +7164,7 @@ impl LiberateDesktopShell {
                                             }
                                         }
                                         StartMenuItemKind::ManualExternal(eslot) => {
-                                            if eslot < MAX_EXTERNAL_APPS && self.external_apps[eslot].active {
+                                            if eslot < self.external_apps.len() && self.external_apps[eslot].active {
                                                 let (eb, el) = AppRegistryEntry::copy_str_buf::<64>(
                                                     "/apps/bin/sandbox-canvas.elf",
                                                 );
@@ -8377,7 +8275,6 @@ impl LiberateDesktopShell {
                 }
             }
         }
-        let clip_len = self.clipboard_len.min(self.clipboard_buf.len());
         let snap = ParkedDesktopWorkspace {
             windows: saved_windows,
             z_order: saved_z,
@@ -8388,7 +8285,7 @@ impl LiberateDesktopShell {
             active_files_slot: self.active_files_slot,
             viewers: self.viewers.clone(),
             active_viewer_slot: self.active_viewer_slot,
-            clipboard_data: self.clipboard_buf[..clip_len].to_vec(),
+            clipboard_data: self.clipboard.clone(),
         };
         let saved_next_wid = self.next_window_id;
         let kill_wids = self.reset_session_for_user_switch(next_home_dir, dirty);
@@ -8423,12 +8320,13 @@ impl LiberateDesktopShell {
             self.active_viewer_slot = snap.active_viewer_slot.min(self.viewers.len() - 1);
         }
 
-        for b in self.clipboard_buf.iter_mut() {
+        for b in self.clipboard.iter_mut() {
             *b = core::hint::black_box(0u8);
         }
-        let clen = snap.clipboard_data.len().min(self.clipboard_buf.len());
-        self.clipboard_buf[..clen].copy_from_slice(&snap.clipboard_data[..clen]);
-        self.clipboard_len = clen;
+        self.clipboard.clear();
+        let cap = self.quota_budget().clipboard_max_bytes;
+        let clen = snap.clipboard_data.len().min(cap);
+        self.clipboard.extend_from_slice(&snap.clipboard_data[..clen]);
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
         snap.scrub();
         dirty.mark_full();
@@ -8481,11 +8379,11 @@ impl LiberateDesktopShell {
         self.security_ui.close_account_modal();
 
         // 2) 安全清零剪貼簿，嚴防跨帳戶資訊洩漏
-        for b in self.clipboard_buf.iter_mut() {
+        for b in self.clipboard.iter_mut() {
             *b = core::hint::black_box(0u8);
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        self.clipboard_len = 0;
+        self.clipboard.clear();
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
 
         // 3) 清除沙盒 IPC 佇列與畫布槽
@@ -10504,16 +10402,11 @@ impl LiberateDesktopShell {
                         let _ = (bx, by, btn_w);
                         let f_idx = instance_slot.min(self.files_slots.len() - 1);
                         let finst = &self.files_slots[f_idx];
-                        let mut views = [ExplorerEntryView {
-                            name: "",
-                            kind: ExplorerItemKind::Document,
-                            size_bytes: 0,
-                        }; MAX_TERM_VFS_ENTRIES];
-                        let cnt = self.build_files_entry_views_for(f_idx, &mut views);
+                        let views = self.build_files_entry_views_for(f_idx);
                         let model = ExplorerModel {
                             locale: loc,
                             cwd: finst.cwd_str(),
-                            entries: &views[..cnt],
+                            entries: &views,
                             selected_idx: finst.selected_idx,
                             preview_text: finst.preview_str(),
                             view_mode: finst.view_mode,
@@ -10569,61 +10462,61 @@ impl LiberateDesktopShell {
                             let max_total_rows = (inner_h / row_step).max(1) as usize;
                             let term_inst = &self.terminals[instance_slot.min(self.terminals.len() - 1)];
 
-                            // 1) 先將當前提示符與輸入列按視窗寬度自動折行（確保長指令與游標永遠可見）
+                            // 1) 先將當前提示符與輸入列動態折行（確保任意長度指令與游標永遠可見）
                             let prompt_prefix = term_inst.prompt_prefix();
                             let prefix_w = measure_mono_text_width(prompt_prefix, 1);
                             let input_s = term_inst.display_input_str();
                             let first_in_w = inner_w.saturating_sub(prefix_w).max(16);
-                            let mut in_ranges = [(0u16, 0u16); 16];
-                            let mut in_count =
-                                wrap_mono_text_ranges(input_s, first_in_w, inner_w, &mut in_ranges);
-                            if in_count > 0 && in_count < in_ranges.len() {
-                                let (ls, le) = in_ranges[in_count - 1];
-                                let last_seg = &input_s[ls as usize..le as usize];
-                                let last_x = if in_count == 1 { px + prefix_w } else { px };
+                            let mut in_ranges =
+                                wrap_mono_text_ranges_vec(input_s, first_in_w, inner_w);
+                            if let Some(&(ls, le)) = in_ranges.last() {
+                                let last_seg = &input_s[ls..le];
+                                let last_x = if in_ranges.len() == 1 { px + prefix_w } else { px };
                                 if last_x + measure_mono_text_width(last_seg, 1) + 12 > px + inner_w {
-                                    let end_pos = input_s.len() as u16;
-                                    in_ranges[in_count] = (end_pos, end_pos);
-                                    in_count += 1;
+                                    in_ranges.push((input_s.len(), input_s.len()));
                                 }
                             }
-                            let vis_in_start = in_count.saturating_sub(max_total_rows);
-                            let vis_in_rows = in_count.saturating_sub(vis_in_start);
+                            let in_count = in_ranges.len();
+                            let scroll_back = term_inst.scroll_back_rows();
+                            let (vis_in_start, vis_in_rows) = if scroll_back > 0 {
+                                (in_count, 0usize)
+                            } else {
+                                let s = in_count.saturating_sub(max_total_rows);
+                                (s, in_count.saturating_sub(s))
+                            };
                             let max_hist_rows = max_total_rows.saturating_sub(vis_in_rows);
 
-                            // 2) 將歷史輸出逐行按視窗寬度自動折行，透過固定環形緩衝取最末可視列
-                            let mut hist_ring = [(0u8, 0u16, 0u16); 96];
-                            let mut ring_head = 0usize;
-                            let mut ring_len = 0usize;
+                            // 2) 由尾向頭反向折行，僅需處理 (max_hist_rows + scroll_back) 列，支援 8192+ 行零卡頓
+                            let need_rows = max_hist_rows.saturating_add(scroll_back);
+                            let mut rev_rows: Vec<(usize, usize, usize)> =
+                                Vec::with_capacity(need_rows.min(512));
                             let total = term_inst.line_count();
-                            let mut tmp_ranges = [(0u16, 0u16); 16];
-                            for line_idx in 0..total {
+                            let mut line_idx = total;
+                            while line_idx > 0 && rev_rows.len() < need_rows {
+                                line_idx -= 1;
                                 if let Some(line) = term_inst.line(line_idx) {
-                                    let n_seg = wrap_mono_text_ranges(
+                                    let segs = wrap_mono_text_ranges_vec(
                                         line.as_str(),
                                         inner_w,
                                         inner_w,
-                                        &mut tmp_ranges,
                                     );
-                                    for &(s, e) in &tmp_ranges[..n_seg] {
-                                        let item = (line_idx as u8, s, e);
-                                        if ring_len < hist_ring.len() {
-                                            hist_ring[(ring_head + ring_len) % hist_ring.len()] = item;
-                                            ring_len += 1;
-                                        } else {
-                                            hist_ring[ring_head] = item;
-                                            ring_head = (ring_head + 1) % hist_ring.len();
+                                    for &(s, e) in segs.iter().rev() {
+                                        rev_rows.push((line_idx, s, e));
+                                        if rev_rows.len() >= need_rows {
+                                            break;
                                         }
                                     }
                                 }
                             }
+                            rev_rows.reverse();
 
-                            let vis_hist = ring_len.min(max_hist_rows);
-                            let hist_skip = ring_len.saturating_sub(vis_hist);
-                            for row_i in 0..vis_hist {
-                                let (line_idx, s, e) =
-                                    hist_ring[(ring_head + hist_skip + row_i) % hist_ring.len()];
-                                if let Some(line) = term_inst.line(line_idx as usize) {
+                            let max_sb = rev_rows.len().saturating_sub(max_hist_rows);
+                            let eff_sb = scroll_back.min(max_sb);
+                            let hist_end = rev_rows.len().saturating_sub(eff_sb);
+                            let hist_start = hist_end.saturating_sub(max_hist_rows);
+                            let vis_hist = hist_end.saturating_sub(hist_start);
+                            for (row_i, &(lidx, s, e)) in rev_rows[hist_start..hist_end].iter().enumerate() {
+                                if let Some(line) = term_inst.line(lidx) {
                                     let fg = match line.tone {
                                         TermLineTone::Normal => LiberatePalette::PURE_WHITE,
                                         TermLineTone::Prompt => LiberatePalette::SECONDARY,
@@ -10631,7 +10524,7 @@ impl LiberateDesktopShell {
                                         TermLineTone::Muted => LiberatePalette::SURFACE_MIST,
                                         TermLineTone::Error => LiberatePalette::ALERT_CRIMSON,
                                     };
-                                    let seg = &line.as_str()[s as usize..e as usize];
+                                    let seg = &line.as_str()[s..e];
                                     let ly = term_box.y + 8 + (row_i as u32) * row_step;
                                     if !seg.is_empty() {
                                         scene.text_mono_rgba(
@@ -10644,12 +10537,29 @@ impl LiberateDesktopShell {
                                     }
                                 }
                             }
+                            if eff_sb > 0 {
+                                let badge_w = 52u32;
+                                let bx_sb = term_box.right().saturating_sub(badge_w + 8);
+                                let by_sb = term_box.y + 6;
+                                scene.rounded_rect(
+                                    Rect::new(bx_sb, by_sb, badge_w, 16),
+                                    4,
+                                    RgbaColor::rgba(0x3B, 0x33, 0x6A, ba(215)),
+                                );
+                                scene.text_mono_rgba(
+                                    bx_sb + 6,
+                                    by_sb + 1,
+                                    1,
+                                    "SCROLL",
+                                    RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
+                                );
+                            }
 
-                            // 3) 繪製自動折行後的輸入列與即時游標
+                            // 3) 繪製自動折行後的輸入列與即時游標（回看歷史時隱藏輸入列）
                             for (offset_i, in_row_idx) in (vis_in_start..in_count).enumerate() {
                                 let ry = term_box.y + 8 + ((vis_hist + offset_i) as u32) * row_step;
                                 let (s, e) = in_ranges[in_row_idx];
-                                let seg = &input_s[s as usize..e as usize];
+                                let seg = &input_s[s..e];
                                 let text_x = if in_row_idx == 0 {
                                     scene.text_mono_rgba(
                                         px,
@@ -10800,7 +10710,7 @@ impl LiberateDesktopShell {
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
                             );
                             let vinst = &self.viewers[instance_slot.min(self.viewers.len() - 1)];
-                            let vpath = if vinst.path_len > 0 {
+                            let vpath = if !vinst.path.is_empty() {
                                 vinst.path_str()
                             } else {
                                 "(untitled)"
@@ -13397,18 +13307,13 @@ mod tests {
         let win_r = shell.open_files_window_rect().expect("Files window open");
 
         let (sidebar_rect, list_btn_rect, new_doc_btn_rect) = {
-            let mut views = [ExplorerEntryView {
-                name: "",
-                kind: ExplorerItemKind::Document,
-                size_bytes: 0,
-            }; MAX_TERM_VFS_ENTRIES];
-            let cnt = shell.build_files_entry_views(&mut views);
+            let views = shell.build_files_entry_views();
             let layout = build_explorer_layout(
                 win_r,
                 &ExplorerModel {
                     locale: shell.language_profile().written,
                     cwd: shell.vfs_cwd_str(),
-                    entries: &views[..cnt],
+                    entries: &views,
                     selected_idx: shell.vfs_selected_index(),
                     preview_text: shell.vfs_preview_str(),
                     view_mode: shell.files_view_mode(),
@@ -14539,5 +14444,53 @@ name.en-US=Arch Paint
             pos += seg.len();
         }
         assert_eq!(&reconstructed[..pos], sample.as_bytes());
+    }
+
+    #[test]
+    fn verify_step27a1_shell_dynamic_files_clipboard_ext_apps_and_terminal_scrollback() {
+        let surface = DisplaySurfaceInfo::desktop_default(1280, 800, 32);
+        let modalities = InputModalityMask::POINTER.union(InputModalityMask::HW_KEYBOARD);
+        let mut shell = LiberateDesktopShell::new(surface, modalities);
+        let mut dirty = DirtyRegionSet::new(1280, 800);
+
+        let many: Vec<VfsEntrySnapshot> = (0..80usize)
+            .map(|i| {
+                let nm = alloc::format!("file-{:03}-with-a-fairly-long-name.txt", i);
+                VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, (i * 100) as u32, &nm)
+            })
+            .collect();
+        shell.apply_vfs_dir_result("/Users/kenny/Documents", &many, 1, &mut dirty);
+        assert_eq!(shell.vfs_entries_slice().len(), 80);
+        assert_eq!(shell.vfs_entries_slice()[79].name_str(), "file-079-with-a-fairly-long-name.txt");
+
+        let big_preview = "P".repeat(32 * 1024);
+        shell.apply_vfs_file_result("/Users/kenny/big.txt", big_preview.as_bytes(), 2, &mut dirty);
+        assert_eq!(shell.vfs_preview_str().len(), 32 * 1024);
+
+        for i in 0..30u16 {
+            let nm = alloc::format!("ExternalApp-{:02}-CrossPlatform", i);
+            assert!(shell.register_installed_app(
+                1000 + i,
+                AppPersonalityOrigin::NativeLiberate,
+                &nm,
+                &mut dirty,
+            ));
+        }
+        assert_eq!(shell.installed_external_app_count(), 30);
+        assert_eq!(shell.start_sorted_standalone_ext_indices().len(), 30);
+
+        let big_clip = "CLIP-".repeat(12_000);
+        shell.set_clipboard(&big_clip);
+        assert_eq!(shell.clipboard_str().len(), big_clip.len());
+
+        let _ = shell.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        for i in 0..320usize {
+            let mut l = TermLine::with_tone(TermLineTone::Normal);
+            let _ = core::fmt::Write::write_fmt(&mut l, format_args!("row-{:03}-{}", i, "Z".repeat(90)));
+            shell.terminal_mut_push_line(l);
+        }
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        shell.build_scene(&mut scene);
+        assert!(shell.terminal().line_count() >= 320);
     }
 }

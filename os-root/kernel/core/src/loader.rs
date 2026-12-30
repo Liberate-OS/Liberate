@@ -1,6 +1,8 @@
 // kernel/core/src/loader.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 use crate::cowfs::CowObjectStore;
 use crate::crypto::{blake3_hash, zeroize_bytes};
 use crate::cspace::{CSpace, CapHandle};
@@ -148,7 +150,7 @@ impl LoaderPolicy {
             allow_untrusted_zone: false,
             allow_zero_page: false,
             pie_base: DEFAULT_PIE_BASE,
-            user_space_limit: DEFAULT_USER_SPACE_LIMIT,
+            user_space_limit: crate::usermode::user_space_limit_for_mode(H::mmu_mode()),
         }
     }
 }
@@ -1723,16 +1725,13 @@ pub struct LoadedProcessImage {
     pub uses_jit_arena: bool,
     pub mapped_segment_pages: usize,
     pub payload_frame_count: usize,
-    pub payload_frames: [PhysAddr; MAX_IMAGE_PAYLOAD_FRAMES],
+    pub payload_frames: alloc::vec::Vec<PhysAddr>,
 }
 
 impl LoadedProcessImage {
     fn track_frame(&mut self, paddr: PhysAddr) -> Result<(), LoaderError> {
-        if self.payload_frame_count >= MAX_IMAGE_PAYLOAD_FRAMES {
-            return Err(LoaderError::PayloadFrameLimitExceeded);
-        }
-        self.payload_frames[self.payload_frame_count] = paddr;
-        self.payload_frame_count += 1;
+        self.payload_frames.push(paddr);
+        self.payload_frame_count = self.payload_frames.len();
         Ok(())
     }
 
@@ -1756,12 +1755,10 @@ impl LoadedProcessImage {
     /// 清零並歸還所有為此映像配置之資料／程式碼／堆疊／雙 TLS／JIT 實體頁至 PMM
     pub fn reclaim_payload_frames<H: ArchHal, A: FrameAllocator>(&mut self, alloc: &mut A) -> usize {
         let mut freed = 0usize;
-        for i in 0..self.payload_frame_count {
-            let p = self.payload_frames[i];
+        for p in self.payload_frames.drain(..) {
             if p != 0 {
                 let _ = H::with_phys_frame_mut(p, 12, |buf| zeroize_bytes(buf));
                 alloc.free_frame_4k(p);
-                self.payload_frames[i] = 0;
                 freed += 1;
             }
         }
@@ -1988,7 +1985,7 @@ pub fn materialize_vfs_executable<H: ArchHal, A: FrameAllocator>(
         uses_jit_arena: false,
         mapped_segment_pages: 0,
         payload_frame_count: 0,
-        payload_frames: [0; MAX_IMAGE_PAYLOAD_FRAMES],
+        payload_frames: alloc::vec::Vec::new(),
     };
 
     let src_cap =

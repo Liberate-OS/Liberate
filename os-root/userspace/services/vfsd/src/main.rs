@@ -28,15 +28,17 @@ use liberate_sdk::{
     VFS_RPC_ERR_LBP_PAYLOAD_TOO_LARGE, VFS_RPC_ERR_LBP_PROTECTED_SYS, VFS_RPC_ERR_LBP_TRUNCATED,
     VFS_RPC_ERR_LBP_UNSUPPORTED_VER, VFS_RPC_ERR_NAME_TOO_LONG, VFS_RPC_ERR_NOT_A_DIR,
     VFS_RPC_ERR_NOT_FOUND, VFS_RPC_ERR_NOT_MOUNTED, VFS_RPC_ERR_NO_SPACE, VFS_RPC_OK,
-    VFS_WIRE_DIR_ENTRY_BYTES, VFS_WIRE_INSTALLED_PKG_BYTES,
+    VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END, VFS_WIRE_DIR_ENTRY_BYTES,
+    VFS_WIRE_INSTALLED_PKG_BYTES, VFS_WIRE_MAX_NAME_BYTES,
 };
 use services_vfs_server::{
     DirEntry, InstalledPackageInfo, LbfsBlockDevice, LbfsError, LbfsVolume, LbpError, VolumeStats,
-    MAX_INODES, SECTOR_SIZE,
+    SECTOR_SIZE,
 };
 
 const LBP_INSTALL_SCRATCH_BYTES: usize = 131_072;
 const MAX_PKG_LIST_SCRATCH: usize = 32;
+const MAX_DIR_SCRATCH: usize = 128;
 const DEFAULT_FALLBACK_UNIX_SECS: u64 = 1_797_200_000;
 
 /// 非零 `.data` 區段標記（確保產生標準三段式 W^X PT_LOAD：RX .text / R .rodata / RW .data+.bss）
@@ -83,15 +85,20 @@ fn map_lbp_err(e: LbpError) -> i32 {
 }
 
 fn dir_entry_to_wire(d: &DirEntry) -> VfsWireDirEntry {
+    let mut name = [0u8; VFS_WIRE_MAX_NAME_BYTES];
+    let n = (d.name_len as usize)
+        .min(VFS_WIRE_MAX_NAME_BYTES)
+        .min(d.name.len());
+    name[..n].copy_from_slice(&d.name[..n]);
     VfsWireDirEntry {
         id: d.id,
         parent_id: d.parent_id,
         kind: d.kind as u8,
         flags: d.flags,
-        name_len: d.name_len,
+        name_len: n as u8,
         size_bytes: d.size_bytes,
         mtime_secs: d.mtime_secs,
-        name: d.name,
+        name,
     }
 }
 
@@ -251,7 +258,7 @@ pub struct VfsDaemonState {
     cached_capacity_sectors: u64,
     requests_served: u32,
     auto_remounts: u32,
-    dir_scratch: [DirEntry; MAX_INODES],
+    dir_scratch: [DirEntry; MAX_DIR_SCRATCH],
     pkg_scratch: [InstalledPackageInfo; MAX_PKG_LIST_SCRATCH],
     lbp_scratch: [u8; LBP_INSTALL_SCRATCH_BYTES],
 }
@@ -263,7 +270,7 @@ impl VfsDaemonState {
             cached_capacity_sectors: 0,
             requests_served: 0,
             auto_remounts: 0,
-            dir_scratch: [DirEntry::empty(); MAX_INODES],
+            dir_scratch: [DirEntry::empty(); MAX_DIR_SCRATCH],
             pkg_scratch: [InstalledPackageInfo::empty(); MAX_PKG_LIST_SCRATCH],
             lbp_scratch: [0u8; LBP_INSTALL_SCRATCH_BYTES],
         }
@@ -366,22 +373,34 @@ impl LiberateHeadlessService for VfsDaemonState {
             },
             VfsRpcOp::ListDir => match self.ensure_mounted(shm, now_s) {
                 Ok(()) => match req.path_str() {
-                    Some(path) => match self.vol.list_dir(path, &mut self.dir_scratch) {
-                        Ok(cnt) => {
-                            let max_fit = USER_VFS_RPC_MAX_DATA / VFS_WIRE_DIR_ENTRY_BYTES;
-                            let n = cnt.min(max_fit);
-                            let (_, data_win) = shm.rpc_header_and_data_mut();
-                            for (i, entry) in self.dir_scratch[..n].iter().enumerate() {
-                                let off = i * VFS_WIRE_DIR_ENTRY_BYTES;
-                                let _ = dir_entry_to_wire(entry)
-                                    .encode(&mut data_win[off..off + VFS_WIRE_DIR_ENTRY_BYTES]);
+                    Some(path) => {
+                        let start_idx = req.offset as usize;
+                        let max_fit = (USER_VFS_RPC_MAX_DATA / VFS_WIRE_DIR_ENTRY_BYTES)
+                            .min(self.dir_scratch.len());
+                        let req_lim = if req.max_out_len == 0 {
+                            max_fit
+                        } else {
+                            (req.max_out_len as usize).min(max_fit)
+                        };
+                        match self
+                            .vol
+                            .list_dir_page(path, start_idx, &mut self.dir_scratch[..req_lim])
+                        {
+                            Ok((n, total)) => {
+                                let (_, data_win) = shm.rpc_header_and_data_mut();
+                                for (i, entry) in self.dir_scratch[..n].iter().enumerate() {
+                                    let off = i * VFS_WIRE_DIR_ENTRY_BYTES;
+                                    let _ = dir_entry_to_wire(entry)
+                                        .encode(&mut data_win[off..off + VFS_WIRE_DIR_ENTRY_BYTES]);
+                                }
+                                resp.result_u32 = n as u32;
+                                resp.max_out_len = total as u32;
+                                resp.data_len = (n * VFS_WIRE_DIR_ENTRY_BYTES) as u32;
+                                fill_header_stats(&mut resp, self.vol.stats());
                             }
-                            resp.result_u32 = n as u32;
-                            resp.data_len = (n * VFS_WIRE_DIR_ENTRY_BYTES) as u32;
-                            fill_header_stats(&mut resp, self.vol.stats());
+                            Err(e) => resp.status = map_lbfs_err(e),
                         }
-                        Err(e) => resp.status = map_lbfs_err(e),
-                    },
+                    }
                     None => resp.status = VFS_RPC_ERR_INVALID_PATH,
                 },
                 Err(code) => resp.status = code,
@@ -449,13 +468,52 @@ impl LiberateHeadlessService for VfsDaemonState {
                                 &mut blk,
                                 path,
                                 &self.lbp_scratch[..in_len],
-                                req.flags as u8,
+                                (req.flags & 0xFF) as u8,
                                 now_s,
                             );
                             self.cached_capacity_sectors = blk.capacity_sectors();
                             match res {
                                 Ok(ino) => {
                                     resp.result_u32 = ino as u32;
+                                    fill_header_stats(&mut resp, self.vol.stats());
+                                }
+                                Err(e) => resp.status = map_lbfs_err(e),
+                            }
+                        }
+                    }
+                    None => resp.status = VFS_RPC_ERR_INVALID_PATH,
+                },
+                Err(code) => resp.status = code,
+            },
+            VfsRpcOp::WriteFileRange => match self.ensure_mounted(shm, now_s) {
+                Ok(()) => match req.path_str() {
+                    Some(path) => {
+                        let in_len = (req.data_len as usize).min(USER_VFS_RPC_MAX_DATA);
+                        if in_len > self.lbp_scratch.len() {
+                            resp.status = VFS_RPC_ERR_FILE_TOO_LARGE;
+                        } else {
+                            self.lbp_scratch[..in_len].copy_from_slice(
+                                &shm.rpc_bytes()[USER_VFS_RPC_HEADER_BYTES
+                                    ..USER_VFS_RPC_HEADER_BYTES + in_len],
+                            );
+                            let inode_flags = (req.flags & 0xFF) as u8;
+                            let truncate_end =
+                                (req.flags & VFS_RPC_WRITE_FLAG_TRUNCATE_AT_END) != 0;
+                            let mut blk = IpcBlockDevice::new(shm, self.cached_capacity_sectors);
+                            let res = self.vol.write_file_range_with_flags(
+                                &mut blk,
+                                path,
+                                req.offset as usize,
+                                &self.lbp_scratch[..in_len],
+                                inode_flags,
+                                truncate_end,
+                                now_s,
+                            );
+                            self.cached_capacity_sectors = blk.capacity_sectors();
+                            match res {
+                                Ok((ino, final_sz)) => {
+                                    resp.result_u32 = ino as u32;
+                                    resp.max_out_len = final_sz;
                                     fill_header_stats(&mut resp, self.vol.stats());
                                 }
                                 Err(e) => resp.status = map_lbfs_err(e),
