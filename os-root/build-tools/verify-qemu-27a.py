@@ -86,7 +86,6 @@ WATCH_PATTERNS = (
     "[KMSD-SELF-HEAL]",
     "[VIRTIO-BUS]",
     "[NET-TERM]",
-    "[HEX-PREEMPT]",
     "sandbox spawn err",
     "PANIC",
     "panic",

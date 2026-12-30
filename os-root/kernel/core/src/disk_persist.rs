@@ -111,6 +111,8 @@ pub struct PersistedSystemRecord {
     pub boot_fail_streak: u8,
     /// 階段 26A 預留：連續 3 次啟動失敗後設為 true，供階段 26C 開機自動切換 Recovery 模式
     pub pending_recovery_boot: bool,
+    /// 階段 X4-C2：設定中心與個人化外觀 16-byte 持久化快照（向後相容存放於 wire[170..186]）
+    pub x4_settings_blob: [u8; 16],
 }
 
 impl Default for PersistedSystemRecord {
@@ -146,6 +148,7 @@ impl PersistedSystemRecord {
             taskbar_order_len: DEFAULT_TASKBAR_ORDER_LEN,
             boot_fail_streak: 0,
             pending_recovery_boot: false,
+            x4_settings_blob: services_desktop_shell::settings_hub::DEFAULT_PERSISTED_SETTINGS_BLOB,
         }
     }
 
@@ -296,6 +299,7 @@ impl PersistedSystemRecord {
         out[167] = self.boot_fail_streak;
         out[168] = self.pending_recovery_boot as u8;
         out[169] = 0xA6; // Stage 26A recovery-contract magic
+        out[170..186].copy_from_slice(&self.x4_settings_blob);
     }
 
     fn decode_wire(raw: &[u8]) -> Self {
@@ -392,6 +396,15 @@ impl PersistedSystemRecord {
                 0
             },
             pending_recovery_boot: raw.len() >= 170 && raw[169] == 0xA6 && raw[168] != 0,
+            x4_settings_blob: if raw.len() >= 186
+                && raw[170] == services_desktop_shell::settings_hub::X4_SETTINGS_BLOB_MAGIC
+            {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(&raw[170..186]);
+                b
+            } else {
+                services_desktop_shell::settings_hub::DEFAULT_PERSISTED_SETTINGS_BLOB
+            },
         }
     }
 }
@@ -1154,4 +1167,23 @@ mod tests {
         assert_eq!(dec_v1.taskbar_order, DEFAULT_TASKBAR_ORDER);
     }
 
+
+    #[test]
+    fn verify_x4c2_disk_persist_x4_settings_blob_roundtrip() {
+        let mut rec = PersistedSystemRecord::new_defaults();
+        rec.x4_settings_blob = [
+            services_desktop_shell::settings_hub::X4_SETTINGS_BLOB_MAGIC,
+            0x53, 0xEC, 0x77, 0x84, 0xCC, 0xF3, 0xEB,
+            0xDB, 0xCB, 0x39, 0xB5, 0xAC, 0x24, 0x35, 0x45,
+        ];
+        let pid = [0x42u8; 16];
+        let sealed = rec.seal_user_profile_bytes(&DEFAULT_DISK_VOLUME_KEY, &pid);
+        let unsealed = PersistedSystemRecord::unseal_user_profile_bytes(
+            &sealed,
+            &DEFAULT_DISK_VOLUME_KEY,
+            &pid,
+        )
+        .expect("unseal must succeed");
+        assert_eq!(unsealed.x4_settings_blob, rec.x4_settings_blob);
+    }
 }

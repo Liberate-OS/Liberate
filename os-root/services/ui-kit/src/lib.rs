@@ -150,6 +150,11 @@ pub struct UiMotionBank {
     pressed_slot: Option<WidgetSlotId>,
     pointer_x: i32,
     pointer_y: i32,
+    leave_slot: Option<WidgetSlotId>,
+    leave_pull_x: Spring1D,
+    leave_pull_y: Spring1D,
+    leave_focus_x: i16,
+    leave_focus_y: i16,
     slots: Vec<SlotMotion>,
 }
 
@@ -174,6 +179,11 @@ impl UiMotionBank {
             pressed_slot: None,
             pointer_x: 0,
             pointer_y: 0,
+            leave_slot: None,
+            leave_pull_x: Spring1D::new_custom(0, 440, 20),
+            leave_pull_y: Spring1D::new_custom(0, 440, 20),
+            leave_focus_x: 0,
+            leave_focus_y: 0,
             slots: Vec::new(),
         }
     }
@@ -268,6 +278,30 @@ impl UiMotionBank {
         self.pointer_x = x;
         self.pointer_y = y;
         self.hovered_slot = hits.hit_test(x, y).map(|h| h.slot);
+        if let Some(ps) = prev_hover {
+            if self.hovered_slot != Some(ps) {
+                if let Some(entry) = hits.entry_for_slot(ps) {
+                    let r = entry.rect;
+                    if !r.is_empty() {
+                        let cx = (r.x as i32) + (r.w as i32) / 2;
+                        let cy = (r.y as i32) + (r.h as i32) / 2;
+                        let hw = ((r.w as i32) / 2).max(1);
+                        let hh = ((r.h as i32) / 2).max(1);
+                        let nx_q8 = (((x - cx) * 256) / hw).clamp(-256, 256);
+                        let ny_q8 = (((y - cy) * 256) / hh).clamp(-256, 256);
+                        let fx = x.clamp(r.x as i32, r.right().saturating_sub(1) as i32);
+                        let fy = y.clamp(r.y as i32, r.bottom().saturating_sub(1) as i32);
+                        self.leave_slot = Some(ps);
+                        self.leave_focus_x = fx.clamp(-16_000, 16_000) as i16;
+                        self.leave_focus_y = fy.clamp(-16_000, 16_000) as i16;
+                        self.leave_pull_x.snap_to(0);
+                        self.leave_pull_y.snap_to(0);
+                        self.leave_pull_x.add_impulse_px((nx_q8 * 165) / 256);
+                        self.leave_pull_y.add_impulse_px((ny_q8 * 135) / 256);
+                    }
+                }
+            }
+        }
         if let Some(hs) = self.hovered_slot {
             self.ensure_slot(hs.index());
         }
@@ -299,6 +333,9 @@ impl UiMotionBank {
             self.nav_pill_spring.snap_to(self.nav_pill_spring.target_px());
             self.seg_pill_spring.snap_to(self.seg_pill_spring.target_px());
             self.drawer_spring.snap_to(self.drawer_spring.target_px());
+            self.leave_pull_x.snap_to(0);
+            self.leave_pull_y.snap_to(0);
+            self.leave_slot = None;
             self.pane_elapsed_ms = self.pane_duration_ms;
             if let Some(hs) = self.hovered_slot {
                 self.ensure_slot(hs.index());
@@ -327,6 +364,15 @@ impl UiMotionBank {
         if !self.drawer_spring.is_settled() {
             self.drawer_spring.step_ms(dt);
             active = true;
+        }
+        if !self.leave_pull_x.is_settled() || !self.leave_pull_y.is_settled() {
+            self.leave_pull_x.step_ms(dt);
+            self.leave_pull_y.step_ms(dt);
+            if self.leave_pull_x.is_settled() && self.leave_pull_y.is_settled() {
+                self.leave_slot = None;
+            } else {
+                active = true;
+            }
         }
         if self.pane_elapsed_ms < self.pane_duration_ms {
             self.pane_elapsed_ms = self
@@ -380,6 +426,8 @@ impl UiMotionBank {
         if !self.nav_pill_spring.is_settled()
             || !self.seg_pill_spring.is_settled()
             || !self.drawer_spring.is_settled()
+            || !self.leave_pull_x.is_settled()
+            || !self.leave_pull_y.is_settled()
             || self.pane_elapsed_ms < self.pane_duration_ms
         {
             return true;
@@ -416,7 +464,10 @@ impl UiMotionBank {
         let Some(&sm) = self.slots.get(slot.index()) else {
             return JellyParams::IDENTITY;
         };
-        if sm.hover_permille == 0 && sm.press_permille == 0 {
+        let leaving_this = vfx.hover_jelly
+            && self.leave_slot == Some(slot)
+            && (!self.leave_pull_x.is_settled() || !self.leave_pull_y.is_settled());
+        if sm.hover_permille == 0 && sm.press_permille == 0 && !leaving_this {
             return JellyParams::IDENTITY;
         }
         if !vfx.hover_jelly && sm.press_permille == 0 {
@@ -424,34 +475,28 @@ impl UiMotionBank {
         }
 
         let hover_lift = if vfx.hover_jelly {
-            ((28u32 * (sm.hover_permille as u32)) / 1000) as i32
+            ((22u32 * (sm.hover_permille as u32)) / 1000) as i32
         } else {
             0
         };
-        let press_dip = ((52u32 * (sm.press_permille as u32)) / 1000) as i32;
-        let scale = (1000 + hover_lift - press_dip).clamp(935, 1045) as u16;
+        let press_dip = ((44u32 * (sm.press_permille as u32)) / 1000) as i32;
+        let scale = (1000 + hover_lift - press_dip).clamp(940, 1030) as u16;
 
-        if !vfx.hover_jelly {
+        if !leaving_this {
             return JellyParams {
                 scale_permille: scale,
                 ..JellyParams::IDENTITY
             };
         }
 
-        let cx = (rect.x as i32) + (rect.w as i32) / 2;
-        let cy = (rect.y as i32) + (rect.h as i32) / 2;
-        let dx = (self.pointer_x - cx).clamp(-48, 48);
-        let dy = (self.pointer_y - cy).clamp(-48, 48);
-        let hp = sm.hover_permille as i32;
-
         JellyParams {
             scale_permille: scale,
-            shift_x: ((dx * 2 * hp) / 48_000) as i16,
-            shift_y: ((dy * 2 * hp) / 48_000) as i16,
-            pull_x: ((dx * 3 * hp) / 48_000) as i16,
-            pull_y: ((dy * 3 * hp) / 48_000) as i16,
-            focus_x: self.pointer_x.clamp(-16_000, 16_000) as i16,
-            focus_y: self.pointer_y.clamp(-16_000, 16_000) as i16,
+            shift_x: 0,
+            shift_y: 0,
+            pull_x: self.leave_pull_x.position_px().clamp(-6, 6) as i16,
+            pull_y: self.leave_pull_y.position_px().clamp(-5, 5) as i16,
+            focus_x: self.leave_focus_x,
+            focus_y: self.leave_focus_y,
         }
     }
 }
@@ -569,7 +614,7 @@ pub fn draw_glass_surface(
     }
 
     scene.jelly_rounded_rect(rect, radius, fill, jelly);
-    scene.rounded_border(rect, radius, 1, border);
+    scene.jelly_rounded_border(rect, radius, 1, border, jelly);
 }
 
 // ============================================================================
@@ -609,6 +654,7 @@ pub enum ExplorerAction {
     CreateFolder,
     CreateDocument,
     DeleteSelected,
+    EjectCurrentVolume,
 }
 
 pub struct ExplorerModel<'a, 'm> {
@@ -618,6 +664,7 @@ pub struct ExplorerModel<'a, 'm> {
     pub selected_idx: Option<usize>,
     pub preview_text: &'a str,
     pub view_mode: ExplorerViewMode,
+    pub scroll_offset: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -626,7 +673,7 @@ struct PlaceSpec {
     icon: UiIconKind,
 }
 
-const PLACES: [PlaceSpec; 5] = [
+const PLACES: [PlaceSpec; 6] = [
     PlaceSpec {
         path: "/home",
         icon: UiIconKind::HomeGlyph,
@@ -647,7 +694,32 @@ const PLACES: [PlaceSpec; 5] = [
         path: "/",
         icon: UiIconKind::HardDrive,
     },
+    PlaceSpec {
+        path: "/Volumes",
+        icon: UiIconKind::HardDrive,
+    },
 ];
+
+#[inline]
+const fn place_widget_slot(pi: usize) -> WidgetSlotId {
+    if pi < 5 {
+        WidgetSlotId(pi as u8)
+    } else {
+        WidgetSlotId(250)
+    }
+}
+
+const EJECT_WIDGET_SLOT: WidgetSlotId = WidgetSlotId(251);
+
+fn localized_eject_label(locale: LocaleId) -> &'static str {
+    match locale {
+        LocaleId::ZhHk => "安全退出",
+        LocaleId::ZhCn => "安全弹出",
+        LocaleId::JaJp => "取り出す",
+        LocaleId::KoKr => "안전 제거",
+        LocaleId::EnUs => "Eject Media",
+    }
+}
 
 pub fn localized_place_name(locale: LocaleId, place_idx: usize) -> &'static str {
     match (place_idx, locale) {
@@ -674,6 +746,12 @@ pub fn localized_place_name(locale: LocaleId, place_idx: usize) -> &'static str 
         (3, LocaleId::EnUs) => "Workspace",
         (3, LocaleId::JaJp) => "ワークスペース",
         (3, LocaleId::KoKr) => "작업 공간",
+
+        (5, LocaleId::ZhHk) => "可移除媒體",
+        (5, LocaleId::ZhCn) => "可移动媒体",
+        (5, LocaleId::EnUs) => "Removable",
+        (5, LocaleId::JaJp) => "リムーバブル",
+        (5, LocaleId::KoKr) => "이동식 미디어",
 
         (_, LocaleId::ZhHk) => "本機磁碟",
         (_, LocaleId::ZhCn) => "本机磁盘",
@@ -785,7 +863,8 @@ const EMPTY_CRUMB: BreadcrumbSegment<'static> = BreadcrumbSegment {
 
 pub struct ExplorerLayout<'a> {
     pub sidebar_rect: Rect,
-    place_rects: [Rect; 5],
+    place_rects: [Rect; 6],
+    pub eject_btn_rect: Rect,
     pub active_place_idx: usize,
     pub up_btn_rect: Rect,
     pub can_go_up: bool,
@@ -801,11 +880,16 @@ pub struct ExplorerLayout<'a> {
     pub canvas_rect: Rect,
     pub item_rects: Vec<Rect>,
     pub visible_items: usize,
+    pub first_visible_idx: usize,
+    pub max_scroll_rows: usize,
     pub drawer_rect: Rect,
     pub hits: UiHitMap<ExplorerAction>,
 }
 
 fn match_active_place(cwd: &str) -> usize {
+    if cwd == "/Volumes" || (cwd.starts_with("/Volumes/") && cwd.as_bytes().get(8) == Some(&b'/')) {
+        return 5;
+    }
     let mut idx = 0usize;
     while idx < 4 {
         let p = PLACES[idx].path;
@@ -827,7 +911,7 @@ fn parse_breadcrumbs<'a>(
     let mut raw: Vec<(Option<UiIconKind>, &'a str, u16)> = Vec::new();
 
     let place_idx = match_active_place(cwd);
-    if place_idx < 4 {
+    if place_idx != 4 {
         let base_p = PLACES[place_idx].path;
         raw.push((
             Some(PLACES[place_idx].icon),
@@ -921,9 +1005,9 @@ pub fn build_explorer_layout<'a>(
     let sidebar_rect = Rect::new(win_rect.x + pad, body_y, side_w, body_h);
     let active_place_idx = match_active_place(model.cwd);
 
-    let mut place_rects = [Rect::EMPTY; 5];
+    let mut place_rects = [Rect::EMPTY; 6];
     let mut pi = 0usize;
-    while pi < 5 {
+    while pi < PLACES.len() {
         let pr = Rect::new(
             sidebar_rect.x + 6,
             sidebar_rect.y + 8 + (pi as u32) * 32,
@@ -933,7 +1017,7 @@ pub fn build_explorer_layout<'a>(
         if pr.bottom() <= sidebar_rect.bottom().saturating_sub(6) {
             place_rects[pi] = pr;
             hits.push(
-                WidgetSlotId(pi as u8),
+                place_widget_slot(pi),
                 pr,
                 ExplorerAction::NavigatePlace(pi as u8),
                 true,
@@ -941,6 +1025,22 @@ pub fn build_explorer_layout<'a>(
         }
         pi += 1;
     }
+
+    let in_mounted_sub = model.cwd.starts_with("/Volumes/") && model.cwd.len() > 9;
+    let sel_in_volumes_root = model.cwd == "/Volumes"
+        && model.selected_idx.map(|i| i < model.entries.len()).unwrap_or(false);
+    let eject_btn_rect = if (in_mounted_sub || sel_in_volumes_root) && sidebar_rect.h >= 242 {
+        let eb = Rect::new(
+            sidebar_rect.x + 6,
+            sidebar_rect.bottom().saturating_sub(34),
+            sidebar_rect.w.saturating_sub(12),
+            26,
+        );
+        hits.push(EJECT_WIDGET_SLOT, eb, ExplorerAction::EjectCurrentVolume, true);
+        eb
+    } else {
+        Rect::EMPTY
+    };
 
     // 頂部 Zorin Headerbar：左返回／上一層圖示、中麵包屑、右檢視切換與動作圖示
     let main_x = sidebar_rect.right() + 10;
@@ -1035,17 +1135,31 @@ pub fn build_explorer_layout<'a>(
     let mut item_rects: Vec<Rect> = Vec::new();
     let max_entries = model.entries.len();
 
+    let first_visible_idx: usize;
+    let max_scroll_rows: usize;
+
     match model.view_mode {
         ExplorerViewMode::Grid => {
             let gap = 8u32;
             let cols = ((canvas_rect.w + gap) / 98).clamp(2, 16);
             let card_w = (canvas_rect.w.saturating_sub((cols - 1) * gap) / cols).max(74);
             let card_h = 74u32;
+            let cols_u = cols as usize;
+            let total_rows = if max_entries == 0 {
+                0
+            } else {
+                (max_entries + cols_u - 1) / cols_u
+            };
+            let vis_rows = ((canvas_rect.h + gap) / (card_h + gap)).max(1) as usize;
+            max_scroll_rows = total_rows.saturating_sub(vis_rows);
+            let eff_row = model.scroll_offset.min(max_scroll_rows);
+            first_visible_idx = eff_row.saturating_mul(cols_u).min(max_entries);
 
-            let mut idx = 0usize;
+            let mut idx = first_visible_idx;
             while idx < max_entries {
-                let col = (idx as u32) % cols;
-                let row = (idx as u32) / cols;
+                let rel = idx - first_visible_idx;
+                let col = (rel as u32) % cols;
+                let row = (rel as u32) / cols;
                 let cx = canvas_rect.x + col * (card_w + gap);
                 let cy = canvas_rect.y + row * (card_h + gap);
                 let cr = Rect::new(cx, cy, card_w, card_h);
@@ -1054,7 +1168,7 @@ pub fn build_explorer_layout<'a>(
                 }
                 item_rects.push(cr);
                 hits.push(
-                    WidgetSlotId((16 + idx).min(255) as u8),
+                    WidgetSlotId((16 + rel).min(255) as u8),
                     cr,
                     ExplorerAction::ClickEntry(idx),
                     true,
@@ -1065,16 +1179,22 @@ pub fn build_explorer_layout<'a>(
         ExplorerViewMode::List => {
             let row_h = 28u32;
             let gap = 5u32;
-            let mut idx = 0usize;
+            let row_step = row_h + gap;
+            let vis_rows = ((canvas_rect.h + gap) / row_step).max(1) as usize;
+            max_scroll_rows = max_entries.saturating_sub(vis_rows);
+            first_visible_idx = model.scroll_offset.min(max_scroll_rows);
+
+            let mut idx = first_visible_idx;
             while idx < max_entries {
-                let ry = canvas_rect.y + (idx as u32) * (row_h + gap);
+                let rel = idx - first_visible_idx;
+                let ry = canvas_rect.y + (rel as u32) * row_step;
                 let rr = Rect::new(canvas_rect.x, ry, canvas_rect.w, row_h);
                 if rr.bottom() > canvas_rect.bottom() {
                     break;
                 }
                 item_rects.push(rr);
                 hits.push(
-                    WidgetSlotId((16 + idx).min(255) as u8),
+                    WidgetSlotId((16 + rel).min(255) as u8),
                     rr,
                     ExplorerAction::ClickEntry(idx),
                     true,
@@ -1088,6 +1208,7 @@ pub fn build_explorer_layout<'a>(
     ExplorerLayout {
         sidebar_rect,
         place_rects,
+        eject_btn_rect,
         active_place_idx,
         up_btn_rect,
         can_go_up,
@@ -1103,6 +1224,8 @@ pub fn build_explorer_layout<'a>(
         canvas_rect,
         item_rects,
         visible_items,
+        first_visible_idx,
+        max_scroll_rows,
         drawer_rect,
         hits,
     }
@@ -1225,10 +1348,10 @@ pub fn render_explorer<'a>(
     );
 
     let mut pi = 0usize;
-    while pi < 5 {
+    while pi < PLACES.len() {
         let pr = layout.place_rects[pi];
         if !pr.is_empty() {
-            let slot = WidgetSlotId(pi as u8);
+            let slot = place_widget_slot(pi);
             let hov = motion.hover_permille(slot);
             if pi != layout.active_place_idx && hov > 0 {
                 let jelly = motion.jelly_for(slot, pr, theme.vfx);
@@ -1266,6 +1389,30 @@ pub fn render_explorer<'a>(
             );
         }
         pi += 1;
+    }
+
+    if !layout.eject_btn_rect.is_empty() {
+        let er = layout.eject_btn_rect;
+        let hov = motion.hover_permille(EJECT_WIDGET_SLOT);
+        let jelly = motion.jelly_for(EJECT_WIDGET_SLOT, er, theme.vfx);
+        draw_glass_surface(
+            scene,
+            er,
+            8,
+            GlassSurfaceKind::DangerPill,
+            hov,
+            jelly,
+            theme,
+        );
+        let elbl = truncate_str_to_px(localized_eject_label(model.locale), er.w.saturating_sub(14), 1);
+        let tw = measure_text_width(elbl, 1);
+        scene.text_rgba(
+            er.x + er.w.saturating_sub(tw) / 2,
+            er.y + 5,
+            1,
+            elbl,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, theme.body_alpha),
+        );
     }
 
     // 2. 頂部 Zorin 導覽列（上一層向量箭咀 ＋ 可點擊麵包屑 ＋ 檢視切換與動作圖示）
@@ -1449,6 +1596,10 @@ pub fn render_explorer<'a>(
     } else {
         let mut idx = 0usize;
         while idx < layout.visible_items {
+            let entry_idx = layout.first_visible_idx + idx;
+            if entry_idx >= model.entries.len() {
+                break;
+            }
             let base_r = layout.item_rects[idx];
             let r = Rect::new(
                 base_r.x,
@@ -1456,9 +1607,9 @@ pub fn render_explorer<'a>(
                 base_r.w,
                 base_r.h,
             );
-            let ent = model.entries[idx];
+            let ent = model.entries[entry_idx];
             let slot = WidgetSlotId((16 + idx).min(255) as u8);
-            let is_sel = model.selected_idx == Some(idx);
+            let is_sel = model.selected_idx == Some(entry_idx);
             let hov = motion.hover_permille(slot);
             let jelly = motion.jelly_for(slot, base_r, pane_theme.vfx);
             let surf = if is_sel {
@@ -1687,6 +1838,7 @@ mod tests {
             selected_idx: Some(2),
             preview_text: "Liberate LBFSv1 content",
             view_mode: ExplorerViewMode::Grid,
+            scroll_offset: 0,
         };
         let mut motion = UiMotionBank::new();
         let vfx = VisualEffectsConfig::core_solo_full();
@@ -1785,6 +1937,7 @@ mod tests {
             selected_idx: Some(2),
             preview_text: "Hello Liquid Glass",
             view_mode: ExplorerViewMode::List,
+            scroll_offset: 0,
         };
         let mut motion = UiMotionBank::new();
         let layout = build_explorer_layout(win, &model, 30);
@@ -1829,6 +1982,7 @@ mod tests {
             selected_idx: None,
             preview_text: "",
             view_mode: ExplorerViewMode::Grid,
+            scroll_offset: 0,
         };
         let big_win = Rect::new(0, 0, 1280, 960);
         let layout = build_explorer_layout(big_win, &model, 30);
@@ -1841,5 +1995,77 @@ mod tests {
             hit.map(|h| h.action),
             Some(ExplorerAction::ClickEntry(layout.visible_items - 1))
         );
+    }
+
+    #[test]
+    fn verify_explorer_scroll_offset_grid_and_list() {
+        let entries: Vec<ExplorerEntryView<'_>> = (0..30)
+            .map(|i| ExplorerEntryView {
+                name: if i < 10 { "item_a.txt" } else { "item_b.txt" },
+                kind: ExplorerItemKind::Document,
+                size_bytes: i as u32,
+            })
+            .collect();
+        let win = Rect::new(20, 20, 420, 240);
+
+        let grid_model = ExplorerModel {
+            locale: LocaleId::EnUs,
+            cwd: "/home",
+            entries: &entries,
+            selected_idx: None,
+            preview_text: "",
+            view_mode: ExplorerViewMode::Grid,
+            scroll_offset: 2,
+        };
+        let gl = build_explorer_layout(win, &grid_model, 30);
+        assert!(gl.max_scroll_rows > 0);
+        assert!(gl.first_visible_idx > 0);
+        let first_r = gl.item_rects[0];
+        let hit = gl
+            .hits
+            .hit_test((first_r.x + 8) as i32, (first_r.y + 8) as i32)
+            .expect("hit offset grid item");
+        assert_eq!(hit.action, ExplorerAction::ClickEntry(gl.first_visible_idx));
+
+        let list_model = ExplorerModel {
+            scroll_offset: 999,
+            view_mode: ExplorerViewMode::List,
+            ..grid_model
+        };
+        let ll = build_explorer_layout(win, &list_model, 30);
+        assert_eq!(ll.first_visible_idx, ll.max_scroll_rows);
+        assert!(ll.visible_items > 0);
+    }
+
+    #[test]
+    fn verify_x3d2_explorer_volumes_place_and_eject_hit() {
+        let entries = [ExplorerEntryView {
+            name: "AUTOEXEC.BAT",
+            kind: ExplorerItemKind::Document,
+            size_bytes: 64,
+        }];
+        let model = ExplorerModel {
+            locale: LocaleId::ZhHk,
+            cwd: "/Volumes/FloppyA",
+            entries: &entries,
+            selected_idx: None,
+            preview_text: "",
+            view_mode: ExplorerViewMode::Grid,
+            scroll_offset: 0,
+        };
+        let win = Rect::new(40, 40, 620, 420);
+        let motion = UiMotionBank::new();
+        assert_eq!(place_path_for(5), "/Volumes");
+        let layout = build_explorer_layout(win, &model, 30);
+        assert_eq!(layout.active_place_idx, 5);
+        assert!(!layout.eject_btn_rect.is_empty());
+        let hit = hit_test_explorer(
+            win,
+            &model,
+            &motion,
+            (layout.eject_btn_rect.x + 12) as i32,
+            (layout.eject_btn_rect.y + 10) as i32,
+        );
+        assert_eq!(hit, Some(ExplorerAction::EjectCurrentVolume));
     }
 }

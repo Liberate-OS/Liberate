@@ -217,6 +217,9 @@ pub fn authorize_cred_vfs_path(cred: &SessionCred, raw_path: &str, write: bool) 
     if path == "/tmp" || path.starts_with("/tmp/") {
         return true;
     }
+    if path == "/Volumes" || path.starts_with("/Volumes/") {
+        return role != AccountRole::Guest || !write;
+    }
     if path == "/Users" {
         return !write;
     }

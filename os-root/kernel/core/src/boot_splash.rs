@@ -169,7 +169,7 @@ pub fn build_xp_boot_splash_scene(scene: &mut SceneBuilder<'_>, w: u32, h: u32, 
             "Copyright (C) HKERX",
             RgbaColor::rgba(0x74, 0x78, 0x8A, 0xFF),
         );
-        let kernel_lbl = "LB Kernel";
+        let kernel_lbl = "LB Kernel v0.1.27";
         let kw = estimate_text_px(kernel_lbl, 1);
         scene.text_rgba(
             w.saturating_sub(kw + 28),
@@ -226,6 +226,16 @@ pub fn render_xp_boot_splash_frame<H: ArchHal>(step: u32, full_screen: bool) -> 
     scene
         .present_dirty_with_cache(&dirty, &mut sink, &mut cache)
         .is_ok()
+}
+
+/// 載入期間即時推進開機畫面（依真實初始化階段映射至進度槽拍點，不阻塞空等）
+#[inline(never)]
+pub fn advance_xp_boot_splash_stage<H: ArchHal>(stage_step: u32, full_screen: bool) {
+    if BOOT_F8_RECOVERY_REQUESTED.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = poll_f8_during_boot_splash::<H>();
+    let _ = render_xp_boot_splash_frame::<H>(stage_step, full_screen);
 }
 
 /// 進入桌面主迴圈前播放經典逐格跳動進度動畫（95ms／格，完整走過一輪 19 拍約 1.8 秒）

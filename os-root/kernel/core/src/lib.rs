@@ -170,7 +170,10 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     let mut out = CoreConsole::<H>::new();
     let _ = writeln!(
         out,
-        "\n[KERNEL] Microkernel v0.1 booting on arch: {} (proto={}, bus={:?})",
+        "\n[KERNEL] Liberate {} | {} {} booting on arch: {} (proto={}, bus={:?})",
+        abi::branding::OS_VERSION,
+        abi::branding::KERNEL_NAME,
+        abi::branding::KERNEL_VERSION,
         H::arch_name(),
         handoff.protocol.label(),
         handoff.io_bus_hint
@@ -494,7 +497,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                             srep.two_in_one_gap_px,
                             srep.overlay_lock_blocked_input
                         );
-                        let _ = boot_splash::render_xp_boot_splash_frame::<H>(2, true);
+                        boot_splash::advance_xp_boot_splash_stage::<H>(2, true);
                     }
                     Err(e) => {
                         let _ = writeln!(out, "[SHELL-INIT] FAILED: {}", e);
@@ -565,6 +568,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
                 let _ = kernel_hal::rtc_power::init_hardware_rtc_mmio::<H, _>(|| crate::vmm::FrameAllocator::alloc_frame_4k(&mut pmm_alloc));
                 drop(pmm_alloc);
                 pmm::install_global_pmm(pmm);
+                boot_splash::advance_xp_boot_splash_stage::<H>(4, false);
             }
             Err(e) => {
                 let _ = writeln!(out, "[PMM] Init FAILED: {:?}", e);
@@ -623,6 +627,7 @@ pub fn kernel_bootstrap_once<H: ArchHal>(handoff: &BootHandOff<'_>) {
     } else {
         H::debug_write_str("[RTC-CLOCK] INFO | No hardware RTC detected, using monotonic clock\n");
     }
+    boot_splash::advance_xp_boot_splash_stage::<H>(6, false);
     H::debug_write_str("[READY] Trap vectors, 17 syscalls & PMM initialized.\n");
 }
 

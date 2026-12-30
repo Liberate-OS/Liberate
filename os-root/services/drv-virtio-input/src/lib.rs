@@ -16,6 +16,8 @@ pub const EV_ABS: u16 = 0x03;
 pub const SYN_REPORT: u16 = 0x00;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 
@@ -210,6 +212,30 @@ impl VirtioInputDriver {
                 } else if ev.code == REL_Y && delta != 0 {
                     self.cursor_y = (self.cursor_y + delta).clamp(0, (self.screen_h - 1) as i32);
                     self.pending_move = true;
+                } else if (ev.code == REL_WHEEL || ev.code == REL_HWHEEL) && delta != 0 {
+                    if self.pending_move {
+                        self.pending_move = false;
+                        push_msg(
+                            out,
+                            out_len,
+                            InputEventMsg::PointerMove {
+                                x: self.cursor_x,
+                                y: self.cursor_y,
+                            },
+                        );
+                    }
+                    let d = delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    let (delta_x, delta_y) = if ev.code == REL_HWHEEL { (d, 0) } else { (0, d) };
+                    push_msg(
+                        out,
+                        out_len,
+                        InputEventMsg::PointerWheel {
+                            delta_x,
+                            delta_y,
+                            x: self.cursor_x,
+                            y: self.cursor_y,
+                        },
+                    );
                 }
             }
             EV_SYN if ev.code == SYN_REPORT => {
@@ -436,5 +462,22 @@ mod tests {
         assert_eq!(out[1], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x02, pressed: true });
         assert_eq!(out[4], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x02, pressed: true });
         assert_eq!(out[6], InputEventMsg::KeyInput { keycode: 46, modifiers: 0x00, pressed: true });
+    }
+
+    #[test]
+    fn verify_mouse_wheel_rel_events() {
+        let mut drv = VirtioInputDriver::new(1024, 768);
+        drv.set_cursor_pos(300, 240);
+        let mut out = [InputEventMsg::PointerMove { x: 0, y: 0 }; 8];
+        let mut len = 0usize;
+
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_REL, code: REL_WHEEL, value: 1 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_REL, code: REL_WHEEL, value: (-2i32) as u32 }, &mut out, &mut len);
+        drv.process_raw_event(VirtioInputEvent { event_type: EV_REL, code: REL_HWHEEL, value: 1 }, &mut out, &mut len);
+
+        assert_eq!(len, 3);
+        assert_eq!(out[0], InputEventMsg::PointerWheel { delta_x: 0, delta_y: 1, x: 300, y: 240 });
+        assert_eq!(out[1], InputEventMsg::PointerWheel { delta_x: 0, delta_y: -2, x: 300, y: 240 });
+        assert_eq!(out[2], InputEventMsg::PointerWheel { delta_x: 1, delta_y: 0, x: 300, y: 240 });
     }
 }

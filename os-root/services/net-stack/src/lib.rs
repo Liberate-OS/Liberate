@@ -21,6 +21,8 @@ pub mod dhcp;
 pub mod tcp;
 pub mod http;
 pub mod tls13;
+pub mod ppp;
+pub mod irda;
 
 pub use dhcp::{
     encode_dhcp_request, parse_dhcp_reply, DhcpError, DhcpLease, ParsedDhcpReply,

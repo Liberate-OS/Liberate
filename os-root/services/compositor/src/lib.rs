@@ -179,6 +179,13 @@ impl Spring1D {
         self.target_q16 = (target_px as i64) * (Q16_ONE as i64);
     }
 
+    /// 注入瞬間速度脈衝（px/s），供滑鼠離開按鈕時觸發一次果凍回彈拉伸
+    #[inline]
+    pub fn add_impulse_px(&mut self, vel_px_per_sec: i32) {
+        let delta_q = (vel_px_per_sec as i64) * (Q16_ONE as i64);
+        self.vel_q16 = self.vel_q16.saturating_add(delta_q);
+    }
+
     #[inline]
     pub const fn position_px(&self) -> i32 {
         ((self.pos_q16 + 32_768) >> 16) as i32
@@ -263,6 +270,49 @@ impl JellyParams {
             (self.shift_x as i32) + ((self.pull_x as i32) / 3),
             (self.shift_y as i32) + ((self.pull_y as i32) / 3),
         )
+    }
+
+    /// 計算按鈕套用當前果凍縮放與微偏移後之實際命中矩形（對齊繪製與熱區）
+    #[inline]
+    pub const fn transform_rect(&self, rect: Rect) -> Rect {
+        if rect.w == 0 || rect.h == 0 || self.is_identity() {
+            return rect;
+        }
+        let nw_raw = (((rect.w as u32) * (self.scale_permille as u32) + 500) / 1000) as i32;
+        let nh_raw = (((rect.h as u32) * (self.scale_permille as u32) + 500) / 1000) as i32;
+        let nw = if nw_raw < 4 { 4 } else { nw_raw };
+        let nh = if nh_raw < 4 { 4 } else { nh_raw };
+        let dw = nw - (rect.w as i32);
+        let dh = nh - (rect.h as i32);
+        let mut x0 = (rect.x as i32) - dw / 2 + (self.shift_x as i32);
+        let mut y0 = (rect.y as i32) - dh / 2 + (self.shift_y as i32);
+        let mut w_out = nw;
+        let mut h_out = nh;
+        let px = self.pull_x as i32;
+        let py = self.pull_y as i32;
+        if px > 0 {
+            w_out += px / 2;
+        } else if px < 0 {
+            let ext = (-px) / 2;
+            x0 -= ext;
+            w_out += ext;
+        }
+        if py > 0 {
+            h_out += py / 2;
+        } else if py < 0 {
+            let ext = (-py) / 2;
+            y0 -= ext;
+            h_out += ext;
+        }
+        if x0 < 0 {
+            w_out = if w_out + x0 > 1 { w_out + x0 } else { 1 };
+            x0 = 0;
+        }
+        if y0 < 0 {
+            h_out = if h_out + y0 > 1 { h_out + y0 } else { 1 };
+            y0 = 0;
+        }
+        Rect::new(x0 as u32, y0 as u32, w_out as u32, h_out as u32)
     }
 
     /// 同步縮放並偏移按鈕內部向量圖示，令圖示與果凍底框渾然一體
@@ -404,7 +454,13 @@ impl JellySlot {
         };
         let out_dist = dx_out.max(dy_out);
 
-        if out_dist >= Self::PROXIMITY_PX {
+        let cx = rx0 + (rect.w as i32) / 2;
+        let cy = ry0 + (rect.h as i32) / 2;
+        let hw = ((rect.w as i32) / 2).max(1);
+        let hh = ((rect.h as i32) / 2).max(1);
+
+        // 僅在滑鼠位於按鈕內部時維持克制微放大（無靠近磁吸拉長，防止鄰近按鈕重疊）
+        if out_dist > 0 {
             let was_engaged = self.engaged;
             self.engaged = false;
             self.scale_spring.set_target(1000);
@@ -412,48 +468,42 @@ impl JellySlot {
             self.shift_y_spring.set_target(0);
             self.pull_x_spring.set_target(0);
             self.pull_y_spring.set_target(0);
-            return was_engaged || !self.scale_spring.is_settled() || !self.pull_x_spring.is_settled();
+            if was_engaged {
+                // 由按鈕移出一刻觸發朝移出方向之彈性果凍拉伸回彈
+                let fx = mx.clamp(rx0, rx1.saturating_sub(1));
+                let fy = my.clamp(ry0, ry1.saturating_sub(1));
+                self.focus_x = fx.clamp(-16_000, 16_000) as i16;
+                self.focus_y = fy.clamp(-16_000, 16_000) as i16;
+                let nx_q8 = (((mx - cx) * 256) / hw).clamp(-256, 256);
+                let ny_q8 = (((my - cy) * 256) / hh).clamp(-256, 256);
+                self.pull_x_spring.snap_to(0);
+                self.pull_y_spring.snap_to(0);
+                self.pull_x_spring.add_impulse_px((nx_q8 * 175) / 256);
+                self.pull_y_spring.add_impulse_px((ny_q8 * 145) / 256);
+                self.shift_x_spring.add_impulse_px((nx_q8 * 32) / 256);
+                self.shift_y_spring.add_impulse_px((ny_q8 * 28) / 256);
+                return true;
+            }
+            return self.is_active_or_settling();
         }
 
         self.engaged = true;
         self.focus_x = mx.clamp(-16_000, 16_000) as i16;
         self.focus_y = my.clamp(-16_000, 16_000) as i16;
 
-        // 接近度權重 (0..=256)：位於按鈕內部為 256，外部 14px 磁吸圈內平滑遞增
-        let prox_q8 = ((Self::PROXIMITY_PX - out_dist) * 256) / Self::PROXIMITY_PX;
         let max_dim = rect.w.max(rect.h);
         let max_scale_boost: i32 = if max_dim <= 64 {
-            88 // 小圖示／圓鈕放大 ~8.8%
+            48 // 小圖示／圓鈕放大 ~4.8%，保留安全間距避免重疊
         } else if max_dim <= 190 {
-            56 // 中型膠囊按鈕放大 ~5.6%
+            34 // 中型膠囊按鈕放大 ~3.4%
         } else {
-            24 // 寬幅設定列放大 ~2.4%
+            16 // 寬幅設定列放大 ~1.6%
         };
-        let inside_bonus = if out_dist == 0 { 256 } else { (prox_q8 * 3) / 4 };
-        self.scale_spring
-            .set_target(1000 + ((max_scale_boost * inside_bonus) >> 8));
-
-        let cx = rx0 + (rect.w as i32) / 2;
-        let cy = ry0 + (rect.h as i32) / 2;
-        let hw = ((rect.w as i32) / 2).max(1);
-        let hh = ((rect.h as i32) / 2).max(1);
-
-        // 正規化中心偏移 (-340..=340；|n| ≈ 256 代表正處於按鈕邊緣，此時果凍拉扯感最強)
-        let nx_q8 = (((mx - cx) * 256) / hw).clamp(-340, 340);
-        let ny_q8 = (((my - cy) * 256) / hh).clamp(-340, 340);
-
-        let shift_x = ((((nx_q8 * 3) / 256) * prox_q8) + 128) >> 8;
-        let shift_y = ((((ny_q8 * 3) / 256) * prox_q8) + 128) >> 8;
-        self.shift_x_spring.set_target(shift_x);
-        self.shift_y_spring.set_target(shift_y);
-
-        // 二次邊緣親和力曲線：中心處接近 0，愈貼近四邊與外圍磁吸圈拉扯愈明顯（最高 ±6px）
-        let edge_x_q8 = (nx_q8 * nx_q8.abs()) >> 8;
-        let edge_y_q8 = (ny_q8 * ny_q8.abs()) >> 8;
-        let pull_x = ((((edge_x_q8 * 6) / 256) * prox_q8) / 256).clamp(-7, 7);
-        let pull_y = ((((edge_y_q8 * 5) / 256) * prox_q8) / 256).clamp(-6, 6);
-        self.pull_x_spring.set_target(pull_x);
-        self.pull_y_spring.set_target(pull_y);
+        self.scale_spring.set_target(1000 + max_scale_boost);
+        self.shift_x_spring.set_target(0);
+        self.shift_y_spring.set_target(0);
+        self.pull_x_spring.set_target(0);
+        self.pull_y_spring.set_target(0);
         true
     }
 
@@ -1172,6 +1222,10 @@ impl ClipSpan {
     };
 }
 
+/// 供局部捲動視口（如系統設定內頁）暫存並還原外層視窗遮擋裁剪狀態之句柄
+#[derive(Copy, Clone, Debug)]
+pub struct SavedClip(ClipSpan);
+
 #[derive(Copy, Clone, Debug)]
 struct SceneCmdEntry<'a> {
     cmd: DrawCmd<'a>,
@@ -1179,10 +1233,118 @@ struct SceneCmdEntry<'a> {
     clip: ClipSpan,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DisplayColorFilter {
+    None = 0,
+    Grayscale = 1,
+    Protanopia = 2,
+    Deuteranopia = 3,
+    Tritanopia = 4,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DisplayPostFx {
+    pub color_filter: DisplayColorFilter,
+    pub invert_colors: bool,
+    pub high_contrast: bool,
+    pub zoom_permille: u16,
+    pub zoom_focus_x: u32,
+    pub zoom_focus_y: u32,
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+}
+
+impl DisplayPostFx {
+    pub const IDENTITY: Self = Self {
+        color_filter: DisplayColorFilter::None,
+        invert_colors: false,
+        high_contrast: false,
+        zoom_permille: 1000,
+        zoom_focus_x: 0,
+        zoom_focus_y: 0,
+        viewport_w: 0,
+        viewport_h: 0,
+    };
+
+    #[inline]
+    pub const fn is_color_identity(&self) -> bool {
+        matches!(self.color_filter, DisplayColorFilter::None)
+            && !self.invert_colors
+            && !self.high_contrast
+    }
+
+    #[inline]
+    pub const fn is_zoom_active(&self) -> bool {
+        self.zoom_permille > 1000 && self.viewport_w >= 16 && self.viewport_h >= 16
+    }
+
+    #[inline]
+    pub const fn is_identity(&self) -> bool {
+        self.is_color_identity() && !self.is_zoom_active()
+    }
+}
+
+#[inline]
+pub fn apply_display_color_fx(px: RgbColor, fx: &DisplayPostFx) -> RgbColor {
+    let mut r = px.r as i32;
+    let mut g = px.g as i32;
+    let mut b = px.b as i32;
+
+    match fx.color_filter {
+        DisplayColorFilter::None => {}
+        DisplayColorFilter::Grayscale => {
+            let lum = (r * 2126 + g * 7152 + b * 722) / 10000;
+            r = lum;
+            g = lum;
+            b = lum;
+        }
+        DisplayColorFilter::Protanopia => {
+            let nr = (567 * r + 433 * g) / 1000;
+            let ng = (558 * r + 442 * g) / 1000;
+            let nb = (242 * g + 758 * b) / 1000;
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+        DisplayColorFilter::Deuteranopia => {
+            let nr = (625 * r + 375 * g) / 1000;
+            let ng = (700 * r + 300 * g) / 1000;
+            let nb = (300 * g + 700 * b) / 1000;
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+        DisplayColorFilter::Tritanopia => {
+            let nr = (950 * r + 50 * g) / 1000;
+            let ng = (433 * g + 567 * b) / 1000;
+            let nb = (475 * g + 525 * b) / 1000;
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+    }
+
+    if fx.high_contrast {
+        r = (128 + ((r - 128) * 3) / 2).clamp(0, 255);
+        g = (128 + ((g - 128) * 3) / 2).clamp(0, 255);
+        b = (128 + ((b - 128) * 3) / 2).clamp(0, 255);
+    }
+
+    if fx.invert_colors {
+        r = 255 - r;
+        g = 255 - g;
+        b = 255 - b;
+    }
+
+    RgbColor::rgb(r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8)
+}
+
 pub struct SceneBuilder<'a> {
     bg_color: RgbColor,
     viewport_cull: Option<Rect>,
     active_clip: ClipSpan,
+    post_fx: DisplayPostFx,
     cmds: Vec<SceneCmdEntry<'a>>,
     clip_pool: Vec<Rect>,
 }
@@ -1193,6 +1355,7 @@ impl<'a> SceneBuilder<'a> {
             bg_color,
             viewport_cull: None,
             active_clip: ClipSpan::UNCLIPPED,
+            post_fx: DisplayPostFx::IDENTITY,
             cmds: Vec::new(),
             clip_pool: Vec::new(),
         }
@@ -1203,6 +1366,7 @@ impl<'a> SceneBuilder<'a> {
             bg_color,
             viewport_cull: None,
             active_clip: ClipSpan::UNCLIPPED,
+            post_fx: DisplayPostFx::IDENTITY,
             cmds: Vec::with_capacity(cmd_capacity),
             clip_pool: Vec::new(),
         }
@@ -1218,6 +1382,16 @@ impl<'a> SceneBuilder<'a> {
     /// 設定當前幀髒矩形視錐包圍盒：所有與該視錐無交集之繪圖指令將於提交階段直接 O(1) 剔除
     pub fn set_viewport_cull(&mut self, viewport: Option<Rect>) {
         self.viewport_cull = viewport;
+    }
+
+    #[inline]
+    pub fn set_display_post_fx(&mut self, fx: DisplayPostFx) {
+        self.post_fx = fx;
+    }
+
+    #[inline]
+    pub const fn display_post_fx(&self) -> DisplayPostFx {
+        self.post_fx
     }
 
     pub const fn viewport_cull(&self) -> Option<Rect> {
@@ -1259,6 +1433,53 @@ impl<'a> SceneBuilder<'a> {
     #[inline]
     pub fn clear_clip(&mut self) {
         self.active_clip = ClipSpan::UNCLIPPED;
+    }
+
+    /// 將當前裁剪區域與指定子視口 `rect` 取交集（保留上層視窗遮擋剔除，不覆蓋前景視窗）
+    pub fn intersect_clip_rect(&mut self, rect: Rect) -> SavedClip {
+        let prev = self.active_clip;
+        if prev.len == ClipSpan::CULLED_ALL.len {
+            return SavedClip(prev);
+        }
+        if rect.is_empty() {
+            self.active_clip = ClipSpan::CULLED_ALL;
+            return SavedClip(prev);
+        }
+        if prev.len == 0 {
+            self.set_clip_rects(&[rect]);
+            return SavedClip(prev);
+        }
+        let p_start = prev.start as usize;
+        let p_end = p_start.saturating_add(prev.len as usize).min(self.clip_pool.len());
+        let new_start = self.clip_pool.len() as u32;
+        let mut union_b = Rect::EMPTY;
+        let mut added = 0u16;
+        for i in p_start..p_end {
+            let mut clipped = self.clip_pool[i].intersect(rect);
+            if let Some(vp) = self.viewport_cull {
+                clipped = clipped.intersect(vp);
+            }
+            if !clipped.is_empty() && added < u16::MAX - 1 {
+                self.clip_pool.push(clipped);
+                union_b = union_b.union(clipped);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.active_clip = ClipSpan::CULLED_ALL;
+        } else {
+            self.active_clip = ClipSpan {
+                start: new_start,
+                len: added,
+                bounds: union_b,
+            };
+        }
+        SavedClip(prev)
+    }
+
+    #[inline]
+    pub fn restore_clip(&mut self, saved: SavedClip) {
+        self.active_clip = saved.0;
     }
 
     #[inline]
@@ -1536,81 +1757,187 @@ impl<'a> SceneBuilder<'a> {
     ) -> Result<usize, &'static str> {
         let mut strips_written = 0usize;
         let mut strip = [self.bg_color; L1_STRIP_WIDTH];
+        let mut src_strip = [self.bg_color; L1_STRIP_WIDTH];
         let mut drect_candidates: Vec<u32> = Vec::with_capacity(self.cmds.len().min(256));
         let mut active_indices: Vec<u32> = Vec::with_capacity(self.cmds.len().min(256));
+
+        let color_fx = !self.post_fx.is_color_identity();
+        let zoom_active = self.post_fx.is_zoom_active();
+        let (origin_x, origin_y, src_w, src_h, vp_w, vp_h) = if zoom_active {
+            let z = self.post_fx.zoom_permille.clamp(1000, 3000) as u64;
+            let vw = self.post_fx.viewport_w as u64;
+            let vh = self.post_fx.viewport_h as u64;
+            let sw = ((vw * 1000) / z).max(16).min(vw);
+            let sh = ((vh * 1000) / z).max(16).min(vh);
+            let fx = (self.post_fx.zoom_focus_x as u64).min(vw);
+            let fy = (self.post_fx.zoom_focus_y as u64).min(vh);
+            let ox = fx.saturating_sub(sw / 2).min(vw.saturating_sub(sw));
+            let oy = fy.saturating_sub(sh / 2).min(vh.saturating_sub(sh));
+            (ox as u32, oy as u32, sw as u32, sh as u32, vw as u32, vh as u32)
+        } else {
+            (0, 0, 0, 0, 0, 0)
+        };
 
         for drect in dirty.rects() {
             if drect.is_empty() {
                 continue;
             }
-            drect_candidates.clear();
-            for (idx, entry) in self.cmds.iter().enumerate() {
-                if entry.cmd_bounds.intersect(*drect).is_empty() {
+            let (dest_x0, dest_y0, dest_x1, dest_y1, query_rect) = if zoom_active {
+                if drect.x >= vp_w || drect.y >= vp_h {
                     continue;
                 }
-                if entry.clip.len > 0 && entry.clip.bounds.intersect(*drect).is_empty() {
+                let dx1 = drect.right().min(vp_w);
+                let dy1 = drect.bottom().min(vp_h);
+                let qx0 = origin_x + ((drect.x as u64 * src_w as u64) / vp_w as u64) as u32;
+                let qx1 = (origin_x + (((dx1 as u64 * src_w as u64) + vp_w as u64 - 1) / vp_w as u64) as u32)
+                    .max(qx0 + 1);
+                let qy0 = origin_y + ((drect.y as u64 * src_h as u64) / vp_h as u64) as u32;
+                let qy1 = (origin_y + (((dy1 as u64 * src_h as u64) + vp_h as u64 - 1) / vp_h as u64) as u32)
+                    .max(qy0 + 1);
+                (drect.x, drect.y, dx1, dy1, Rect::new(qx0, qy0, qx1 - qx0, qy1 - qy0))
+            } else {
+                (drect.x, drect.y, drect.right(), drect.bottom(), *drect)
+            };
+
+            drect_candidates.clear();
+            for (idx, entry) in self.cmds.iter().enumerate() {
+                if entry.cmd_bounds.intersect(query_rect).is_empty() {
+                    continue;
+                }
+                if entry.clip.len > 0 && entry.clip.bounds.intersect(query_rect).is_empty() {
                     continue;
                 }
                 drect_candidates.push(idx as u32);
             }
 
-            for y in drect.y..drect.bottom() {
+            for y in dest_y0..dest_y1 {
+                let sample_y = if zoom_active {
+                    (origin_y + ((y as u64 * src_h as u64) / vp_h as u64) as u32)
+                        .min(vp_h.saturating_sub(1))
+                } else {
+                    y
+                };
+
                 active_indices.clear();
                 for &cidx in &drect_candidates {
                     let entry = &self.cmds[cidx as usize];
                     let (y0, y1) = entry.cmd.y_span();
-                    if y >= y0 && y < y1 {
+                    if sample_y >= y0 && sample_y < y1 {
                         if entry.clip.len == 0
-                            || (y >= entry.clip.bounds.y && y < entry.clip.bounds.bottom())
+                            || (sample_y >= entry.clip.bounds.y
+                                && sample_y < entry.clip.bounds.bottom())
                         {
                             active_indices.push(cidx);
                         }
                     }
                 }
 
-                let mut sx = drect.x;
-                let x_end = drect.right();
-                while sx < x_end {
-                    let sw = ((x_end - sx) as usize).min(L1_STRIP_WIDTH);
+                let mut sx = dest_x0;
+                while sx < dest_x1 {
+                    let sw = ((dest_x1 - sx) as usize).min(L1_STRIP_WIDTH);
                     let sx_end = sx + (sw as u32);
-                    strip[..sw].fill(self.bg_color);
 
-                    for &cidx in &active_indices {
-                        let entry = &self.cmds[cidx as usize];
-                        if entry.cmd_bounds.right() <= sx || entry.cmd_bounds.x >= sx_end {
-                            continue;
-                        }
-                        if entry.clip.len == 0 {
-                            rasterize_cmd_on_strip(
-                                &entry.cmd,
-                                sx,
-                                sx_end,
-                                y,
-                                &mut strip[..sw],
-                                cache,
-                            );
-                        } else {
-                            let cs = entry.clip.start as usize;
-                            let ce = cs + (entry.clip.len as usize);
-                            for crect in &self.clip_pool[cs..ce] {
-                                if y < crect.y || y >= crect.bottom() {
-                                    continue;
-                                }
-                                let cx0 = sx.max(crect.x);
-                                let cx1 = sx_end.min(crect.right());
-                                if cx0 < cx1 {
-                                    let off0 = (cx0 - sx) as usize;
-                                    let off1 = (cx1 - sx) as usize;
-                                    rasterize_cmd_on_strip(
-                                        &entry.cmd,
-                                        cx0,
-                                        cx1,
-                                        y,
-                                        &mut strip[off0..off1],
-                                        cache,
-                                    );
+                    if !zoom_active {
+                        strip[..sw].fill(self.bg_color);
+                        for &cidx in &active_indices {
+                            let entry = &self.cmds[cidx as usize];
+                            if entry.cmd_bounds.right() <= sx || entry.cmd_bounds.x >= sx_end {
+                                continue;
+                            }
+                            if entry.clip.len == 0 {
+                                rasterize_cmd_on_strip(
+                                    &entry.cmd,
+                                    sx,
+                                    sx_end,
+                                    y,
+                                    &mut strip[..sw],
+                                    cache,
+                                );
+                            } else {
+                                let cs = entry.clip.start as usize;
+                                let ce = cs + (entry.clip.len as usize);
+                                for crect in &self.clip_pool[cs..ce] {
+                                    if y < crect.y || y >= crect.bottom() {
+                                        continue;
+                                    }
+                                    let cx0 = sx.max(crect.x);
+                                    let cx1 = sx_end.min(crect.right());
+                                    if cx0 < cx1 {
+                                        let off0 = (cx0 - sx) as usize;
+                                        let off1 = (cx1 - sx) as usize;
+                                        rasterize_cmd_on_strip(
+                                            &entry.cmd,
+                                            cx0,
+                                            cx1,
+                                            y,
+                                            &mut strip[off0..off1],
+                                            cache,
+                                        );
+                                    }
                                 }
                             }
+                        }
+                    } else {
+                        let src_x0 = origin_x + ((sx as u64 * src_w as u64) / vp_w as u64) as u32;
+                        let src_x1_raw = origin_x
+                            + (((sx_end.saturating_sub(1) as u64 * src_w as u64) / vp_w as u64) as u32)
+                            + 1;
+                        let src_x1 = src_x1_raw
+                            .max(src_x0 + 1)
+                            .min(src_x0 + L1_STRIP_WIDTH as u32);
+                        let src_sw = (src_x1 - src_x0) as usize;
+
+                        src_strip[..src_sw].fill(self.bg_color);
+                        for &cidx in &active_indices {
+                            let entry = &self.cmds[cidx as usize];
+                            if entry.cmd_bounds.right() <= src_x0 || entry.cmd_bounds.x >= src_x1 {
+                                continue;
+                            }
+                            if entry.clip.len == 0 {
+                                rasterize_cmd_on_strip(
+                                    &entry.cmd,
+                                    src_x0,
+                                    src_x1,
+                                    sample_y,
+                                    &mut src_strip[..src_sw],
+                                    cache,
+                                );
+                            } else {
+                                let cs = entry.clip.start as usize;
+                                let ce = cs + (entry.clip.len as usize);
+                                for crect in &self.clip_pool[cs..ce] {
+                                    if sample_y < crect.y || sample_y >= crect.bottom() {
+                                        continue;
+                                    }
+                                    let cx0 = src_x0.max(crect.x);
+                                    let cx1 = src_x1.min(crect.right());
+                                    if cx0 < cx1 {
+                                        let off0 = (cx0 - src_x0) as usize;
+                                        let off1 = (cx1 - src_x0) as usize;
+                                        rasterize_cmd_on_strip(
+                                            &entry.cmd,
+                                            cx0,
+                                            cx1,
+                                            sample_y,
+                                            &mut src_strip[off0..off1],
+                                            cache,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        for i in 0..sw {
+                            let dest_x = sx + (i as u32);
+                            let sample_x = origin_x + ((dest_x as u64 * src_w as u64) / vp_w as u64) as u32;
+                            let idx = sample_x.saturating_sub(src_x0).min((src_sw - 1) as u32) as usize;
+                            strip[i] = src_strip[idx];
+                        }
+                    }
+
+                    if color_fx {
+                        for px in &mut strip[..sw] {
+                            *px = apply_display_color_fx(*px, &self.post_fx);
                         }
                     }
 
@@ -2928,16 +3255,31 @@ mod tests {
         assert_eq!(emb_tier, HardwarePerfTier::EmbeddedMinimal);
         assert!(!emb_vfx.animations && !emb_vfx.translucency);
 
-        // 2. 果凍邊緣拉扯與懸浮放大測試：滑鼠接近按鈕右邊緣 (x=43, y=16) 時，右側中段掃描線明顯向右弧形凸出
+        // 2. 離場果凍拉扯與懸浮放大測試：
+        //    (a) 滑鼠僅靠近按鈕外側 (x=43, y=16) 時不提前拉長或放大
         let btn = Rect::new(16, 8, 24, 16); // x: 16..40, y: 8..24
         let mut slot = JellySlot::new();
-        assert!(slot.update_pointer(btn, 43, 16, true));
+        assert!(!slot.update_pointer(btn, 43, 16, true));
+        assert!(slot.params().is_identity());
+
+        //    (b) 進入按鈕內部 (x=28, y=16) 僅微幅放大，無邊緣拉長位移
+        assert!(slot.update_pointer(btn, 28, 16, true));
         for _ in 0..10 {
+            slot.step_ms(16);
+        }
+        let jp_in = slot.params();
+        assert!(jp_in.scale_permille > 1000);
+        assert_eq!(jp_in.pull_x, 0);
+        assert_eq!(jp_in.pull_y, 0);
+
+        //    (c) 由右邊緣移出至 (x=43, y=16) 才觸發向右果凍彈性拉扯
+        assert!(slot.update_pointer(btn, 43, 16, true));
+        for _ in 0..3 {
             slot.step_ms(16);
         }
         let jp = slot.params();
         assert!(jp.scale_permille > 1000);
-        assert!(jp.pull_x > 0, "right-edge proximity must pull right edge outward");
+        assert!(jp.pull_x > 0, "leaving through right edge must pull right edge outward");
 
         let mut sink = MemorySurfaceSink::new();
         let mut scene = SceneBuilder::new(LiberatePalette::PRIMARY);
@@ -3013,4 +3355,118 @@ mod tests {
         assert_eq!(scene.command_count(), 1);
     }
 
+
+    #[test]
+    fn verify_x2c2_intersect_clip_rect_preserves_outer_occlusion() {
+        let mut scene = SceneBuilder::new(RgbColor::rgb(0x10, 0x10, 0x20));
+        // 外層可見區域限定於 x=0..30, y=0..32
+        scene.set_clip_rects(&[Rect::new(0, 0, 30, 32)]);
+        // 內層捲動視口為 x=10..50, y=8..24 -> 交集必為 x=10..30, y=8..24
+        let saved = scene.intersect_clip_rect(Rect::new(10, 8, 40, 16));
+        scene.solid_rect(Rect::new(0, 0, 64, 32), LiberatePalette::SECONDARY);
+        scene.restore_clip(saved);
+        // 還原外層裁剪後，於 x=2..6, y=2..6 繪製應恢復可見
+        scene.solid_rect(Rect::new(2, 2, 4, 4), LiberatePalette::ACCENT_VIOLET);
+
+        let mut sink = MemorySurfaceSink::new();
+        let mut dirty = DirtyRegionSet::new(64, 32);
+        dirty.mark_full();
+        scene.present_dirty(&dirty, &mut sink).unwrap();
+
+        assert_eq!(sink.pixels[16 * 64 + 20], LiberatePalette::SECONDARY);
+        assert_ne!(sink.pixels[16 * 64 + 5], LiberatePalette::SECONDARY);
+        assert_ne!(sink.pixels[16 * 64 + 40], LiberatePalette::SECONDARY);
+        assert_ne!(sink.pixels[4 * 64 + 20], LiberatePalette::SECONDARY);
+        assert_eq!(sink.pixels[4 * 64 + 4], LiberatePalette::ACCENT_VIOLET);
+    }
+
+    #[test]
+    fn verify_x3b2_post_fx_color_filters_and_zoom() {
+        // 1. 色彩濾鏡：黑白錨點不變、灰階等值、反轉精確、高對比拉伸
+        let red = RgbColor::rgb(220, 40, 20);
+        let white = RgbColor::rgb(255, 255, 255);
+        let black = RgbColor::rgb(0, 0, 0);
+
+        let gray_fx = DisplayPostFx {
+            color_filter: DisplayColorFilter::Grayscale,
+            ..DisplayPostFx::IDENTITY
+        };
+        let gp = apply_display_color_fx(red, &gray_fx);
+        assert_eq!(gp.r, gp.g);
+        assert_eq!(gp.g, gp.b);
+        assert_eq!(apply_display_color_fx(white, &gray_fx), white);
+        assert_eq!(apply_display_color_fx(black, &gray_fx), black);
+
+        for mode in [
+            DisplayColorFilter::Protanopia,
+            DisplayColorFilter::Deuteranopia,
+            DisplayColorFilter::Tritanopia,
+        ] {
+            let fx = DisplayPostFx { color_filter: mode, ..DisplayPostFx::IDENTITY };
+            assert_eq!(apply_display_color_fx(white, &fx), white);
+            assert_eq!(apply_display_color_fx(black, &fx), black);
+            assert_ne!(apply_display_color_fx(red, &fx), red);
+        }
+
+        let inv_fx = DisplayPostFx { invert_colors: true, ..DisplayPostFx::IDENTITY };
+        assert_eq!(apply_display_color_fx(RgbColor::rgb(20, 40, 200), &inv_fx), RgbColor::rgb(235, 215, 55));
+
+        let hc_fx = DisplayPostFx { high_contrast: true, ..DisplayPostFx::IDENTITY };
+        assert_eq!(apply_display_color_fx(white, &hc_fx), white);
+        assert_eq!(apply_display_color_fx(black, &hc_fx), black);
+        assert!(apply_display_color_fx(RgbColor::rgb(200, 60, 128), &hc_fx).r > 200);
+        assert!(apply_display_color_fx(RgbColor::rgb(200, 60, 128), &hc_fx).g < 60);
+
+        // 2. 真實視窗縮放（200%）：10x10 紅方塊放大後像素面積接近 4 倍（約 20x20）
+        struct MemSink { w: usize, buf: Vec<RgbColor> }
+        impl ScanlineSink for MemSink {
+            fn write_rgb_strip(&mut self, x: u32, y: u32, pixels: &[RgbColor]) -> Result<(), &'static str> {
+                let start = (y as usize) * self.w + (x as usize);
+                self.buf[start..start + pixels.len()].copy_from_slice(pixels);
+                Ok(())
+            }
+            fn flush(&mut self) {}
+        }
+
+        let (vw, vh) = (80u32, 80u32);
+        let mut scene = SceneBuilder::new(black);
+        scene.solid_rect(Rect::new(35, 35, 10, 10), red);
+        let mut dirty = DirtyRegionSet::new(vw, vh);
+        dirty.mark_full();
+
+        let mut sink_1x = MemSink { w: vw as usize, buf: vec![black; (vw * vh) as usize] };
+        scene.present_dirty(&dirty, &mut sink_1x).unwrap();
+        let cnt_1x = sink_1x.buf.iter().filter(|&&p| p == red).count();
+        assert_eq!(cnt_1x, 100);
+
+        scene.set_display_post_fx(DisplayPostFx {
+            color_filter: DisplayColorFilter::None,
+            invert_colors: false,
+            high_contrast: false,
+            zoom_permille: 2000,
+            zoom_focus_x: 40,
+            zoom_focus_y: 40,
+            viewport_w: vw,
+            viewport_h: vh,
+        });
+        let mut sink_2x = MemSink { w: vw as usize, buf: vec![black; (vw * vh) as usize] };
+        scene.present_dirty(&dirty, &mut sink_2x).unwrap();
+        let cnt_2x = sink_2x.buf.iter().filter(|&&p| p == red).count();
+        assert_eq!(cnt_2x, 400);
+
+        // 3. 縮放 + 反轉色彩同時運作
+        scene.set_display_post_fx(DisplayPostFx {
+            invert_colors: true,
+            zoom_permille: 2000,
+            zoom_focus_x: 40,
+            zoom_focus_y: 40,
+            viewport_w: vw,
+            viewport_h: vh,
+            ..DisplayPostFx::IDENTITY
+        });
+        let mut sink_inv = MemSink { w: vw as usize, buf: vec![black; (vw * vh) as usize] };
+        scene.present_dirty(&dirty, &mut sink_inv).unwrap();
+        let inv_red = RgbColor::rgb(35, 215, 235);
+        assert_eq!(sink_inv.buf.iter().filter(|&&p| p == inv_red).count(), 400);
+    }
 }

@@ -92,6 +92,7 @@ impl VfsEntrySnapshot {
 pub enum VfsShellOp {
     None,
     ListDir,
+    ListDesktopDir,
     ListDirTerm,
     ChangeDirTerm,
     ReadFile,
@@ -128,6 +129,8 @@ pub enum VfsShellOp {
     KmsCmdTerm,
     IdentityCmdTerm,
     CloudSyncCmdTerm,
+    RemovableCmdTerm,
+    LegacyLinkCmdTerm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,8 +387,8 @@ impl Default for TerminalState {
     }
 }
 
-const BUILTIN_CMDS: [&str; 64] = [
-    "help", "sessions", "snapshot", "sys-heal", "cloud-backup", "cloud-restore", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
+const BUILTIN_CMDS: [&str; 72] = [
+    "help", "sessions", "snapshot", "sys-heal", "cloud-backup", "cloud-restore", "dev-mode", "devmode", "logout", "uname", "sysinfo", "gpu", "gpu-stat", "gpu-crash", "kms-stat", "kms-crash", "kms-cipher", "kms-lock", "kms-unlock", "kms-slot", "kms-rotate", "whoami", "users", "useradd", "passwd", "login", "liberate-id", "vfs-caps", "vfs-grant", "vfs-revoke", "open", "run", "ime", "locale", "security", "disk", "df", "volumes", "eject", "pwd", "cd", "mkdir", "ls", "cat", "write", "rm", "sync", "vfs-stat", "vfs-crash", "vfs", "net-stat", "dhcp", "ping", "dns", "http-get", "dial", "hangup", "ppp-stat", "irda-scan", "irda-send", "irda-recv", "net-caps", "net-grant", "net-revoke", "net-crash", "net",
     "echo", "clear",
     "date", "reboot", "poweroff", "crash-test",
 ];
@@ -883,7 +886,7 @@ impl TerminalState {
             "ver" => {
                 self.push_text(
                     TermLineTone::Accent,
-                    "Liberate v0.14 (LB Kernel) | (C) HKERX",
+                    alloc::format!("{} {} ({} {}) | {}", abi::branding::OS_NAME, abi::branding::OS_VERSION, abi::branding::KERNEL_NAME, abi::branding::KERNEL_VERSION, abi::branding::COPYRIGHT_NOTICE_ASCII).as_str(),
                 );
                 TerminalKeyOutcome::Redraw
             }
@@ -1251,6 +1254,80 @@ impl TerminalState {
                 }
                 TerminalKeyOutcome::Redraw
             }
+            "dial" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::LegacyLinkCmdTerm,
+                    "dial",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "hangup" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::LegacyLinkCmdTerm,
+                    "hangup",
+                    &[],
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "ppp-stat" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::LegacyLinkCmdTerm,
+                    "ppp-stat",
+                    &[],
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "irda-scan" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::LegacyLinkCmdTerm,
+                    "irda-scan",
+                    &[],
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "irda-send" => {
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    self.push_text(TermLineTone::Error, "usage: irda-send <vfs_path>");
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::LegacyLinkCmdTerm,
+                        "irda-send",
+                        arg.as_bytes(),
+                    ));
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            "irda-recv" => {
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    self.push_text(TermLineTone::Error, "usage: irda-recv <remote_name> [dst_vfs_path]");
+                } else {
+                    self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                        VfsShellOp::LegacyLinkCmdTerm,
+                        "irda-recv",
+                        arg.as_bytes(),
+                    ));
+                }
+                TerminalKeyOutcome::Redraw
+            }
+            "volumes" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::RemovableCmdTerm,
+                    "volumes",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
+            "eject" => {
+                self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                    VfsShellOp::RemovableCmdTerm,
+                    "eject",
+                    rest.trim().as_bytes(),
+                ));
+                TerminalKeyOutcome::Redraw
+            }
             "snapshot" => {
                 self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
                     VfsShellOp::CloudSyncCmdTerm,
@@ -1472,6 +1549,34 @@ impl TerminalState {
                     }
                     "revoke" | "deny" => {
                         self.queue_net_revoke_cmd(sub_rest);
+                    }
+                    "dial" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::LegacyLinkCmdTerm,
+                            "dial",
+                            sub_rest.trim().as_bytes(),
+                        ));
+                    }
+                    "hangup" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::LegacyLinkCmdTerm,
+                            "hangup",
+                            &[],
+                        ));
+                    }
+                    "ppp" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::LegacyLinkCmdTerm,
+                            "ppp-stat",
+                            &[],
+                        ));
+                    }
+                    "irda" => {
+                        self.pending_vfs_req = Some(VfsShellRequest::from_terminal(
+                            VfsShellOp::LegacyLinkCmdTerm,
+                            "irda-scan",
+                            &[],
+                        ));
                     }
                     "crash" | "fault" | "kill" => {
                         self.pending_vfs_req = Some(VfsShellRequest::from_terminal(

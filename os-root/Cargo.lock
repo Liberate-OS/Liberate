@@ -166,6 +166,9 @@ dependencies = [
 [[package]]
 name = "services-vfs-server"
 version = "0.1.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "services-virtio-core"

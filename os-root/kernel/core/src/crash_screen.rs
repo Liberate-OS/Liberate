@@ -487,7 +487,7 @@ pub fn build_crash_screen_scene<'a>(
 
     // 2. 右欄系統版本與錯誤代碼（右對齊）
     let right_block_y = top_y + (title_style.line_height as u32) + if compact { 14 } else { 22 };
-    let ver_top = "Liberate 0.1";
+    let ver_top = "Liberate v0.1.27";
     let ver_top_w = measure_styled_text_width(ver_top, brand_style);
     scene.text_styled(
         w.saturating_sub(margin_x + ver_top_w),
@@ -497,7 +497,7 @@ pub fn build_crash_screen_scene<'a>(
         white,
     );
 
-    let ver_sub = "Kernel Version 0.1";
+    let ver_sub = "LB Kernel v0.1.27";
     let ver_sub_y = right_block_y + (brand_style.line_height as u32) + 4;
     let ver_sub_w = measure_styled_text_width(ver_sub, sub_style);
     scene.text_styled(

@@ -63,8 +63,6 @@ static HEX_L2VIC_VA: AtomicU32 = AtomicU32::new(EARLY_L2VIC_VADDR as u32);
 static HEX_QTIMER_VIEW_VA: AtomicU32 = AtomicU32::new(EARLY_QTIMER_VIEW0_VADDR as u32);
 static HEX_BOOT_DTB_PHYS: PortableAtomicU64 = PortableAtomicU64::new(0);
 static HEX_QTIMER_VID: AtomicU32 = AtomicU32::new(0xFFFF);
-static HEX_USER_ENTER_TICKS: PortableAtomicU64 = PortableAtomicU64::new(0);
-static HEX_PREEMPT_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
 pub const fn sym_addr_to_pa(addr: usize) -> u32 {
@@ -1092,18 +1090,6 @@ pub(crate) mod hexagon_traps {
                 _hex_ciad(0xFFFF_FFFF);
             }
             if from_user && is_timer && crate::USER_PREEMPT_ACTIVE.load(Ordering::Acquire) {
-                let n = HEX_PREEMPT_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-                if n < 8 {
-                    let qvid = HEX_QTIMER_VID.load(Ordering::Acquire);
-                    let enter_t = HEX_USER_ENTER_TICKS.load(Ordering::Acquire);
-                    let dt = HexagonHal::read_qtimer_ticks().wrapping_sub(enter_t);
-                    let mut w = HexWriter;
-                    let _ = writeln!(
-                        w,
-                        "[HEX-PREEMPT] #{} vid={} qvid={} elr=0x{:08x} sp=0x{:08x} badva=0x{:08x} r0=0x{:08x} r6=0x{:08x} dt={}t",
-                        n + 1, vid, qvid, frame.elr, frame.r[29], frame.badva, frame.r[0], frame.r[6], dt
-                    );
-                }
                 HexagonHal::disarm_user_quantum();
                 save_hex_user_ctx(frame);
                 user_abort_or_exit(UserRunOutcome::Preempted);
@@ -1303,7 +1289,6 @@ pub(crate) mod hexagon_traps {
         let user_ssr: u32 = if preempt_on { 0x0007_0000 } else { 0x0003_0000 };
 
         if preempt_on {
-            HEX_USER_ENTER_TICKS.store(HexagonHal::read_qtimer_ticks(), Ordering::Release);
             HexagonHal::arm_user_quantum();
         }
         unsafe {

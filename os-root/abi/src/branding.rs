@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub const OS_NAME: &str = "Liberate";
+pub const OS_VERSION: &str = "v0.1.27";
 pub const KERNEL_NAME: &str = "LB Kernel";
+pub const KERNEL_VERSION: &str = "v0.1.27";
 pub const COPYRIGHT_OWNER: &str = "HKERX";
 pub const COPYRIGHT_NOTICE_UTF8: &str = "© HKERX";
 pub const COPYRIGHT_NOTICE_ASCII: &str = "(C) HKERX";

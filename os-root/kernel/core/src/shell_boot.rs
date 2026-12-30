@@ -304,6 +304,8 @@ pub struct LiveDesktopSession {
     persisted: PersistedSystemRecord,
     lbfs: LbfsVolume,
     lbfs_mounted: bool,
+    removable: services_vfs_server::removable::RemovableVolumeManager,
+    legacy_link: alloc::boxed::Box<LegacyLinkRuntime>,
     persist_dirty: bool,
     disk_sectors: u64,
     disk_generation: u64,
@@ -627,6 +629,99 @@ impl<H: ArchHal, A: FrameAllocator> FrameAllocator for SvcRuntimeAlloc<'_, H, A>
     }
 }
 
+/// 階段 X3-E：原生撥號（Hayes AT + PPP）與紅外線（IrDA OBEX 1.2）運行時狀態（堆配零 `unsafe`）
+pub struct LegacyLinkRuntime {
+    pub ppp_client: services_net_stack::ppp::PppClient,
+    pub ppp_peer: services_net_stack::ppp::SimIspPppPeer,
+    pub ppp_line: services_net_stack::ppp::LoopbackSerialPair,
+    pub irda_client: services_net_stack::irda::IrdaObexClient,
+    pub irda_peer: services_net_stack::irda::IrdaObexResponder,
+    pub irda_line: services_net_stack::ppp::LoopbackSerialPair,
+    pub irda_peer_cached: bool,
+    pub last_dial_number: alloc::string::String,
+}
+
+impl LegacyLinkRuntime {
+    pub fn new() -> Self {
+        let mut ppp_client = services_net_stack::ppp::PppClient::new();
+        ppp_client.set_credentials("liberate", "hk-dial-2026");
+        let ppp_peer = services_net_stack::ppp::SimIspPppPeer::new(
+            services_net_stack::ppp::PppAuthMethod::ChapMd5,
+            "liberate",
+            "hk-dial-2026",
+        );
+        let mut irda_peer =
+            services_net_stack::irda::IrdaObexResponder::new(0x1122_3344, "Liberate-Pocket");
+        irda_peer.set_hosted_file(
+            "名片.vcf",
+            b"BEGIN:VCARD
+VERSION:3.0
+FN:Liberate OS IrDA Peer
+END:VCARD
+",
+        );
+        Self {
+            ppp_client,
+            ppp_peer,
+            ppp_line: services_net_stack::ppp::LoopbackSerialPair::new(),
+            irda_client: services_net_stack::irda::IrdaObexClient::new(0x5566_7788),
+            irda_peer,
+            irda_line: services_net_stack::ppp::LoopbackSerialPair::new(),
+            irda_peer_cached: false,
+            last_dial_number: alloc::string::String::from("1726633"),
+        }
+    }
+}
+
+fn removable_err_to_lbfs(err: services_vfs_server::removable::RemovableError) -> LbfsError {
+    use services_vfs_server::removable::RemovableError;
+    match err {
+        RemovableError::NotFound | RemovableError::NoMedia => LbfsError::NotFound,
+        RemovableError::AlreadyExists => LbfsError::AlreadyExists,
+        RemovableError::NotADirectory => LbfsError::NotADirectory,
+        RemovableError::IsADirectory => LbfsError::IsADirectory,
+        RemovableError::DirectoryNotEmpty => LbfsError::DirectoryNotEmpty,
+        RemovableError::NoSpace => LbfsError::NoSpace,
+        RemovableError::InvalidPath => LbfsError::InvalidPath,
+        RemovableError::CorruptFilesystem | RemovableError::UnsupportedFormat => {
+            LbfsError::CorruptMetadata
+        }
+        RemovableError::WriteProtected
+        | RemovableError::ReadOnlyFilesystem
+        | RemovableError::BusyLocked
+        | RemovableError::OutOfBounds
+        | RemovableError::ControllerFault => LbfsError::IoError,
+    }
+}
+
+fn removable_err_to_linux(err: services_vfs_server::removable::RemovableError) -> i64 {
+    use services_vfs_server::removable::RemovableError;
+    match err {
+        RemovableError::NotFound | RemovableError::NoMedia => crate::linux_abi::LINUX_ENOENT,
+        RemovableError::WriteProtected
+        | RemovableError::ReadOnlyFilesystem
+        | RemovableError::BusyLocked => crate::linux_abi::LINUX_EACCES,
+        _ => crate::linux_abi::LINUX_EINVAL,
+    }
+}
+
+fn removable_entry_to_dir_entry(
+    ent: &services_vfs_server::removable::RemovableEntry,
+) -> services_vfs_server::DirEntry {
+    let mut de = services_vfs_server::DirEntry::empty();
+    de.kind = if ent.is_dir {
+        NodeKind::Dir
+    } else {
+        NodeKind::File
+    };
+    de.size_bytes = ent.size_bytes.min(u32::MAX as u64) as u32;
+    let nb = ent.name.as_bytes();
+    let n = nb.len().min(services_vfs_server::MAX_NAME_BYTES);
+    de.name[..n].copy_from_slice(&nb[..n]);
+    de.name_len = n as u8;
+    de
+}
+
 /// 統一路由至 User-Space `vfsd` IPC（優先）或核心內建 `LbfsVolume`（無模組測試後備）
 struct DualVfs<'a, H: ArchHal, A: FrameAllocator> {
     fallback_lbfs: &'a mut services_vfs_server::LbfsVolume,
@@ -908,6 +1003,503 @@ impl<'a, H: ArchHal, A: FrameAllocator> DualVfs<'a, H, A> {
 }
 
 impl LiveDesktopSession {
+    #[inline]
+    pub fn legacy_link(&self) -> &LegacyLinkRuntime {
+        &self.legacy_link
+    }
+
+    #[inline]
+    pub fn legacy_link_mut(&mut self) -> &mut LegacyLinkRuntime {
+        &mut self.legacy_link
+    }
+
+    fn sync_legacy_link_ui_state(&mut self) {
+        let ready = self.shell.settings_hub().ppp_dialup_ready;
+        let connected = self.legacy_link.ppp_client.is_opened();
+        let (p1, p2) = if connected {
+            let l = self.legacy_link.ppp_client.lease();
+            (
+                alloc::format!(
+                    "PPP Connected ({} bps · {})",
+                    l.baud_rate,
+                    match self.legacy_link.ppp_client.auth_method() {
+                        services_net_stack::ppp::PppAuthMethod::ChapMd5 => "CHAP-MD5",
+                        services_net_stack::ppp::PppAuthMethod::Pap => "PAP",
+                        services_net_stack::ppp::PppAuthMethod::None => "OPEN",
+                    }
+                ),
+                alloc::format!(
+                    "IP {}.{}.{}.{}  GW {}.{}.{}.{}  DNS {}.{}.{}.{}",
+                    l.local_ip[0], l.local_ip[1], l.local_ip[2], l.local_ip[3],
+                    l.peer_ip[0], l.peer_ip[1], l.peer_ip[2], l.peer_ip[3],
+                    l.dns_primary[0], l.dns_primary[1], l.dns_primary[2], l.dns_primary[3],
+                ),
+            )
+        } else {
+            (
+                alloc::string::String::from(if ready {
+                    "PPP Modem: Ready (56K V.90 · LCP/CHAP/IPCP)"
+                } else {
+                    "PPP Modem: Disabled in Advanced Network"
+                }),
+                alloc::format!(
+                    "Disconnected  |  Last dial: {}  ('dial' / [Dial ISP])",
+                    self.legacy_link.last_dial_number
+                ),
+            )
+        };
+        self.shell.sync_ppp_status(ready, connected, p1, p2, &mut self.dirty);
+
+        let irda_en = self.shell.settings_hub().irda_obex_enabled;
+        let found = self.legacy_link.irda_peer_cached;
+        let (i1, i2) = if found {
+            let peer = self.legacy_link.irda_client.connected_peer();
+            (
+                alloc::format!(
+                    "IrDA OBEX: {} (0x{:08X})",
+                    peer.nickname_str(),
+                    peer.device_addr
+                ),
+                alloc::format!(
+                    "TX {} B · RX {} B  |  'irda-send' / 'irda-recv'",
+                    self.legacy_link.irda_client.total_bytes_sent,
+                    self.legacy_link.irda_client.total_bytes_received,
+                ),
+            )
+        } else {
+            (
+                alloc::string::String::from(if irda_en {
+                    "IrDA SIR 115.2k: Listening (IrLAP/TinyTP/OBEX)"
+                } else {
+                    "IrDA OBEX: Disabled in Advanced Network"
+                }),
+                alloc::string::String::from("No peer cached  |  Click [IrDA Scan] or 'irda-scan'"),
+            )
+        };
+        self.shell.sync_irda_status(irda_en, found, i1, i2, &mut self.dirty);
+    }
+
+    pub fn dial_ppp_now(
+        &mut self,
+        phone: &str,
+        creds: Option<(&str, &str)>,
+    ) -> Result<services_net_stack::ppp::PppIpv4Lease, services_net_stack::ppp::PppError> {
+        let num = if phone.trim().is_empty() {
+            self.legacy_link.last_dial_number.clone()
+        } else {
+            alloc::string::String::from(phone.trim())
+        };
+        self.legacy_link.last_dial_number = num.clone();
+        if let Some((u, p)) = creds {
+            self.legacy_link.ppp_client.set_credentials(u, p);
+        }
+        let ll = &mut *self.legacy_link;
+        let res = ll
+            .ppp_client
+            .dial_and_connect_with_sim(&mut ll.ppp_line, &mut ll.ppp_peer, &num);
+        self.sync_legacy_link_ui_state();
+        res
+    }
+
+    pub fn hangup_ppp_now(&mut self) {
+        let ll = &mut *self.legacy_link;
+        let _ = ll.ppp_client.terminate(&mut ll.ppp_line.end_a());
+        ll.ppp_peer.poll(&mut ll.ppp_line.end_b());
+        self.sync_legacy_link_ui_state();
+    }
+
+    pub fn scan_irda_peer_now(
+        &mut self,
+    ) -> Result<services_net_stack::irda::IrdaPeerInfo, services_net_stack::irda::IrdaError> {
+        let ll = &mut *self.legacy_link;
+        let res = ll
+            .irda_client
+            .discover_peer(&mut ll.irda_line, &mut ll.irda_peer);
+        if res.is_ok() {
+            ll.irda_peer_cached = true;
+        }
+        self.sync_legacy_link_ui_state();
+        res
+    }
+
+    fn drain_legacy_link_ui_actions<H: ArchHal>(&mut self) {
+        use services_desktop_shell::ShellLegacyLinkAction;
+        while let Some(act) = self.shell.take_pending_legacy_link_action() {
+            match act {
+                ShellLegacyLinkAction::DialPpp => {
+                    let num = self.legacy_link.last_dial_number.clone();
+                    match self.dial_ppp_now(&num, None) {
+                        Ok(l) => {
+                            self.push_term_and_serial::<H>(
+                                services_desktop_shell::terminal::TermLineTone::Accent,
+                                format_args!(
+                                    "[ppp] CONNECTED {} ({} bps) ip={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{}",
+                                    num, l.baud_rate,
+                                    l.local_ip[0], l.local_ip[1], l.local_ip[2], l.local_ip[3],
+                                    l.peer_ip[0], l.peer_ip[1], l.peer_ip[2], l.peer_ip[3],
+                                    l.dns_primary[0], l.dns_primary[1], l.dns_primary[2], l.dns_primary[3],
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.push_term_and_serial::<H>(
+                                services_desktop_shell::terminal::TermLineTone::Error,
+                                format_args!("[ppp] dial failed: {:?}", e),
+                            );
+                        }
+                    }
+                }
+                ShellLegacyLinkAction::HangupPpp => {
+                    self.hangup_ppp_now();
+                    self.push_term_and_serial::<H>(
+                        services_desktop_shell::terminal::TermLineTone::Muted,
+                        format_args!("[ppp] link terminated and modem hung up (ATH0)"),
+                    );
+                }
+                ShellLegacyLinkAction::ScanIrda => match self.scan_irda_peer_now() {
+                    Ok(peer) => {
+                        self.push_term_and_serial::<H>(
+                            services_desktop_shell::terminal::TermLineTone::Accent,
+                            format_args!(
+                                "[irda] discovered peer '{}' (addr=0x{:08X}, obex={})",
+                                peer.nickname_str(),
+                                peer.device_addr,
+                                peer.supports_obex()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_term_and_serial::<H>(
+                            services_desktop_shell::terminal::TermLineTone::Error,
+                            format_args!("[irda] scan failed: {:?}", e),
+                        );
+                    }
+                },
+            }
+        }
+    }
+
+    fn handle_terminal_legacy_link_cmd<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+        sub: &str,
+        arg: &str,
+        now_s: u64,
+    ) {
+        use services_desktop_shell::terminal::TermLineTone;
+        match sub {
+            "dial" => {
+                let mut parts = arg.split_whitespace();
+                let num = parts.next().unwrap_or("1726633");
+                let creds = match (parts.next(), parts.next()) {
+                    (Some(u), Some(p)) => Some((u, p)),
+                    _ => None,
+                };
+                match self.dial_ppp_now(num, creds) {
+                    Ok(l) => {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Accent,
+                            format_args!(
+                                "[ppp] CONNECT {} bps | ip={}.{}.{}.{} | gw={}.{}.{}.{} | dns={}.{}.{}.{}, {}.{}.{}.{}",
+                                l.baud_rate,
+                                l.local_ip[0], l.local_ip[1], l.local_ip[2], l.local_ip[3],
+                                l.peer_ip[0], l.peer_ip[1], l.peer_ip[2], l.peer_ip[3],
+                                l.dns_primary[0], l.dns_primary[1], l.dns_primary[2], l.dns_primary[3],
+                                l.dns_secondary[0], l.dns_secondary[1], l.dns_secondary[2], l.dns_secondary[3],
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("[ppp] dial '{}' failed: {:?}", num, e),
+                        );
+                    }
+                }
+            }
+            "hangup" => {
+                self.hangup_ppp_now();
+                self.push_term_and_serial::<H>(
+                    TermLineTone::Muted,
+                    format_args!("[ppp] LCP Term-Req sent & Hayes ATH0 hangup complete"),
+                );
+            }
+            "ppp-stat" => {
+                let opened = self.legacy_link.ppp_client.is_opened();
+                let phase = self.legacy_link.ppp_client.phase();
+                let modem_st = self.legacy_link.ppp_client.modem.state();
+                let auth = self.legacy_link.ppp_client.auth_method();
+                let tx_pkts = self.legacy_link.ppp_client.tx_packets;
+                let rx_pkts = self.legacy_link.ppp_client.rx_packets;
+                let l = self.legacy_link.ppp_client.lease();
+                self.push_term_and_serial::<H>(
+                    if opened {
+                        TermLineTone::Accent
+                    } else {
+                        TermLineTone::Muted
+                    },
+                    format_args!(
+                        "[ppp] phase={:?} | modem={:?} | baud={} | auth={:?} | tx={} rx={}",
+                        phase, modem_st, l.baud_rate, auth, tx_pkts, rx_pkts,
+                    ),
+                );
+                if opened {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Normal,
+                        format_args!(
+                            "      ip={}.{}.{}.{} | gw={}.{}.{}.{} | dns={}.{}.{}.{}",
+                            l.local_ip[0], l.local_ip[1], l.local_ip[2], l.local_ip[3],
+                            l.peer_ip[0], l.peer_ip[1], l.peer_ip[2], l.peer_ip[3],
+                            l.dns_primary[0], l.dns_primary[1], l.dns_primary[2], l.dns_primary[3],
+                        ),
+                    );
+                }
+            }
+            "irda-scan" => match self.scan_irda_peer_now() {
+                Ok(peer) => {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Accent,
+                        format_args!(
+                            "[irda] XID found: '{}' | addr=0x{:08X} | hints=0x{:04X} | obex={}",
+                            peer.nickname_str(),
+                            peer.device_addr,
+                            peer.hint_bits,
+                            peer.supports_obex(),
+                        ),
+                    );
+                }
+                Err(e) => {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("[irda] XID discovery failed: {:?}", e),
+                    );
+                }
+            },
+            "irda-send" => {
+                let raw_path = arg.trim();
+                let mut norm_buf = [0u8; 256];
+                let cwd = alloc::string::String::from(self.shell.terminal().cwd_str());
+                let norm_path = match services_vfs_server::normalize_path(&cwd, raw_path, &mut norm_buf) {
+                    Ok(n) => alloc::string::String::from(core::str::from_utf8(&norm_buf[..n]).unwrap_or(raw_path)),
+                    Err(_) => alloc::string::String::from(raw_path),
+                };
+                if !self.authorize_active_user_vfs_path(&norm_path, false) {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("[irda] permission denied reading '{}' (EACCES)", norm_path),
+                    );
+                    return;
+                }
+                let max_b = services_net_stack::irda::IRDA_MAX_OBJECT_BYTES;
+                let data = {
+                    let mut adapter = LbfsBlkAdapter(dev);
+                    self.dual_read_file_dynamic::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &norm_path, max_b)
+                };
+                let Ok(bytes) = data else {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("[irda] cannot read source file '{}'", norm_path),
+                    );
+                    return;
+                };
+                let fname = norm_path.rsplit('/').next().unwrap_or("file.bin");
+                let res = {
+                    let ll = &mut *self.legacy_link;
+                    let addr = if ll.irda_peer_cached {
+                        ll.irda_client.connected_peer().device_addr
+                    } else {
+                        match ll.irda_client.discover_peer(&mut ll.irda_line, &mut ll.irda_peer) {
+                            Ok(p) => {
+                                ll.irda_peer_cached = true;
+                                p.device_addr
+                            }
+                            Err(e) => {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Error,
+                                    format_args!("[irda] no peer found: {:?}", e),
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    if ll.irda_client.state() != services_net_stack::irda::IrdaLinkState::ObexReady {
+                        if let Err(e) = ll.irda_client.connect_obex(&mut ll.irda_line, &mut ll.irda_peer, addr) {
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!("[irda] OBEX connect failed: {:?}", e),
+                            );
+                            return;
+                        }
+                    }
+                    ll.irda_client.obex_put_file(&mut ll.irda_line, &mut ll.irda_peer, fname, &bytes)
+                };
+                self.sync_legacy_link_ui_state();
+                match res {
+                    Ok(()) => {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Accent,
+                            format_args!("[irda] OBEX PUT '{}' ({} bytes) -> OK", fname, bytes.len()),
+                        );
+                    }
+                    Err(e) => {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("[irda] OBEX PUT '{}' failed: {:?}", fname, e),
+                        );
+                    }
+                }
+            }
+            "irda-recv" => {
+                let mut parts = arg.split_whitespace();
+                let Some(remote_name) = parts.next() else {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("usage: irda-recv <remote_name> [dst_vfs_path]"),
+                    );
+                    return;
+                };
+                let dst_raw = match parts.next() {
+                    Some(d) => alloc::string::String::from(d),
+                    None => alloc::format!("/tmp/{}", remote_name),
+                };
+                let mut norm_buf = [0u8; 256];
+                let cwd = alloc::string::String::from(self.shell.terminal().cwd_str());
+                let dst_path = match services_vfs_server::normalize_path(&cwd, &dst_raw, &mut norm_buf) {
+                    Ok(n) => alloc::string::String::from(core::str::from_utf8(&norm_buf[..n]).unwrap_or(&dst_raw)),
+                    Err(_) => dst_raw,
+                };
+                if !self.authorize_active_user_vfs_path(&dst_path, true) {
+                    self.push_term_and_serial::<H>(
+                        TermLineTone::Error,
+                        format_args!("[irda] permission denied writing '{}' (EACCES)", dst_path),
+                    );
+                    return;
+                }
+                let mut rx_buf = alloc::vec![0u8; services_net_stack::irda::IRDA_MAX_OBJECT_BYTES];
+                let got = {
+                    let ll = &mut *self.legacy_link;
+                    let addr = if ll.irda_peer_cached {
+                        ll.irda_client.connected_peer().device_addr
+                    } else {
+                        match ll.irda_client.discover_peer(&mut ll.irda_line, &mut ll.irda_peer) {
+                            Ok(p) => {
+                                ll.irda_peer_cached = true;
+                                p.device_addr
+                            }
+                            Err(e) => {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Error,
+                                    format_args!("[irda] no peer found: {:?}", e),
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    if ll.irda_client.state() != services_net_stack::irda::IrdaLinkState::ObexReady {
+                        if let Err(e) = ll.irda_client.connect_obex(&mut ll.irda_line, &mut ll.irda_peer, addr) {
+                            self.push_term_and_serial::<H>(
+                                TermLineTone::Error,
+                                format_args!("[irda] OBEX connect failed: {:?}", e),
+                            );
+                            return;
+                        }
+                    }
+                    ll.irda_client.obex_get_file(&mut ll.irda_line, &mut ll.irda_peer, remote_name, &mut rx_buf)
+                };
+                self.sync_legacy_link_ui_state();
+                match got {
+                    Ok(n) => {
+                        let wres = {
+                            let mut adapter = LbfsBlkAdapter(dev);
+                            self.dual_write_file::<H, A, _>(alloc.as_deref_mut(), &mut adapter, &dst_path, &rx_buf[..n], now_s)
+                        };
+                        match wres {
+                            Ok(_) => {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Accent,
+                                    format_args!("[irda] OBEX GET '{}' ({} bytes) -> saved to {}", remote_name, n, dst_path),
+                                );
+                            }
+                            Err(e) => {
+                                self.push_term_and_serial::<H>(
+                                    TermLineTone::Error,
+                                    format_args!("[irda] VFS write '{}' failed: {:?}", dst_path, e),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.push_term_and_serial::<H>(
+                            TermLineTone::Error,
+                            format_args!("[irda] OBEX GET '{}' failed: {:?}", remote_name, e),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty.mark_full();
+    }
+
+    #[inline]
+    pub fn removable_manager(&self) -> &services_vfs_server::removable::RemovableVolumeManager {
+        &self.removable
+    }
+
+    #[inline]
+    pub fn removable_manager_mut(
+        &mut self,
+    ) -> &mut services_vfs_server::removable::RemovableVolumeManager {
+        &mut self.removable
+    }
+
+    pub fn mount_removable_media(
+        &mut self,
+        slot: services_vfs_server::removable::RemovableSlot,
+        image: alloc::vec::Vec<u8>,
+        write_protected: bool,
+    ) -> Result<
+        services_vfs_server::removable::MountedVolumeInfo,
+        services_vfs_server::removable::RemovableError,
+    > {
+        let info = self.removable.insert_and_mount(slot, image, write_protected)?;
+        self.shell
+            .sync_removable_from_manager(&self.removable, &mut self.dirty);
+        Ok(info)
+    }
+
+    pub fn eject_removable_media(
+        &mut self,
+        slot: services_vfs_server::removable::RemovableSlot,
+    ) -> Result<alloc::vec::Vec<u8>, services_vfs_server::removable::RemovableError> {
+        let bytes = self.removable.sync_and_eject(slot)?;
+        self.shell
+            .sync_removable_from_manager(&self.removable, &mut self.dirty);
+        let cur_cwd = alloc::string::String::from(self.shell.vfs_cwd_str());
+        if cur_cwd == "/Volumes" || cur_cwd.starts_with(slot.mount_path()) {
+            let mut snaps = alloc::vec::Vec::new();
+            if let Ok(entries) = self.removable.list_dir_path("/Volumes") {
+                for e in &entries {
+                    snaps.push(VfsEntrySnapshot::from_name(
+                        if e.is_dir {
+                            VfsEntryKind::Dir
+                        } else {
+                            VfsEntryKind::File
+                        },
+                        0,
+                        e.size_bytes.min(u32::MAX as u64) as u32,
+                        &e.name,
+                    ));
+                }
+            }
+            let gen_now = self.active_vfs_generation();
+            self.shell
+                .apply_vfs_dir_result("/Volumes", &snaps, gen_now, &mut self.dirty);
+        }
+        Ok(bytes)
+    }
+
     /// 手動自指定 `sys-vfsd.lbp` 位元組啟動 User-Space `vfsd`（供宿主機與整合測試使用）
     pub fn boot_user_vfsd_from_lbp<H: ArchHal, A: FrameAllocator>(
         &mut self,
@@ -962,6 +1554,13 @@ impl LiveDesktopSession {
         dev: &mut B,
         path: &str,
     ) -> Result<services_vfs_server::DirEntry, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            return self
+                .removable
+                .stat_path(path)
+                .map(|e| removable_entry_to_dir_entry(&e))
+                .map_err(removable_err_to_lbfs);
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s).stat(dev, path)
     }
@@ -973,6 +1572,14 @@ impl LiveDesktopSession {
         path: &str,
         out: &mut [services_vfs_server::DirEntry],
     ) -> Result<usize, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            let entries = self.removable.list_dir_path(path).map_err(removable_err_to_lbfs)?;
+            let n = entries.len().min(out.len());
+            for i in 0..n {
+                out[i] = removable_entry_to_dir_entry(&entries[i]);
+            }
+            return Ok(n);
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
             .list_dir(dev, path, out)
@@ -984,6 +1591,10 @@ impl LiveDesktopSession {
         dev: &mut B,
         path: &str,
     ) -> Result<alloc::vec::Vec<services_vfs_server::DirEntry>, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            let entries = self.removable.list_dir_path(path).map_err(removable_err_to_lbfs)?;
+            return Ok(entries.iter().map(removable_entry_to_dir_entry).collect());
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
             .list_dir_vec(dev, path)
@@ -996,6 +1607,10 @@ impl LiveDesktopSession {
         path: &str,
         now_secs: u64,
     ) -> Result<u16, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            self.removable.mkdir_path(path).map_err(removable_err_to_lbfs)?;
+            return Ok(0);
+        }
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
             .mkdir(dev, path, now_secs)
     }
@@ -1008,6 +1623,10 @@ impl LiveDesktopSession {
         data: &[u8],
         now_secs: u64,
     ) -> Result<u16, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            self.removable.write_file_path(path, data).map_err(removable_err_to_lbfs)?;
+            return Ok(0);
+        }
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_secs)
             .write_file(dev, path, data, now_secs)
     }
@@ -1041,6 +1660,15 @@ impl LiveDesktopSession {
         offset: usize,
         out: &mut [u8],
     ) -> Result<usize, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            let data = self.removable.read_file_path(path).map_err(removable_err_to_lbfs)?;
+            if offset >= data.len() || out.is_empty() {
+                return Ok(0);
+            }
+            let take = (data.len() - offset).min(out.len());
+            out[..take].copy_from_slice(&data[offset..offset + take]);
+            return Ok(take);
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
             .read_file_range(dev, path, offset, out)
@@ -1053,6 +1681,12 @@ impl LiveDesktopSession {
         path: &str,
         out: &mut [u8],
     ) -> Result<usize, services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            let data = self.removable.read_file_path(path).map_err(removable_err_to_lbfs)?;
+            let take = data.len().min(out.len());
+            out[..take].copy_from_slice(&data[..take]);
+            return Ok(take);
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s)
             .read_file(dev, path, out)
@@ -1108,6 +1742,9 @@ impl LiveDesktopSession {
         dev: &mut B,
         path: &str,
     ) -> Result<(), services_vfs_server::LbfsError> {
+        if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(path).is_some() {
+            return self.removable.remove_path(path).map_err(removable_err_to_lbfs);
+        }
         let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
         DualVfs::<H, A>::new(&mut self.lbfs, &mut self.vfs_sup, alloc, now_s).remove(dev, path)
     }
@@ -2263,6 +2900,7 @@ impl LiveDesktopSession {
         rec.visual_effects = self.shell.visual_effects();
         rec.clock_use_24h = self.shell.clock_use_24h();
         rec.clock_show_seconds = self.shell.clock_show_seconds();
+        rec.x4_settings_blob = self.shell.export_persisted_settings_blob();
         rec
     }
 
@@ -2283,6 +2921,8 @@ impl LiveDesktopSession {
         self.shell
             .set_clock_show_seconds(prof.clock_show_seconds, &mut self.dirty);
         self.shell.set_tz_offset_minutes(prof.tz_offset_min, &mut self.dirty);
+        self.shell
+            .import_persisted_settings_blob(&prof.x4_settings_blob, &mut self.dirty);
 
         self.persisted.lang_profile = prof.lang_profile;
         self.persisted.enabled_ime_mask = prof.enabled_ime_mask;
@@ -2296,6 +2936,7 @@ impl LiveDesktopSession {
         self.persisted.clock_use_24h = prof.clock_use_24h;
         self.persisted.clock_show_seconds = prof.clock_show_seconds;
         self.persisted.tz_offset_min = prof.tz_offset_min;
+        self.persisted.x4_settings_blob = prof.x4_settings_blob;
         self.persist_dirty = false;
         self.sync_shell_storage_telemetry();
     }
@@ -2663,6 +3304,10 @@ impl LiveDesktopSession {
         if path == "/tmp" || path.starts_with("/tmp/") {
             return true;
         }
+        // 2b) /Volumes 可移除媒體：一般用戶可讀寫（唯讀光碟／防寫軟碟由底層強制保護），訪客唯讀
+        if path == "/Volumes" || path.starts_with("/Volumes/") {
+            return role != AccountRole::Guest || !write;
+        }
         // 3) /Users 標準用戶目錄樹
         if path == "/Users" {
             return !write;
@@ -2975,9 +3620,11 @@ impl LiveDesktopSession {
 
             if let Some(parked_ws) = self.take_parked_workspace_for(&new_pid) {
                 self.shell.restore_parked_session(parked_ws, &mut self.dirty);
+                self.shell.set_desktop_dir_for_home(home_dir);
                 if self.lbfs_mounted {
                     if let Some(dev) = dev_opt.as_deref_mut() {
                         self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                        self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                     }
                 }
             } else {
@@ -2985,6 +3632,7 @@ impl LiveDesktopSession {
                 if self.lbfs_mounted {
                     if let Some(dev) = dev_opt.as_deref_mut() {
                         self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, home_dir);
+                        self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                     }
                 }
             }
@@ -3155,6 +3803,7 @@ impl LiveDesktopSession {
                             dev,
                             acc.home_dir_str(),
                         );
+                        self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                     }
                 }
                 self.sync_security_ui_state();
@@ -3179,7 +3828,8 @@ impl LiveDesktopSession {
                 acc.home_dir_str(),
             );
             self.shell.set_user_home_cwd(acc.home_dir_str());
-            self.refresh_shell_dir_inner::<H, A, D>(alloc, dev, acc.home_dir_str());
+            self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, acc.home_dir_str());
+            self.refresh_desktop_dir_inner::<H, A, D>(alloc, dev);
         }
         self.sync_security_ui_state();
     }
@@ -6261,6 +6911,8 @@ impl LiveDesktopSession {
         self.shell.set_clock_use_24h(rec.clock_use_24h, &mut self.dirty);
         self.shell.set_clock_show_seconds(rec.clock_show_seconds, &mut self.dirty);
         self.shell.set_tz_offset_minutes(rec.tz_offset_min, &mut self.dirty);
+        self.shell
+            .import_persisted_settings_blob(&rec.x4_settings_blob, &mut self.dirty);
         self.mdm_demo_locked = rec.mdm_locked;
         if rec.mdm_locked {
             self.pending_kms_vault_lock = true;
@@ -6410,6 +7062,51 @@ impl LiveDesktopSession {
             let gen_now = self.active_vfs_generation();
             self.shell
                 .apply_vfs_dir_result(path, &snaps, gen_now, &mut self.dirty);
+        }
+    }
+
+    #[inline]
+    fn is_path_touching_desktop(&self, path: &str) -> bool {
+        let dp = self.shell.desktop_dir_path_str();
+        if dp.is_empty() {
+            return false;
+        }
+        path == dp || (path.starts_with(dp) && path.as_bytes().get(dp.len()) == Some(&b'/'))
+    }
+
+    fn refresh_desktop_dir_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        if !self.lbfs_mounted {
+            return;
+        }
+        let desktop_path = alloc::string::String::from(self.shell.desktop_dir_path_str());
+        if desktop_path.is_empty() {
+            return;
+        }
+        if !self.authorize_active_user_vfs_path(&desktop_path, false) {
+            return;
+        }
+        let ls_res = {
+            let mut adapter = LbfsBlkAdapter(dev);
+            self.dual_list_dir_vec::<H, A, _>(alloc, &mut adapter, &desktop_path)
+        };
+        self.check_and_announce_vfsd_recovery::<H>();
+        if let Ok(raw_entries) = ls_res {
+            let mut snaps = alloc::vec::Vec::with_capacity(raw_entries.len());
+            for e in &raw_entries {
+                let kind = if e.kind == NodeKind::Dir {
+                    VfsEntryKind::Dir
+                } else {
+                    VfsEntryKind::File
+                };
+                snaps.push(VfsEntrySnapshot::from_name(kind, e.flags, e.size_bytes, e.name_str()));
+            }
+            let gen_now = self.active_vfs_generation();
+            self.shell
+                .apply_desktop_vfs_dir_result(&desktop_path, &snaps, gen_now, &mut self.dirty);
         }
     }
 
@@ -6617,12 +7314,37 @@ impl LiveDesktopSession {
             }
         }
         self.drain_security_ui_actions_inner::<H, A, D>(alloc.as_deref_mut(), Some(dev));
+        self.drain_legacy_link_ui_actions::<H>();
+        while let Some(slot) = self.shell.take_pending_removable_eject() {
+            let g = self.active_vfs_generation();
+            match self.eject_removable_media(slot) {
+                Ok(_) => {
+                    self.shell.apply_vfs_op_feedback_scoped(
+                        "removable media safely ejected",
+                        g,
+                        true,
+                        false,
+                        &mut self.dirty,
+                    );
+                }
+                Err(_) => {
+                    self.shell.apply_vfs_op_feedback_scoped(
+                        "eject failed (device busy or locked)",
+                        g,
+                        false,
+                        false,
+                        &mut self.dirty,
+                    );
+                }
+            }
+        }
         while let Some(req) = self.shell.take_pending_vfs_request() {
             let p = req.path_str();
             let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
             let host_arch_id = self.host_arch_id;
             let dac_req: Option<bool> = match req.op {
                 VfsShellOp::ListDir
+                | VfsShellOp::ListDesktopDir
                 | VfsShellOp::ChangeDirTerm
                 | VfsShellOp::ListDirTerm
                 | VfsShellOp::ReadFile
@@ -6655,6 +7377,9 @@ impl LiveDesktopSession {
             match req.op {
                 VfsShellOp::ListDir => {
                     self.refresh_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev, p);
+                }
+                VfsShellOp::ListDesktopDir => {
+                    self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                 }
                 VfsShellOp::ChangeDirTerm => {
                     let mut probe = [services_vfs_server::DirEntry::empty(); 1];
@@ -6815,6 +7540,9 @@ impl LiveDesktopSession {
                             let g = self.active_vfs_generation();
                             self.shell.apply_vfs_op_feedback_scoped("mkdir ok", g, true, req.from_terminal, &mut self.dirty);
                             self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            if self.is_path_touching_desktop(p) {
+                                self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            }
                         }
                         Err(_) => {
                             let g = self.active_vfs_generation();
@@ -6838,6 +7566,9 @@ impl LiveDesktopSession {
                                 self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                             }
                             self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            if self.is_path_touching_desktop(p) {
+                                self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            }
                         }
                         Err(_) => {
                             let g = self.active_vfs_generation();
@@ -6858,6 +7589,9 @@ impl LiveDesktopSession {
                                 self.sync_app_registry_inner::<H, A, D>(alloc.as_deref_mut(), dev);
                             }
                             self.refresh_current_shell_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            if self.is_path_touching_desktop(p) {
+                                self.refresh_desktop_dir_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+                            }
                         }
                         Err(_) => {
                             let g = self.active_vfs_generation();
@@ -7267,6 +8001,86 @@ impl LiveDesktopSession {
                         dev,
                         sub,
                         arg,
+                    );
+                }
+                VfsShellOp::RemovableCmdTerm => {
+                    let sub = req.path_str();
+                    let arg = core::str::from_utf8(req.data_bytes()).unwrap_or("").trim();
+                    if sub == "volumes" {
+                        let vols = self.removable.mounted_volumes();
+                        if vols.is_empty() {
+                            self.push_term_and_serial::<H>(
+                                services_desktop_shell::terminal::TermLineTone::Muted,
+                                format_args!("volumes: no removable media mounted under /Volumes"),
+                            );
+                        } else {
+                            for v in vols {
+                                self.push_term_and_serial::<H>(
+                                    services_desktop_shell::terminal::TermLineTone::Accent,
+                                    format_args!(
+                                        "{}: {}  [{} · {} · {} KiB{}]",
+                                        v.slot.win32_drive_letter(),
+                                        v.slot.mount_path(),
+                                        v.fs_kind.label(),
+                                        v.label,
+                                        v.total_bytes / 1024,
+                                        if v.read_only { " · RO" } else { "" }
+                                    ),
+                                );
+                            }
+                        }
+                    } else if sub == "eject" {
+                        use services_vfs_server::removable::RemovableSlot;
+                        let target = RemovableSlot::from_mount_name(arg).or_else(|| {
+                            arg.strip_prefix("/Volumes/")
+                                .and_then(RemovableSlot::from_mount_name)
+                        }).or_else(|| {
+                            arg.chars().next().and_then(|c| {
+                                if arg.len() <= 2 && (arg.len() == 1 || arg.ends_with(':')) {
+                                    RemovableSlot::from_win32_drive_letter(c)
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        match target {
+                            Some(sl) => match self.eject_removable_media(sl) {
+                                Ok(_) => {
+                                    self.push_term_and_serial::<H>(
+                                        services_desktop_shell::terminal::TermLineTone::Accent,
+                                        format_args!(
+                                            "eject: safely synced and ejected {}: ({})",
+                                            sl.win32_drive_letter(),
+                                            sl.mount_path()
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.push_term_and_serial::<H>(
+                                        services_desktop_shell::terminal::TermLineTone::Error,
+                                        format_args!("eject: failed for {} ({:?})", sl.mount_path(), e),
+                                    );
+                                }
+                            },
+                            None => {
+                                self.push_term_and_serial::<H>(
+                                    services_desktop_shell::terminal::TermLineTone::Error,
+                                    format_args!("usage: eject <FloppyA|FloppyB|SD0|Optical0|A:|B:|D:|E:>"),
+                                );
+                            }
+                        }
+                    }
+                    self.dirty.mark_full();
+                }
+                VfsShellOp::LegacyLinkCmdTerm => {
+                    let sub = alloc::string::String::from(req.path_str());
+                    let arg = alloc::string::String::from(core::str::from_utf8(req.data_bytes()).unwrap_or(""));
+                    self.handle_terminal_legacy_link_cmd::<H, A, D>(
+                        alloc.as_deref_mut(),
+                        dev,
+                        &sub,
+                        &arg,
+                        now_s,
                     );
                 }
                 VfsShellOp::None => {}
@@ -7874,6 +8688,12 @@ impl LiveDesktopSession {
                     self.persisted.set_mdm_lock_msg("");
                 }
             }
+            self.persisted.cow_vfs_epoch = self.persisted.cow_vfs_epoch.saturating_add(1);
+            self.persist_dirty = true;
+        }
+        let cur_x4_blob = self.shell.export_persisted_settings_blob();
+        if cur_x4_blob != self.persisted.x4_settings_blob {
+            self.persisted.x4_settings_blob = cur_x4_blob;
             self.persisted.cow_vfs_epoch = self.persisted.cow_vfs_epoch.saturating_add(1);
             self.persist_dirty = true;
         }
@@ -8563,6 +9383,7 @@ impl LiveDesktopSession {
         struct LbfsSandboxVfs<'a, H: ArchHal, D: BlockDeviceIo> {
             lbfs: &'a mut LbfsVolume,
             vfs_sup: &'a mut crate::service_sup::VfsServiceSupervisor,
+            removable: &'a mut services_vfs_server::removable::RemovableVolumeManager,
             dev: &'a mut D,
             now_s: u64,
             wrote_any: bool,
@@ -8572,6 +9393,9 @@ impl LiveDesktopSession {
             for LbfsSandboxVfs<'_, H, D>
         {
             fn vfs_read_file(&mut self, canonical_path: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    return self.removable.read_file_path(canonical_path).map_err(removable_err_to_linux);
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8604,6 +9428,16 @@ impl LiveDesktopSession {
                 offset: usize,
                 out: &mut [u8],
             ) -> Result<(usize, u64), i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    let data = self.removable.read_file_path(canonical_path).map_err(removable_err_to_linux)?;
+                    let total = data.len() as u64;
+                    if offset >= data.len() || out.is_empty() {
+                        return Ok((0, total));
+                    }
+                    let take = (data.len() - offset).min(out.len());
+                    out[..take].copy_from_slice(&data[offset..offset + take]);
+                    return Ok((take, total));
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8624,6 +9458,11 @@ impl LiveDesktopSession {
                 Ok((n, total))
             }
             fn vfs_write_file(&mut self, canonical_path: &str, data: &[u8]) -> Result<(), i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    self.removable.write_file_path(canonical_path, data).map_err(removable_err_to_linux)?;
+                    self.wrote_any = true;
+                    return Ok(());
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8649,6 +9488,29 @@ impl LiveDesktopSession {
                 data: &[u8],
                 truncate_at_end: bool,
             ) -> Result<u64, i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    if offset == 0 && truncate_at_end {
+                        self.removable.write_file_path(canonical_path, data).map_err(removable_err_to_linux)?;
+                        self.wrote_any = true;
+                        return Ok(data.len() as u64);
+                    }
+                    let mut buf = match self.removable.read_file_path(canonical_path) {
+                        Ok(v) => v,
+                        Err(services_vfs_server::removable::RemovableError::NotFound) => alloc::vec::Vec::new(),
+                        Err(e) => return Err(removable_err_to_linux(e)),
+                    };
+                    let end = offset.saturating_add(data.len());
+                    if buf.len() < end {
+                        buf.resize(end, 0);
+                    }
+                    buf[offset..end].copy_from_slice(data);
+                    if truncate_at_end {
+                        buf.truncate(end);
+                    }
+                    self.removable.write_file_path(canonical_path, &buf).map_err(removable_err_to_linux)?;
+                    self.wrote_any = true;
+                    return Ok(buf.len() as u64);
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8677,6 +9539,9 @@ impl LiveDesktopSession {
                 Ok(final_sz as u64)
             }
             fn vfs_stat_size(&mut self, canonical_path: &str) -> Result<u64, i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    return self.removable.stat_path(canonical_path).map(|e| e.size_bytes).map_err(removable_err_to_linux);
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8689,6 +9554,13 @@ impl LiveDesktopSession {
                     .map_err(|_| crate::linux_abi::LINUX_ENOENT)
             }
             fn vfs_stat_meta(&mut self, canonical_path: &str) -> Result<(bool, u64), i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    return self
+                        .removable
+                        .stat_path(canonical_path)
+                        .map(|e| (e.is_dir, e.size_bytes))
+                        .map_err(removable_err_to_linux);
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8709,6 +9581,13 @@ impl LiveDesktopSession {
                 &mut self,
                 canonical_path: &str,
             ) -> Result<alloc::vec::Vec<crate::linux_abi::SandboxDirEntry>, i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    let entries = self.removable.list_dir_path(canonical_path).map_err(removable_err_to_linux)?;
+                    return Ok(entries
+                        .iter()
+                        .map(|e| crate::linux_abi::SandboxDirEntry::from_name(e.is_dir, e.size_bytes, &e.name))
+                        .collect());
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8735,6 +9614,11 @@ impl LiveDesktopSession {
                 Ok(out)
             }
             fn vfs_mkdir(&mut self, canonical_path: &str) -> Result<(), i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    self.removable.mkdir_path(canonical_path).map_err(removable_err_to_linux)?;
+                    self.wrote_any = true;
+                    return Ok(());
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8748,6 +9632,11 @@ impl LiveDesktopSession {
                 Ok(())
             }
             fn vfs_remove(&mut self, canonical_path: &str) -> Result<(), i64> {
+                if services_vfs_server::removable::RemovableVolumeManager::split_volumes_path(canonical_path).is_some() {
+                    self.removable.remove_path(canonical_path).map_err(removable_err_to_linux)?;
+                    self.wrote_any = true;
+                    return Ok(());
+                }
                 let mut adapter = LbfsBlkAdapter(self.dev);
                 let mut vfs = DualVfs::<H, GlobalPmmFrameAlloc<H>>::new(
                     self.lbfs,
@@ -8771,6 +9660,7 @@ impl LiveDesktopSession {
                 let mut vfs_bridge = LbfsSandboxVfs::<H, D> {
                     lbfs: &mut self.lbfs,
                     vfs_sup: &mut self.vfs_sup,
+                    removable: &mut self.removable,
                     dev,
                     now_s,
                     wrote_any: false,
@@ -10236,6 +11126,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         persisted: default_rec,
         lbfs: LbfsVolume::new_unmounted(),
         lbfs_mounted: false,
+        removable: services_vfs_server::removable::RemovableVolumeManager::new(),
+        legacy_link: alloc::boxed::Box::new(LegacyLinkRuntime::new()),
         persist_dirty: false,
         disk_sectors: live_blk_capacity_sectors(),
         disk_generation: 0,
@@ -10279,6 +11171,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         use_virtio_gpu: has_hw_gpu,
     };
 
+    crate::boot_splash::advance_xp_boot_splash_stage::<H>(8, false);
     session.ensure_user_kmsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
     if let Ok(loaded) = crate::disk_persist::live_load_persisted_state_with_key::<H>(
         &session.active_volume_key,
@@ -10320,6 +11213,7 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
         }
         session.enter_recovery_mode::<H>(reason);
     } else {
+        crate::boot_splash::advance_xp_boot_splash_stage::<H>(11, false);
         session.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
     }
     session.sync_security_ui_state();
@@ -10381,6 +11275,8 @@ pub fn start_custom_virtio_gpu_desktop(
         persisted: default_rec,
         lbfs: LbfsVolume::new_unmounted(),
         lbfs_mounted: false,
+        removable: services_vfs_server::removable::RemovableVolumeManager::new(),
+        legacy_link: alloc::boxed::Box::new(LegacyLinkRuntime::new()),
         persist_dirty: false,
         disk_sectors: 0,
         disk_generation: 0,
@@ -17270,5 +18166,146 @@ mod tests {
 
         session.recovery_wizard = Some(wiz);
         clear_boot_recovery_image();
+    }
+
+    #[test]
+    fn verify_x3e_end_to_end_ppp_dialup_and_irda_obex_vfs() {
+        use abi::ipc_proto::InputEventMsg;
+        use services_desktop_shell::terminal::{VfsShellOp, VfsShellRequest};
+        use services_desktop_shell::{SettingsHubState, SettingsTab, SystemAppId};
+        use services_drv_virtio_blk::BlkError;
+        use services_net_stack::ppp::PppPhase;
+
+        struct E2eAlloc(u64);
+        impl FrameAllocator for E2eAlloc {
+            fn alloc_frame_4k(&mut self) -> Option<PhysAddr> {
+                let pa = self.0;
+                self.0 += 4096;
+                Some(pa)
+            }
+            fn free_frame_4k(&mut self, _pa: PhysAddr) {}
+        }
+        struct E2eDisk(alloc::vec::Vec<[u8; 512]>);
+        impl BlockDeviceIo for E2eDisk {
+            fn capacity_sectors(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), BlkError> {
+                for (i, ch) in dst.chunks_exact_mut(512).enumerate() {
+                    ch.copy_from_slice(&self.0[start_lba as usize + i]);
+                }
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), BlkError> {
+                for (i, ch) in src.chunks_exact(512).enumerate() {
+                    self.0[start_lba as usize + i].copy_from_slice(ch);
+                }
+                Ok(())
+            }
+        }
+        struct NoopNet;
+        impl crate::net_sup::NetNicBackend for NoopNet {
+            fn query_info(&mut self) -> Result<crate::net_sup::NicBackendInfo, i32> {
+                Err(abi::ipc_proto::NET_RPC_ERR_NO_NIC)
+            }
+            fn tx_frame(&mut self, _frame: &[u8]) -> Result<(), i32> {
+                Err(abi::ipc_proto::NET_RPC_ERR_NO_NIC)
+            }
+            fn rx_poll_frame(&mut self, _dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                Ok(None)
+            }
+        }
+
+        let mut alloc = E2eAlloc(0x3100_0000);
+        let mut disk = E2eDisk(alloc::vec![[0u8; 512]; 4096]);
+        let mut nic = NoopNet;
+        let mut session = start_custom_virtio_gpu_desktop(1024, 768, 256, 12, 4);
+
+        // 1) 經由「進階網絡」設定面板點擊 [Dial ISP] -> 自動完成 Hayes AT + CHAP-MD5 + IPCP 撥號
+        let _ = session.shell.launch_or_focus_app(SystemAppId::Settings, &mut session.dirty);
+        session.shell.set_settings_tab(SettingsTab::AdvancedNetwork, &mut session.dirty);
+        for _ in 0..12 {
+            session.shell.step_animations(20, 300, 300, &mut session.dirty);
+        }
+        let win = *session.shell.focused_window().unwrap();
+        let (cx, cw) = services_desktop_shell::LiberateDesktopShell::settings_content_bounds_for(win.rect);
+        session.shell.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -8,
+                x: (win.rect.x + 280) as i32,
+                y: (win.rect.y + 200) as i32,
+            },
+            &mut session.dirty,
+        );
+        let sc = session.shell.settings_scroll_y();
+        let ppp_btn = SettingsHubState::adv_net_ppp_btn_rect(cx, cw, win.rect.y);
+        session.shell.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (ppp_btn.x + 12) as i32,
+                y: (ppp_btn.y + 10 - sc) as i32,
+            },
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert_eq!(session.legacy_link().ppp_client.phase(), PppPhase::Opened);
+        assert_eq!(session.legacy_link().ppp_client.lease().local_ip, [10, 64, 0, 2]);
+        assert!(session.shell.settings_hub().ppp_connected);
+
+        // 2) 終端機執行 ppp-stat 與 hangup -> 優雅掛斷並同步回進階網絡面板
+        for (op, sub, arg) in [
+            (VfsShellOp::LegacyLinkCmdTerm, "ppp-stat", &[][..]),
+            (VfsShellOp::LegacyLinkCmdTerm, "hangup", &[][..]),
+        ] {
+            session.shell.submit_vfs_request(
+                VfsShellRequest::from_terminal(op, sub, arg),
+                &mut session.dirty,
+            );
+            session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        }
+        assert_eq!(session.legacy_link().ppp_client.phase(), PppPhase::Dead);
+        assert!(!session.shell.settings_hub().ppp_connected);
+
+        // 3) VFS 寫入中文檔案 -> irda-scan -> irda-send -> 驗證鄰近裝置收到完整內容
+        session.shell.submit_vfs_request(
+            VfsShellRequest::new(VfsShellOp::WriteFile, "/tmp/紅外線筆記.txt", "Liberate IrDA OBEX OK".as_bytes()),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::LegacyLinkCmdTerm, "irda-scan", &[]),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(session.legacy_link().irda_peer_cached);
+        assert!(session.shell.settings_hub().irda_peer_found);
+
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::LegacyLinkCmdTerm, "irda-send", "/tmp/紅外線筆記.txt".as_bytes()),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        assert!(session.legacy_link().irda_peer.put_complete);
+        assert_eq!(session.legacy_link().irda_peer.received_name_str(), "紅外線筆記.txt");
+        assert_eq!(session.legacy_link().irda_peer.received_bytes(), "Liberate IrDA OBEX OK".as_bytes());
+
+        // 4) irda-recv 拉取遠端名片檔寫入 VFS /tmp/card.vcf -> 讀返確認位元組完全一致
+        session.shell.submit_vfs_request(
+            VfsShellRequest::from_terminal(VfsShellOp::LegacyLinkCmdTerm, "irda-recv", "名片.vcf /tmp/card.vcf".as_bytes()),
+            &mut session.dirty,
+        );
+        session.process_vfs_requests_with_net_backend::<MockHal, _, _, _>(&mut alloc, &mut disk, &mut nic);
+        let mut ad = LbfsBlkAdapter(&mut disk);
+        let saved = session
+            .dual_read_file_dynamic::<MockHal, E2eAlloc, _>(Some(&mut alloc), &mut ad, "/tmp/card.vcf", 512)
+            .expect("read received vcard from VFS");
+        assert_eq!(saved.as_slice(), b"BEGIN:VCARD
+VERSION:3.0
+FN:Liberate OS IrDA Peer
+END:VCARD
+");
     }
 }

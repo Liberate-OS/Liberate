@@ -9,8 +9,84 @@ use alloc::vec::Vec;
 pub mod jelly_bank;
 pub mod terminal;
 pub mod security_ui;
+pub mod theme;
+pub mod lock_power;
+pub mod accessibility;
+pub mod settings_hub;
+pub use settings_hub::{SettingsGroup, SettingsHubState, SettingsTab};
 
-use jelly_bank::{JellyBank, JellyBtnId, JellyTargetSet};
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShellLegacyLinkAction {
+    DialPpp,
+    HangupPpp,
+    ScanIrda,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellRemovableSlotView {
+    pub slot: services_vfs_server::removable::RemovableSlot,
+    pub mounted: bool,
+    pub read_only: bool,
+    pub tray_locked: bool,
+    pub fs_label: &'static str,
+    pub volume_label: alloc::string::String,
+    pub display_title: alloc::string::String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+impl ShellRemovableSlotView {
+    pub const fn empty(slot: services_vfs_server::removable::RemovableSlot) -> Self {
+        Self {
+            slot,
+            mounted: false,
+            read_only: false,
+            tray_locked: false,
+            fs_label: "",
+            volume_label: alloc::string::String::new(),
+            display_title: alloc::string::String::new(),
+            total_bytes: 0,
+            free_bytes: 0,
+        }
+    }
+
+    pub fn from_mounted(info: &services_vfs_server::removable::MountedVolumeInfo) -> Self {
+        let display_title = alloc::format!(
+            "{}: {}  [{} · {}{}]",
+            info.slot.win32_drive_letter(),
+            info.slot.mount_path(),
+            info.fs_kind.label(),
+            info.label,
+            if info.read_only { " · RO" } else { "" }
+        );
+        Self {
+            slot: info.slot,
+            mounted: true,
+            read_only: info.read_only,
+            tray_locked: info.tray_locked,
+            fs_label: info.fs_kind.label(),
+            volume_label: info.label.clone(),
+            display_title,
+            total_bytes: info.total_bytes,
+            free_bytes: info.free_bytes,
+        }
+    }
+
+    pub fn display_title_str(&self) -> &str {
+        if !self.display_title.is_empty() {
+            self.display_title.as_str()
+        } else {
+            match self.slot {
+                services_vfs_server::removable::RemovableSlot::FloppyA => "A: /Volumes/FloppyA  [Empty]",
+                services_vfs_server::removable::RemovableSlot::FloppyB => "B: /Volumes/FloppyB  [Empty]",
+                services_vfs_server::removable::RemovableSlot::SdCard0 => "E: /Volumes/SD0  [Empty]",
+                services_vfs_server::removable::RemovableSlot::Optical0 => "D: /Volumes/Optical0  [Empty]",
+            }
+        }
+    }
+}
+
+use jelly_bank::{DynJellyKey, JellyBank, JellyBtnId, JellyTargetSet};
 use terminal::{
     unix_secs_to_local_parts, KEY_DOWN, KEY_ESC, KEY_UP, TermLine, TermLineTone,
     TerminalKeyOutcome, TerminalRuntimeView, TerminalState, VfsEntryKind,
@@ -35,7 +111,7 @@ use services_compositor::{
     ease_out_back_subtle_q16, ease_out_quart_q16, lerp_i32_q16, lerp_unclamped_i32_q16,
     line_height_for_scale, measure_mono_text_width, measure_text_width, set_global_cjk_region, CjkRegion, DirtyRegionSet, JellyParams, Rect,
     RenderBackendTier,
-    SceneBuilder, Spring1D, UiIconKind, VisibleRegion, Q16_ONE,
+    DisplayColorFilter, DisplayPostFx, SceneBuilder, Spring1D, UiIconKind, VisibleRegion, Q16_ONE,
 };
 use services_i18n::{
     perf_tier_key, tr, DialectId, InputMethodId, LanguageProfile, LocaleId, TextKey,
@@ -584,6 +660,96 @@ struct TaskbarContextMenu {
     anchor_y: i32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GlobalCtxTarget {
+    DesktopBlank,
+    DesktopIcon(usize, SystemAppId),
+    DesktopVfsItem(usize),
+    DesktopWidget(u32),
+    TaskbarBlank,
+    TerminalWindow(u32, usize),
+    FilesWindow(u32, usize),
+    AppWindow(u32),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct GlobalContextMenu {
+    target: GlobalCtxTarget,
+    anchor_x: i32,
+    anchor_y: i32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NotificationLevel {
+    Info,
+    Warning,
+    Alert,
+}
+
+#[derive(Clone, Debug)]
+pub struct SystemNotification {
+    pub id: u32,
+    pub level: NotificationLevel,
+    pub time_label: alloc::string::String,
+    pub message: alloc::string::String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SearchFocus {
+    None,
+    Taskbar,
+    MenuBar,
+    StartMenu,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchResultKind {
+    SystemApp(SystemAppId),
+    RegistryExternalApp(usize),
+    ManualExternalApp(usize),
+    SettingsPage(SettingsCategory),
+    SettingsHubTab(settings_hub::SettingsTab),
+    DesktopVfsEntry(usize),
+    FilesVfsEntry(alloc::string::String, bool),
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResultItem {
+    pub kind: SearchResultKind,
+    pub title: alloc::string::String,
+    pub subtitle: &'static str,
+    pub icon: UiIconKind,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DesktopWidgetKind {
+    SystemTelemetry,
+    SecurityIme,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PinnedDesktopWidget {
+    pub id: u32,
+    pub kind: DesktopWidgetKind,
+    pub rect: Rect,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct WidgetDragState {
+    from_start_menu: bool,
+    kind: DesktopWidgetKind,
+    widget_id: Option<u32>,
+    grab_dx: i32,
+    grab_dy: i32,
+    press_x: i32,
+    press_y: i32,
+    cur_x: i32,
+    cur_y: i32,
+    w: u32,
+    h: u32,
+    moved: bool,
+}
+
 #[derive(Clone, Debug)]
 struct FilesInstance {
     cwd: alloc::string::String,
@@ -591,6 +757,7 @@ struct FilesInstance {
     selected_idx: Option<usize>,
     preview: Vec<u8>,
     view_mode: ExplorerViewMode,
+    scroll_row: usize,
 }
 
 impl FilesInstance {
@@ -601,6 +768,7 @@ impl FilesInstance {
             selected_idx: None,
             preview: Vec::new(),
             view_mode: ExplorerViewMode::Grid,
+            scroll_row: 0,
         }
     }
 
@@ -611,6 +779,7 @@ impl FilesInstance {
         self.selected_idx = None;
         self.preview.clear();
         self.view_mode = ExplorerViewMode::Grid;
+        self.scroll_row = 0;
     }
 
     fn cwd_str(&self) -> &str {
@@ -645,6 +814,7 @@ impl FilesInstance {
 struct TextViewerInstance {
     path: alloc::string::String,
     content: Vec<u8>,
+    scroll_row: usize,
 }
 
 impl TextViewerInstance {
@@ -652,12 +822,43 @@ impl TextViewerInstance {
         Self {
             path: alloc::string::String::new(),
             content: Vec::new(),
+            scroll_row: 0,
         }
     }
 
     fn clear(&mut self) {
         self.path.clear();
         self.content.clear();
+        self.scroll_row = 0;
+    }
+
+    fn count_wrapped_rows(content: &str, max_text_w: u32) -> usize {
+        let mut total = 0usize;
+        for raw_line in content.lines() {
+            if raw_line.is_empty() {
+                total += 1;
+                continue;
+            }
+            let mut rem = raw_line;
+            loop {
+                let mut split_at = rem.len();
+                let mut acc_w = 0u32;
+                for (byte_i, ch) in rem.char_indices() {
+                    let ch_w = if ch as u32 > 0x02FF { 14 } else { 8 };
+                    if acc_w + ch_w > max_text_w && byte_i > 0 {
+                        split_at = byte_i;
+                        break;
+                    }
+                    acc_w += ch_w;
+                }
+                total += 1;
+                if split_at >= rem.len() {
+                    break;
+                }
+                rem = &rem[split_at..];
+            }
+        }
+        total
     }
 
     fn path_str(&self) -> &str {
@@ -947,6 +1148,8 @@ pub struct ParkedDesktopWorkspace {
     active_files_slot: usize,
     viewers: Vec<TextViewerInstance>,
     active_viewer_slot: usize,
+    workspace_count: u8,
+    active_workspace_idx: u8,
     clipboard_data: Vec<u8>,
 }
 
@@ -968,6 +1171,7 @@ impl Drop for ParkedDesktopWorkspace {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ManagedWindow {
+    pub workspace_idx: u8,
     pub open: bool,
     pub minimized: bool,
     pub maximized: bool,
@@ -985,6 +1189,7 @@ pub struct ManagedWindow {
 impl ManagedWindow {
     pub const fn empty() -> Self {
         Self {
+            workspace_idx: 0,
             open: false,
             minimized: false,
             maximized: false,
@@ -1221,6 +1426,20 @@ struct DragState {
     press_y: i32,
 }
 
+const RESIZE_EDGE_LEFT: u8 = 1 << 0;
+const RESIZE_EDGE_RIGHT: u8 = 1 << 1;
+const RESIZE_EDGE_TOP: u8 = 1 << 2;
+const RESIZE_EDGE_BOTTOM: u8 = 1 << 3;
+
+#[derive(Copy, Clone, Debug)]
+struct ResizeState {
+    window_id: u32,
+    edges: u8,
+    press_x: i32,
+    press_y: i32,
+    orig_rect: Rect,
+}
+
 fn wrap_mono_text_ranges_vec(
     s: &str,
     first_max_w: u32,
@@ -1306,6 +1525,8 @@ pub struct LiberateDesktopShell {
     cursor_x: i32,
     cursor_y: i32,
     dragging_win: Option<DragState>,
+    resizing_win: Option<ResizeState>,
+    hover_resize_win: Option<(u32, u8)>,
     icon_grid_pos: [(u16, u16); 4],
     selected_desktop_icon: Option<usize>,
     dragging_icon: Option<IconDragState>,
@@ -1319,6 +1540,49 @@ pub struct LiberateDesktopShell {
     settings_pane_dir: i8,
     settings_dropdown_spring: Spring1D,
     enabled_ime_mask: u16,
+    system_menu_spring: Spring1D,
+    global_ctx_menu: Option<GlobalContextMenu>,
+    app_title_menu_open: bool,
+    app_title_menu_spring: Spring1D,
+    control_center_open: bool,
+    control_center_spring: Spring1D,
+    notif_center_open: bool,
+    notif_center_spring: Spring1D,
+    notifications: Vec<SystemNotification>,
+    next_notif_id: u32,
+    unread_notifications: u16,
+    notif_scroll_idx: usize,
+    dnd_enabled: bool,
+    taskbar_search_visible: bool,
+    search_focus: SearchFocus,
+    search_query: alloc::string::String,
+    search_selected_idx: usize,
+    search_popup_spring: Spring1D,
+    search_results_cache: Vec<SearchResultItem>,
+    search_display_cache: alloc::string::String,
+    pinned_widgets: Vec<PinnedDesktopWidget>,
+    next_widget_id: u32,
+    dragging_widget: Option<WidgetDragState>,
+    selected_widget_id: Option<u32>,
+    workspace_count: u8,
+    active_workspace_idx: u8,
+    workspace_switcher_open: bool,
+    workspace_switcher_spring: Spring1D,
+    settings_scroll_y: u32,
+    personalization_theme: theme::PersonalizationTheme,
+    lock_power: lock_power::LockPowerState,
+    a11y: accessibility::AccessibilityState,
+    settings_hub: settings_hub::SettingsHubState,
+    removable_views: [ShellRemovableSlotView; 4],
+    pending_removable_eject: Option<services_vfs_server::removable::RemovableSlot>,
+    pending_legacy_link_action: Option<ShellLegacyLinkAction>,
+    idle_lock_ms: u32,
+    desktop_dir_path: alloc::string::String,
+    desktop_vfs_entries: Vec<VfsEntrySnapshot>,
+    selected_desktop_vfs_idx: Option<usize>,
+    last_vfs_icon_click_idx: Option<usize>,
+    last_vfs_icon_click_ms: u64,
+    global_ctx_menu_spring: Spring1D,
     ime_menu_open: bool,
     ime_menu_spring: Spring1D,
     active_top_menu_idx: Option<usize>,
@@ -1460,6 +1724,8 @@ impl LiberateDesktopShell {
             cursor_x: (surface.width as i32) / 2,
             cursor_y: (surface.height as i32) / 2,
             dragging_win: None,
+            resizing_win: None,
+            hover_resize_win: None,
             icon_grid_pos: [(0, 0), (0, 1), (0, 2), (0, 3)],
             selected_desktop_icon: None,
             dragging_icon: None,
@@ -1473,6 +1739,54 @@ impl LiberateDesktopShell {
             settings_pane_dir: 1,
             settings_dropdown_spring: Spring1D::new_custom(0, 800, 53),
             enabled_ime_mask: InputMethodId::default_enabled_mask_for_locale(lang_profile.written),
+            system_menu_spring: Spring1D::new_custom(0, 800, 53),
+            global_ctx_menu: None,
+            app_title_menu_open: false,
+            app_title_menu_spring: Spring1D::new_custom(0, 800, 53),
+            control_center_open: false,
+            control_center_spring: Spring1D::new_custom(0, 800, 53),
+            notif_center_open: false,
+            notif_center_spring: Spring1D::new_custom(0, 800, 53),
+            notifications: Vec::new(),
+            next_notif_id: 1,
+            unread_notifications: 0,
+            notif_scroll_idx: 0,
+            dnd_enabled: false,
+            taskbar_search_visible: true,
+            search_focus: SearchFocus::None,
+            search_query: alloc::string::String::new(),
+            search_selected_idx: 0,
+            search_popup_spring: Spring1D::new_custom(0, 820, 54),
+            search_results_cache: Vec::new(),
+            search_display_cache: alloc::string::String::new(),
+            pinned_widgets: Vec::new(),
+            next_widget_id: 1,
+            dragging_widget: None,
+            selected_widget_id: None,
+            workspace_count: 1,
+            active_workspace_idx: 0,
+            workspace_switcher_open: false,
+            workspace_switcher_spring: Spring1D::new_custom(0, 820, 54),
+            settings_scroll_y: 0,
+            personalization_theme: theme::PersonalizationTheme::default(),
+            lock_power: lock_power::LockPowerState::default(),
+            a11y: accessibility::AccessibilityState::default(),
+            settings_hub: settings_hub::SettingsHubState::default(),
+            removable_views: [
+                ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::FloppyA),
+                ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::FloppyB),
+                ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::SdCard0),
+                ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::Optical0),
+            ],
+            pending_removable_eject: None,
+            pending_legacy_link_action: None,
+            idle_lock_ms: 0,
+            desktop_dir_path: alloc::string::String::new(),
+            desktop_vfs_entries: Vec::new(),
+            selected_desktop_vfs_idx: None,
+            last_vfs_icon_click_idx: None,
+            last_vfs_icon_click_ms: 0,
+            global_ctx_menu_spring: Spring1D::new_custom(0, 800, 53),
             ime_menu_open: false,
             ime_menu_spring: Spring1D::new_custom(0, 800, 53),
             active_top_menu_idx: None,
@@ -2102,7 +2416,7 @@ impl LiberateDesktopShell {
         f.entries.push(VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 1, 0, "tmp"));
         f.selected_idx = None;
         f.preview.clear();
-        f.preview.extend_from_slice(b"Liberate 0.1 (LB Kernel) - LBFSv1");
+        f.preview.extend_from_slice(b"Liberate v0.1.27 (LB Kernel v0.1.27) - LBFSv3");
         self.refresh_files_motion_targets(false);
     }
 
@@ -2131,11 +2445,60 @@ impl LiberateDesktopShell {
             dirty.mark_full();
             return;
         }
+        if !self.desktop_dir_path.is_empty() {
+            let dp = self.desktop_dir_path.as_str();
+            let rp = req.path_str();
+            if let Some(rest) = rp.strip_prefix(dp).and_then(|s| s.strip_prefix('/')) {
+                if !rest.is_empty() && !rest.contains('/') {
+                    match req.op {
+                        VfsShellOp::MakeDir => {
+                            if !self.desktop_vfs_entries.iter().any(|e| e.name_str() == rest) {
+                                self.desktop_vfs_entries.push(VfsEntrySnapshot::from_name(
+                                    VfsEntryKind::Dir,
+                                    0,
+                                    0,
+                                    rest,
+                                ));
+                                Self::sort_vfs_snapshots(&mut self.desktop_vfs_entries);
+                            }
+                            dirty.mark_full();
+                            return;
+                        }
+                        VfsShellOp::WriteFile => {
+                            if let Some(e) = self.desktop_vfs_entries.iter_mut().find(|e| e.name_str() == rest) {
+                                e.size_bytes = req.data_bytes().len() as u32;
+                            } else {
+                                self.desktop_vfs_entries.push(VfsEntrySnapshot::from_name(
+                                    VfsEntryKind::File,
+                                    0,
+                                    req.data_bytes().len() as u32,
+                                    rest,
+                                ));
+                                Self::sort_vfs_snapshots(&mut self.desktop_vfs_entries);
+                            }
+                            dirty.mark_full();
+                            return;
+                        }
+                        VfsShellOp::Remove => {
+                            self.desktop_vfs_entries.retain(|e| e.name_str() != rest);
+                            if let Some(sel) = self.selected_desktop_vfs_idx {
+                                if sel >= self.desktop_vfs_entries.len() {
+                                    self.selected_desktop_vfs_idx = None;
+                                }
+                            }
+                            dirty.mark_full();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         match req.op {
             VfsShellOp::ChangeDirTerm => {
                 self.terminals[self.active_term_slot].set_cwd(req.path_str());
             }
-            VfsShellOp::ListDirTerm => {}
+            VfsShellOp::ListDirTerm | VfsShellOp::ListDesktopDir => {}
             VfsShellOp::ListDir => {
                 let p = req.path_str();
                 self.set_vfs_cwd_internal(p);
@@ -2170,7 +2533,7 @@ impl LiberateDesktopShell {
                 let sample = if p.ends_with(".lba") {
                     "type=lba-native-app\npersonality=lb-kernel"
                 } else if p.ends_with("os-release") {
-                    "NAME=Liberate\nVERSION=0.1\nKERNEL=LB Kernel\nFS=LBFSv1"
+                    "NAME=Liberate\nVERSION=v0.1.27\nKERNEL=LB Kernel\nKERNEL_VERSION=v0.1.27\nFS=LBFSv3"
                 } else {
                     "Liberate LBFSv1 file preview."
                 };
@@ -2223,7 +2586,7 @@ impl LiberateDesktopShell {
                     }
                 }
             }
-            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::ImeTerm | VfsShellOp::KmsStatTerm | VfsShellOp::KmsCrashTerm | VfsShellOp::KmsCmdTerm | VfsShellOp::IdentityCmdTerm | VfsShellOp::CloudSyncCmdTerm | VfsShellOp::None => {}
+            VfsShellOp::PkgListTerm | VfsShellOp::PkgAvailTerm | VfsShellOp::PkgInstallTerm | VfsShellOp::PkgFetchTerm | VfsShellOp::PkgRemoveTerm | VfsShellOp::VfsStatTerm | VfsShellOp::VfsCrashTerm | VfsShellOp::NetStatTerm | VfsShellOp::NetPingTerm | VfsShellOp::NetDnsTerm | VfsShellOp::NetCrashTerm | VfsShellOp::NetDhcpTerm | VfsShellOp::NetHttpGetTerm | VfsShellOp::NetCapsTerm | VfsShellOp::NetGrantTerm | VfsShellOp::NetRevokeTerm | VfsShellOp::GpuStatTerm | VfsShellOp::GpuCrashTerm | VfsShellOp::VfsCapsTerm | VfsShellOp::VfsGrantTerm | VfsShellOp::VfsRevokeTerm | VfsShellOp::OpenAppTerm | VfsShellOp::ImeTerm | VfsShellOp::KmsStatTerm | VfsShellOp::KmsCrashTerm | VfsShellOp::KmsCmdTerm | VfsShellOp::IdentityCmdTerm | VfsShellOp::CloudSyncCmdTerm | VfsShellOp::RemovableCmdTerm | VfsShellOp::LegacyLinkCmdTerm | VfsShellOp::None => {}
         }
         dirty.mark_full();
     }
@@ -2303,6 +2666,7 @@ impl LiberateDesktopShell {
             selected_idx: finst.selected_idx,
             preview_text: "",
             view_mode: finst.view_mode,
+            scroll_offset: finst.scroll_row,
         };
         let _ = sync_explorer_motion(win_r, &model, &mut self.files_motions[f_idx], cx, cy, false, vfx);
     }
@@ -2318,7 +2682,7 @@ impl LiberateDesktopShell {
             .focused_window()
             .map(|w| w.app == SystemAppId::Files)
             .unwrap_or(false);
-        if !is_top_files || self.all_apps_open || self.dragging_win.is_some() {
+        if !is_top_files || self.all_apps_open || (self.dragging_win.is_some() || self.resizing_win.is_some()) {
             for m in &mut self.files_motions {
                 m.clear_pointer();
             }
@@ -2348,6 +2712,7 @@ impl LiberateDesktopShell {
             selected_idx: finst.selected_idx,
             preview_text: "",
             view_mode: finst.view_mode,
+            scroll_offset: finst.scroll_row,
         };
         for (mi, m) in self.files_motions.iter_mut().enumerate() {
             if mi != f_idx {
@@ -2381,6 +2746,7 @@ impl LiberateDesktopShell {
                 selected_idx: finst.selected_idx,
                 preview_text: finst.preview_str(),
                 view_mode: finst.view_mode,
+                scroll_offset: finst.scroll_row,
             };
             hit_test_explorer(win_rect, &model, &self.files_motions[self.active_files_idx()], x, y)
         };
@@ -2403,6 +2769,7 @@ impl LiberateDesktopShell {
                             selected_idx: finst.selected_idx,
                             preview_text: "",
                             view_mode: finst.view_mode,
+                            scroll_offset: finst.scroll_row,
                         };
                         build_explorer_layout(win_rect, &m, self.files_motions[self.active_files_idx()].drawer_height_px())
                             .active_place_idx
@@ -2475,6 +2842,24 @@ impl LiberateDesktopShell {
                     dirty,
                 );
                 self.refresh_files_motion_targets(self.vfx.animations);
+            }
+            ExplorerAction::EjectCurrentVolume => {
+                use services_vfs_server::removable::{RemovableSlot, RemovableVolumeManager};
+                let finst = &self.files_slots[self.active_files_slot];
+                let cwd_s = finst.cwd_str();
+                let target_slot = if let Some((Some(sl), _)) = RemovableVolumeManager::split_volumes_path(cwd_s) {
+                    Some(sl)
+                } else if cwd_s == "/Volumes" {
+                    finst
+                        .selected_idx
+                        .and_then(|i| finst.entries.get(i))
+                        .and_then(|e| RemovableSlot::from_mount_name(e.name_str()))
+                } else {
+                    None
+                };
+                if let Some(sl) = target_slot {
+                    self.request_removable_eject(sl, dirty);
+                }
             }
             ExplorerAction::DeleteSelected => {
                 if let Some(sel) = self.files_slots[self.active_files_slot].selected_idx {
@@ -2618,6 +3003,14 @@ impl LiberateDesktopShell {
             || !self.tab_slide_spring.is_settled()
             || !self.settings_nav_spring.is_settled()
             || !self.settings_dropdown_spring.is_settled()
+            || !self.system_menu_spring.is_settled()
+            || !self.global_ctx_menu_spring.is_settled()
+            || !self.app_title_menu_spring.is_settled()
+            || !self.control_center_spring.is_settled()
+            || !self.notif_center_spring.is_settled()
+            || !self.search_popup_spring.is_settled()
+            || !self.workspace_switcher_spring.is_settled()
+            || self.a11y.has_active_flash()
             || !self.ime_menu_spring.is_settled()
             || !self.top_menu_spring.is_settled()
             || self.sandbox_toast_ms > 0
@@ -2644,7 +3037,7 @@ impl LiberateDesktopShell {
         let mut t = JellyTargetSet::empty();
         if self.policy == ShellLayoutPolicy::Headless
             || self.trusted_overlay.kind != TrustedOverlayKind::None
-            || self.dragging_win.is_some()
+            || (self.dragging_win.is_some() || self.resizing_win.is_some())
         {
             return t;
         }
@@ -2688,23 +3081,30 @@ impl LiberateDesktopShell {
                         t.set(JellyBtnId::WinClose, Self::close_rect_for(vr));
                     }
                     if fw.app == SystemAppId::Settings && vr.w >= 340 && vr.h >= 260 {
-                        let lbtn = Self::settings_language_button_rect_for(vr);
-                        if lbtn.bottom() + 8 < vr.bottom() {
-                            t.set(JellyBtnId::SettingsLang, lbtn);
+                        let sc = self.settings_scroll_y.min(self.settings_max_scroll_for(vr));
+                        let pane_clip = Self::settings_pane_clip_rect_for(vr);
+                        let map_btn = |rc: Rect| -> Option<Rect> {
+                            let sy = (rc.y as i32) - (sc as i32);
+                            if sy < 0 {
+                                return None;
+                            }
+                            let shifted = Rect::new(rc.x, sy as u32, rc.w, rc.h);
+                            let vis = shifted.intersect(pane_clip);
+                            if vis.h >= 12 { Some(shifted) } else { None }
+                        };
+                        if let Some(r_btn) = map_btn(Self::settings_language_button_rect_for(vr)) {
+                            t.set(JellyBtnId::SettingsLang, r_btn);
                         }
-                        let dbtn = Self::settings_dialect_button_rect_for(vr);
-                        if dbtn.bottom() + 16 < vr.bottom() {
-                            t.set(JellyBtnId::SettingsDialect, dbtn);
+                        if let Some(r_btn) = map_btn(Self::settings_dialect_button_rect_for(vr)) {
+                            t.set(JellyBtnId::SettingsDialect, r_btn);
                         }
-                        let ibtn = Self::settings_ime_button_rect_for(vr);
-                        if ibtn.bottom() + 8 < vr.bottom() {
-                            t.set(JellyBtnId::SettingsIme, ibtn);
+                        if let Some(r_btn) = map_btn(Self::settings_ime_button_rect_for(vr)) {
+                            t.set(JellyBtnId::SettingsIme, r_btn);
                         }
                         for i in 0..4 {
                             if let Some(vid) = JellyBtnId::settings_vfx_toggle(i) {
-                                let tr_btn = Self::settings_vfx_toggle_rect_for(vr, i);
-                                if tr_btn.bottom() + 6 < vr.bottom() {
-                                    t.set(vid, tr_btn);
+                                if let Some(r_btn) = map_btn(Self::settings_vfx_toggle_rect_for(vr, i)) {
+                                    t.set(vid, r_btn);
                                 }
                             }
                         }
@@ -2731,11 +3131,86 @@ impl LiberateDesktopShell {
     }
 
     #[inline]
+    fn desktop_icon_jelly_params(&self, idx: usize) -> JellyParams {
+        if !self.vfx.hover_jelly {
+            return JellyParams::IDENTITY;
+        }
+        if let Some(id) = JellyBtnId::desktop_icon(idx) {
+            self.jelly.params(id)
+        } else {
+            self.jelly.dyn_params(DynJellyKey::DesktopIcon(idx))
+        }
+    }
+
+    fn collect_dyn_jelly_targets(&self) -> Vec<(DynJellyKey, Rect)> {
+        let mut items = Vec::new();
+        if self.policy == ShellLayoutPolicy::Headless
+            || self.trusted_overlay.kind != TrustedOverlayKind::None
+            || (self.dragging_win.is_some() || self.resizing_win.is_some())
+        {
+            return items;
+        }
+        let (_, _, uw, uh) = self.surface.usable_rect();
+        if uw < 480 || uh < 320 {
+            return items;
+        }
+        if self.is_top_menubar_visible() {
+            items.push((DynJellyKey::MenuBarLogo, self.menubar_liberate_logo_rect()));
+        }
+        if self.all_apps_open && !self.widgets_tab_active {
+            for card in self.compute_start_menu_cards_default() {
+                for (kind, r) in card.items {
+                    if r.is_empty() {
+                        continue;
+                    }
+                    match kind {
+                        StartMenuItemKind::RegistryExternal(ridx) => {
+                            items.push((DynJellyKey::StartRegistryApp(ridx), r));
+                        }
+                        StartMenuItemKind::ManualExternal(eslot) => {
+                            items.push((DynJellyKey::StartManualApp(eslot), r));
+                        }
+                        StartMenuItemKind::System(_) => {}
+                    }
+                }
+            }
+        } else if !self.all_apps_open {
+            let cursor_in_win = self.windows.iter().any(|w| {
+                w.open
+                    && !w.minimized
+                    && (w.maximized
+                        || w.current_display_rect()
+                            .contains_point(self.cursor_x, self.cursor_y))
+            });
+            if !cursor_in_win {
+                for idx in 4..self.desktop_apps.len() {
+                    items.push((DynJellyKey::DesktopIcon(idx), self.desktop_icon_rect(idx)));
+                }
+                for vidx in 0..self.desktop_vfs_entries.len() {
+                    let vr = self.desktop_vfs_icon_rect(vidx);
+                    if !vr.is_empty() {
+                        items.push((DynJellyKey::DesktopVfsEntry(vidx), vr));
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    #[inline]
     fn sync_jelly_hover(&mut self, dirty: &mut DirtyRegionSet) {
         self.sync_files_pointer_hover(false, dirty);
         let targets = self.collect_jelly_targets();
         self.jelly.sync_pointer(
             &targets,
+            self.cursor_x,
+            self.cursor_y,
+            self.vfx.hover_jelly,
+            dirty,
+        );
+        let dyn_targets = self.collect_dyn_jelly_targets();
+        self.jelly.sync_dyn_pointer(
+            &dyn_targets,
             self.cursor_x,
             self.cursor_y,
             self.vfx.hover_jelly,
@@ -2922,11 +3397,15 @@ impl LiberateDesktopShell {
     }
 
     pub fn set_settings_category(&mut self, cat: SettingsCategory, dirty: &mut DirtyRegionSet) {
-        if self.settings_category != cat {
+        let target_tab = settings_hub::SettingsTab::from_legacy(cat);
+        if self.settings_category != cat || self.settings_hub.active_tab != target_tab {
             let old_idx = self.settings_category.index() as i32;
             let new_idx = cat.index() as i32;
             self.settings_pane_dir = if new_idx >= old_idx { 1 } else { -1 };
             self.settings_category = cat;
+            self.settings_hub.active_tab = target_tab;
+            self.settings_hub.search_focused = false;
+            self.settings_scroll_y = 0;
             let nav_target = new_idx * 38;
             if self.vfx.animations {
                 self.settings_nav_spring.set_target(nav_target);
@@ -2938,6 +3417,347 @@ impl LiberateDesktopShell {
         }
         self.set_settings_dropdown(SettingsDropdown::None, dirty);
         dirty.mark_full();
+    }
+
+    #[inline]
+    pub fn removable_volumes(&self) -> &[ShellRemovableSlotView; 4] {
+        &self.removable_views
+    }
+
+    pub fn set_removable_volumes_snapshot(
+        &mut self,
+        views: [ShellRemovableSlotView; 4],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        if self.removable_views != views {
+            self.removable_views = views;
+            dirty.mark_full();
+        }
+    }
+
+    pub fn sync_removable_from_manager(
+        &mut self,
+        mgr: &services_vfs_server::removable::RemovableVolumeManager,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        use services_vfs_server::removable::RemovableSlot;
+        let next = [
+            mgr.volume_info(RemovableSlot::FloppyA)
+                .as_ref()
+                .map(ShellRemovableSlotView::from_mounted)
+                .unwrap_or_else(|| ShellRemovableSlotView::empty(RemovableSlot::FloppyA)),
+            mgr.volume_info(RemovableSlot::FloppyB)
+                .as_ref()
+                .map(ShellRemovableSlotView::from_mounted)
+                .unwrap_or_else(|| ShellRemovableSlotView::empty(RemovableSlot::FloppyB)),
+            mgr.volume_info(RemovableSlot::SdCard0)
+                .as_ref()
+                .map(ShellRemovableSlotView::from_mounted)
+                .unwrap_or_else(|| ShellRemovableSlotView::empty(RemovableSlot::SdCard0)),
+            mgr.volume_info(RemovableSlot::Optical0)
+                .as_ref()
+                .map(ShellRemovableSlotView::from_mounted)
+                .unwrap_or_else(|| ShellRemovableSlotView::empty(RemovableSlot::Optical0)),
+        ];
+        self.set_removable_volumes_snapshot(next, dirty);
+    }
+
+    pub fn request_removable_eject(
+        &mut self,
+        slot: services_vfs_server::removable::RemovableSlot,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.pending_removable_eject = Some(slot);
+        dirty.mark_full();
+    }
+
+    pub fn take_pending_removable_eject(
+        &mut self,
+    ) -> Option<services_vfs_server::removable::RemovableSlot> {
+        self.pending_removable_eject.take()
+    }
+
+    pub fn take_pending_legacy_link_action(&mut self) -> Option<ShellLegacyLinkAction> {
+        self.pending_legacy_link_action.take()
+    }
+
+    pub fn sync_ppp_status(
+        &mut self,
+        ready: bool,
+        connected: bool,
+        line1: alloc::string::String,
+        line2: alloc::string::String,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub
+            .set_ppp_telemetry(ready, connected, line1, line2);
+        dirty.mark_full();
+    }
+
+    pub fn sync_irda_status(
+        &mut self,
+        enabled: bool,
+        peer_found: bool,
+        line1: alloc::string::String,
+        line2: alloc::string::String,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub
+            .set_irda_telemetry(enabled, peer_found, line1, line2);
+        dirty.mark_full();
+    }
+
+    fn settings_storage_removable_base_y(&self, r: Rect) -> u32 {
+        let loc = self.locale();
+        let (_, cw) = Self::settings_content_bounds_for(r);
+        let (lbl_os, lbl_arch, lbl_fw, lbl_iommu) = Self::settings_sysinfo_labels(loc);
+        let arch_desc = Self::settings_arch_description(loc, self.telemetry.arch_name);
+        let info_rows: [(&str, &str); 5] = [
+            (lbl_os, "Liberate v0.1.27"),
+            ("Kernel", "LB Kernel v0.1.27"),
+            (lbl_arch, arch_desc),
+            (lbl_fw, self.telemetry.firmware_name),
+            (lbl_iommu, self.telemetry.iommu_mode_name),
+        ];
+        let mut cur_y = r.y + 88;
+        for &(k, v) in &info_rows {
+            let two_line = measure_text_width(k, 1) + measure_text_width(v, 1) + 40 > cw;
+            let card_h: u32 = if two_line { 48 } else { 30 };
+            cur_y = cur_y.saturating_add(card_h + 8);
+        }
+        cur_y + 24
+    }
+
+    pub fn settings_storage_eject_rect_for(&self, r: Rect, slot_idx: usize) -> Rect {
+        if slot_idx >= 4 {
+            return Rect::EMPTY;
+        }
+        let (cx, cw) = Self::settings_content_bounds_for(r);
+        let base_y = self.settings_storage_removable_base_y(r);
+        let card_y = base_y + (slot_idx as u32) * 38;
+        Rect::new(cx + cw.saturating_sub(68), card_y + 5, 58, 24)
+    }
+
+    #[inline]
+    pub const fn settings_tab(&self) -> settings_hub::SettingsTab {
+        self.settings_hub.active_tab
+    }
+
+    #[inline]
+    pub fn settings_hub(&self) -> &settings_hub::SettingsHubState {
+        &self.settings_hub
+    }
+
+    #[inline]
+    pub fn settings_hub_mut(&mut self) -> &mut settings_hub::SettingsHubState {
+        &mut self.settings_hub
+    }
+
+    pub fn set_settings_tab(&mut self, tab: settings_hub::SettingsTab, dirty: &mut DirtyRegionSet) {
+        if tab == settings_hub::SettingsTab::DeveloperMode && !self.is_developer_mode_enabled() {
+            return;
+        }
+        if tab != settings_hub::SettingsTab::AccountsIdentity {
+            self.security_ui.clear_settings_focus();
+        }
+        if let Some(legacy_cat) = tab.to_legacy() {
+            self.set_settings_category(legacy_cat, dirty);
+            return;
+        }
+        if self.settings_hub.active_tab != tab {
+            let old_idx = self.settings_hub.active_tab as u8 as i32;
+            let new_idx = tab as u8 as i32;
+            self.settings_pane_dir = if new_idx >= old_idx { 1 } else { -1 };
+            self.settings_hub.active_tab = tab;
+            self.settings_hub.search_focused = false;
+            self.settings_scroll_y = 0;
+            self.settings_pane_elapsed_ms = if self.vfx.animations { 0 } else { 180 };
+        }
+        self.set_settings_dropdown(SettingsDropdown::None, dirty);
+        dirty.mark_full();
+    }
+
+    fn apply_settings_mutation(
+        &mut self,
+        mutation: settings_hub::SettingsMutation,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        use settings_hub::SettingsMutation;
+        match mutation {
+            SettingsMutation::None => {
+                self.sync_menubar_autohide(dirty);
+                dirty.mark_full();
+            }
+            SettingsMutation::SelectTab(tab) => {
+                self.set_settings_tab(tab, dirty);
+            }
+            SettingsMutation::SetThemeMode(mode) => {
+                self.personalization_theme.mode = mode;
+                dirty.mark_full();
+            }
+            SettingsMutation::SetAccent(accent) => {
+                self.personalization_theme.accent = accent;
+                dirty.mark_full();
+            }
+            SettingsMutation::SetDesktopWallpaper(path) => {
+                self.personalization_theme.set_desktop_wallpaper(path);
+                dirty.mark_full();
+            }
+            SettingsMutation::SetLockWallpaper(path) => {
+                self.personalization_theme.set_lock_wallpaper(path);
+                dirty.mark_full();
+            }
+            SettingsMutation::SetWallpaperFit(fit) => {
+                self.personalization_theme.wallpaper_fit = fit;
+                dirty.mark_full();
+            }
+            SettingsMutation::ToggleVfx(vfx_idx) => {
+                let mut next_vfx = self.vfx;
+                match vfx_idx {
+                    0 => next_vfx.animations = !next_vfx.animations,
+                    1 => next_vfx.translucency = !next_vfx.translucency,
+                    2 => next_vfx.hover_jelly = !next_vfx.hover_jelly,
+                    _ => next_vfx.ambient_shadows = !next_vfx.ambient_shadows,
+                }
+                self.set_visual_effects(next_vfx, dirty);
+                self.sync_jelly_hover(dirty);
+            }
+            SettingsMutation::SetTaskbarSearchVisible(vis) => {
+                self.set_taskbar_search_visible(vis, dirty);
+            }
+            SettingsMutation::ToggleClock24h => {
+                self.set_clock_use_24h(!self.clock_use_24h(), dirty);
+            }
+            SettingsMutation::ToggleClockSeconds => {
+                self.set_clock_show_seconds(!self.clock_show_seconds(), dirty);
+            }
+            SettingsMutation::PatchA11y(patch) => {
+                let mut next_a11y = self.a11y.clone();
+                settings_hub::SettingsHubState::apply_a11y_patch(&mut next_a11y, patch);
+                if next_a11y.voiceover_enabled && next_a11y.voiceover_caption.is_empty() {
+                    next_a11y.set_voiceover_caption("VoiceOver ON");
+                }
+                self.set_accessibility(next_a11y, dirty);
+            }
+            SettingsMutation::SetZoomPermille(zp) => {
+                let mut next_a11y = self.a11y.clone();
+                next_a11y.set_zoom_permille(zp);
+                self.set_accessibility(next_a11y, dirty);
+            }
+            SettingsMutation::SetDndEnabled(on) => {
+                self.dnd_enabled = on;
+                dirty.mark_full();
+            }
+            SettingsMutation::SetSlideCurtainEnabled(on) => {
+                self.lock_power.slide_curtain_enabled = on;
+                dirty.mark_full();
+            }
+            SettingsMutation::TriggerLockScreen => {
+                self.lock_screen_requested = true;
+                self.activate_session_login_overlay(None, dirty);
+            }
+            SettingsMutation::TogglePppModemReady => {
+                if !self.settings_hub.ppp_dialup_ready && self.settings_hub.ppp_connected {
+                    self.pending_legacy_link_action = Some(ShellLegacyLinkAction::HangupPpp);
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::TriggerPppDialOrHangup => {
+                if self.settings_hub.ppp_connected {
+                    self.pending_legacy_link_action = Some(ShellLegacyLinkAction::HangupPpp);
+                } else {
+                    self.settings_hub.ppp_dialup_ready = true;
+                    self.pending_legacy_link_action = Some(ShellLegacyLinkAction::DialPpp);
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::TriggerIrdaScan => {
+                self.settings_hub.irda_obex_enabled = true;
+                self.pending_legacy_link_action = Some(ShellLegacyLinkAction::ScanIrda);
+                dirty.mark_full();
+            }
+        }
+    }
+
+    pub fn export_persisted_settings_blob(&self) -> [u8; 16] {
+        self.settings_hub.pack_persisted_blob(
+            &self.personalization_theme,
+            &self.a11y,
+            self.taskbar_search_visible,
+            self.dnd_enabled,
+            self.lock_power.slide_curtain_enabled,
+        )
+    }
+
+    pub fn import_persisted_settings_blob(
+        &mut self,
+        blob: &[u8; 16],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        let mut next_theme = self.personalization_theme.clone();
+        let mut next_a11y = self.a11y.clone();
+        let mut next_tb_search = self.taskbar_search_visible;
+        let mut next_dnd = self.dnd_enabled;
+        let mut next_curtain = self.lock_power.slide_curtain_enabled;
+        if self.settings_hub.unpack_persisted_blob(
+            blob,
+            &mut next_theme,
+            &mut next_a11y,
+            &mut next_tb_search,
+            &mut next_dnd,
+            &mut next_curtain,
+        ) {
+            self.personalization_theme = next_theme;
+            if next_a11y != self.a11y {
+                self.set_accessibility(next_a11y, dirty);
+            }
+            if next_tb_search != self.taskbar_search_visible {
+                self.set_taskbar_search_visible(next_tb_search, dirty);
+            }
+            self.dnd_enabled = next_dnd;
+            self.lock_power.slide_curtain_enabled = next_curtain;
+            self.sync_menubar_autohide(dirty);
+            dirty.mark_full();
+        }
+    }
+
+    fn sync_menubar_autohide(&mut self, dirty: &mut DirtyRegionSet) {
+        if !self.settings_hub.menubar_show_ime && self.ime_menu_open {
+            self.ime_menu_open = false;
+            dirty.mark_full();
+        }
+        if !self.settings_hub.menubar_show_control_center && self.control_center_open {
+            self.control_center_open = false;
+            dirty.mark_full();
+        }
+        if self.all_apps_open {
+            return;
+        }
+        let bar_h = self.menubar_height() as i32;
+        let has_max_win = self.windows.iter().any(|w| {
+            w.open && !w.minimized && w.workspace_idx == self.active_workspace_idx && w.maximized
+        });
+        let keep_open = self.system_menu_open
+            || self.active_top_menu_idx.is_some()
+            || self.ime_menu_open
+            || self.app_title_menu_open
+            || self.control_center_open
+            || self.notif_center_open
+            || self.search_focus == SearchFocus::MenuBar
+            || self.cursor_y <= bar_h + 4;
+        let target = if self.settings_hub.menubar_autohide_fullscreen && has_max_win && !keep_open {
+            -(bar_h + 4)
+        } else {
+            0
+        };
+        if self.menubar_offset_spring.target_px() != target {
+            if self.vfx.animations {
+                self.menubar_offset_spring.set_target(target);
+            } else {
+                self.menubar_offset_spring.snap_to(target);
+            }
+            dirty.mark_full();
+        }
     }
 
     pub fn set_settings_dropdown(&mut self, dd: SettingsDropdown, dirty: &mut DirtyRegionSet) {
@@ -2984,6 +3804,7 @@ impl LiberateDesktopShell {
         if open {
             self.close_system_menu(dirty);
             self.close_top_menu(dirty);
+            self.close_d1_menubar_panels(dirty);
             self.ime_menu_open = true;
             if self.vfx.animations {
                 self.ime_menu_spring.snap_to(0);
@@ -3050,7 +3871,7 @@ impl LiberateDesktopShell {
     pub fn focused_window(&self) -> Option<&ManagedWindow> {
         for &slot in self.z_order.iter().rev() {
             if let Some(w) = self.windows.get(slot) {
-                if w.open && !w.minimized {
+                if w.open && !w.minimized && w.workspace_idx == self.active_workspace_idx {
                     return Some(w);
                 }
             }
@@ -3264,6 +4085,14 @@ impl LiberateDesktopShell {
             self.set_all_apps_open(false, dirty);
         }
         let app = self.windows[slot].app;
+        let target_ws = self.windows[slot].workspace_idx;
+        if target_ws < self.workspace_count && target_ws != self.active_workspace_idx {
+            self.active_workspace_idx = target_ws;
+            self.dragging_win = None;
+            self.resizing_win = None;
+            self.hover_resize_win = None;
+            dirty.mark_full();
+        }
         let was_minimized = self.windows[slot].minimized;
         self.windows[slot].minimized = false;
         self.promote_slot_to_top(slot);
@@ -3367,6 +4196,7 @@ impl LiberateDesktopShell {
         let wid = self.next_window_id;
         self.next_window_id = self.next_window_id.wrapping_add(1).max(1);
         let mut w = ManagedWindow {
+            workspace_idx: self.active_workspace_idx,
             open: true,
             minimized: false,
             maximized: false,
@@ -3420,7 +4250,19 @@ impl LiberateDesktopShell {
             .iter()
             .rev()
             .copied()
-            .find(|&s| self.windows.get(s).map(|w| w.open && w.app == app).unwrap_or(false))
+            .find(|&s| {
+                self.windows
+                    .get(s)
+                    .map(|w| w.open && w.app == app && w.workspace_idx == self.active_workspace_idx)
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                self.z_order
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&s| self.windows.get(s).map(|w| w.open && w.app == app).unwrap_or(false))
+            })
             .or_else(|| self.windows.iter().position(|w| w.open && w.app == app));
 
         if let Some(slot) = existing_slot {
@@ -3430,6 +4272,105 @@ impl LiberateDesktopShell {
         }
 
         self.launch_new_window(app, dirty)
+    }
+
+    #[inline]
+    pub fn min_window_size_for(app: SystemAppId) -> (u32, u32) {
+        match app {
+            SystemAppId::Settings | SystemAppId::Security => (420, 300),
+            SystemAppId::Files => (380, 260),
+            SystemAppId::Sandbox => (320, 240),
+            SystemAppId::Terminal | SystemAppId::TextViewer => (300, 200),
+        }
+    }
+
+    #[inline]
+    fn window_resize_edges_for(r: Rect, x: i32, y: i32) -> u8 {
+        if r.w < 120 || r.h < 90 {
+            return 0;
+        }
+        if Self::close_rect_for(r).contains_point(x, y)
+            || Self::maximize_rect_for(r).contains_point(x, y)
+            || Self::minimize_rect_for(r).contains_point(x, y)
+        {
+            return 0;
+        }
+        const OUTER: i32 = 4;
+        const INNER_SIDE: i32 = 6;
+        const INNER_TOP: i32 = 4;
+        let rx0 = r.x as i32;
+        let ry0 = r.y as i32;
+        let rx1 = r.right() as i32;
+        let ry1 = r.bottom() as i32;
+        if x < rx0 - OUTER || x >= rx1 + OUTER || y < ry0 - OUTER || y >= ry1 + OUTER {
+            return 0;
+        }
+        let mut edges = 0u8;
+        if x < rx0 + INNER_SIDE {
+            edges |= RESIZE_EDGE_LEFT;
+        } else if x >= rx1 - INNER_SIDE {
+            edges |= RESIZE_EDGE_RIGHT;
+        }
+        if y < ry0 + INNER_TOP {
+            edges |= RESIZE_EDGE_TOP;
+        } else if y >= ry1 - INNER_SIDE {
+            edges |= RESIZE_EDGE_BOTTOM;
+        }
+        edges
+    }
+
+    fn detect_hover_resize_window(&self, x: i32, y: i32) -> Option<(u32, u8)> {
+        if self.all_apps_open
+            || self.about_dialog_open
+            || self.system_menu_open
+            || self.ime_menu_open
+            || self.active_top_menu_idx.is_some()
+            || self.global_ctx_menu.is_some()
+            || self.taskbar_ctx_menu.is_some()
+            || self.trusted_overlay.kind != TrustedOverlayKind::None
+            || self.security_ui.is_account_modal_open()
+        {
+            return None;
+        }
+        if (self.is_top_menubar_visible() && self.top_menubar_rect().contains_point(x, y))
+            || self.bottom_taskbar_rect().contains_point(x, y)
+        {
+            return None;
+        }
+        for &slot in self.z_order.iter().rev() {
+            let Some(w) = self.windows.get(slot) else {
+                continue;
+            };
+            if !w.open || w.minimized || w.workspace_idx != self.active_workspace_idx {
+                continue;
+            }
+            let vr = w.current_display_rect();
+            if !w.maximized {
+                let edges = Self::window_resize_edges_for(vr, x, y);
+                if edges != 0 {
+                    return Some((w.window_id, edges));
+                }
+            }
+            if vr.contains_point(x, y) || w.rect.contains_point(x, y) {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn active_resize_edges(&self) -> u8 {
+        if let Some(rz) = self.resizing_win {
+            rz.edges
+        } else if let Some((_, edges)) = self.hover_resize_win {
+            edges
+        } else {
+            0
+        }
+    }
+
+    pub fn is_resizing_window(&self) -> bool {
+        self.resizing_win.is_some()
     }
 
     pub fn toggle_maximize_window(&mut self, window_id: u32, dirty: &mut DirtyRegionSet) -> bool {
@@ -3768,8 +4709,145 @@ impl LiberateDesktopShell {
     /// 包含圖示與下方文字標籤之完整點擊與髒矩形範圍
     #[inline]
     pub fn desktop_icon_hit_rect(&self, idx: usize) -> Rect {
-        let sq = self.desktop_icon_rect(idx);
+        let sq = self.desktop_icon_jelly_params(idx).transform_rect(self.desktop_icon_rect(idx));
         Rect::new(sq.x.saturating_sub(18), sq.y.saturating_sub(4), sq.w + 36, sq.h + 30)
+    }
+
+    fn sort_vfs_snapshots(entries: &mut Vec<VfsEntrySnapshot>) {
+        entries.sort_by(|a, b| {
+            let ka = if a.kind == VfsEntryKind::Dir { 0u8 } else { 1u8 };
+            let kb = if b.kind == VfsEntryKind::Dir { 0u8 } else { 1u8 };
+            ka.cmp(&kb).then_with(|| a.name_str().cmp(b.name_str()))
+        });
+    }
+
+    pub fn desktop_path_for_home(home_dir: &str) -> alloc::string::String {
+        let trimmed = home_dir.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return alloc::string::String::new();
+        }
+        if trimmed == "/tmp" {
+            return alloc::string::String::from("/tmp");
+        }
+        alloc::format!("{}/Desktop", trimmed)
+    }
+
+    pub fn set_desktop_dir_for_home(&mut self, home_dir: &str) {
+        let next = Self::desktop_path_for_home(home_dir);
+        if self.desktop_dir_path != next {
+            self.desktop_dir_path = next;
+            self.desktop_vfs_entries.clear();
+            self.selected_desktop_vfs_idx = None;
+            self.last_vfs_icon_click_idx = None;
+        }
+    }
+
+    #[inline]
+    pub fn desktop_dir_path_str(&self) -> &str {
+        &self.desktop_dir_path
+    }
+
+    #[inline]
+    pub fn desktop_vfs_entries(&self) -> &[VfsEntrySnapshot] {
+        &self.desktop_vfs_entries
+    }
+
+    pub fn apply_desktop_vfs_dir_result(
+        &mut self,
+        dir_path: &str,
+        entries: &[VfsEntrySnapshot],
+        fs_gen: u64,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.desktop_dir_path.clear();
+        self.desktop_dir_path.push_str(dir_path);
+        self.desktop_vfs_entries.clear();
+        for e in entries {
+            let nm = e.name_str();
+            if !nm.is_empty() && !nm.starts_with('.') {
+                self.desktop_vfs_entries.push(e.clone());
+            }
+        }
+        Self::sort_vfs_snapshots(&mut self.desktop_vfs_entries);
+        if let Some(sel) = self.selected_desktop_vfs_idx {
+            if sel >= self.desktop_vfs_entries.len() {
+                self.selected_desktop_vfs_idx = None;
+            }
+        }
+        self.fs_generation = fs_gen;
+        if self.search_focus != SearchFocus::None {
+            self.refresh_search_results_cache();
+        }
+        dirty.mark_full();
+    }
+
+    pub fn desktop_vfs_slot_pos(&self, vfs_idx: usize) -> Option<(u16, u16)> {
+        if vfs_idx >= self.desktop_vfs_entries.len() {
+            return None;
+        }
+        let (_, _, max_cols, max_rows) = self.desktop_grid_bounds();
+        let mut occupied: Vec<(u16, u16)> = Vec::with_capacity(self.desktop_apps.len());
+        for i in 0..self.desktop_apps.len() {
+            occupied.push(self.desktop_icon_grid_pos(i));
+        }
+        let mut free_seen = 0usize;
+        for col in 0..max_cols {
+            for row in 0..max_rows {
+                if !occupied.contains(&(col, row)) {
+                    if free_seen == vfs_idx {
+                        return Some((col, row));
+                    }
+                    free_seen += 1;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn desktop_vfs_icon_rect(&self, vfs_idx: usize) -> Rect {
+        let Some((col, row)) = self.desktop_vfs_slot_pos(vfs_idx) else {
+            return Rect::EMPTY;
+        };
+        self.desktop_slot_rect(col, row)
+    }
+
+    #[inline]
+    fn desktop_vfs_jelly_params(&self, vfs_idx: usize) -> JellyParams {
+        if !self.vfx.hover_jelly {
+            return JellyParams::IDENTITY;
+        }
+        self.jelly.dyn_params(DynJellyKey::DesktopVfsEntry(vfs_idx))
+    }
+
+    #[inline]
+    pub fn desktop_vfs_icon_hit_rect(&self, vfs_idx: usize) -> Rect {
+        let base = self.desktop_vfs_icon_rect(vfs_idx);
+        if base.is_empty() {
+            return Rect::EMPTY;
+        }
+        let sq = self.desktop_vfs_jelly_params(vfs_idx).transform_rect(base);
+        Rect::new(sq.x.saturating_sub(18), sq.y.saturating_sub(4), sq.w + 36, sq.h + 30)
+    }
+
+    fn next_unique_desktop_vfs_child(&self, stem: &str, ext: &str) -> Option<alloc::string::String> {
+        if self.desktop_dir_path.is_empty() {
+            return None;
+        }
+        for idx in 0..1000usize {
+            let cname = if idx == 0 {
+                alloc::format!("{}{}", stem, ext)
+            } else {
+                alloc::format!("{}{}{}", stem, idx, ext)
+            };
+            let exists = self
+                .desktop_vfs_entries
+                .iter()
+                .any(|e| e.name_str() == cname.as_str());
+            if !exists {
+                return Some(Self::join_vfs_path(&self.desktop_dir_path, &cname));
+            }
+        }
+        Some(Self::join_vfs_path(&self.desktop_dir_path, "item"))
     }
 
     #[inline]
@@ -3988,7 +5066,26 @@ impl LiberateDesktopShell {
     }
 
 
+    #[inline]
+    pub fn menubar_right_tray_anchor_x(&self) -> u32 {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() {
+            return 0;
+        }
+        let clock_w = measure_text_width(self.clock_display_str(), 1);
+        let clock_x = bar.right().saturating_sub(clock_w + 16);
+        if self.settings_hub.menubar_show_ime {
+            let badge_w = (measure_text_width(self.input_method.menubar_badge(), 1) + 16).max(32);
+            clock_x.saturating_sub(badge_w + 10)
+        } else {
+            clock_x.saturating_sub(6)
+        }
+    }
+
     pub fn menubar_input_method_pill_rect(&self) -> Rect {
+        if !self.settings_hub.menubar_show_ime {
+            return Rect::EMPTY;
+        }
         let bar = self.top_menubar_rect();
         if bar.is_empty() {
             return Rect::EMPTY;
@@ -4062,6 +5159,51 @@ impl LiberateDesktopShell {
         let cx = r.x + side_w + 18;
         let cw = r.w.saturating_sub(side_w + 36);
         (cx, cw)
+    }
+
+    #[inline]
+    fn settings_pane_clip_rect_for(r: Rect) -> Rect {
+        let (cx, cw) = Self::settings_content_bounds_for(r);
+        let top = r.y.saturating_add(76);
+        let bot = r.bottom().saturating_sub(6);
+        if bot <= top || cw == 0 {
+            Rect::EMPTY
+        } else {
+            Rect::new(cx.saturating_sub(6), top, cw.saturating_add(12), bot - top)
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn settings_content_height_for(cat: SettingsCategory) -> u32 {
+        match cat {
+            SettingsCategory::LanguageRegion => 320,
+            SettingsCategory::DateTime => 390,
+            SettingsCategory::AppearanceVfx => 260,
+            SettingsCategory::SystemStorage => 260,
+            SettingsCategory::AccountsIdentity => 400,
+            SettingsCategory::PrivacyPermissions => 360,
+            SettingsCategory::DeveloperMode => 360,
+        }
+    }
+
+    #[inline]
+    fn active_settings_content_height(&self) -> u32 {
+        settings_hub::SettingsHubState::content_height_for(self.settings_hub.active_tab)
+    }
+
+    #[inline]
+    fn settings_max_scroll_for(&self, r: Rect) -> u32 {
+        let clip = Self::settings_pane_clip_rect_for(r);
+        if clip.h == 0 {
+            return 0;
+        }
+        self.active_settings_content_height().saturating_sub(clip.h)
+    }
+
+    #[inline]
+    pub fn settings_scroll_y(&self) -> u32 {
+        self.settings_scroll_y
     }
 
     #[inline]
@@ -4576,18 +5718,23 @@ impl LiberateDesktopShell {
     pub fn taskbar_items(&self) -> ([SystemAppId; MAX_TASKBAR_ITEMS], usize) {
         let mut out = [SystemAppId::Files; MAX_TASKBAR_ITEMS];
         let mut len = 0usize;
+        let show_recents = self.settings_hub.taskbar_show_recents;
         for &app in &self.taskbar_order[..self.taskbar_order_len] {
-            if (self.is_app_pinned(app) || self.is_app_running(app)) && len < MAX_TASKBAR_ITEMS {
+            if (self.is_app_pinned(app) || (show_recents && self.is_app_running(app)))
+                && len < MAX_TASKBAR_ITEMS
+            {
                 if !out[..len].contains(&app) {
                     out[len] = app;
                     len += 1;
                 }
             }
         }
-        for w in &self.windows {
-            if w.open && len < MAX_TASKBAR_ITEMS && !out[..len].contains(&w.app) {
-                out[len] = w.app;
-                len += 1;
+        if show_recents {
+            for w in &self.windows {
+                if w.open && len < MAX_TASKBAR_ITEMS && !out[..len].contains(&w.app) {
+                    out[len] = w.app;
+                    len += 1;
+                }
             }
         }
         (out, len)
@@ -4636,14 +5783,24 @@ impl LiberateDesktopShell {
             return Rect::EMPTY;
         }
         let start_r = self.start_button_rect();
-        let search_r = Rect::new(start_r.right() + 10, bot_bar.y + 6, 132, bot_bar.h - 12);
-        let mut tx = search_r.right() + 14;
+        let search_r = self.taskbar_search_rect();
+        let mut tx = if search_r.is_empty() {
+            start_r.right() + 14
+        } else {
+            search_r.right() + 14
+        };
         let loc = self.locale();
 
+        let ws_r = self.taskbar_workspace_pill_rect();
+        let right_lim = if ws_r.is_empty() {
+            bot_bar.right()
+        } else {
+            ws_r.x.saturating_sub(8)
+        };
         for (idx, &app) in items[..len].iter().enumerate() {
             let title = tr(loc, app.title_key());
             let pill_w = measure_text_width(title, 1) + 44;
-            if tx + pill_w + 16 >= bot_bar.right() {
+            if tx + pill_w + 12 >= right_lim {
                 return Rect::EMPTY;
             }
             let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
@@ -4883,7 +6040,7 @@ impl LiberateDesktopShell {
 
     fn update_taskbar_preview_hover(&mut self, dirty: &mut DirtyRegionSet) {
         if self.all_apps_open
-            || self.dragging_win.is_some()
+            || (self.dragging_win.is_some() || self.resizing_win.is_some())
             || self.dragging_icon.is_some()
             || self.dragging_taskbar.is_some()
             || self.taskbar_ctx_menu.is_some()
@@ -5158,7 +6315,8 @@ impl LiberateDesktopShell {
         let grid_top = hdr_y + h_lh + 26;
         let bottom_nav_h = 26u32;
         let grid_h = h.saturating_sub((grid_top - y0) + bottom_nav_h + 10);
-        let tab_dx = -((self.tab_slide_spring.position_px().clamp(0, 1000) * 88) / 1000);
+        let tab_dx = -((self.tab_slide_spring.position_px().clamp(0, 1000) * 88) / 1000)
+            - self.scroll_x_spring.position_px();
         self.compute_start_menu_cards(x0, w, pad_x, grid_top, grid_h, gap, tab_dx)
     }
 
@@ -5352,8 +6510,9 @@ impl LiberateDesktopShell {
             return Rect::EMPTY;
         }
         let loc = self.locale();
-        let ime_r = self.menubar_input_method_pill_rect();
-        let right_tray_left = ime_r.x.saturating_sub(106);
+        let anchor_x = self.menubar_right_tray_anchor_x();
+        let tray_span = if self.settings_hub.menubar_show_control_center { 106 } else { 40 };
+        let right_tray_left = anchor_x.saturating_sub(tray_span);
 
         let mut mx = bar.x + 38;
         let ctx_title = self.active_menubar_title();
@@ -5688,6 +6847,7 @@ impl LiberateDesktopShell {
         let prev = self.top_menu_dropdown_rect();
         self.close_system_menu(dirty);
         self.close_ime_menu(dirty);
+        self.close_d1_menubar_panels(dirty);
         self.active_top_menu_idx = Some(idx);
         self.active_top_menu_items = self.resolve_top_menu_subitems(idx);
         if animate && self.vfx.animations {
@@ -5721,7 +6881,13 @@ impl LiberateDesktopShell {
         if !self.is_top_menubar_visible() {
             return;
         }
-        if !self.system_menu_open && !self.ime_menu_open && self.active_top_menu_idx.is_none() {
+        if !self.system_menu_open
+            && !self.ime_menu_open
+            && self.active_top_menu_idx.is_none()
+            && !self.app_title_menu_open
+            && !self.control_center_open
+            && !self.notif_center_open
+        {
             return;
         }
         let bar = self.top_menubar_rect();
@@ -5732,10 +6898,35 @@ impl LiberateDesktopShell {
             if !self.system_menu_open {
                 self.close_top_menu(dirty);
                 self.close_ime_menu(dirty);
+                self.close_d1_menubar_panels(dirty);
                 self.system_menu_open = true;
+                if self.vfx.animations {
+                    self.system_menu_spring.snap_to(0);
+                    self.system_menu_spring.set_target(1000);
+                } else {
+                    self.system_menu_spring.snap_to(1000);
+                }
                 dirty.mark_dirty(bar);
                 let r = self.system_menu_dropdown_rect();
-                dirty.mark_dirty(Rect::new(r.x.saturating_sub(4), r.y.saturating_sub(4), r.w + 8, r.h + 8));
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
+            }
+            return;
+        }
+        if self.menubar_app_title_rect().contains_point(self.cursor_x, self.cursor_y) {
+            if !self.app_title_menu_open {
+                self.set_app_title_menu_open(true, false, dirty);
+            }
+            return;
+        }
+        if self.menubar_control_center_rect().contains_point(self.cursor_x, self.cursor_y) {
+            if !self.control_center_open {
+                self.set_control_center_open(true, false, dirty);
+            }
+            return;
+        }
+        if self.menubar_clock_rect().contains_point(self.cursor_x, self.cursor_y) {
+            if !self.notif_center_open {
+                self.set_notif_center_open(true, false, dirty);
             }
             return;
         }
@@ -5998,7 +7189,38 @@ impl LiberateDesktopShell {
         false
     }
 
+    #[inline]
+    pub fn is_effective_dnd_active(&self) -> bool {
+        if self.dnd_enabled {
+            return true;
+        }
+        if self.settings_hub.focus_auto_fullscreen {
+            return self.windows.iter().any(|w| {
+                w.open && !w.minimized && w.workspace_idx == self.active_workspace_idx && w.maximized
+            });
+        }
+        false
+    }
+
+    fn render_night_shift_filter<'a>(&self, scene: &mut SceneBuilder<'a>, bounds: Rect) {
+        if !self.settings_hub.display_night_shift || bounds.is_empty() {
+            return;
+        }
+        let tint = match self.settings_hub.display_warmth_idx {
+            0 => RgbaColor::rgba(0xFF, 0xB6, 0x5C, 22),
+            1 => RgbaColor::rgba(0xFF, 0x9E, 0x3D, 36),
+            _ => RgbaColor::rgba(0xFF, 0x82, 0x24, 52),
+        };
+        scene.alpha_rect(bounds, tint);
+    }
+
     fn build_sandbox_toast<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.settings_hub.notif_banners_enabled {
+            return;
+        }
+        if self.is_effective_dnd_active() && !self.settings_hub.focus_allow_critical {
+            return;
+        }
         let r = self.sandbox_toast_rect();
         if r.is_empty() {
             return;
@@ -6381,6 +7603,29 @@ impl LiberateDesktopShell {
     }
 
     fn show_sandbox_toast(&mut self, msg: &str, duration_ms: u32, dirty: &mut DirtyRegionSet) {
+        let lvl = if msg.contains("權限")
+            || msg.contains("权限")
+            || msg.contains("Access Denied")
+            || msg.contains("拒否")
+            || msg.contains("거부")
+            || msg.contains("Fault")
+            || msg.contains("異常")
+        {
+            NotificationLevel::Alert
+        } else {
+            NotificationLevel::Info
+        };
+        self.record_system_notification(msg, lvl);
+        if self.a11y.screen_flash_on_alert && matches!(lvl, NotificationLevel::Alert | NotificationLevel::Warning) {
+            self.a11y.trigger_screen_flash();
+            dirty.mark_full();
+        }
+        if self.dnd_enabled {
+            if self.is_top_menubar_visible() {
+                dirty.mark_dirty(self.menubar_clock_rect());
+            }
+            return;
+        }
         let b = msg.as_bytes();
         let mut n = b.len().min(self.sandbox_toast_buf.len());
         while n > 0 && !msg.is_char_boundary(n) {
@@ -6681,7 +7926,191 @@ impl LiberateDesktopShell {
             return false;
         }
 
+        if let InputEventMsg::KeyInput {
+            keycode: lock_power::KEY_POWER_EVDEV,
+            pressed,
+            ..
+        } = ev
+        {
+            if self
+                .lock_power
+                .handle_power_key(lock_power::KEY_POWER_EVDEV, pressed, self.policy)
+            {
+                dirty.mark_full();
+                return true;
+            }
+        }
+
+        self.idle_lock_ms = 0;
+        let mut ev = ev;
+        if self.settings_hub.mouse_primary_right {
+            if let InputEventMsg::PointerButton { ref mut button, .. } = ev {
+                *button = match *button {
+                    0 => 1,
+                    1 => 0,
+                    other => other,
+                };
+            }
+        }
+        if let InputEventMsg::PointerWheel {
+            ref mut delta_x,
+            ref mut delta_y,
+            ..
+        } = ev
+        {
+            if !self.settings_hub.mouse_natural_scroll {
+                *delta_x = delta_x.saturating_neg();
+                *delta_y = delta_y.saturating_neg();
+            }
+            let scale_wheel = |d: i16, speed_idx: usize| -> i16 {
+                if d == 0 {
+                    return 0;
+                }
+                let v = d as i32;
+                let scaled = match speed_idx {
+                    0 => {
+                        let s = (v * 3) / 4;
+                        if s == 0 { v.signum() } else { s }
+                    }
+                    1 => v,
+                    2 => {
+                        if v >= 0 {
+                            (v * 3 + 1) / 2
+                        } else {
+                            -(((-v) * 3 + 1) / 2)
+                        }
+                    }
+                    _ => v * 2,
+                };
+                scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+            };
+            *delta_x = scale_wheel(*delta_x, self.settings_hub.mouse_speed_idx);
+            *delta_y = scale_wheel(*delta_y, self.settings_hub.mouse_speed_idx);
+        }
+        if self.lock_power.power_curtain_open {
+            let (ux, uy, uw, uh) = self.surface.usable_rect();
+            let bounds = Rect::new(ux, uy, uw, uh);
+            match ev {
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x,
+                    y,
+                } => {
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    let _ = self.lock_power.handle_power_curtain_pointer_down(self.cursor_y, bounds);
+                    dirty.mark_full();
+                }
+                InputEventMsg::PointerMove { x, y } => {
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    self.lock_power.handle_power_curtain_pointer_move(self.cursor_y, uh);
+                    dirty.mark_full();
+                }
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x,
+                    y,
+                } => {
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    self.lock_power.handle_power_curtain_pointer_move(self.cursor_y, uh);
+                    if self.lock_power.handle_power_curtain_pointer_up(uh) {
+                        self.pending_power_action = ShellPowerAction::Shutdown;
+                    }
+                    dirty.mark_full();
+                }
+                InputEventMsg::TouchContact { phase, x, y, .. } => {
+                    self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                    self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                    if self.lock_power.handle_power_curtain_touch(phase, self.cursor_y, bounds) {
+                        self.pending_power_action = ShellPowerAction::Shutdown;
+                    }
+                    dirty.mark_full();
+                }
+                InputEventMsg::KeyInput {
+                    keycode: lock_power::KEY_ESC_EVDEV,
+                    pressed: true,
+                    ..
+                } => {
+                    self.lock_power.dismiss_power_curtain();
+                    dirty.mark_full();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
         if self.security_ui.is_login_overlay_active() {
+            if self.lock_power.is_slide_curtain_active() {
+                let (_, _, _, uh) = self.surface.usable_rect();
+                match ev {
+                    InputEventMsg::PointerButton {
+                        button: 0,
+                        pressed: true,
+                        x,
+                        y,
+                    } => {
+                        self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                        self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                        self.lock_power.handle_slide_pointer_down(self.cursor_x, self.cursor_y);
+                        dirty.mark_full();
+                    }
+                    InputEventMsg::PointerMove { x, y } => {
+                        self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                        self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                        self.lock_power.handle_slide_pointer_move(self.cursor_y, uh);
+                        dirty.mark_full();
+                    }
+                    InputEventMsg::PointerButton {
+                        button: 0,
+                        pressed: false,
+                        x,
+                        y,
+                    } => {
+                        self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                        self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                        self.lock_power.handle_slide_pointer_move(self.cursor_y, uh);
+                        let _ = self.lock_power.handle_slide_pointer_up(uh);
+                        dirty.mark_full();
+                    }
+                    InputEventMsg::TouchContact { phase, x, y, .. } => {
+                        self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                        self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                        let _ = self.lock_power.handle_slide_touch(phase, self.cursor_y, uh);
+                        dirty.mark_full();
+                    }
+                    InputEventMsg::KeyInput {
+                        keycode,
+                        pressed,
+                        ..
+                    } => {
+                        let mb: u8 = match keycode {
+                            42 => 1 << 0,
+                            54 => 1 << 1,
+                            29 => 1 << 2,
+                            97 => 1 << 3,
+                            56 => 1 << 4,
+                            100 => 1 << 5,
+                            _ => 0,
+                        };
+                        if mb != 0 {
+                            if pressed {
+                                self.kbd_mod_bits |= mb;
+                            } else {
+                                self.kbd_mod_bits &= !mb;
+                            }
+                        }
+                        if self.lock_power.handle_slide_key(keycode, pressed) {
+                            dirty.mark_full();
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
             match ev {
                 InputEventMsg::PointerMove { x, y } => {
                     let old_r = Rect::new(
@@ -6713,6 +8142,9 @@ impl LiberateDesktopShell {
                         self.cursor_x,
                         self.cursor_y,
                     );
+                    if !self.security_ui.is_login_overlay_active() {
+                        self.lock_power.on_login_completed();
+                    }
                     dirty.mark_full();
                 }
                 InputEventMsg::KeyInput {
@@ -6739,6 +8171,9 @@ impl LiberateDesktopShell {
                     if pressed {
                         let shift = (modifiers & 0x01) != 0 || (self.kbd_mod_bits & 0x03) != 0;
                         self.security_ui.handle_login_overlay_key(keycode, shift);
+                        if !self.security_ui.is_login_overlay_active() {
+                            self.lock_power.on_login_completed();
+                        }
                         dirty.mark_full();
                     }
                 }
@@ -6746,6 +8181,71 @@ impl LiberateDesktopShell {
             }
             return true;
         }
+
+        if self.a11y.assistive_touch_enabled {
+            let (ux, uy, uw, uh) = self.surface.usable_rect();
+            let usable = Rect::new(ux, uy, uw, uh);
+            let tb_y = self.bottom_taskbar_rect().y;
+            let (consumed, act_opt) = self.a11y.handle_assistive_pointer(ev, usable, tb_y);
+            if let Some(act) = act_opt {
+                match act {
+                    accessibility::AssistiveAction::ToggleStartMenu => {
+                        self.set_all_apps_open(!self.all_apps_open, dirty);
+                    }
+                    accessibility::AssistiveAction::ToggleControlCenter => {
+                        self.set_control_center_open(!self.control_center_open, true, dirty);
+                    }
+                    accessibility::AssistiveAction::LockScreen => {
+                        self.lock_screen_requested = true;
+                        self.activate_session_login_overlay(None, dirty);
+                    }
+                    accessibility::AssistiveAction::ToggleZoom => {
+                        self.a11y.cycle_zoom();
+                        dirty.mark_full();
+                    }
+                    accessibility::AssistiveAction::ToggleVoiceOver => {
+                        self.a11y.voiceover_enabled = !self.a11y.voiceover_enabled;
+                        if self.a11y.voiceover_enabled && self.a11y.voiceover_caption.is_empty() {
+                            self.a11y.set_voiceover_caption("VoiceOver ON");
+                        }
+                        dirty.mark_full();
+                    }
+                    accessibility::AssistiveAction::TriggerFlash => {
+                        self.a11y.trigger_screen_flash();
+                        dirty.mark_full();
+                    }
+                }
+                return true;
+            }
+            if consumed {
+                dirty.mark_full();
+                return true;
+            }
+        }
+
+        let ev = if let InputEventMsg::KeyInput {
+            keycode,
+            modifiers,
+            pressed,
+        } = ev
+        {
+            let bounds = Rect::new(0, 0, self.surface.width, self.surface.height);
+            match self.a11y.process_key_event(
+                keycode,
+                modifiers,
+                pressed,
+                self.cursor_x,
+                self.cursor_y,
+                bounds,
+            ) {
+                accessibility::A11yKeyDisposition::Forward(next_ev) => next_ev,
+                accessibility::A11yKeyDisposition::Swallow => {
+                    return true;
+                }
+            }
+        } else {
+            ev
+        };
 
         match ev {
             InputEventMsg::PointerMove { x, y } => {
@@ -6755,8 +8255,74 @@ impl LiberateDesktopShell {
                 let new_r = Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22);
                 dirty.mark_dirty(old_r);
                 dirty.mark_dirty(new_r);
+                if self.a11y.zoom_permille > 1000 {
+                    dirty.mark_full();
+                } else if self.a11y.cursor_scale_permille > 1000 {
+                    let csz = ((18u32 * (self.a11y.cursor_scale_permille as u32)) / 1000) + 10;
+                    dirty.mark_dirty(Rect::new(old_r.x.saturating_sub(4), old_r.y.saturating_sub(4), csz, csz));
+                    dirty.mark_dirty(Rect::new(new_r.x.saturating_sub(4), new_r.y.saturating_sub(4), csz, csz));
+                }
 
-                if let Some(mut drag) = self.dragging_win {
+                if let Some(rz) = self.resizing_win {
+                    if let Some(slot) = self
+                        .windows
+                        .iter()
+                        .position(|w| w.open && !w.minimized && w.window_id == rz.window_id)
+                    {
+                        let old_rect = self.windows[slot].current_display_rect();
+                        self.windows[slot].cancel_anim();
+                        let app = self.windows[slot].app;
+                        let (min_w_u, min_h_u) = Self::min_window_size_for(app);
+                        let (ux, uy, uw, _) = self.surface.usable_rect();
+                        let ws_left = ux as i32;
+                        let ws_right = (ux + uw) as i32;
+                        let ws_top = (uy + self.menubar_height()) as i32;
+                        let ws_bottom = self.bottom_taskbar_rect().y as i32;
+                        let max_w = (ws_right - ws_left).max(160);
+                        let max_h = (ws_bottom - ws_top).max(120);
+                        let min_w = (min_w_u as i32).min(max_w);
+                        let min_h = (min_h_u as i32).min(max_h);
+
+                        let dx = self.cursor_x - rz.press_x;
+                        let dy = self.cursor_y - rz.press_y;
+                        let orig = rz.orig_rect;
+                        let mut x0 = orig.x as i32;
+                        let mut x1 = orig.right() as i32;
+                        let mut y0 = orig.y as i32;
+                        let mut y1 = orig.bottom() as i32;
+
+                        if (rz.edges & RESIZE_EDGE_LEFT) != 0 {
+                            x0 = (x0 + dx).clamp(ws_left, x1 - min_w);
+                        } else if (rz.edges & RESIZE_EDGE_RIGHT) != 0 {
+                            x1 = (x1 + dx).clamp(x0 + min_w, ws_right);
+                        }
+                        if (rz.edges & RESIZE_EDGE_TOP) != 0 {
+                            y0 = (y0 + dy).clamp(ws_top, y1 - min_h);
+                        } else if (rz.edges & RESIZE_EDGE_BOTTOM) != 0 {
+                            y1 = (y1 + dy).clamp(y0 + min_h, ws_bottom);
+                        }
+
+                        let new_rect = Rect::new(
+                            x0.max(0) as u32,
+                            y0.max(0) as u32,
+                            (x1 - x0).max(min_w) as u32,
+                            (y1 - y0).max(min_h) as u32,
+                        );
+                        if new_rect != self.windows[slot].rect {
+                            self.windows[slot].rect = new_rect;
+                            self.windows[slot].restore_rect = new_rect;
+                            if app == SystemAppId::Settings {
+                                let max_s = self.settings_max_scroll_for(new_rect);
+                                if self.settings_scroll_y > max_s {
+                                    self.settings_scroll_y = max_s;
+                                }
+                            }
+                            dirty.mark_dirty(Self::window_visual_bounds(old_rect));
+                            dirty.mark_dirty(Self::window_visual_bounds(new_rect));
+                        }
+                    }
+                    return true;
+                } else if let Some(mut drag) = self.dragging_win {
                     if let Some(slot) = self
                         .windows
                         .iter()
@@ -6832,6 +8398,55 @@ impl LiberateDesktopShell {
                         self.dragging_taskbar = Some(tdrag);
                         dirty.mark_dirty(self.bottom_taskbar_rect());
                     }
+                } else if let Some(mut wdrag) = self.dragging_widget {
+                    let delta = (self.cursor_x - wdrag.press_x)
+                        .abs()
+                        .max((self.cursor_y - wdrag.press_y).abs());
+                    if wdrag.moved || delta >= 10 {
+                        let prev_r = Rect::new(
+                            wdrag.cur_x.max(0) as u32,
+                            wdrag.cur_y.max(0) as u32,
+                            wdrag.w,
+                            wdrag.h,
+                        );
+                        wdrag.moved = true;
+                        if wdrag.from_start_menu && self.all_apps_open {
+                            self.set_all_apps_open(false, dirty);
+                        }
+                        let (ux, uy, uw, _) = self.surface.usable_rect();
+                        let min_x = (ux + 8) as i32;
+                        let max_x = (ux + uw).saturating_sub(wdrag.w + 8) as i32;
+                        let min_y = (uy + self.menubar_height() + 8) as i32;
+                        let max_y = self.bottom_taskbar_rect().y.saturating_sub(wdrag.h + 8) as i32;
+                        wdrag.cur_x = (self.cursor_x - wdrag.grab_dx).clamp(min_x, max_x.max(min_x));
+                        wdrag.cur_y = (self.cursor_y - wdrag.grab_dy).clamp(min_y, max_y.max(min_y));
+                        self.dragging_widget = Some(wdrag);
+                        let next_r = Rect::new(
+                            wdrag.cur_x.max(0) as u32,
+                            wdrag.cur_y.max(0) as u32,
+                            wdrag.w,
+                            wdrag.h,
+                        );
+                        if !wdrag.from_start_menu {
+                            if let Some(wid) = wdrag.widget_id {
+                                if let Some(pw) = self.pinned_widgets.iter_mut().find(|p| p.id == wid) {
+                                    pw.rect = next_r;
+                                }
+                            }
+                        }
+                        dirty.mark_dirty(Rect::new(
+                            prev_r.x.saturating_sub(14),
+                            prev_r.y.saturating_sub(10),
+                            prev_r.w + 28,
+                            prev_r.h + 24,
+                        ));
+                        dirty.mark_dirty(Rect::new(
+                            next_r.x.saturating_sub(14),
+                            next_r.y.saturating_sub(10),
+                            next_r.w + 28,
+                            next_r.h + 24,
+                        ));
+                    }
                 } else if let Some(mut idrag) = self.dragging_icon {
                     let delta = (self.cursor_x - idrag.press_x)
                         .abs()
@@ -6870,6 +8485,38 @@ impl LiberateDesktopShell {
                 self.handle_menubar_pointer_sweep(dirty);
                 if self.system_menu_open {
                     dirty.mark_dirty(self.system_menu_dropdown_rect());
+                }
+                if self.global_ctx_menu.is_some() {
+                    dirty.mark_dirty(self.global_ctx_menu_rect());
+                }
+                if self.app_title_menu_open {
+                    dirty.mark_dirty(self.app_title_menu_dropdown_rect());
+                }
+                if self.control_center_open {
+                    dirty.mark_dirty(self.control_center_rect());
+                }
+                if self.notif_center_open {
+                    dirty.mark_dirty(self.notif_center_rect());
+                }
+                if self.search_focus != SearchFocus::None {
+                    dirty.mark_dirty(self.search_popup_rect());
+                }
+                if self.workspace_switcher_open {
+                    dirty.mark_dirty(self.workspace_switcher_popup_rect());
+                }
+                let next_hr = self.detect_hover_resize_window(self.cursor_x, self.cursor_y);
+                if next_hr != self.hover_resize_win {
+                    if let Some((prev_wid, _)) = self.hover_resize_win {
+                        if let Some(pw) = self.windows.iter().find(|w| w.open && w.window_id == prev_wid) {
+                            dirty.mark_dirty(Self::window_visual_bounds(pw.current_display_rect()));
+                        }
+                    }
+                    self.hover_resize_win = next_hr;
+                    if let Some((new_wid, _)) = next_hr {
+                        if let Some(nw) = self.windows.iter().find(|w| w.open && w.window_id == new_wid) {
+                            dirty.mark_dirty(Self::window_visual_bounds(nw.current_display_rect()));
+                        }
+                    }
                 }
                 if self.ime_menu_open {
                     dirty.mark_dirty(self.ime_menu_dropdown_rect());
@@ -6912,6 +8559,7 @@ impl LiberateDesktopShell {
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
                 self.dragging_win = None;
+                self.resizing_win = None;
                 if let Some(pwid) = self.sandbox_painting_wid.take() {
                     self.pending_sandbox_pointers.push((pwid, -1, -1, 0));
                 }
@@ -6946,6 +8594,24 @@ impl LiberateDesktopShell {
                         } else {
                             self.taskbar_preview_app = None;
                             self.launch_or_focus_app(app, dirty);
+                        }
+                    }
+                }
+                if let Some(wdrag) = self.dragging_widget.take() {
+                    if wdrag.moved {
+                        let drop_r = Rect::new(
+                            wdrag.cur_x.max(0) as u32,
+                            wdrag.cur_y.max(0) as u32,
+                            wdrag.w,
+                            wdrag.h,
+                        );
+                        if wdrag.from_start_menu {
+                            let _ = self.pin_desktop_widget_at(wdrag.kind, drop_r, dirty);
+                        } else if let Some(wid) = wdrag.widget_id {
+                            if let Some(pw) = self.pinned_widgets.iter_mut().find(|p| p.id == wid) {
+                                pw.rect = drop_r;
+                            }
+                            dirty.mark_full();
                         }
                     }
                 }
@@ -6992,11 +8658,15 @@ impl LiberateDesktopShell {
             } => {
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                if self.about_dialog_open || self.security_ui.is_account_modal_open() {
+                    return true;
+                }
                 let prev_ctx = self.taskbar_ctx_menu_rect();
                 if !prev_ctx.is_empty() {
                     self.taskbar_ctx_menu = None;
                     dirty.mark_dirty(prev_ctx);
                 }
+                self.close_global_ctx_menu(dirty);
                 let (items, len) = self.taskbar_items();
                 for (idx, &app) in items[..len].iter().enumerate() {
                     let pr = self.taskbar_app_pill_rect(idx);
@@ -7016,7 +8686,73 @@ impl LiberateDesktopShell {
                     && self.menubar_input_method_pill_rect().contains_point(x, y)
                 {
                     self.cycle_input_method(dirty);
+                    return true;
                 }
+                if self.bottom_taskbar_rect().contains_point(x, y) {
+                    self.open_global_ctx_menu(GlobalCtxTarget::TaskbarBlank, x, y, dirty);
+                    return true;
+                }
+                if self.all_apps_open {
+                    return true;
+                }
+                if self.is_top_menubar_visible() && self.top_menubar_rect().contains_point(x, y) {
+                    return true;
+                }
+                let hit_win = self
+                    .focused_window()
+                    .copied()
+                    .filter(|w| {
+                        w.open
+                            && !w.minimized
+                            && w.workspace_idx == self.active_workspace_idx
+                            && w.current_display_rect().contains_point(x, y)
+                    })
+                    .or_else(|| {
+                        self.windows.iter().copied().find(|w| {
+                            w.open
+                                && !w.minimized
+                                && w.workspace_idx == self.active_workspace_idx
+                                && w.current_display_rect().contains_point(x, y)
+                        })
+                    });
+                if let Some(w) = hit_win {
+                    let target = if w.app == SystemAppId::Terminal {
+                        GlobalCtxTarget::TerminalWindow(w.window_id, w.instance_slot)
+                    } else if w.app == SystemAppId::Files {
+                        GlobalCtxTarget::FilesWindow(w.window_id, w.instance_slot)
+                    } else {
+                        GlobalCtxTarget::AppWindow(w.window_id)
+                    };
+                    self.open_global_ctx_menu(target, x, y, dirty);
+                    return true;
+                }
+                for pw in self.pinned_widgets.iter().rev() {
+                    if pw.rect.contains_point(x, y) {
+                        self.selected_widget_id = Some(pw.id);
+                        self.selected_desktop_icon = None;
+                        self.selected_desktop_vfs_idx = None;
+                        self.open_global_ctx_menu(GlobalCtxTarget::DesktopWidget(pw.id), x, y, dirty);
+                        return true;
+                    }
+                }
+                for idx in 0..self.desktop_apps.len() {
+                    if self.desktop_icon_hit_rect(idx).contains_point(x, y) {
+                        self.selected_desktop_icon = Some(idx);
+                        self.selected_desktop_vfs_idx = None;
+                        let app = self.desktop_apps[idx];
+                        self.open_global_ctx_menu(GlobalCtxTarget::DesktopIcon(idx, app), x, y, dirty);
+                        return true;
+                    }
+                }
+                for vidx in 0..self.desktop_vfs_entries.len() {
+                    if self.desktop_vfs_icon_hit_rect(vidx).contains_point(x, y) {
+                        self.selected_desktop_icon = None;
+                        self.selected_desktop_vfs_idx = Some(vidx);
+                        self.open_global_ctx_menu(GlobalCtxTarget::DesktopVfsItem(vidx), x, y, dirty);
+                        return true;
+                    }
+                }
+                self.open_global_ctx_menu(GlobalCtxTarget::DesktopBlank, x, y, dirty);
                 true
             }
             InputEventMsg::PointerButton {
@@ -7047,6 +8783,7 @@ impl LiberateDesktopShell {
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
                 dirty.mark_dirty(old_cur);
                 self.dragging_win = None;
+                self.resizing_win = None;
 
                 if self.security_ui.is_account_modal_open() {
                     let (ux, uy, uw, uh) = self.surface.usable_rect();
@@ -7066,6 +8803,9 @@ impl LiberateDesktopShell {
                 if self.handle_taskbar_ctx_menu_click(x, y, dirty) {
                     return true;
                 }
+                if self.handle_global_ctx_menu_click(x, y, dirty) {
+                    return true;
+                }
                 if self.handle_taskbar_preview_click(x, y, dirty) {
                     return true;
                 }
@@ -7078,18 +8818,33 @@ impl LiberateDesktopShell {
                 if self.handle_ime_menu_click(x, y, dirty) {
                     return true;
                 }
+                if self.handle_d1_menubar_panels_click(x, y, dirty) {
+                    return true;
+                }
+                if self.handle_search_click(x, y, dirty) {
+                    return true;
+                }
+                if self.handle_workspace_switcher_click(x, y, dirty) {
+                    return true;
+                }
 
-                // 1. 左下角 Taskbar 啟動按鈕 -> 切換 Start Screen 並自動隱藏／恢復頂部選單列
-                if self.start_button_rect().contains_point(x, y) {
+                // 1. 左下角 Taskbar 啟動按鈕 -> 依動畫熱區命中切換 Start Screen
+                let start_hit = self
+                    .jelly_params(JellyBtnId::StartButton)
+                    .transform_rect(self.start_button_rect());
+                if start_hit.contains_point(x, y) {
                     self.set_all_apps_open(!self.all_apps_open, dirty);
                     return true;
                 }
 
-                // 2. 底部動態 Taskbar 膠囊按鈕 -> 支援按住拖曳自由排序；輕點放手則啟動、聚焦或縮小飛入 Taskbar
+                // 2. 底部動態 Taskbar 膠囊按鈕 -> 依動畫熱區命中支援拖曳排序與啟動聚焦
                 let (tb_items, tb_len) = self.taskbar_items();
                 for (idx, &app) in tb_items[..tb_len].iter().enumerate() {
                     let pr = self.taskbar_app_pill_rect(idx);
-                    if pr.contains_point(x, y) {
+                    let hit_pr = JellyBtnId::taskbar_pill(idx)
+                        .map(|id| self.jelly_params(id).transform_rect(pr))
+                        .unwrap_or(pr);
+                    if hit_pr.contains_point(x, y) {
                         self.dragging_taskbar = Some(TaskbarDragState {
                             app,
                             press_x: x,
@@ -7103,22 +8858,25 @@ impl LiberateDesktopShell {
                     }
                 }
 
-                // 3. 頂部選單列右側輸入法膠囊 -> macOS 風格下拉選單
+                // 3. 頂部選單列右側輸入法膠囊 -> 依動畫熱區命中展開下拉選單
                 if self.is_top_menubar_visible()
-                    && self.menubar_input_method_pill_rect().contains_point(x, y)
+                    && self
+                        .jelly_params(JellyBtnId::MenuBarIme)
+                        .transform_rect(self.menubar_input_method_pill_rect())
+                        .contains_point(x, y)
                 {
                     self.set_ime_menu_open(!self.ime_menu_open, dirty);
                     return true;
                 }
 
-                // 4. Start Screen 互動（切換「所有應用程式／小工具」分頁滑動動畫、點擊應用程式啟動）
+                // 4. Start Screen 互動（分頁滑動與應用程式熱區均跟隨果凍動畫同步）
                 if self.all_apps_open {
                     let (t1_r, t2_r) = self.all_apps_tab_rects();
-                    if t1_r.contains_point(x, y) {
+                    if self.jelly_params(JellyBtnId::StartTabApps).transform_rect(t1_r).contains_point(x, y) {
                         self.set_widgets_tab_active(false, dirty);
                         return true;
                     }
-                    if t2_r.contains_point(x, y) {
+                    if self.jelly_params(JellyBtnId::StartTabWidgets).transform_rect(t2_r).contains_point(x, y) {
                         self.set_widgets_tab_active(true, dirty);
                         return true;
                     }
@@ -7130,7 +8888,11 @@ impl LiberateDesktopShell {
                             .filter_map(|e| e.system_app)
                             .collect();
                         for app in reg_apps {
-                            if self.all_apps_builtin_item_rect(app).contains_point(x, y) {
+                            let ir = self.all_apps_builtin_item_rect(app);
+                            let hit_ir = JellyBtnId::start_app_item(app.index())
+                                .map(|id| self.jelly_params(id).transform_rect(ir))
+                                .unwrap_or(ir);
+                            if hit_ir.contains_point(x, y) {
                                 if app == SystemAppId::Sandbox {
                                     let _ = self.launch_new_window(app, dirty);
                                 } else {
@@ -7149,7 +8911,22 @@ impl LiberateDesktopShell {
                         )> = None;
                         for card in self.compute_start_menu_cards_default() {
                             for (kind, r) in card.items {
-                                if r.contains_point(x, y) {
+                                let hit_r = if self.vfx.hover_jelly {
+                                    match kind {
+                                        StartMenuItemKind::RegistryExternal(ridx) => self
+                                            .jelly
+                                            .dyn_params(DynJellyKey::StartRegistryApp(ridx))
+                                            .transform_rect(r),
+                                        StartMenuItemKind::ManualExternal(eslot) => self
+                                            .jelly
+                                            .dyn_params(DynJellyKey::StartManualApp(eslot))
+                                            .transform_rect(r),
+                                        StartMenuItemKind::System(_) => r,
+                                    }
+                                } else {
+                                    r
+                                };
+                                if hit_r.contains_point(x, y) {
                                     match kind {
                                         StartMenuItemKind::RegistryExternal(ridx) => {
                                             if let Some(ent) = self.app_registry.entries().get(ridx) {
@@ -7191,6 +8968,31 @@ impl LiberateDesktopShell {
                             );
                             return true;
                         }
+                    } else {
+                        for kind in [DesktopWidgetKind::SystemTelemetry, DesktopWidgetKind::SecurityIme] {
+                            let cr = self.start_menu_widget_card_rect(kind);
+                            if !cr.is_empty() && cr.contains_point(x, y) {
+                                let w_w = cr.w.clamp(220, 290);
+                                let w_h = 148u32;
+                                let gdx = (x - cr.x as i32).clamp(16, (w_w.saturating_sub(16)) as i32);
+                                let gdy = (y - cr.y as i32).clamp(14, (w_h.saturating_sub(14)) as i32);
+                                self.dragging_widget = Some(WidgetDragState {
+                                    from_start_menu: true,
+                                    kind,
+                                    widget_id: None,
+                                    grab_dx: gdx,
+                                    grab_dy: gdy,
+                                    press_x: x,
+                                    press_y: y,
+                                    cur_x: x - gdx,
+                                    cur_y: y - gdy,
+                                    w: w_w,
+                                    h: w_h,
+                                    moved: false,
+                                });
+                                return true;
+                            }
+                        }
                     }
                     return true;
                 }
@@ -7202,32 +9004,67 @@ impl LiberateDesktopShell {
                     let slot = self.z_order[zi];
                     let wcopy = self.windows[slot];
                     let vis_r = wcopy.current_display_rect();
-                    if !wcopy.open
-                        || wcopy.minimized
-                        || (!wcopy.rect.contains_point(x, y) && !vis_r.contains_point(x, y))
-                    {
+                    if !wcopy.open || wcopy.minimized || wcopy.workspace_idx != self.active_workspace_idx {
                         continue;
                     }
+                    let resize_edges = if !wcopy.maximized
+                        && !(self.is_top_menubar_visible() && self.top_menubar_rect().contains_point(x, y))
+                        && !self.bottom_taskbar_rect().contains_point(x, y)
+                    {
+                        Self::window_resize_edges_for(vis_r, x, y)
+                    } else {
+                        0
+                    };
+                    let inside_win = wcopy.rect.contains_point(x, y) || vis_r.contains_point(x, y);
+                    if !inside_win && resize_edges == 0 {
+                        continue;
+                    }
+                    let is_top_focus = self
+                        .focused_window()
+                        .map(|fw| fw.window_id == wcopy.window_id)
+                        .unwrap_or(false);
+                    let w_hit = |id: JellyBtnId, rc: Rect| -> Rect {
+                        if is_top_focus {
+                            self.jelly_params(id).transform_rect(rc)
+                        } else {
+                            rc
+                        }
+                    };
                     if Self::window_close_rect(&wcopy).contains_point(x, y)
-                        || Self::close_rect_for(vis_r).contains_point(x, y)
+                        || w_hit(JellyBtnId::WinClose, Self::close_rect_for(vis_r)).contains_point(x, y)
                     {
                         self.close_window(wcopy.window_id, dirty);
                         return true;
                     }
                     if Self::window_maximize_rect(&wcopy).contains_point(x, y)
-                        || Self::maximize_rect_for(vis_r).contains_point(x, y)
+                        || w_hit(JellyBtnId::WinMaximize, Self::maximize_rect_for(vis_r)).contains_point(x, y)
                     {
                         self.toggle_maximize_window(wcopy.window_id, dirty);
                         return true;
                     }
                     if Self::window_minimize_rect(&wcopy).contains_point(x, y)
-                        || Self::minimize_rect_for(vis_r).contains_point(x, y)
+                        || w_hit(JellyBtnId::WinMinimize, Self::minimize_rect_for(vis_r)).contains_point(x, y)
                     {
                         self.minimize_window(wcopy.window_id, dirty);
                         return true;
                     }
 
                     self.promote_slot_to_top(slot);
+                    if resize_edges != 0 {
+                        let base_rect = self.windows[slot].current_display_rect();
+                        self.windows[slot].cancel_anim();
+                        self.windows[slot].rect = base_rect;
+                        self.resizing_win = Some(ResizeState {
+                            window_id: wcopy.window_id,
+                            edges: resize_edges,
+                            press_x: x,
+                            press_y: y,
+                            orig_rect: base_rect,
+                        });
+                        self.hover_resize_win = Some((wcopy.window_id, resize_edges));
+                        dirty.mark_dirty(Self::window_visual_bounds(base_rect));
+                        return true;
+                    }
                     if y < (wcopy.rect.y + 38) as i32 {
                         self.dragging_win = Some(DragState {
                             window_id: wcopy.window_id,
@@ -7285,22 +9122,64 @@ impl LiberateDesktopShell {
                         }
                         dirty.mark_dirty(vr);
                     } else if wcopy.app == SystemAppId::Settings {
-                        // A. 左側分類導覽列點擊切換（觸發阻尼彈簧＋右側分頁非線性滑入動畫）
-                        let mut handled_nav = false;
-                        for cat_idx in 0..self.visible_settings_category_count() {
-                            if Self::settings_nav_item_rect(&wcopy, cat_idx).contains_point(x, y) {
-                                if let Some(cat) = SettingsCategory::from_index(cat_idx) {
-                                    if cat != SettingsCategory::AccountsIdentity {
-                                        self.security_ui.clear_settings_focus();
-                                    }
-                                    self.set_settings_category(cat, dirty);
-                                }
-                                handled_nav = true;
-                                break;
-                            }
-                        }
+                        let side_w = Self::settings_sidebar_width_for(wcopy.rect);
+                        let (cx_nav, cw_nav) = Self::settings_content_bounds_for(wcopy.rect);
+                        let nav_hit = self.settings_hub.handle_header_or_sidebar_click(
+                            wcopy.rect,
+                            side_w,
+                            cx_nav,
+                            cw_nav,
+                            x,
+                            y,
+                            self.locale(),
+                            self.is_developer_mode_enabled(),
+                        );
+                        let handled_nav = if let Some(mut_act) = nav_hit {
+                            self.apply_settings_mutation(mut_act, dirty);
+                            true
+                        } else {
+                            false
+                        };
 
                         if !handled_nav {
+                            self.settings_hub.search_focused = false;
+                            let eff_scroll = self.settings_scroll_y.min(self.settings_max_scroll_for(wcopy.rect));
+                            let in_pane_y = eff_scroll == 0
+                                || self.settings_dropdown != SettingsDropdown::None
+                                || (y >= (wcopy.rect.y + 76) as i32 && y < wcopy.rect.bottom() as i32);
+                            if in_pane_y {
+                            let orig_y = y;
+                            let y = y + eff_scroll as i32;
+                            let mut handled_hub_pane = false;
+                            if self.settings_hub.active_tab == settings_hub::SettingsTab::UiAppearance {
+                                for vfx_idx in 0..4 {
+                                    let v_rc = Self::settings_vfx_toggle_rect(&wcopy, vfx_idx);
+                                    let v_hit = JellyBtnId::settings_vfx_toggle(vfx_idx)
+                                        .map(|id| self.jelly_params(id).transform_rect(v_rc))
+                                        .unwrap_or(v_rc);
+                                    if v_hit.contains_point(x, y) {
+                                        self.apply_settings_mutation(
+                                            settings_hub::SettingsMutation::ToggleVfx(vfx_idx),
+                                            dirty,
+                                        );
+                                        return true;
+                                    }
+                                }
+                            }
+                            if let Some(pane_mut) = self.settings_hub.handle_pane_click(
+                                wcopy.rect,
+                                cx_nav,
+                                cw_nav,
+                                x,
+                                y,
+                                self.taskbar_search_visible,
+                                self.dnd_enabled,
+                                self.lock_power.slide_curtain_enabled,
+                            ) {
+                                self.apply_settings_mutation(pane_mut, dirty);
+                                handled_hub_pane = true;
+                            }
+                            if !handled_hub_pane {
                             match self.settings_category {
                                 SettingsCategory::LanguageRegion => {
                                     match self.settings_dropdown {
@@ -7357,11 +9236,23 @@ impl LiberateDesktopShell {
                                             }
                                         }
                                         SettingsDropdown::None => {
-                                            if Self::settings_language_button_rect(&wcopy).contains_point(x, y) {
+                                            if self
+                                                .jelly_params(JellyBtnId::SettingsLang)
+                                                .transform_rect(Self::settings_language_button_rect(&wcopy))
+                                                .contains_point(x, y)
+                                            {
                                                 self.set_settings_dropdown(SettingsDropdown::Language, dirty);
-                                            } else if Self::settings_dialect_button_rect(&wcopy).contains_point(x, y) {
+                                            } else if self
+                                                .jelly_params(JellyBtnId::SettingsDialect)
+                                                .transform_rect(Self::settings_dialect_button_rect(&wcopy))
+                                                .contains_point(x, y)
+                                            {
                                                 self.set_settings_dropdown(SettingsDropdown::Dialect, dirty);
-                                            } else if Self::settings_ime_button_rect(&wcopy).contains_point(x, y) {
+                                            } else if self
+                                                .jelly_params(JellyBtnId::SettingsIme)
+                                                .transform_rect(Self::settings_ime_button_rect(&wcopy))
+                                                .contains_point(x, y)
+                                            {
                                                 self.set_settings_dropdown(SettingsDropdown::InputMethods, dirty);
                                             }
                                         }
@@ -7383,9 +9274,11 @@ impl LiberateDesktopShell {
                                 }
                                 SettingsCategory::AppearanceVfx => {
                                     for vfx_idx in 0..4 {
-                                        if Self::settings_vfx_toggle_rect(&wcopy, vfx_idx)
-                                            .contains_point(x, y)
-                                        {
+                                        let v_rc = Self::settings_vfx_toggle_rect(&wcopy, vfx_idx);
+                                        let v_hit = JellyBtnId::settings_vfx_toggle(vfx_idx)
+                                            .map(|id| self.jelly_params(id).transform_rect(v_rc))
+                                            .unwrap_or(v_rc);
+                                        if v_hit.contains_point(x, y) {
                                             let mut next_vfx = self.vfx;
                                             match vfx_idx {
                                                 0 => next_vfx.animations = !next_vfx.animations,
@@ -7399,25 +9292,40 @@ impl LiberateDesktopShell {
                                         }
                                     }
                                 }
-                                SettingsCategory::SystemStorage => {}
+                                SettingsCategory::SystemStorage => {
+                                    for si in 0..4usize {
+                                        if self.removable_views[si].mounted
+                                            && self.settings_storage_eject_rect_for(wcopy.rect, si).contains_point(x, y)
+                                        {
+                                            let sl = self.removable_views[si].slot;
+                                            self.request_removable_eject(sl, dirty);
+                                            break;
+                                        }
+                                    }
+                                }
                                 SettingsCategory::AccountsIdentity => {
                                     let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let sec_sc = eff_scroll.min(vis_r.y);
                                     let _ = self.security_ui.handle_settings_accounts_click(
-                                        cx, cw, vis_r.y, x, y,
+                                        cx, cw, vis_r.y - sec_sc, x, orig_y,
                                     );
                                 }
                                 SettingsCategory::PrivacyPermissions => {
                                     let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let sec_sc = eff_scroll.min(vis_r.y);
                                     let _ = self.security_ui.handle_settings_privacy_click(
-                                        cx, cw, vis_r.y, x, y,
+                                        cx, cw, vis_r.y - sec_sc, x, orig_y,
                                     );
                                 }
                                 SettingsCategory::DeveloperMode => {
                                     let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                    let sec_sc = eff_scroll.min(vis_r.y);
                                     let _ = self.security_ui.handle_settings_developer_click(
-                                        cx, cw, vis_r.y, x, y,
+                                        cx, cw, vis_r.y - sec_sc, x, orig_y,
                                     );
                                 }
+                            }
+                            }
                             }
                         }
                     } else if wcopy.app == SystemAppId::Files {
@@ -7445,7 +9353,45 @@ impl LiberateDesktopShell {
                     return true;
                 }
 
-                                // 6. 桌面圖示互動：單擊選取並進入可拖曳狀態；500ms 內雙擊同一圖示才啟動應用程式
+                                // 5b. 桌面常駐小工具互動（點擊右上角刪除鈕移除，其餘區域按住自由拖曳重排）
+                for idx in (0..self.pinned_widgets.len()).rev() {
+                    let pw = self.pinned_widgets[idx];
+                    if pw.rect.contains_point(x, y) {
+                        if Self::desktop_widget_close_rect(pw.rect).contains_point(x, y) {
+                            let _ = self.remove_pinned_desktop_widget(pw.id, dirty);
+                            return true;
+                        }
+                        if idx + 1 < self.pinned_widgets.len() {
+                            let item = self.pinned_widgets.remove(idx);
+                            self.pinned_widgets.push(item);
+                        }
+                        self.selected_widget_id = Some(pw.id);
+                        self.selected_desktop_icon = None;
+                        self.selected_desktop_vfs_idx = None;
+                        self.dragging_widget = Some(WidgetDragState {
+                            from_start_menu: false,
+                            kind: pw.kind,
+                            widget_id: Some(pw.id),
+                            grab_dx: x - pw.rect.x as i32,
+                            grab_dy: y - pw.rect.y as i32,
+                            press_x: x,
+                            press_y: y,
+                            cur_x: pw.rect.x as i32,
+                            cur_y: pw.rect.y as i32,
+                            w: pw.rect.w,
+                            h: pw.rect.h,
+                            moved: false,
+                        });
+                        dirty.mark_dirty(pw.rect);
+                        return true;
+                    }
+                }
+                if self.selected_widget_id.take().is_some() {
+                    dirty.mark_full();
+                }
+
+                // 6. 桌面圖示互動：單擊選取並進入可拖曳狀態；500ms 內雙擊同一圖示才啟動應用程式
+                if self.settings_hub.desktop_show_system_icons {
                 for idx in 0..self.desktop_apps.len() {
                     let app = self.desktop_apps[idx];
                     let sq = self.desktop_icon_rect(idx);
@@ -7455,6 +9401,9 @@ impl LiberateDesktopShell {
                             if prev_sel != idx {
                                 dirty.mark_dirty(self.desktop_icon_hit_rect(prev_sel));
                             }
+                        }
+                        if let Some(prev_v) = self.selected_desktop_vfs_idx.take() {
+                            dirty.mark_dirty(self.desktop_vfs_icon_hit_rect(prev_v));
                         }
                         self.selected_desktop_icon = Some(idx);
                         dirty.mark_dirty(hit);
@@ -7487,11 +9436,44 @@ impl LiberateDesktopShell {
                     }
                 }
 
+                // 6b. 桌面真實目錄（/Users/{user}/Desktop）檔案與資料夾互動：單擊選取、雙擊開啟
+                for vidx in 0..self.desktop_vfs_entries.len() {
+                    let hit = self.desktop_vfs_icon_hit_rect(vidx);
+                    if !hit.is_empty() && hit.contains_point(x, y) {
+                        if let Some(prev_sel) = self.selected_desktop_icon.take() {
+                            dirty.mark_dirty(self.desktop_icon_hit_rect(prev_sel));
+                        }
+                        if let Some(prev_v) = self.selected_desktop_vfs_idx {
+                            if prev_v != vidx {
+                                dirty.mark_dirty(self.desktop_vfs_icon_hit_rect(prev_v));
+                            }
+                        }
+                        self.selected_desktop_vfs_idx = Some(vidx);
+                        dirty.mark_dirty(hit);
+
+                        let is_double_click = self.last_vfs_icon_click_idx == Some(vidx)
+                            && self.ui_clock_ms.saturating_sub(self.last_vfs_icon_click_ms) <= 500;
+                        if is_double_click {
+                            self.last_vfs_icon_click_idx = None;
+                            self.open_desktop_vfs_entry(vidx, dirty);
+                        } else {
+                            self.last_vfs_icon_click_idx = Some(vidx);
+                            self.last_vfs_icon_click_ms = self.ui_clock_ms;
+                        }
+                        return true;
+                    }
+                }
+                }
+
                 // 點擊桌面空白區域：取消桌面圖示選取並重置雙擊計時
                 if let Some(prev_sel) = self.selected_desktop_icon.take() {
                     dirty.mark_dirty(self.desktop_icon_hit_rect(prev_sel));
                 }
+                if let Some(prev_v) = self.selected_desktop_vfs_idx.take() {
+                    dirty.mark_dirty(self.desktop_vfs_icon_hit_rect(prev_v));
+                }
                 self.last_icon_click_idx = None;
+                self.last_vfs_icon_click_idx = None;
 
                 dirty.mark_dirty(Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22));
                 true
@@ -7533,9 +9515,81 @@ impl LiberateDesktopShell {
                     self.cycle_input_method(dirty);
                     return true;
                 }
+                if pressed && (modifiers & 0x06) == 0x06 {
+                    if keycode == 105 {
+                        // Ctrl + Alt + Left: 切換至上一個虛擬桌面
+                        let _ = self.step_workspace(-1, dirty);
+                        return true;
+                    }
+                    if keycode == 106 {
+                        // Ctrl + Alt + Right: 切換至下一個虛擬桌面
+                        let _ = self.step_workspace(1, dirty);
+                        return true;
+                    }
+                }
+                if self.settings_hub.search_focused
+                    && self.focused_window().map(|w| w.app) == Some(SystemAppId::Settings)
+                {
+                    if pressed {
+                        match keycode {
+                            1 => {
+                                if !self.settings_hub.search_query.is_empty() {
+                                    self.settings_hub.search_query.clear();
+                                    self.settings_hub.sidebar_scroll_y = 0;
+                                } else {
+                                    self.settings_hub.search_focused = false;
+                                }
+                                dirty.mark_full();
+                            }
+                            14 => {
+                                self.settings_hub.backspace_search();
+                                dirty.mark_full();
+                            }
+                            28 => {
+                                let matches = self
+                                    .settings_hub
+                                    .matching_tabs(self.locale(), self.is_developer_mode_enabled());
+                                if let Some(&first_tab) = matches.first() {
+                                    self.set_settings_tab(first_tab, dirty);
+                                }
+                            }
+                            _ => {
+                                if (modifiers & 0x06) == 0 {
+                                    if let Some(ch) = Self::search_evdev_to_ascii(keycode, (modifiers & 0x01) != 0) {
+                                        let mut buf = [0u8; 4];
+                                        let s = ch.encode_utf8(&mut buf);
+                                        self.settings_hub.push_search_str(s);
+                                        dirty.mark_full();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
                 if pressed && keycode == terminal::KEY_ESC {
                     if self.about_dialog_open {
                         self.close_about_dialog(dirty);
+                        return true;
+                    }
+                    if self.global_ctx_menu.is_some() {
+                        self.close_global_ctx_menu(dirty);
+                        return true;
+                    }
+                    if self.dragging_widget.take().is_some() {
+                        dirty.mark_full();
+                        return true;
+                    }
+                    if self.workspace_switcher_open {
+                        self.set_workspace_switcher_open(false, dirty);
+                        return true;
+                    }
+                    if self.search_focus != SearchFocus::None {
+                        self.close_search(dirty);
+                        return true;
+                    }
+                    if self.app_title_menu_open || self.control_center_open || self.notif_center_open {
+                        self.close_d1_menubar_panels(dirty);
                         return true;
                     }
                     if self.taskbar_ctx_menu.is_some() {
@@ -7556,6 +9610,18 @@ impl LiberateDesktopShell {
                     }
                 }
 
+                if self.search_focus != SearchFocus::None {
+                    self.handle_search_key_input(keycode, modifiers, pressed, dirty);
+                    return true;
+                }
+                if self.all_apps_open && !self.widgets_tab_active && pressed {
+                    let shift = (modifiers & 0x01) != 0;
+                    if (modifiers & 0x06) == 0 && Self::search_evdev_to_ascii(keycode, shift).is_some() {
+                        self.open_search(SearchFocus::StartMenu, dirty);
+                        self.handle_search_key_input(keycode, modifiers, pressed, dirty);
+                        return true;
+                    }
+                }
                 if !self.all_apps_open {
                     if let Some(fw) = self.focused_window().copied() {
                         if fw.app == SystemAppId::Terminal {
@@ -7623,8 +9689,7 @@ impl LiberateDesktopShell {
                             let vr = fw.current_display_rect();
                             match action {
                                 NavAction::Confirm => {
-                                    let out = self.terminals[self.active_term_slot].execute_current_input(&ctx);
-                                    self.apply_terminal_outcome(vr, out, dirty);
+                                    // KEY_ENTER 同一幀已由 KeyInput 觸發 execute_current_input，避免重複推入空白提示行
                                     return true;
                                 }
                                 NavAction::Back => {
@@ -7672,6 +9737,173 @@ impl LiberateDesktopShell {
                         self.launch_or_focus_app(app, dirty);
                     }
                     _ => {}
+                }
+                true
+            }
+            InputEventMsg::PointerWheel {
+                delta_x,
+                delta_y,
+                x,
+                y,
+            } => {
+                self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
+                self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                if self.notif_center_open && delta_y != 0 && self.notif_center_rect().contains_point(self.cursor_x, self.cursor_y) {
+                    let vis_cap = self.notif_center_visible_slots().max(1);
+                    let max_scroll = self.notifications.len().saturating_sub(vis_cap);
+                    let step = delta_y.unsigned_abs() as usize;
+                    let next = if delta_y < 0 {
+                        self.notif_scroll_idx.saturating_add(step).min(max_scroll)
+                    } else {
+                        self.notif_scroll_idx.saturating_sub(step)
+                    };
+                    if next != self.notif_scroll_idx {
+                        self.notif_scroll_idx = next;
+                        dirty.mark_dirty(self.notif_center_rect());
+                    }
+                    return true;
+                }
+                if self.all_apps_open && !self.widgets_tab_active && (delta_x != 0 || delta_y != 0) {
+                    let pan_delta: i32 = if delta_x != 0 {
+                        (delta_x as i32) * 120
+                    } else {
+                        -(delta_y as i32) * 120
+                    };
+                    let total_apps = self.app_registry.entries().len()
+                        + self.external_apps.iter().filter(|e| e.active).count();
+                    let max_scroll_x = if total_apps <= 8 {
+                        0
+                    } else {
+                        (((total_apps - 8) as i32) * 90).min(1600)
+                    };
+                    let next = (self.scroll_x_spring.target_px() + pan_delta).clamp(0, max_scroll_x);
+                    if next != self.scroll_x_spring.target_px() {
+                        if self.vfx.animations {
+                            self.scroll_x_spring.set_target(next);
+                        } else {
+                            self.scroll_x_spring.snap_to(next);
+                        }
+                        let (ux, uy, uw, _) = self.surface.usable_rect();
+                        let bot = self.bottom_taskbar_rect();
+                        dirty.mark_dirty(Rect::new(ux, uy, uw, bot.y.saturating_sub(uy)));
+                    }
+                    return true;
+                }
+                if !self.all_apps_open && delta_y != 0 {
+                    if let Some(fw) = self.focused_window().copied() {
+                        let vr = fw.current_display_rect();
+                        if vr.contains_point(self.cursor_x, self.cursor_y) {
+                            match fw.app {
+                                SystemAppId::Terminal => {
+                                    let ti = fw.instance_slot.min(self.terminals.len().saturating_sub(1));
+                                    let term = &mut self.terminals[ti];
+                                    let cur = term.scroll_back_rows();
+                                    let cap = term.line_count().saturating_mul(8).max(64);
+                                    let step = (delta_y.unsigned_abs() as usize).saturating_mul(3).max(3);
+                                    let next = if delta_y > 0 {
+                                        cur.saturating_add(step).min(cap)
+                                    } else {
+                                        cur.saturating_sub(step)
+                                    };
+                                    if next != cur {
+                                        term.set_scroll_back_rows(next);
+                                        dirty.mark_dirty(vr);
+                                    }
+                                    return true;
+                                }
+                                SystemAppId::Files => {
+                                    let fi = fw.instance_slot.min(self.files_slots.len().saturating_sub(1));
+                                    let next = {
+                                        let finst = &self.files_slots[fi];
+                                        let views = self.build_files_entry_views_for(fi);
+                                        let model = ExplorerModel {
+                                            locale: self.lang_profile.written,
+                                            cwd: finst.cwd_str(),
+                                            entries: &views,
+                                            selected_idx: finst.selected_idx,
+                                            preview_text: "",
+                                            view_mode: finst.view_mode,
+                                            scroll_offset: finst.scroll_row,
+                                        };
+                                        let drawer_h = self
+                                            .files_motions
+                                            .get(fi)
+                                            .map(|m| m.drawer_height_px())
+                                            .unwrap_or(30);
+                                        let layout = build_explorer_layout(vr, &model, drawer_h);
+                                        let step = delta_y.unsigned_abs() as usize;
+                                        if delta_y < 0 {
+                                            finst.scroll_row.saturating_add(step).min(layout.max_scroll_rows)
+                                        } else {
+                                            finst.scroll_row.saturating_sub(step)
+                                        }
+                                    };
+                                    if next != self.files_slots[fi].scroll_row {
+                                        self.files_slots[fi].scroll_row = next;
+                                        self.sync_files_pointer_hover(false, dirty);
+                                        dirty.mark_dirty(Self::window_visual_bounds(vr));
+                                    }
+                                    return true;
+                                }
+                                SystemAppId::TextViewer => {
+                                    let vi = fw.instance_slot.min(self.viewers.len().saturating_sub(1));
+                                    let vinst = &mut self.viewers[vi];
+                                    let lh = line_height_for_scale(1);
+                                    let row_step = (lh + 4).max(20);
+                                    let max_rows = (vr.h.saturating_sub(76) / row_step).max(1) as usize;
+                                    let max_text_w = vr.w.saturating_sub(76).max(80);
+                                    let total_rows = TextViewerInstance::count_wrapped_rows(
+                                        vinst.content_str(),
+                                        max_text_w,
+                                    );
+                                    let max_scroll = total_rows.saturating_sub(max_rows);
+                                    let step = (delta_y.unsigned_abs() as usize).saturating_mul(2).max(2);
+                                    let next = if delta_y < 0 {
+                                        vinst.scroll_row.saturating_add(step).min(max_scroll)
+                                    } else {
+                                        vinst.scroll_row.saturating_sub(step)
+                                    };
+                                    if next != vinst.scroll_row {
+                                        vinst.scroll_row = next;
+                                        dirty.mark_dirty(Self::window_visual_bounds(vr));
+                                    }
+                                    return true;
+                                }
+                                SystemAppId::Settings => {
+                                    let side_w = Self::settings_sidebar_width_for(vr);
+                                    if self.cursor_x < (vr.x + side_w) as i32 {
+                                        if self.settings_hub.scroll_sidebar(
+                                            delta_y,
+                                            vr,
+                                            side_w,
+                                            self.locale(),
+                                            self.is_developer_mode_enabled(),
+                                        ) {
+                                            dirty.mark_dirty(Self::window_visual_bounds(vr));
+                                        }
+                                        return true;
+                                    }
+                                    let max_s = self.settings_max_scroll_for(vr);
+                                    let step = (delta_y.unsigned_abs() as u32).saturating_mul(28).max(28);
+                                    let next = if delta_y < 0 {
+                                        self.settings_scroll_y.saturating_add(step).min(max_s)
+                                    } else {
+                                        self.settings_scroll_y.saturating_sub(step).min(max_s)
+                                    };
+                                    if next != self.settings_scroll_y {
+                                        self.settings_scroll_y = next;
+                                        if self.settings_dropdown != SettingsDropdown::None {
+                                            self.settings_dropdown = SettingsDropdown::None;
+                                        }
+                                        self.sync_jelly_hover(dirty);
+                                        dirty.mark_dirty(Self::window_visual_bounds(vr));
+                                    }
+                                    return true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 true
             }
@@ -7747,6 +9979,86 @@ impl LiberateDesktopShell {
                 }
             }
         }
+        if !self.system_menu_spring.is_settled() {
+            self.system_menu_spring.step_ms(dt_ms);
+            let sr = self.system_menu_dropdown_rect();
+            if !sr.is_empty() {
+                dirty.mark_dirty(Rect::new(sr.x.saturating_sub(14), sr.y.saturating_sub(6), sr.w + 28, sr.h + 24));
+            }
+            menubar_moving = true;
+        }
+        if !self.global_ctx_menu_spring.is_settled() {
+            self.global_ctx_menu_spring.step_ms(dt_ms);
+            let gr = self.global_ctx_menu_rect();
+            if !gr.is_empty() {
+                dirty.mark_dirty(Rect::new(gr.x.saturating_sub(14), gr.y.saturating_sub(6), gr.w + 28, gr.h + 24));
+            }
+        }
+        if !self.app_title_menu_spring.is_settled() {
+            self.app_title_menu_spring.step_ms(dt_ms);
+            let ar = self.app_title_menu_dropdown_rect();
+            if !ar.is_empty() {
+                dirty.mark_dirty(Rect::new(ar.x.saturating_sub(14), ar.y.saturating_sub(6), ar.w + 28, ar.h + 24));
+            }
+            menubar_moving = true;
+        }
+        if !self.control_center_spring.is_settled() {
+            self.control_center_spring.step_ms(dt_ms);
+            let cr = self.control_center_rect();
+            if !cr.is_empty() {
+                dirty.mark_dirty(Rect::new(cr.x.saturating_sub(16), cr.y.saturating_sub(8), cr.w + 32, cr.h + 28));
+            }
+            menubar_moving = true;
+        }
+        if !self.notif_center_spring.is_settled() {
+            self.notif_center_spring.step_ms(dt_ms);
+            let nr = self.notif_center_rect();
+            if !nr.is_empty() {
+                dirty.mark_dirty(Rect::new(nr.x.saturating_sub(16), nr.y.saturating_sub(8), nr.w + 32, nr.h + 28));
+            }
+            menubar_moving = true;
+        }
+        if !self.search_popup_spring.is_settled() {
+            self.search_popup_spring.step_ms(dt_ms);
+            let sr = self.search_popup_rect();
+            if !sr.is_empty() {
+                dirty.mark_dirty(Rect::new(sr.x.saturating_sub(16), sr.y.saturating_sub(8), sr.w + 32, sr.h + 28));
+            }
+        }
+        if !self.workspace_switcher_spring.is_settled() {
+            self.workspace_switcher_spring.step_ms(dt_ms);
+            let wr = self.workspace_switcher_popup_rect();
+            if !wr.is_empty() {
+                dirty.mark_dirty(Rect::new(wr.x.saturating_sub(16), wr.y.saturating_sub(8), wr.w + 32, wr.h + 28));
+            }
+        }
+        let (a11y_dirty, _) = self.a11y.step_timers_ms(dt_ms);
+        if a11y_dirty {
+            dirty.mark_full();
+        }
+        if !self.security_ui.is_login_overlay_active() {
+            if self.settings_hub.screen_time_enabled {
+                if let Some(fg_app) = self.focused_window().map(|w| w.app) {
+                    self.settings_hub.record_screen_time_ms(fg_app, dt_ms);
+                }
+            }
+            let lock_limit_ms: u32 = match self.settings_hub.lock_timeout_idx {
+                0 => 60_000,
+                1 => 300_000,
+                2 => 900_000,
+                _ => 0,
+            };
+            if lock_limit_ms > 0 {
+                self.idle_lock_ms = self.idle_lock_ms.saturating_add(dt_ms);
+                if self.idle_lock_ms >= lock_limit_ms {
+                    self.idle_lock_ms = 0;
+                    self.lock_screen_requested = true;
+                    self.activate_session_login_overlay(None, dirty);
+                }
+            } else {
+                self.idle_lock_ms = 0;
+            }
+        }
         if !self.ime_menu_spring.is_settled() {
             self.ime_menu_spring.step_ms(dt_ms);
             let ir = self.ime_menu_dropdown_rect();
@@ -7783,6 +10095,7 @@ impl LiberateDesktopShell {
             }
             menubar_moving = true;
         }
+        self.sync_menubar_autohide(dirty);
         if !self.menubar_offset_spring.is_settled() {
             self.menubar_offset_spring.step_ms(dt_ms);
             menubar_moving = true;
@@ -7798,6 +10111,8 @@ impl LiberateDesktopShell {
         if self.vfx.hover_jelly && self.jelly.has_active() {
             let targets = self.collect_jelly_targets();
             self.jelly.step_ms(&targets, dt_ms, dirty);
+            let dyn_targets = self.collect_dyn_jelly_targets();
+            self.jelly.step_dyn_ms(&dyn_targets, dt_ms, dirty);
         }
 
         // 推進所有開啟中／放大還原中之視窗幾何動畫（僅重繪該視窗前後邊界聯集）
@@ -7866,7 +10181,25 @@ impl LiberateDesktopShell {
         };
         set_global_cjk_region(cjk_reg);
         scene.clear(LiberatePalette::DEEP_CANVAS);
-        scene.set_viewport_cull(dirty_viewport);
+        let z_active = self.a11y.zoom_permille > 1000;
+        let post_fx = DisplayPostFx {
+            color_filter: match self.a11y.color_filter {
+                accessibility::ColorFilterMode::None => DisplayColorFilter::None,
+                accessibility::ColorFilterMode::Grayscale => DisplayColorFilter::Grayscale,
+                accessibility::ColorFilterMode::Protanopia => DisplayColorFilter::Protanopia,
+                accessibility::ColorFilterMode::Deuteranopia => DisplayColorFilter::Deuteranopia,
+                accessibility::ColorFilterMode::Tritanopia => DisplayColorFilter::Tritanopia,
+            },
+            invert_colors: self.a11y.invert_colors,
+            high_contrast: self.a11y.high_contrast,
+            zoom_permille: self.a11y.zoom_permille,
+            zoom_focus_x: self.cursor_x.max(0) as u32,
+            zoom_focus_y: self.cursor_y.max(0) as u32,
+            viewport_w: self.surface.width,
+            viewport_h: self.surface.height,
+        };
+        scene.set_display_post_fx(post_fx);
+        scene.set_viewport_cull(if z_active { None } else { dirty_viewport });
         if self.policy == ShellLayoutPolicy::Headless {
             return;
         }
@@ -7892,9 +10225,55 @@ impl LiberateDesktopShell {
                 uw,
                 uh,
             );
+            let has_touch = self.modalities.contains(InputModalityMask::TOUCH);
+            let mut rem_count = 0u8;
+            let mut rem_title: &str = "";
+            for rv in &self.removable_views {
+                if rv.mounted {
+                    if rem_count == 0 {
+                        rem_title = rv.display_title_str();
+                    }
+                    rem_count = rem_count.saturating_add(1);
+                }
+            }
+            let lock_ctx = lock_power::LockScreenRenderCtx {
+                loc: self.locale(),
+                theme: &self.personalization_theme,
+                clock_str: self.clock_display_str(),
+                has_touch,
+                show_clock: self.settings_hub.lock_show_clock,
+                show_widgets: self.settings_hub.desktop_show_widgets
+                    && self.settings_hub.lock_show_media,
+                arch_name: self.telemetry.arch_name,
+                firmware_name: self.telemetry.firmware_name,
+                backend_label: self.telemetry.backend_tier.label(),
+                iommu_mode: self.telemetry.iommu_mode_name,
+                ime_name: self.input_method.display_name(),
+                wifi_enabled: self.settings_hub.wifi_enabled,
+                ppp_connected: self.settings_hub.ppp_connected,
+                ppp_line: self.settings_hub.ppp_status_line1.as_str(),
+                irda_peer_found: self.settings_hub.irda_peer_found,
+                irda_line: self.settings_hub.irda_status_line1.as_str(),
+                removable_mounted_count: rem_count,
+                removable_primary_title: rem_title,
+                sound_muted: self.settings_hub.sound_muted || self.settings_hub.sound_volume_idx == 0,
+                dnd_enabled: self.is_effective_dnd_active(),
+            };
+            self.lock_power.render_slide_curtain(
+                scene,
+                &lock_ctx,
+                Rect::new(ux, uy, uw, uh),
+            );
+            if self.lock_power.power_curtain_open {
+                self.lock_power.render_power_curtain(
+                    scene,
+                    self.locale(),
+                    Rect::new(ux, uy, uw, uh),
+                );
+            }
         } else {
             let dim = if self.all_apps_open { 112 } else { 0 };
-            scene.aurora_backdrop(Rect::new(ux, uy, uw, uh), dim);
+            self.render_themed_backdrop(scene, Rect::new(ux, uy, uw, uh), dim);
 
             let bot_bar = self.bottom_taskbar_rect();
 
@@ -7903,7 +10282,12 @@ impl LiberateDesktopShell {
                     self.build_start_screen_overview(scene, ux, uy, uw, bot_bar.y.saturating_sub(uy));
                 }
             } else if uw >= 480 && uh >= 320 {
-                let work_top = uy + self.menubar_height();
+                let menubar_res_h = if self.settings_hub.menubar_autohide_fullscreen {
+                    self.top_menubar_rect().h
+                } else {
+                    self.menubar_height()
+                };
+                let work_top = uy + menubar_res_h;
                 let work_h = bot_bar.y.saturating_sub(work_top);
                 self.build_desktop_workspace(scene, ux, work_top, uw, work_h);
             }
@@ -7916,18 +10300,82 @@ impl LiberateDesktopShell {
             self.build_taskbar_preview_strip(scene);
             self.build_sandbox_toast(scene);
             self.build_system_menu_dropdown(scene);
+            self.build_global_ctx_menu(scene);
             self.build_top_menu_dropdown(scene);
             self.build_ime_menu_dropdown(scene);
+        self.build_app_title_menu_dropdown(scene);
+        self.build_control_center_panel(scene);
+        self.build_notif_center_panel(scene);
             self.build_about_dialog(scene);
+            self.build_search_results_popup(scene);
+            self.build_workspace_switcher_popup(scene);
+            self.build_dragging_widget_ghost(scene);
             self.security_ui
                 .render_account_modal(scene, self.locale(), ux, uy, uw, uh);
+            let vo_target = self.focused_window().map(|w| w.current_display_rect());
+            let a11y_accent = self.personalization_theme.accent.secondary_color();
+            self.a11y.render_overlays(
+                scene,
+                self.locale(),
+                a11y_accent,
+                Rect::new(ux, uy, uw, uh),
+                self.bottom_taskbar_rect(),
+                vo_target,
+            );
+            if self.a11y.cursor_scale_permille > 1000 {
+                self.a11y.render_scaled_cursor(
+                    scene,
+                    self.cursor_x,
+                    self.cursor_y,
+                    Rect::new(0, 0, self.surface.width, self.surface.height),
+                );
+            }
+            if self.lock_power.power_curtain_open {
+                self.lock_power.render_power_curtain(
+                    scene,
+                    self.locale(),
+                    Rect::new(ux, uy, uw, uh),
+                );
+            }
             self.build_ime_candidate_popup(scene, ux, uy + self.menubar_height(), uw, bot_bar.y);
         }
 
+        self.render_night_shift_filter(scene, Rect::new(ux, uy, uw, uh));
+
         if self.modalities.contains(InputModalityMask::POINTER) && uw >= 240 && uh >= 160 {
+            let cx = self.cursor_x.max(0) as u32;
+            let cy = self.cursor_y.max(0) as u32;
+            let rz_e = self.active_resize_edges();
+            if rz_e != 0 {
+                let h_dir = (rz_e & (RESIZE_EDGE_LEFT | RESIZE_EDGE_RIGHT)) != 0;
+                let v_dir = (rz_e & (RESIZE_EDGE_TOP | RESIZE_EDGE_BOTTOM)) != 0;
+                let badge = Rect::new(cx.saturating_add(14), cy.saturating_add(12), 14, 14);
+                scene.rounded_rect(badge, 4, RgbaColor::rgba(0x18, 0x16, 0x30, 225));
+                scene.rounded_border(badge, 4, 1, RgbaColor::from_rgb(LiberatePalette::SECONDARY, 230));
+                if h_dir && !v_dir {
+                    scene.alpha_rect(
+                        Rect::new(badge.x + 3, badge.y + 6, 8, 2),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+                    );
+                } else if v_dir && !h_dir {
+                    scene.alpha_rect(
+                        Rect::new(badge.x + 6, badge.y + 3, 2, 8),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+                    );
+                } else {
+                    scene.alpha_rect(
+                        Rect::new(badge.x + 3, badge.y + 6, 8, 2),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+                    );
+                    scene.alpha_rect(
+                        Rect::new(badge.x + 6, badge.y + 3, 2, 8),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+                    );
+                }
+            }
             scene.icon(
-                self.cursor_x.max(0) as u32,
-                self.cursor_y.max(0) as u32,
+                cx,
+                cy,
                 18,
                 UiIconKind::PointerCursor,
                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
@@ -8285,6 +10733,8 @@ impl LiberateDesktopShell {
             active_files_slot: self.active_files_slot,
             viewers: self.viewers.clone(),
             active_viewer_slot: self.active_viewer_slot,
+            workspace_count: self.workspace_count,
+            active_workspace_idx: self.active_workspace_idx,
             clipboard_data: self.clipboard.clone(),
         };
         let saved_next_wid = self.next_window_id;
@@ -8327,6 +10777,10 @@ impl LiberateDesktopShell {
         let cap = self.quota_budget().clipboard_max_bytes;
         let clen = snap.clipboard_data.len().min(cap);
         self.clipboard.extend_from_slice(&snap.clipboard_data[..clen]);
+        self.workspace_count = snap.workspace_count.clamp(1, Self::MAX_WORKSPACES);
+        self.active_workspace_idx = snap.active_workspace_idx.min(self.workspace_count - 1);
+        self.workspace_switcher_open = false;
+        self.workspace_switcher_spring.snap_to(0);
         self.clipboard_seq = self.clipboard_seq.wrapping_add(1);
         snap.scrub();
         dirty.mark_full();
@@ -8338,6 +10792,23 @@ impl LiberateDesktopShell {
         dirty: &mut DirtyRegionSet,
     ) -> Vec<u32> {
         let mut kill_wids: Vec<u32> = Vec::new();
+        self.desktop_vfs_entries.clear();
+        self.selected_desktop_vfs_idx = None;
+        self.last_vfs_icon_click_idx = None;
+        self.notifications.clear();
+        self.unread_notifications = 0;
+        self.notif_scroll_idx = 0;
+        self.dnd_enabled = false;
+        self.pinned_widgets.clear();
+        self.dragging_widget = None;
+        self.selected_widget_id = None;
+        self.workspace_count = 1;
+        self.active_workspace_idx = 0;
+        self.workspace_switcher_open = false;
+        self.workspace_switcher_spring.snap_to(0);
+        self.close_search(dirty);
+        self.close_d1_menubar_panels(dirty);
+        self.set_desktop_dir_for_home(home_dir);
         for w in &self.windows {
             if w.open && w.app == SystemAppId::Sandbox && !kill_wids.contains(&w.window_id) {
                 kill_wids.push(w.window_id);
@@ -8361,9 +10832,11 @@ impl LiberateDesktopShell {
         self.all_apps_open = false;
         self.widgets_tab_active = false;
         self.dragging_win = None;
+        self.resizing_win = None;
         self.selected_desktop_icon = None;
         self.dragging_icon = None;
         self.settings_category = SettingsCategory::AccountsIdentity;
+        self.settings_hub = settings_hub::SettingsHubState::default();
         self.settings_dropdown = SettingsDropdown::None;
         self.settings_nav_spring.snap_to(0);
         self.ime_menu_open = false;
@@ -8444,6 +10917,7 @@ impl LiberateDesktopShell {
         if let Some(f) = self.files_slots.get_mut(self.active_files_slot) {
             f.set_cwd(target_home);
         }
+        self.set_desktop_dir_for_home(target_home);
     }
 
     pub fn queue_vfs_request_for_test(&mut self, req: terminal::VfsShellRequest) {
@@ -8470,6 +10944,164 @@ impl LiberateDesktopShell {
         self.security_ui.pop_pending_action()
     }
 
+    #[inline]
+    pub fn accessibility(&self) -> &accessibility::AccessibilityState {
+        &self.a11y
+    }
+
+    pub fn set_accessibility(
+        &mut self,
+        next: accessibility::AccessibilityState,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.a11y = next;
+        let mut next_vfx = self.vfx;
+        self.a11y.sync_vfx_flags(&mut next_vfx);
+        if next_vfx != self.vfx {
+            self.set_visual_effects(next_vfx, dirty);
+        }
+        dirty.mark_full();
+    }
+
+    pub fn announce_voiceover(&mut self, text: &str, dirty: &mut DirtyRegionSet) {
+        self.a11y.set_voiceover_caption(text);
+        if self.a11y.voiceover_enabled {
+            dirty.mark_full();
+        }
+    }
+
+    pub fn advance_a11y_ms(&mut self, dt_ms: u32, dirty: &mut DirtyRegionSet) {
+        let (changed, ready_key) = self.a11y.step_timers_ms(dt_ms);
+        if changed {
+            dirty.mark_full();
+        }
+        if let Some((keycode, modifiers)) = ready_key {
+            let _ = self.handle_input(
+                InputEventMsg::KeyInput {
+                    keycode,
+                    modifiers,
+                    pressed: true,
+                },
+                dirty,
+            );
+        }
+    }
+
+    #[inline]
+    pub fn personalization_theme(&self) -> &theme::PersonalizationTheme {
+        &self.personalization_theme
+    }
+
+    pub fn set_personalization_theme(
+        &mut self,
+        next: theme::PersonalizationTheme,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.personalization_theme = next;
+        dirty.mark_full();
+    }
+
+    #[inline]
+    pub const fn lock_power_state(&self) -> &lock_power::LockPowerState {
+        &self.lock_power
+    }
+
+    pub fn advance_power_hold_ms(&mut self, dt_ms: u32, dirty: &mut DirtyRegionSet) -> bool {
+        if lock_power::LockPowerState::is_tablet_policy(self.policy)
+            && !self.settings_hub.lock_tablet_power_curtain
+        {
+            return false;
+        }
+        let opened = self.lock_power.advance_power_hold(dt_ms, self.policy);
+        if opened {
+            dirty.mark_full();
+        }
+        opened
+    }
+
+    fn render_themed_backdrop<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        rect: Rect,
+        dim: u8,
+    ) {
+        use abi::branding::RgbColor;
+        if rect.is_empty() {
+            return;
+        }
+        let accent = self.personalization_theme.accent.primary_color();
+        let secondary = self.personalization_theme.accent.secondary_color();
+        let matte = self.personalization_theme.canvas_backdrop_color();
+        let fit = self.personalization_theme.wallpaper_fit;
+
+        let canvas = match fit {
+            theme::WallpaperFit::Fill | theme::WallpaperFit::Stretch => rect,
+            theme::WallpaperFit::Fit => {
+                scene.solid_rect(rect, matte);
+                let pad_y = (rect.h / 14).max(16);
+                Rect::new(rect.x, rect.y + pad_y, rect.w, rect.h.saturating_sub(pad_y * 2).max(32))
+            }
+            theme::WallpaperFit::Center => {
+                scene.solid_rect(rect, matte);
+                let cw = (rect.w * 78 / 100).max(120).min(rect.w);
+                let ch = (rect.h * 76 / 100).max(90).min(rect.h);
+                Rect::new(
+                    rect.x + (rect.w - cw) / 2,
+                    rect.y + (rect.h - ch) / 2,
+                    cw,
+                    ch,
+                )
+            }
+        };
+
+        let wp = self.personalization_theme.desktop_wallpaper_path.as_str();
+        if wp.contains("harbour") {
+            let top = RgbColor::rgb(0x09, 0x13, 0x26).lerp(accent, 34);
+            let bot = RgbColor::rgb(0x16, 0x2E, 0x4F).lerp(secondary, 28);
+            scene.vertical_gradient(canvas, top, bot);
+            let glow_h = (canvas.h / 3).max(24);
+            scene.alpha_rect(
+                Rect::new(canvas.x, canvas.bottom().saturating_sub(glow_h), canvas.w, glow_h),
+                RgbaColor::from_rgb(secondary, 24),
+            );
+            if dim > 0 {
+                scene.alpha_rect(canvas, RgbaColor::rgba(0x07, 0x08, 0x14, dim));
+            }
+        } else if wp.contains("mist") || wp.contains("peaks") {
+            let top = RgbColor::rgb(0x24, 0x32, 0x47).lerp(accent, 26);
+            let bot = RgbColor::rgb(0x0F, 0x17, 0x2A).lerp(secondary, 18);
+            scene.vertical_gradient(canvas, top, bot);
+            scene.alpha_rect(
+                Rect::new(canvas.x, canvas.y, canvas.w, (canvas.h * 2 / 5).max(24)),
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 20),
+            );
+            if dim > 0 {
+                scene.alpha_rect(canvas, RgbaColor::rgba(0x08, 0x0A, 0x14, dim));
+            }
+        } else if wp.contains("solar") || self.personalization_theme.mode == theme::ThemeMode::Light {
+            let top = RgbColor::rgb(0xF6, 0xF8, 0xFC).lerp(secondary, 22);
+            let bot = RgbColor::rgb(0xDF, 0xE7, 0xF5).lerp(accent, 34);
+            scene.vertical_gradient(canvas, top, bot);
+            if dim > 0 {
+                scene.alpha_rect(canvas, RgbaColor::rgba(0x0D, 0x0C, 0x1A, dim));
+            }
+        } else {
+            scene.aurora_backdrop(canvas, dim);
+            if self.personalization_theme.accent != theme::AccentPreset::Violet {
+                scene.alpha_rect(canvas, RgbaColor::from_rgb(accent, 24));
+            }
+        }
+
+        if fit == theme::WallpaperFit::Stretch && canvas.h >= 48 {
+            scene.alpha_rect(
+                Rect::new(canvas.x, canvas.y + canvas.h / 3, canvas.w, canvas.h / 3),
+                RgbaColor::from_rgb(secondary, 16),
+            );
+        } else if fit == theme::WallpaperFit::Center {
+            scene.border_rect(canvas, 1, secondary);
+        }
+    }
+
     pub fn activate_session_login_overlay(
         &mut self,
         preselect_username: Option<&str>,
@@ -8482,8 +11114,10 @@ impl LiberateDesktopShell {
         self.taskbar_ctx_menu = None;
         self.taskbar_preview_app = None;
         self.dragging_win = None;
+        self.resizing_win = None;
         self.security_ui.close_account_modal();
         self.security_ui.activate_login_overlay(preselect_username);
+        self.lock_power.on_lock_activated();
         dirty.mark_full();
     }
 
@@ -8520,6 +11154,7 @@ impl LiberateDesktopShell {
         };
         Rect::new(m.x + 6, m.y + y_off, m.w.saturating_sub(12), 26)
     }
+
 
     #[inline]
     pub fn about_dialog_rect(&self) -> Rect {
@@ -8601,8 +11236,9 @@ impl LiberateDesktopShell {
         if self.system_menu_open {
             let r = self.system_menu_dropdown_rect();
             self.system_menu_open = false;
+            self.system_menu_spring.snap_to(0);
             dirty.mark_dirty(self.menubar_liberate_logo_rect());
-            dirty.mark_dirty(Rect::new(r.x.saturating_sub(4), r.y.saturating_sub(4), r.w + 8, r.h + 8));
+            dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
         }
     }
 
@@ -8629,10 +11265,18 @@ impl LiberateDesktopShell {
             } else {
                 self.close_ime_menu(dirty);
                 self.close_top_menu(dirty);
+                self.close_global_ctx_menu(dirty);
+                self.close_d1_menubar_panels(dirty);
                 self.system_menu_open = true;
+                if self.vfx.animations {
+                    self.system_menu_spring.snap_to(0);
+                    self.system_menu_spring.set_target(1000);
+                } else {
+                    self.system_menu_spring.snap_to(1000);
+                }
                 dirty.mark_dirty(self.menubar_liberate_logo_rect());
                 let r = self.system_menu_dropdown_rect();
-                dirty.mark_dirty(Rect::new(r.x.saturating_sub(4), r.y.saturating_sub(4), r.w + 8, r.h + 8));
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
             }
             return true;
         }
@@ -8685,45 +11329,3116 @@ impl LiberateDesktopShell {
         true
     }
 
-    fn build_system_menu_dropdown<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
-        if !self.system_menu_open || !self.is_top_menubar_visible() {
+    fn open_desktop_vfs_entry(&mut self, vidx: usize, dirty: &mut DirtyRegionSet) {
+        let Some(ent) = self.desktop_vfs_entries.get(vidx).cloned() else {
+            return;
+        };
+        if self.desktop_dir_path.is_empty() {
             return;
         }
-        let m = self.system_menu_dropdown_rect();
-        if m.is_empty() {
-            return;
+        let full_path = Self::join_vfs_path(&self.desktop_dir_path, ent.name_str());
+        if ent.kind == VfsEntryKind::Dir {
+            let _ = self.launch_or_focus_app(SystemAppId::Files, dirty);
+            self.submit_vfs_request(
+                VfsShellRequest::new(VfsShellOp::ListDir, &full_path, &[]),
+                dirty,
+            );
+        } else {
+            self.submit_vfs_request(
+                VfsShellRequest::new(VfsShellOp::OpenFileViewer, &full_path, &[]),
+                dirty,
+            );
         }
-        let (l0, l1, l2, l3, l4, l5, l6, _) = self.system_menu_labels();
-        let items = [l0, l1, l2, l3, l4, l5, l6];
+    }
 
+    fn global_ctx_menu_items(&self, target: GlobalCtxTarget) -> ([&'static str; 6], usize) {
+        let loc = self.locale();
+        match target {
+            GlobalCtxTarget::DesktopBlank => match loc {
+                LocaleId::ZhHk => (["重新整理", "新增資料夾", "新增文件", "開啟終端機", "開啟檔案管理", "系統設定..."], 6),
+                LocaleId::ZhCn => (["刷新", "新建文件夹", "新建文档", "打开终端", "打开文件管理", "系统设置..."], 6),
+                LocaleId::JaJp => (["更新", "新規フォルダー", "新規ドキュメント", "ターミナルを開く", "ファイルを開く", "システム設定..."], 6),
+                LocaleId::KoKr => (["새로 고침", "새 폴더", "새 문서", "터미널 열기", "파일 열기", "시스템 설정..."], 6),
+                LocaleId::EnUs => (["Refresh", "New Folder", "New Document", "Open Terminal", "Open Files", "System Settings..."], 6),
+            },
+            GlobalCtxTarget::DesktopIcon(_, app) => {
+                let pinned = self.is_app_pinned(app);
+                match loc {
+                    LocaleId::ZhHk => (
+                        ["開啟", "開啟新視窗", if pinned { "從工作列取消釘選" } else { "釘選至工作列" }, "", "", ""],
+                        3,
+                    ),
+                    LocaleId::ZhCn => (
+                        ["打开", "打开新窗口", if pinned { "从任务栏取消固定" } else { "固定到任务栏" }, "", "", ""],
+                        3,
+                    ),
+                    LocaleId::JaJp => (
+                        ["開く", "新しいウィンドウで開く", if pinned { "タスクバーからピン留め解除" } else { "タスクバーにピン留め" }, "", "", ""],
+                        3,
+                    ),
+                    LocaleId::KoKr => (
+                        ["열기", "새 창에서 열기", if pinned { "작업 표시줄에서 고정 해제" } else { "작업 표시줄에 고정" }, "", "", ""],
+                        3,
+                    ),
+                    LocaleId::EnUs => (
+                        ["Open", "Open New Window", if pinned { "Unpin from Taskbar" } else { "Pin to Taskbar" }, "", "", ""],
+                        3,
+                    ),
+                }
+            }
+            GlobalCtxTarget::DesktopVfsItem(_) => match loc {
+                LocaleId::ZhHk => (["開啟", "在檔案管理中顯示", "刪除", "", "", ""], 3),
+                LocaleId::ZhCn => (["打开", "在文件管理中显示", "删除", "", "", ""], 3),
+                LocaleId::JaJp => (["開く", "ファイルで表示", "削除", "", "", ""], 3),
+                LocaleId::KoKr => (["열기", "파일에서 보기", "삭제", "", "", ""], 3),
+                LocaleId::EnUs => (["Open", "Show in Files", "Delete", "", "", ""], 3),
+            },
+            GlobalCtxTarget::FilesWindow(_, _) => match loc {
+                LocaleId::ZhHk => (["新增資料夾", "新增文件", "刪除已選項目", "關閉視窗", "移至下一個桌面", ""], 5),
+                LocaleId::ZhCn => (["新建文件夹", "新建文档", "删除已选项目", "关闭窗口", "移至下一个桌面", ""], 5),
+                LocaleId::JaJp => (["新規フォルダー", "新規ドキュメント", "選択項目を削除", "ウィンドウを閉じる", "次のデスクトップへ移動", ""], 5),
+                LocaleId::KoKr => (["새 폴더", "새 문서", "선택 항목 삭제", "창 닫기", "다음 데스크톱으로 이동", ""], 5),
+                LocaleId::EnUs => (["New Folder", "New Document", "Delete Selected", "Close Window", "Move to Next Workspace", ""], 5),
+            },
+            GlobalCtxTarget::TaskbarBlank => {
+                let s_vis = self.taskbar_search_visible;
+                match loc {
+                    LocaleId::ZhHk => (
+                        ["開啟終端機", "顯示桌面", "系統設定...", if s_vis { "隱藏搜尋列" } else { "顯示搜尋列" }, "", ""],
+                        4,
+                    ),
+                    LocaleId::ZhCn => (
+                        ["打开终端", "显示桌面", "系统设置...", if s_vis { "隐藏搜索栏" } else { "显示搜索栏" }, "", ""],
+                        4,
+                    ),
+                    LocaleId::JaJp => (
+                        ["ターミナルを開く", "デスクトップを表示", "システム設定...", if s_vis { "検索バーを隠す" } else { "検索バーを表示" }, "", ""],
+                        4,
+                    ),
+                    LocaleId::KoKr => (
+                        ["터미널 열기", "바탕 화면 보기", "시스템 설정...", if s_vis { "검색창 숨기기" } else { "검색창 표시" }, "", ""],
+                        4,
+                    ),
+                    LocaleId::EnUs => (
+                        ["Open Terminal", "Show Desktop", "System Settings...", if s_vis { "Hide Search Bar" } else { "Show Search Bar" }, "", ""],
+                        4,
+                    ),
+                }
+            }
+            GlobalCtxTarget::TerminalWindow(_, _) => match loc {
+                LocaleId::ZhHk => (["貼上", "清空輸出", "開啟新終端機", "關閉視窗", "移至下一個桌面", ""], 5),
+                LocaleId::ZhCn => (["粘贴", "清空输出", "打开新终端", "关闭窗口", "移至下一个桌面", ""], 5),
+                LocaleId::JaJp => (["ペースト", "出力をクリア", "新しいターミナル", "ウィンドウを閉じる", "次のデスクトップへ移動", ""], 5),
+                LocaleId::KoKr => (["붙여넣기", "출력 지우기", "새 터미널 열기", "창 닫기", "다음 데스크톱으로 이동", ""], 5),
+                LocaleId::EnUs => (["Paste", "Clear Output", "New Terminal", "Close Window", "Move to Next Workspace", ""], 5),
+            },
+            GlobalCtxTarget::DesktopWidget(_) => match loc {
+                LocaleId::ZhHk => (["移至最前", "系統設定...", "從桌面移除", "", "", ""], 3),
+                LocaleId::ZhCn => (["移至最前", "系统设置...", "从桌面移除", "", "", ""], 3),
+                LocaleId::JaJp => (["最前面へ移動", "システム設定...", "デスクトップから削除", "", "", ""], 3),
+                LocaleId::KoKr => (["맨 앞으로 가져오기", "시스템 설정...", "바탕 화면에서 제거", "", "", ""], 3),
+                LocaleId::EnUs => (["Bring to Front", "Settings...", "Remove Widget", "", "", ""], 3),
+            },
+            GlobalCtxTarget::AppWindow(_) => match loc {
+                LocaleId::ZhHk => (["放大／還原", "最小化", "關閉視窗", "移至下一個桌面", "", ""], 4),
+                LocaleId::ZhCn => (["最大化／还原", "最小化", "关闭窗口", "移至下一个桌面", "", ""], 4),
+                LocaleId::JaJp => (["最大化／復元", "最小化", "ウィンドウを閉じる", "次のデスクトップへ移動", "", ""], 4),
+                LocaleId::KoKr => (["최대화／복원", "최소화", "창 닫기", "다음 데스크톱으로 이동", "", ""], 4),
+                LocaleId::EnUs => (["Maximize / Restore", "Minimize", "Close Window", "Move to Next Workspace", "", ""], 4),
+            },
+        }
+    }
+
+    pub fn is_global_ctx_menu_open(&self) -> bool {
+        self.global_ctx_menu.is_some()
+    }
+
+    pub fn global_ctx_menu_rect(&self) -> Rect {
+        let Some(menu) = self.global_ctx_menu else {
+            return Rect::EMPTY;
+        };
+        let (items, count) = self.global_ctx_menu_items(menu.target);
+        let mut max_w = 136u32;
+        for lbl in &items[..count] {
+            max_w = max_w.max(measure_text_width(lbl, 1) + 32);
+        }
+        let w = max_w.min(self.surface.width.saturating_sub(16)).max(120);
+        let h = 12 + (count as u32) * 26;
+        let max_y = self.bottom_taskbar_rect().y.saturating_sub(h + 4);
+        let mut x = menu.anchor_x.max(4) as u32;
+        if x.saturating_add(w + 4) > self.surface.width {
+            x = self.surface.width.saturating_sub(w + 6).max(4);
+        }
+        let min_y = if self.is_top_menubar_visible() {
+            self.menubar_height() + 4
+        } else {
+            4
+        };
+        let mut y = menu.anchor_y.max(min_y as i32) as u32;
+        if y > max_y {
+            y = (menu.anchor_y as u32).saturating_sub(h).max(min_y).min(max_y.max(min_y));
+        }
+        Rect::new(x, y, w, h)
+    }
+
+    pub fn global_ctx_menu_item_rect(&self, idx: usize) -> Rect {
+        let Some(menu) = self.global_ctx_menu else {
+            return Rect::EMPTY;
+        };
+        let (_, count) = self.global_ctx_menu_items(menu.target);
+        if idx >= count {
+            return Rect::EMPTY;
+        }
+        let m = self.global_ctx_menu_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 6, m.y + 6 + (idx as u32) * 26, m.w.saturating_sub(12), 24)
+    }
+
+    fn open_global_ctx_menu(&mut self, target: GlobalCtxTarget, x: i32, y: i32, dirty: &mut DirtyRegionSet) {
+        self.close_system_menu(dirty);
+        self.close_ime_menu(dirty);
+        self.close_top_menu(dirty);
+        self.close_d1_menubar_panels(dirty);
+        self.global_ctx_menu = Some(GlobalContextMenu {
+            target,
+            anchor_x: x,
+            anchor_y: y,
+        });
+        if self.vfx.animations {
+            self.global_ctx_menu_spring.snap_to(0);
+            self.global_ctx_menu_spring.set_target(1000);
+        } else {
+            self.global_ctx_menu_spring.snap_to(1000);
+        }
+        dirty.mark_full();
+    }
+
+    fn close_global_ctx_menu(&mut self, dirty: &mut DirtyRegionSet) {
+        if self.global_ctx_menu.is_some() {
+            let r = self.global_ctx_menu_rect();
+            self.global_ctx_menu = None;
+            self.global_ctx_menu_spring.snap_to(0);
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
+            }
+            dirty.mark_full();
+        }
+    }
+
+    fn handle_global_ctx_menu_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
+        let Some(menu) = self.global_ctx_menu else {
+            return false;
+        };
+        let m = self.global_ctx_menu_rect();
+        if !m.contains_point(x, y) {
+            self.close_global_ctx_menu(dirty);
+            return false;
+        }
+        let (_, count) = self.global_ctx_menu_items(menu.target);
+        for idx in 0..count {
+            if self.global_ctx_menu_item_rect(idx).contains_point(x, y) {
+                self.close_global_ctx_menu(dirty);
+                match (menu.target, idx) {
+                    (GlobalCtxTarget::DesktopBlank, 0) => {
+                        if !self.desktop_dir_path.is_empty() {
+                            let dp = self.desktop_dir_path.clone();
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(VfsShellOp::ListDesktopDir, &dp, &[]),
+                                dirty,
+                            );
+                        }
+                        dirty.mark_full();
+                    }
+                    (GlobalCtxTarget::DesktopBlank, 1) => {
+                        if let Some(pstr) = self.next_unique_desktop_vfs_child("NewFolder", "") {
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(VfsShellOp::MakeDir, &pstr, &[]),
+                                dirty,
+                            );
+                        }
+                    }
+                    (GlobalCtxTarget::DesktopBlank, 2) => {
+                        if let Some(pstr) = self.next_unique_desktop_vfs_child("Note", ".txt") {
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(
+                                    VfsShellOp::WriteFile,
+                                    &pstr,
+                                    b"Liberate Desktop Note\n",
+                                ),
+                                dirty,
+                            );
+                        }
+                    }
+                    (GlobalCtxTarget::DesktopBlank, 3) => {
+                        let _ = self.launch_new_window(SystemAppId::Terminal, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopBlank, 4) => {
+                        let _ = self.launch_new_window(SystemAppId::Files, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopBlank, 5) => {
+                        let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopVfsItem(vidx), 0) => {
+                        self.open_desktop_vfs_entry(vidx, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopVfsItem(_), 1) => {
+                        if !self.desktop_dir_path.is_empty() {
+                            let dp = self.desktop_dir_path.clone();
+                            let _ = self.launch_or_focus_app(SystemAppId::Files, dirty);
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(VfsShellOp::ListDir, &dp, &[]),
+                                dirty,
+                            );
+                        }
+                    }
+                    (GlobalCtxTarget::DesktopVfsItem(vidx), 2) => {
+                        if let Some(ent) = self.desktop_vfs_entries.get(vidx).cloned() {
+                            if !self.desktop_dir_path.is_empty() {
+                                let pstr = Self::join_vfs_path(&self.desktop_dir_path, ent.name_str());
+                                self.selected_desktop_vfs_idx = None;
+                                self.submit_vfs_request(
+                                    VfsShellRequest::new(VfsShellOp::Remove, &pstr, &[]),
+                                    dirty,
+                                );
+                            }
+                        }
+                    }
+                    (GlobalCtxTarget::DesktopWidget(wid), 0) => {
+                        if let Some(pos) = self.pinned_widgets.iter().position(|w| w.id == wid) {
+                            let item = self.pinned_widgets.remove(pos);
+                            self.pinned_widgets.push(item);
+                            dirty.mark_dirty(item.rect);
+                        }
+                    }
+                    (GlobalCtxTarget::DesktopWidget(_), 1) => {
+                        let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopWidget(wid), 2) => {
+                        let _ = self.remove_pinned_desktop_widget(wid, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopIcon(_, app), 0) => {
+                        let _ = self.launch_or_focus_app(app, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopIcon(_, app), 1) => {
+                        let _ = self.launch_new_window(app, dirty);
+                    }
+                    (GlobalCtxTarget::DesktopIcon(_, app), 2) => {
+                        let pinned = self.is_app_pinned(app);
+                        self.set_app_pinned(app, !pinned, dirty);
+                    }
+                    (GlobalCtxTarget::FilesWindow(_, slot), 0) => {
+                        if !self.files_slots.is_empty() {
+                            self.active_files_slot = slot.min(self.files_slots.len() - 1);
+                            let pstr = self.next_unique_vfs_child("NewFolder", "");
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(VfsShellOp::MakeDir, &pstr, &[]),
+                                dirty,
+                            );
+                            self.refresh_files_motion_targets(self.vfx.animations);
+                        }
+                    }
+                    (GlobalCtxTarget::FilesWindow(_, slot), 1) => {
+                        if !self.files_slots.is_empty() {
+                            self.active_files_slot = slot.min(self.files_slots.len() - 1);
+                            let pstr = self.next_unique_vfs_child("Document", ".txt");
+                            self.submit_vfs_request(
+                                VfsShellRequest::new(
+                                    VfsShellOp::WriteFile,
+                                    &pstr,
+                                    b"Liberate Document\nCreated in Amethyst Glass Files.",
+                                ),
+                                dirty,
+                            );
+                            self.refresh_files_motion_targets(self.vfx.animations);
+                        }
+                    }
+                    (GlobalCtxTarget::FilesWindow(_, slot), 2) => {
+                        if !self.files_slots.is_empty() {
+                            self.active_files_slot = slot.min(self.files_slots.len() - 1);
+                            if let Some(sel) = self.files_slots[self.active_files_slot].selected_idx {
+                                if sel < self.files_slots[self.active_files_slot].entries.len() {
+                                    let pstr = {
+                                        let finst = &self.files_slots[self.active_files_slot];
+                                        Self::join_vfs_path(finst.cwd_str(), finst.entries[sel].name_str())
+                                    };
+                                    self.files_slots[self.active_files_slot].selected_idx = None;
+                                    self.submit_vfs_request(
+                                        VfsShellRequest::new(VfsShellOp::Remove, &pstr, &[]),
+                                        dirty,
+                                    );
+                                    self.refresh_files_motion_targets(self.vfx.animations);
+                                }
+                            }
+                        }
+                    }
+                    (GlobalCtxTarget::FilesWindow(wid, _), 3) => {
+                        let _ = self.close_window(wid, dirty);
+                    }
+                    (GlobalCtxTarget::FilesWindow(wid, _), 4) => {
+                        let _ = self.move_window_to_next_workspace(wid, dirty);
+                    }
+                    (GlobalCtxTarget::TaskbarBlank, 0) => {
+                        let _ = self.launch_new_window(SystemAppId::Terminal, dirty);
+                    }
+                    (GlobalCtxTarget::TaskbarBlank, 1) => {
+                        let wids: Vec<u32> = self
+                            .windows
+                            .iter()
+                            .filter(|w| w.open && !w.minimized)
+                            .map(|w| w.window_id)
+                            .collect();
+                        for wid in wids {
+                            let _ = self.minimize_window(wid, dirty);
+                        }
+                    }
+                    (GlobalCtxTarget::TaskbarBlank, 2) => {
+                        let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                    }
+                    (GlobalCtxTarget::TaskbarBlank, 3) => {
+                        self.set_taskbar_search_visible(!self.taskbar_search_visible, dirty);
+                    }
+                    (GlobalCtxTarget::TerminalWindow(_, slot), 0) => {
+                        if !self.terminals.is_empty() && !self.clipboard.is_empty() {
+                            if let Ok(s) = core::str::from_utf8(&self.clipboard) {
+                                let owned = alloc::string::String::from(s);
+                                let ti = slot.min(self.terminals.len() - 1);
+                                let _ = self.terminals[ti].paste_str(&owned);
+                                dirty.mark_full();
+                            }
+                        }
+                    }
+                    (GlobalCtxTarget::TerminalWindow(_, slot), 1) => {
+                        if !self.terminals.is_empty() {
+                            let ti = slot.min(self.terminals.len() - 1);
+                            self.terminals[ti].clear_output();
+                            dirty.mark_full();
+                        }
+                    }
+                    (GlobalCtxTarget::TerminalWindow(_, _), 2) => {
+                        let _ = self.launch_new_window(SystemAppId::Terminal, dirty);
+                    }
+                    (GlobalCtxTarget::TerminalWindow(wid, _), 3) => {
+                        let _ = self.close_window(wid, dirty);
+                    }
+                    (GlobalCtxTarget::TerminalWindow(wid, _), 4) => {
+                        let _ = self.move_window_to_next_workspace(wid, dirty);
+                    }
+                    (GlobalCtxTarget::AppWindow(wid), 0) => {
+                        let _ = self.toggle_maximize_window(wid, dirty);
+                    }
+                    (GlobalCtxTarget::AppWindow(wid), 1) => {
+                        let _ = self.minimize_window(wid, dirty);
+                    }
+                    (GlobalCtxTarget::AppWindow(wid), 2) => {
+                        let _ = self.close_window(wid, dirty);
+                    }
+                    (GlobalCtxTarget::AppWindow(wid), 3) => {
+                        let _ = self.move_window_to_next_workspace(wid, dirty);
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        }
+        true
+    }
+
+    fn build_global_ctx_menu<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        let Some(menu) = self.global_ctx_menu else {
+            return;
+        };
+        let full_m = self.global_ctx_menu_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.global_ctx_menu_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(240, 1000)) / 1000).max(28) as u32;
+        let anim_y = full_m.y.saturating_sub((((1000 - p).max(0) * 5) / 1000) as u32);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 10, 14, 6, RgbaColor::rgba(0x06, 0x05, 0x10, sa(165)));
+        }
         scene.rounded_rect(
             m,
             10,
-            RgbaColor::rgba(0x1C, 0x1B, 0x33, self.surface_alpha(236, 255)),
+            RgbaColor::rgba(0x1C, 0x1B, 0x33, self.surface_alpha(sa(242), 255)),
         );
         scene.rounded_border(
             m,
             10,
             1,
-            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 165),
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(175)),
         );
 
-        for sep_y in [38u32, 102u32, 166u32] {
-            scene.alpha_rect(
-                Rect::new(m.x + 12, m.y + sep_y, m.w.saturating_sub(24), 1),
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 42),
-            );
-        }
-
+        let (items, count) = self.global_ctx_menu_items(menu.target);
         let lh = line_height_for_scale(1);
-        for (idx, &label) in items.iter().enumerate() {
-            let ir = self.system_menu_item_rect(idx);
+        for (idx, &lbl) in items[..count].iter().enumerate() {
+            let base_ir = self.global_ctx_menu_item_rect(idx);
+            let ir = Rect::new(base_ir.x, base_ir.y.saturating_sub(full_m.y.saturating_sub(anim_y)), base_ir.w, base_ir.h);
+            if ir.bottom() > m.bottom().saturating_sub(2) {
+                continue;
+            }
             let hovered = ir.contains_point(self.cursor_x, self.cursor_y);
             if hovered {
                 scene.rounded_rect(
                     ir,
                     6,
-                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, 215),
+                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(215)),
+                );
+            }
+            let ty = ir.y + ir.h.saturating_sub(lh) / 2;
+            scene.text_rgba(
+                ir.x + 12,
+                ty,
+                1,
+                lbl,
+                RgbaColor::from_rgb(
+                    if hovered { LiberatePalette::SECONDARY } else { LiberatePalette::PURE_WHITE },
+                    alpha_scale,
+                ),
+            );
+        }
+    }
+
+    // =========================================================================
+    // 階段 X2-D 批 D4 (#18)：多虛擬桌面（Workspaces）狀態管理與切換面板
+    // =========================================================================
+
+    pub const MAX_WORKSPACES: u8 = 6;
+
+    #[inline]
+    pub const fn workspace_count(&self) -> u8 {
+        self.workspace_count
+    }
+
+    #[inline]
+    pub const fn active_workspace_idx(&self) -> u8 {
+        self.active_workspace_idx
+    }
+
+    #[inline]
+    pub const fn is_workspace_switcher_open(&self) -> bool {
+        self.workspace_switcher_open
+    }
+
+    pub fn window_count_in_workspace(&self, ws_idx: u8) -> usize {
+        self.windows
+            .iter()
+            .filter(|w| w.open && w.workspace_idx == ws_idx)
+            .count()
+    }
+
+    pub fn add_workspace(&mut self, dirty: &mut DirtyRegionSet) -> Option<u8> {
+        if self.workspace_count >= Self::MAX_WORKSPACES {
+            return None;
+        }
+        let new_idx = self.workspace_count;
+        self.workspace_count += 1;
+        dirty.mark_dirty(self.bottom_taskbar_rect());
+        if self.workspace_switcher_open {
+            dirty.mark_full();
+        }
+        Some(new_idx)
+    }
+
+    pub fn switch_workspace(&mut self, idx: u8, dirty: &mut DirtyRegionSet) -> bool {
+        if idx >= self.workspace_count {
+            return false;
+        }
+        if self.active_workspace_idx == idx {
+            return true;
+        }
+        self.active_workspace_idx = idx;
+        self.dragging_win = None;
+        self.resizing_win = None;
+        self.hover_resize_win = None;
+        self.custom_hoisted_menu = None;
+        self.taskbar_preview_app = None;
+        self.taskbar_preview_hover_wid = None;
+        self.close_d1_menubar_panels(dirty);
+        self.close_global_ctx_menu(dirty);
+        self.sync_jelly_hover(dirty);
+        dirty.mark_full();
+        true
+    }
+
+    pub fn step_workspace(&mut self, delta: i8, dirty: &mut DirtyRegionSet) -> bool {
+        if self.workspace_count <= 1 {
+            return false;
+        }
+        let cur = self.active_workspace_idx as i16;
+        let cnt = self.workspace_count as i16;
+        let next = (cur + delta as i16).rem_euclid(cnt) as u8;
+        self.switch_workspace(next, dirty)
+    }
+
+    pub fn delete_workspace(&mut self, idx: u8, dirty: &mut DirtyRegionSet) -> bool {
+        if self.workspace_count <= 1 || idx >= self.workspace_count {
+            return false;
+        }
+        let fallback = idx.saturating_sub(1);
+        for w in &mut self.windows {
+            if w.open {
+                if w.workspace_idx == idx {
+                    w.workspace_idx = fallback;
+                } else if w.workspace_idx > idx {
+                    w.workspace_idx -= 1;
+                }
+            }
+        }
+        self.workspace_count -= 1;
+        if self.active_workspace_idx == idx {
+            self.active_workspace_idx = fallback;
+        } else if self.active_workspace_idx > idx {
+            self.active_workspace_idx -= 1;
+        }
+        self.active_workspace_idx = self.active_workspace_idx.min(self.workspace_count - 1);
+        self.dragging_win = None;
+        self.resizing_win = None;
+        self.hover_resize_win = None;
+        dirty.mark_full();
+        true
+    }
+
+    pub fn move_window_to_workspace(
+        &mut self,
+        window_id: u32,
+        target_ws: u8,
+        dirty: &mut DirtyRegionSet,
+    ) -> bool {
+        if target_ws >= self.workspace_count {
+            return false;
+        }
+        let Some(slot) = self
+            .windows
+            .iter()
+            .position(|w| w.open && w.window_id == window_id)
+        else {
+            return false;
+        };
+        if self.windows[slot].workspace_idx == target_ws {
+            return true;
+        }
+        self.windows[slot].workspace_idx = target_ws;
+        self.dragging_win = None;
+        self.resizing_win = None;
+        self.hover_resize_win = None;
+        dirty.mark_full();
+        true
+    }
+
+    pub fn move_window_to_next_workspace(
+        &mut self,
+        window_id: u32,
+        dirty: &mut DirtyRegionSet,
+    ) -> bool {
+        let Some(slot) = self
+            .windows
+            .iter()
+            .position(|w| w.open && w.window_id == window_id)
+        else {
+            return false;
+        };
+        if self.workspace_count < 2 {
+            let _ = self.add_workspace(dirty);
+        }
+        let next_ws = (self.windows[slot].workspace_idx + 1) % self.workspace_count;
+        self.move_window_to_workspace(window_id, next_ws, dirty)
+    }
+
+    pub fn set_workspace_switcher_open(&mut self, open: bool, dirty: &mut DirtyRegionSet) {
+        if open {
+            self.close_system_menu(dirty);
+            self.close_top_menu(dirty);
+            self.close_ime_menu(dirty);
+            self.close_global_ctx_menu(dirty);
+            self.close_d1_menubar_panels(dirty);
+            self.close_search(dirty);
+            if !self.workspace_switcher_open {
+                self.workspace_switcher_open = true;
+                if self.vfx.animations {
+                    self.workspace_switcher_spring.snap_to(0);
+                    self.workspace_switcher_spring.set_target(1000);
+                } else {
+                    self.workspace_switcher_spring.snap_to(1000);
+                }
+            }
+            dirty.mark_full();
+        } else if self.workspace_switcher_open {
+            let prev = self.workspace_switcher_popup_rect();
+            self.workspace_switcher_open = false;
+            self.workspace_switcher_spring.snap_to(0);
+            if !prev.is_empty() {
+                dirty.mark_dirty(Rect::new(
+                    prev.x.saturating_sub(16),
+                    prev.y.saturating_sub(8),
+                    prev.w + 32,
+                    prev.h + 28,
+                ));
+            }
+            dirty.mark_dirty(self.bottom_taskbar_rect());
+        }
+    }
+
+    fn workspace_pill_label(active: u8, count: u8) -> &'static str {
+        const TABLE: [[&str; 6]; 6] = [
+            ["WS 1/1", "WS 1/2", "WS 1/3", "WS 1/4", "WS 1/5", "WS 1/6"],
+            ["WS 2/1", "WS 2/2", "WS 2/3", "WS 2/4", "WS 2/5", "WS 2/6"],
+            ["WS 3/1", "WS 3/2", "WS 3/3", "WS 3/4", "WS 3/5", "WS 3/6"],
+            ["WS 4/1", "WS 4/2", "WS 4/3", "WS 4/4", "WS 4/5", "WS 4/6"],
+            ["WS 5/1", "WS 5/2", "WS 5/3", "WS 5/4", "WS 5/5", "WS 5/6"],
+            ["WS 6/1", "WS 6/2", "WS 6/3", "WS 6/4", "WS 6/5", "WS 6/6"],
+        ];
+        let a = (active as usize).min(5);
+        let c = (count.saturating_sub(1) as usize).min(5);
+        TABLE[a][c]
+    }
+
+    fn workspace_card_title(loc: LocaleId, idx: u8) -> &'static str {
+        let i = (idx as usize).min(5);
+        match loc {
+            LocaleId::ZhHk | LocaleId::ZhCn => ["桌面 1", "桌面 2", "桌面 3", "桌面 4", "桌面 5", "桌面 6"][i],
+            LocaleId::JaJp => ["デスクトップ 1", "デスクトップ 2", "デスクトップ 3", "デスクトップ 4", "デスクトップ 5", "デスクトップ 6"][i],
+            LocaleId::KoKr => ["데스크톱 1", "데스크톱 2", "데스크톱 3", "데스크톱 4", "데스크톱 5", "데스크톱 6"][i],
+            LocaleId::EnUs => ["Desktop 1", "Desktop 2", "Desktop 3", "Desktop 4", "Desktop 5", "Desktop 6"][i],
+        }
+    }
+
+    fn workspace_win_count_badge(loc: LocaleId, cnt: usize) -> &'static str {
+        let i = cnt.min(7);
+        match loc {
+            LocaleId::ZhHk => ["0 個視窗", "1 個視窗", "2 個視窗", "3 個視窗", "4 個視窗", "5 個視窗", "6 個視窗", "7+ 個視窗"][i],
+            LocaleId::ZhCn => ["0 个窗口", "1 个窗口", "2 个窗口", "3 个窗口", "4 个窗口", "5 个窗口", "6 个窗口", "7+ 个窗口"][i],
+            LocaleId::JaJp => ["0 ウィンドウ", "1 ウィンドウ", "2 ウィンドウ", "3 ウィンドウ", "4 ウィンドウ", "5 ウィンドウ", "6 ウィンドウ", "7+ ウィンドウ"][i],
+            LocaleId::KoKr => ["창 0개", "창 1개", "창 2개", "창 3개", "창 4개", "창 5개", "창 6개", "창 7+개"][i],
+            LocaleId::EnUs => ["0 windows", "1 window", "2 windows", "3 windows", "4 windows", "5 windows", "6 windows", "7+ windows"][i],
+        }
+    }
+
+    #[inline]
+    pub fn taskbar_workspace_pill_rect(&self) -> Rect {
+        let bot_bar = self.bottom_taskbar_rect();
+        if bot_bar.h < 26 || bot_bar.w < 480 {
+            return Rect::EMPTY;
+        }
+        let lbl = Self::workspace_pill_label(self.active_workspace_idx, self.workspace_count);
+        let w = (measure_text_width(lbl, 1) + 22).max(64);
+        // 預留右側 42px 空白區供工作列右鍵選單快速點擊，不阻擋右鍵空白區
+        let x = bot_bar.right().saturating_sub(w + 42);
+        Rect::new(x, bot_bar.y + 6, w, bot_bar.h - 12)
+    }
+
+    pub fn workspace_switcher_popup_rect(&self) -> Rect {
+        if !self.workspace_switcher_open {
+            return Rect::EMPTY;
+        }
+        let cnt = self.workspace_count as u32;
+        let card_w = 104u32;
+        let gap = 8u32;
+        let add_w = if self.workspace_count < Self::MAX_WORKSPACES { 38u32 } else { 0u32 };
+        let inner_w = cnt * card_w + cnt.saturating_sub(1) * gap + if add_w > 0 { gap + add_w } else { 0 };
+        let w = (inner_w + 24).min(self.surface.width.saturating_sub(20)).max(164);
+        let h = 114u32;
+        let bot_y = self.bottom_taskbar_rect().y;
+        let pill = self.taskbar_workspace_pill_rect();
+        let x = if pill.is_empty() {
+            self.surface.width.saturating_sub(w + 12)
+        } else {
+            pill.right().saturating_sub(w).max(10).min(self.surface.width.saturating_sub(w + 10))
+        };
+        let min_y = if self.is_top_menubar_visible() {
+            self.menubar_height() + 6
+        } else {
+            6
+        };
+        let y = bot_y.saturating_sub(h + 8).max(min_y);
+        Rect::new(x, y, w, h)
+    }
+
+    pub fn workspace_switcher_card_rect(&self, idx: u8) -> Rect {
+        if !self.workspace_switcher_open || idx >= self.workspace_count {
+            return Rect::EMPTY;
+        }
+        let m = self.workspace_switcher_popup_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        let cnt = self.workspace_count as u32;
+        let add_w = if self.workspace_count < Self::MAX_WORKSPACES { 46u32 } else { 0u32 };
+        let avail = m.w.saturating_sub(24 + add_w);
+        let gap = 8u32;
+        let card_w = (avail.saturating_sub(cnt.saturating_sub(1) * gap) / cnt.max(1)).clamp(64, 104);
+        let x = m.x + 12 + (idx as u32) * (card_w + gap);
+        Rect::new(x, m.y + 38, card_w, 64)
+    }
+
+    pub fn workspace_switcher_card_delete_rect(&self, idx: u8) -> Rect {
+        if self.workspace_count <= 1 || idx >= self.workspace_count {
+            return Rect::EMPTY;
+        }
+        let cr = self.workspace_switcher_card_rect(idx);
+        if cr.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(cr.right().saturating_sub(18), cr.y + 4, 14, 14)
+    }
+
+    pub fn workspace_switcher_add_btn_rect(&self) -> Rect {
+        if !self.workspace_switcher_open || self.workspace_count >= Self::MAX_WORKSPACES {
+            return Rect::EMPTY;
+        }
+        let last_cr = self.workspace_switcher_card_rect(self.workspace_count - 1);
+        if last_cr.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(last_cr.right() + 8, last_cr.y, 38, last_cr.h)
+    }
+
+    fn handle_workspace_switcher_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
+        let pill = self.taskbar_workspace_pill_rect();
+        if !pill.is_empty() && pill.contains_point(x, y) {
+            self.set_workspace_switcher_open(!self.workspace_switcher_open, dirty);
+            return true;
+        }
+        if !self.workspace_switcher_open {
+            return false;
+        }
+        let m = self.workspace_switcher_popup_rect();
+        if !m.is_empty() && m.contains_point(x, y) {
+            let add_r = self.workspace_switcher_add_btn_rect();
+            if !add_r.is_empty() && add_r.contains_point(x, y) {
+                if let Some(new_idx) = self.add_workspace(dirty) {
+                    let _ = self.switch_workspace(new_idx, dirty);
+                }
+                return true;
+            }
+            for idx in 0..self.workspace_count {
+                let del_r = self.workspace_switcher_card_delete_rect(idx);
+                if !del_r.is_empty() && del_r.contains_point(x, y) {
+                    let _ = self.delete_workspace(idx, dirty);
+                    return true;
+                }
+                let cr = self.workspace_switcher_card_rect(idx);
+                if !cr.is_empty() && cr.contains_point(x, y) {
+                    let _ = self.switch_workspace(idx, dirty);
+                    self.set_workspace_switcher_open(false, dirty);
+                    return true;
+                }
+            }
+            return true;
+        }
+        self.set_workspace_switcher_open(false, dirty);
+        false
+    }
+
+    fn draw_taskbar_workspace_pill<'a>(&'a self, scene: &mut SceneBuilder<'a>, _bot_bar: Rect) {
+        let pr = self.taskbar_workspace_pill_rect();
+        if pr.is_empty() {
+            return;
+        }
+        let active = self.workspace_switcher_open;
+        let hov = pr.contains_point(self.cursor_x, self.cursor_y);
+        scene.rounded_rect(
+            pr,
+            10,
+            RgbaColor::from_rgb(
+                if active { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                self.surface_alpha(if active { 225 } else if hov { 205 } else { 165 }, 255),
+            ),
+        );
+        scene.rounded_border(
+            pr,
+            10,
+            1,
+            RgbaColor::from_rgb(
+                if active || hov || self.workspace_count > 1 {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::SURFACE_MIST
+                },
+                if active { 235 } else if hov { 180 } else { 90 },
+            ),
+        );
+        let lbl = Self::workspace_pill_label(self.active_workspace_idx, self.workspace_count);
+        let lw = measure_text_width(lbl, 1);
+        let lh = line_height_for_scale(1);
+        scene.text_rgba(
+            pr.x + pr.w.saturating_sub(lw) / 2,
+            pr.y + pr.h.saturating_sub(lh) / 2,
+            1,
+            lbl,
+            RgbaColor::from_rgb(
+                if active { LiberatePalette::SECONDARY } else { LiberatePalette::PURE_WHITE },
+                250,
+            ),
+        );
+    }
+
+    fn build_workspace_switcher_popup<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.workspace_switcher_open {
+            return;
+        }
+        let full_m = self.workspace_switcher_popup_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.workspace_switcher_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(280, 1000)) / 1000).max(48) as u32;
+        let anim_y = full_m.bottom().saturating_sub(anim_h);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 14, 16, 7, RgbaColor::rgba(0x06, 0x05, 0x10, sa(180)));
+        }
+        scene.rounded_rect(
+            m,
+            14,
+            RgbaColor::rgba(0x1B, 0x19, 0x32, self.surface_alpha(sa(244), 255)),
+        );
+        scene.rounded_border(
+            m,
+            14,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(198)),
+        );
+
+        let loc = self.locale();
+        let hdr = match loc {
+            LocaleId::ZhHk => "虛擬桌面 (Ctrl+Alt+←/→)",
+            LocaleId::ZhCn => "虚拟桌面 (Ctrl+Alt+←/→)",
+            LocaleId::JaJp => "仮想デスクトップ (Ctrl+Alt+←/→)",
+            LocaleId::KoKr => "가상 데스크톱 (Ctrl+Alt+←/→)",
+            LocaleId::EnUs => "Workspaces (Ctrl+Alt+←/→)",
+        };
+        scene.text_rgba(
+            m.x + 14,
+            m.y + 11,
+            1,
+            Self::truncate_desktop_label(hdr, m.w.saturating_sub(24)),
+            RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
+        );
+
+        let y_off = anim_y.saturating_sub(full_m.y);
+        for idx in 0..self.workspace_count {
+            let base_cr = self.workspace_switcher_card_rect(idx);
+            if base_cr.is_empty() {
+                continue;
+            }
+            let cr = Rect::new(base_cr.x, base_cr.y.saturating_add(y_off), base_cr.w, base_cr.h);
+            if cr.bottom() > m.bottom().saturating_sub(4) {
+                continue;
+            }
+            let is_cur = idx == self.active_workspace_idx;
+            let hov = cr.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                cr,
+                10,
+                RgbaColor::from_rgb(
+                    if is_cur { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                    self.surface_alpha(sa(if is_cur { 222 } else if hov { 195 } else { 155 }), 255),
+                ),
+            );
+            scene.rounded_border(
+                cr,
+                10,
+                if is_cur { 2 } else { 1 },
+                RgbaColor::from_rgb(
+                    if is_cur || hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(if is_cur { 240 } else if hov { 150 } else { 80 }),
+                ),
+            );
+            scene.text_rgba(
+                cr.x + 8,
+                cr.y + 10,
+                1,
+                Self::truncate_desktop_label(Self::workspace_card_title(loc, idx), cr.w.saturating_sub(28)),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+            let wcnt = self.window_count_in_workspace(idx);
+            scene.text_rgba(
+                cr.x + 8,
+                cr.y + 36,
+                1,
+                Self::truncate_desktop_label(Self::workspace_win_count_badge(loc, wcnt), cr.w.saturating_sub(14)),
+                RgbaColor::from_rgb(
+                    if is_cur { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(220),
+                ),
+            );
+            if self.workspace_count > 1 {
+                let base_dr = self.workspace_switcher_card_delete_rect(idx);
+                let dr = Rect::new(base_dr.x, base_dr.y.saturating_add(y_off), base_dr.w, base_dr.h);
+                let dhov = dr.contains_point(self.cursor_x, self.cursor_y);
+                if dhov {
+                    scene.rounded_rect(dr, 4, RgbaColor::from_rgb(LiberatePalette::ALERT_CRIMSON, sa(225)));
+                }
+                scene.text_rgba(
+                    dr.x + 3,
+                    dr.y.saturating_sub(1),
+                    1,
+                    "x",
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, sa(230)),
+                );
+            }
+        }
+
+        let base_add = self.workspace_switcher_add_btn_rect();
+        if !base_add.is_empty() {
+            let ar = Rect::new(base_add.x, base_add.y.saturating_add(y_off), base_add.w, base_add.h);
+            if ar.bottom() <= m.bottom().saturating_sub(4) {
+                let ahov = ar.contains_point(self.cursor_x, self.cursor_y);
+                scene.rounded_rect(
+                    ar,
+                    10,
+                    RgbaColor::from_rgb(
+                        if ahov { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                        self.surface_alpha(sa(if ahov { 220 } else { 155 }), 255),
+                    ),
+                );
+                scene.rounded_border(
+                    ar,
+                    10,
+                    1,
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, sa(if ahov { 230 } else { 125 })),
+                );
+                let lh = line_height_for_scale(1);
+                let pw = measure_text_width("+", 1);
+                scene.text_rgba(
+                    ar.x + ar.w.saturating_sub(pw) / 2,
+                    ar.y + ar.h.saturating_sub(lh) / 2,
+                    1,
+                    "+",
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // 階段 X2-D 批 D3 (#14)：Start Menu 小工具拖曳釘選至桌面與獨立管理
+    // =========================================================================
+
+    #[inline]
+    pub fn pinned_desktop_widgets(&self) -> &[PinnedDesktopWidget] {
+        &self.pinned_widgets
+    }
+
+    #[inline]
+    pub fn is_dragging_widget(&self) -> bool {
+        self.dragging_widget.map(|d| d.moved).unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn desktop_widget_close_rect(r: Rect) -> Rect {
+        Rect::new(r.right().saturating_sub(24), r.y + 8, 16, 16)
+    }
+
+    pub fn start_menu_widget_card_rect(&self, kind: DesktopWidgetKind) -> Rect {
+        if !self.all_apps_open || !self.widgets_tab_active {
+            return Rect::EMPTY;
+        }
+        let (x0, y0, w, _) = self.surface.usable_rect();
+        let bot = self.bottom_taskbar_rect();
+        let h = bot.y.saturating_sub(y0);
+        let pad_x = (w / 24).max(24);
+        let hdr_y = y0 + (h / 20).max(22);
+        let h_lh = line_height_for_scale(2);
+        let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
+        let grid_top = hdr_y + h_lh + 26;
+        let card1_w = ((w.saturating_sub(pad_x * 2 + gap)) / 2).clamp(240, 440);
+        let c1_x = x0 + pad_x;
+        match kind {
+            DesktopWidgetKind::SystemTelemetry => {
+                if c1_x + card1_w <= x0 + w {
+                    Rect::new(c1_x, grid_top, card1_w, 162)
+                } else {
+                    Rect::EMPTY
+                }
+            }
+            DesktopWidgetKind::SecurityIme => {
+                let c2_x = c1_x + card1_w + gap;
+                let card2_w = card1_w.min(340);
+                if c2_x + card2_w <= x0 + w {
+                    Rect::new(c2_x, grid_top, card2_w, 162)
+                } else {
+                    Rect::EMPTY
+                }
+            }
+        }
+    }
+
+    pub fn pin_desktop_widget_at(
+        &mut self,
+        kind: DesktopWidgetKind,
+        raw_rect: Rect,
+        dirty: &mut DirtyRegionSet,
+    ) -> u32 {
+        if self.pinned_widgets.len() >= 8 {
+            self.pinned_widgets.remove(0);
+        }
+        let (ux, uy, uw, _) = self.surface.usable_rect();
+        let w = raw_rect.w.clamp(220, uw.saturating_sub(16).max(220));
+        let h = raw_rect.h.clamp(128, 180);
+        let min_x = ux + 8;
+        let max_x = (ux + uw).saturating_sub(w + 8).max(min_x);
+        let min_y = uy + self.menubar_height() + 8;
+        let max_y = self.bottom_taskbar_rect().y.saturating_sub(h + 8).max(min_y);
+        let rect = Rect::new(raw_rect.x.clamp(min_x, max_x), raw_rect.y.clamp(min_y, max_y), w, h);
+
+        let id = self.next_widget_id;
+        self.next_widget_id = self.next_widget_id.wrapping_add(1).max(1);
+        self.pinned_widgets.push(PinnedDesktopWidget { id, kind, rect });
+        self.selected_widget_id = Some(id);
+        dirty.mark_full();
+        id
+    }
+
+    pub fn remove_pinned_desktop_widget(&mut self, id: u32, dirty: &mut DirtyRegionSet) -> bool {
+        if let Some(pos) = self.pinned_widgets.iter().position(|w| w.id == id) {
+            let removed = self.pinned_widgets.remove(pos);
+            if self.selected_widget_id == Some(id) {
+                self.selected_widget_id = None;
+            }
+            dirty.mark_dirty(Rect::new(
+                removed.rect.x.saturating_sub(14),
+                removed.rect.y.saturating_sub(10),
+                removed.rect.w + 28,
+                removed.rect.h + 24,
+            ));
+            dirty.mark_full();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn draw_desktop_widget_card<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        kind: DesktopWidgetKind,
+        r: Rect,
+        layer_alpha: u8,
+        selected: bool,
+        show_close: bool,
+    ) {
+        let loc = self.locale();
+        let sa = |a: u8| -> u8 { (((a as u32) * (layer_alpha as u32) + 127) / 255) as u8 };
+        if self.vfx.ambient_shadows && layer_alpha >= 96 {
+            scene.drop_shadow(
+                r,
+                14,
+                14,
+                5,
+                RgbaColor::rgba(0x07, 0x06, 0x13, sa(125)),
+            );
+        }
+        let base_col = match kind {
+            DesktopWidgetKind::SystemTelemetry => LiberatePalette::PRIMARY,
+            DesktopWidgetKind::SecurityIme => LiberatePalette::STATUS_FOREST,
+        };
+        scene.rounded_rect(
+            r,
+            14,
+            RgbaColor::from_rgb(base_col, self.surface_alpha(sa(198), 255)),
+        );
+        let hov = r.contains_point(self.cursor_x, self.cursor_y);
+        scene.rounded_border(
+            r,
+            14,
+            if selected { 2 } else { 1 },
+            RgbaColor::from_rgb(
+                if selected || hov {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::SURFACE_MIST
+                },
+                sa(if selected { 225 } else if hov { 155 } else { 78 }),
+            ),
+        );
+
+        let max_tw = r.w.saturating_sub(36);
+        match kind {
+            DesktopWidgetKind::SystemTelemetry => {
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 14,
+                    1,
+                    Self::truncate_desktop_label(tr(loc, TextKey::WidgetsEmptyHint), max_tw.saturating_sub(18)),
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 44,
+                    1,
+                    self.telemetry.arch_name,
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 92,
+                    r.y + 44,
+                    1,
+                    Self::truncate_desktop_label(self.telemetry.firmware_name, r.w.saturating_sub(106)),
+                    RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 74,
+                    1,
+                    Self::truncate_desktop_label(self.telemetry.backend_tier.label(), max_tw),
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 104,
+                    1,
+                    Self::truncate_desktop_label(self.dialect().display_name(), max_tw),
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
+                );
+            }
+            DesktopWidgetKind::SecurityIme => {
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 14,
+                    1,
+                    Self::truncate_desktop_label(tr(loc, TextKey::SecurityIommuHeader), max_tw.saturating_sub(18)),
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 44,
+                    1,
+                    Self::truncate_desktop_label(self.telemetry.iommu_mode_name, max_tw),
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 74,
+                    1,
+                    Self::truncate_desktop_label(tr(loc, TextKey::SettingsImeLabel), max_tw),
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
+                );
+                scene.text_rgba(
+                    r.x + 14,
+                    r.y + 104,
+                    1,
+                    Self::truncate_desktop_label(self.input_method.display_name(), max_tw),
+                    RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
+                );
+            }
+        }
+
+        if show_close {
+            let xr = Self::desktop_widget_close_rect(r);
+            let xhov = xr.contains_point(self.cursor_x, self.cursor_y);
+            if xhov || selected {
+                scene.rounded_rect(
+                    xr,
+                    4,
+                    RgbaColor::from_rgb(
+                        if xhov { LiberatePalette::ALERT_CRIMSON } else { LiberatePalette::ACCENT_VIOLET },
+                        sa(if xhov { 220 } else { 135 }),
+                    ),
+                );
+                scene.text_rgba(
+                    xr.x + 4,
+                    xr.y,
+                    1,
+                    "x",
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
+                );
+            }
+        }
+    }
+
+    fn build_pinned_desktop_widgets<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        vp_cull: Option<Rect>,
+        occluders: &[Rect],
+    ) {
+        if !self.settings_hub.desktop_show_widgets {
+            return;
+        }
+        let dragging_existing_id = self
+            .dragging_widget
+            .filter(|d| d.moved && !d.from_start_menu)
+            .and_then(|d| d.widget_id);
+        for pw in &self.pinned_widgets {
+            if dragging_existing_id == Some(pw.id) {
+                continue;
+            }
+            let bounds = Rect::new(
+                pw.rect.x.saturating_sub(12),
+                pw.rect.y.saturating_sub(8),
+                pw.rect.w + 24,
+                pw.rect.h + 20,
+            );
+            if let Some(vp) = vp_cull {
+                if bounds.intersect(vp).is_empty() {
+                    continue;
+                }
+            }
+            let mut vis = VisibleRegion::from_rect(bounds);
+            for &occ in occluders {
+                let bb = vis.bounding_box();
+                if bb.intersect(occ) == bb || vis.rects().len() <= 16 {
+                    vis.subtract(occ);
+                }
+                if vis.is_empty() {
+                    break;
+                }
+            }
+            if !vis.is_empty() {
+                self.draw_desktop_widget_card(
+                    scene,
+                    pw.kind,
+                    pw.rect,
+                    255,
+                    self.selected_widget_id == Some(pw.id),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn build_dragging_widget_ghost<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        let Some(wdrag) = self.dragging_widget.filter(|d| d.moved) else {
+            return;
+        };
+        let gr = Rect::new(
+            wdrag.cur_x.max(0) as u32,
+            wdrag.cur_y.max(0) as u32,
+            wdrag.w,
+            wdrag.h,
+        );
+        self.draw_desktop_widget_card(scene, wdrag.kind, gr, 215, true, false);
+    }
+
+    // =========================================================================
+    // 階段 X2-D 批 D2 (#12, #13)：共用即時搜尋引擎、Taskbar / 頂欄 / Start Menu 搜尋列
+    // =========================================================================
+
+    #[inline]
+    pub const fn is_taskbar_search_visible(&self) -> bool {
+        self.taskbar_search_visible
+    }
+
+    pub fn set_taskbar_search_visible(&mut self, visible: bool, dirty: &mut DirtyRegionSet) {
+        if self.taskbar_search_visible == visible {
+            return;
+        }
+        self.taskbar_search_visible = visible;
+        if !visible && self.search_focus == SearchFocus::Taskbar {
+            self.close_search(dirty);
+        }
+        dirty.mark_dirty(self.bottom_taskbar_rect());
+        dirty.mark_full();
+    }
+
+    #[inline]
+    pub const fn search_focus(&self) -> SearchFocus {
+        self.search_focus
+    }
+
+    #[inline]
+    pub fn search_query_str(&self) -> &str {
+        &self.search_display_cache
+    }
+
+    fn effective_search_query(&self) -> alloc::string::String {
+        let pre = self.ime_engine.preedit_str();
+        if pre.is_empty() {
+            self.search_query.clone()
+        } else {
+            let mut s = alloc::string::String::with_capacity(self.search_query.len() + pre.len());
+            s.push_str(&self.search_query);
+            s.push_str(pre);
+            s
+        }
+    }
+
+    #[inline]
+    pub fn taskbar_search_rect(&self) -> Rect {
+        if !self.taskbar_search_visible {
+            return Rect::EMPTY;
+        }
+        let bot_bar = self.bottom_taskbar_rect();
+        if bot_bar.h < 26 || bot_bar.w < 480 {
+            return Rect::EMPTY;
+        }
+        let start_r = self.start_button_rect();
+        Rect::new(start_r.right() + 10, bot_bar.y + 6, 132, bot_bar.h - 12)
+    }
+
+    #[inline]
+    pub fn menubar_search_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        let anchor_x = self.menubar_right_tray_anchor_x();
+        let offset = if self.settings_hub.menubar_show_control_center { 95 } else { 29 };
+        if bar.is_empty() || anchor_x < offset + 3 {
+            return Rect::EMPTY;
+        }
+        Rect::new(anchor_x.saturating_sub(offset), bar.y + 3, 24, bar.h.saturating_sub(6))
+    }
+
+    #[inline]
+    pub fn start_menu_search_rect(&self) -> Rect {
+        if !self.all_apps_open {
+            return Rect::EMPTY;
+        }
+        let (x0, y0, w, _) = self.surface.usable_rect();
+        if w < 700 {
+            return Rect::EMPTY;
+        }
+        let bot = self.bottom_taskbar_rect();
+        let h = bot.y.saturating_sub(y0);
+        let pad_x = (w / 24).max(24);
+        let hdr_y = y0 + (h / 20).max(22);
+        let hint = tr(self.locale(), TextKey::FindSystemAppsHint);
+        let sr_w = (measure_text_width(hint, 1) + 48).max(220);
+        Rect::new(x0 + w - pad_x - sr_w, hdr_y + 2, sr_w, 32)
+    }
+
+    fn str_contains_ci(haystack: &str, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        for i in 0..=(hb.len() - nb.len()) {
+            let mut ok = true;
+            for j in 0..nb.len() {
+                let a = hb[i + j].to_ascii_lowercase();
+                let b = nb[j].to_ascii_lowercase();
+                if a != b {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn app_search_aliases(app: SystemAppId) -> &'static str {
+        match app {
+            SystemAppId::Files => "files explorer folder 檔案 文件 フォルダ 파일",
+            SystemAppId::Settings => "settings preferences system 設定 设置 システム設定 설정",
+            SystemAppId::Terminal => "terminal shell console cli 終端機 终端 ターミナル 터미널",
+            SystemAppId::Security => "security auth account identity 安全 認證 认证 セキュリティ 보안",
+            SystemAppId::Sandbox => "sandbox notepad app 沙盒 記事本 记事本 サンドボックス",
+            SystemAppId::TextViewer => "text viewer document 文字 檢視器 查看器 テキスト",
+        }
+    }
+
+    fn settings_search_aliases(cat: SettingsCategory) -> &'static str {
+        match cat {
+            SettingsCategory::LanguageRegion => "language region locale ime dialect 語言 地區 粵拼 语言 言語 언어",
+            SettingsCategory::DateTime => "date time clock timezone 24h 日期 時間 時區 时间 日付 날짜",
+            SettingsCategory::AppearanceVfx => "appearance vfx theme glass jelly shadow animation 外觀 特效 動畫 毛玻璃 外観 화면",
+            SettingsCategory::SystemStorage => "system storage disk ram cpu about 系統 儲存 磁碟 存储 システム 저장",
+            SettingsCategory::AccountsIdentity => "account user login password liberate id 帳戶 帳號 登入 密码 アカウント 계정",
+            SettingsCategory::PrivacyPermissions => "privacy permission capability app 隱私 權限 隐私 プライバシー 개인정보",
+            SettingsCategory::DeveloperMode => "developer debug vfsd netd gpud kmsd 開發人員 开发者 開発者 개발자",
+        }
+    }
+
+    pub fn compute_search_results(&self) -> Vec<SearchResultItem> {
+        let loc = self.locale();
+        let q_owned = self.effective_search_query();
+        let q = q_owned.trim();
+        let mut out: Vec<SearchResultItem> = Vec::with_capacity(8);
+
+        let (sub_app, sub_set, sub_desk, sub_file) = match loc {
+            LocaleId::ZhHk => ("應用程式", "系統設定", "桌面項目", "檔案"),
+            LocaleId::ZhCn => ("应用程序", "系统设置", "桌面项目", "文件"),
+            LocaleId::JaJp => ("アプリ", "システム設定", "デスクトップ", "ファイル"),
+            LocaleId::KoKr => ("앱", "시스템 설정", "바탕 화면", "파일"),
+            LocaleId::EnUs => ("App", "Settings", "Desktop", "File"),
+        };
+
+        // 1. 內建系統應用程式
+        let mut seen_sys = [false; 6];
+        for (ridx, ent) in self.app_registry.entries().iter().enumerate() {
+            if out.len() >= 8 {
+                break;
+            }
+            if let Some(app) = ent.system_app {
+                let ai = app.index();
+                if ai < seen_sys.len() && !seen_sys[ai] {
+                    seen_sys[ai] = true;
+                    let title = tr(loc, app.title_key());
+                    if q.is_empty()
+                        || Self::str_contains_ci(title, q)
+                        || Self::str_contains_ci(Self::app_search_aliases(app), q)
+                    {
+                        out.push(SearchResultItem {
+                            kind: SearchResultKind::SystemApp(app),
+                            title: alloc::string::String::from(title),
+                            subtitle: sub_app,
+                            icon: app.icon_kind(),
+                        });
+                    }
+                }
+            } else {
+                let title = ent.display_name(loc);
+                if q.is_empty() || Self::str_contains_ci(title, q) {
+                    out.push(SearchResultItem {
+                        kind: SearchResultKind::RegistryExternalApp(ridx),
+                        title: alloc::string::String::from(title),
+                        subtitle: sub_app,
+                        icon: ent.icon,
+                    });
+                }
+            }
+        }
+
+        // 2. 手動外部應用程式
+        for (eslot, ext) in self.external_apps.iter().enumerate() {
+            if out.len() >= 8 {
+                break;
+            }
+            let from_m = self.external_from_manifest.get(eslot).copied().unwrap_or(false);
+            if ext.active && !from_m {
+                let nm = ext.name_str();
+                if q.is_empty() || Self::str_contains_ci(nm, q) {
+                    out.push(SearchResultItem {
+                        kind: SearchResultKind::ManualExternalApp(eslot),
+                        title: alloc::string::String::from(nm),
+                        subtitle: sub_app,
+                        icon: UiIconKind::DocumentText,
+                    });
+                }
+            }
+        }
+
+        // 3. 系統設定分頁（涵蓋核心分頁與全部 26 個新設定分頁）
+        if self.settings_hub.search_include_settings {
+            for &cat in &SettingsCategory::ALL[..self.visible_settings_category_count()] {
+                if out.len() >= 8 {
+                    break;
+                }
+                let lbl = Self::settings_nav_label(loc, cat);
+                if (!q.is_empty() && (Self::str_contains_ci(lbl, q) || Self::str_contains_ci(Self::settings_search_aliases(cat), q)))
+                    || (q.is_empty() && out.len() < 6)
+                {
+                    out.push(SearchResultItem {
+                        kind: SearchResultKind::SettingsPage(cat),
+                        title: alloc::string::String::from(lbl),
+                        subtitle: sub_set,
+                        icon: SystemAppId::Settings.icon_kind(),
+                    });
+                }
+            }
+            if !q.is_empty() {
+                for &tab in &settings_hub::SettingsTab::REQUESTED_26 {
+                    if out.len() >= 8 {
+                        break;
+                    }
+                    if tab.to_legacy().is_some() {
+                        continue;
+                    }
+                    let tlbl = tab.label(loc);
+                    if Self::str_contains_ci(tlbl, q) || Self::str_contains_ci(tab.search_aliases(), q) {
+                        out.push(SearchResultItem {
+                            kind: SearchResultKind::SettingsHubTab(tab),
+                            title: alloc::string::String::from(tlbl),
+                            subtitle: sub_set,
+                            icon: SystemAppId::Settings.icon_kind(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. 當前用戶桌面（/Users/{user}/Desktop）真實項目
+        if !q.is_empty() || out.len() < 8 {
+            for (vidx, ent) in self.desktop_vfs_entries.iter().enumerate() {
+                if out.len() >= 8 {
+                    break;
+                }
+                let nm = ent.name_str();
+                if q.is_empty() || Self::str_contains_ci(nm, q) {
+                    out.push(SearchResultItem {
+                        kind: SearchResultKind::DesktopVfsEntry(vidx),
+                        title: alloc::string::String::from(nm),
+                        subtitle: sub_desk,
+                        icon: if ent.kind == VfsEntryKind::Dir {
+                            SystemAppId::Files.icon_kind()
+                        } else {
+                            UiIconKind::DocumentText
+                        },
+                    });
+                }
+            }
+        }
+
+        // 5. 檔案總管目前目錄項目（僅在輸入關鍵字時納入）
+        if !q.is_empty() && out.len() < 8 {
+            if let Some(finst) = self.files_slots.get(self.active_files_slot) {
+                let cwd = finst.cwd_str();
+                for ent in &finst.entries {
+                    if out.len() >= 8 {
+                        break;
+                    }
+                    let nm = ent.name_str();
+                    if Self::str_contains_ci(nm, q) {
+                        let full = Self::join_vfs_path(cwd, nm);
+                        let dup = out.iter().any(|it| match &it.kind {
+                            SearchResultKind::DesktopVfsEntry(vi) => {
+                                self.desktop_vfs_entries
+                                    .get(*vi)
+                                    .map(|de| Self::join_vfs_path(&self.desktop_dir_path, de.name_str()) == full)
+                                    .unwrap_or(false)
+                            }
+                            SearchResultKind::FilesVfsEntry(p, _) => p == &full,
+                            _ => false,
+                        });
+                        if !dup {
+                            out.push(SearchResultItem {
+                                kind: SearchResultKind::FilesVfsEntry(full, ent.kind == VfsEntryKind::Dir),
+                                title: alloc::string::String::from(nm),
+                                subtitle: sub_file,
+                                icon: if ent.kind == VfsEntryKind::Dir {
+                                    SystemAppId::Files.icon_kind()
+                                } else {
+                                    UiIconKind::DocumentText
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.settings_hub.search_include_apps {
+            out.retain(|it| !matches!(
+                it.kind,
+                SearchResultKind::SystemApp(_)
+                    | SearchResultKind::RegistryExternalApp(_)
+                    | SearchResultKind::ManualExternalApp(_)
+            ));
+        }
+        if !self.settings_hub.search_include_desktop {
+            out.retain(|it| !matches!(it.kind, SearchResultKind::DesktopVfsEntry(_)));
+        }
+        if !self.settings_hub.search_include_files {
+            out.retain(|it| !matches!(it.kind, SearchResultKind::FilesVfsEntry(..)));
+        }
+        out
+    }
+
+    #[inline]
+    fn refresh_search_results_cache(&mut self) {
+        self.search_display_cache = self.effective_search_query();
+        self.search_results_cache = self.compute_search_results();
+    }
+
+    pub fn open_search(&mut self, focus: SearchFocus, dirty: &mut DirtyRegionSet) {
+        if focus == SearchFocus::None {
+            self.close_search(dirty);
+            return;
+        }
+        self.close_system_menu(dirty);
+        self.close_top_menu(dirty);
+        self.close_ime_menu(dirty);
+        self.close_global_ctx_menu(dirty);
+        self.close_d1_menubar_panels(dirty);
+        self.set_workspace_switcher_open(false, dirty);
+        if self.search_focus != focus {
+            self.search_focus = focus;
+            self.search_selected_idx = 0;
+            if self.vfx.animations {
+                self.search_popup_spring.snap_to(0);
+                self.search_popup_spring.set_target(1000);
+            } else {
+                self.search_popup_spring.snap_to(1000);
+            }
+        }
+        self.refresh_search_results_cache();
+        dirty.mark_full();
+    }
+
+    pub fn close_search(&mut self, dirty: &mut DirtyRegionSet) {
+        if self.search_focus != SearchFocus::None || !self.search_query.is_empty() {
+            let prev = self.search_popup_rect();
+            self.search_focus = SearchFocus::None;
+            self.search_query.clear();
+            self.search_display_cache.clear();
+            self.search_results_cache.clear();
+            self.search_selected_idx = 0;
+            self.search_popup_spring.snap_to(0);
+            self.ime_engine.clear();
+            if !prev.is_empty() {
+                dirty.mark_dirty(Rect::new(prev.x.saturating_sub(16), prev.y.saturating_sub(8), prev.w + 32, prev.h + 28));
+            }
+            dirty.mark_full();
+        }
+    }
+
+    pub fn search_popup_rect(&self) -> Rect {
+        if self.search_focus == SearchFocus::None {
+            return Rect::EMPTY;
+        }
+        let rows = self.search_results_cache.len().max(1) as u32;
+        let show_inline_input = self.search_focus == SearchFocus::MenuBar;
+        let header_h: u32 = if show_inline_input { 44 } else { 14 };
+        let h = header_h + rows * 32 + 10;
+        let w = 312u32.min(self.surface.width.saturating_sub(20)).max(220);
+
+        match self.search_focus {
+            SearchFocus::Taskbar => {
+                let anchor = self.taskbar_search_rect();
+                let bot_y = self.bottom_taskbar_rect().y;
+                let x = if anchor.is_empty() {
+                    12
+                } else {
+                    anchor.x.min(self.surface.width.saturating_sub(w + 8))
+                };
+                let min_y = if self.is_top_menubar_visible() {
+                    self.menubar_height() + 6
+                } else {
+                    6
+                };
+                let y = bot_y.saturating_sub(h + 8).max(min_y);
+                Rect::new(x, y, w, h.min(bot_y.saturating_sub(y + 4)))
+            }
+            SearchFocus::MenuBar => {
+                let anchor = self.menubar_search_rect();
+                let x = if anchor.is_empty() {
+                    self.surface.width.saturating_sub(w + 12)
+                } else {
+                    anchor.right().saturating_sub(w).max(8).min(self.surface.width.saturating_sub(w + 8))
+                };
+                let y = self.menubar_height() + 6;
+                let max_h = self.bottom_taskbar_rect().y.saturating_sub(y + 8);
+                Rect::new(x, y, w, h.min(max_h))
+            }
+            SearchFocus::StartMenu => {
+                let sr = self.start_menu_search_rect();
+                if sr.is_empty() {
+                    return Rect::EMPTY;
+                }
+                let pw = w.max(sr.w).min(self.surface.width.saturating_sub(20));
+                let x = sr.right().saturating_sub(pw).max(8);
+                let y = sr.bottom() + 6;
+                let max_h = self.bottom_taskbar_rect().y.saturating_sub(y + 8);
+                Rect::new(x, y, pw, h.min(max_h))
+            }
+            SearchFocus::None => Rect::EMPTY,
+        }
+    }
+
+    pub fn search_popup_item_rect(&self, idx: usize) -> Rect {
+        let m = self.search_popup_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        let y0 = m.y + if self.search_focus == SearchFocus::MenuBar { 44 } else { 10 };
+        let ry = y0 + (idx as u32) * 32;
+        if ry + 28 > m.bottom().saturating_sub(4) {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 8, ry, m.w.saturating_sub(16), 28)
+    }
+
+    fn execute_search_result(&mut self, item: SearchResultItem, dirty: &mut DirtyRegionSet) {
+        self.close_search(dirty);
+        if self.all_apps_open {
+            self.set_all_apps_open(false, dirty);
+        }
+        match item.kind {
+            SearchResultKind::SystemApp(app) => {
+                if app == SystemAppId::Sandbox {
+                    let _ = self.launch_new_window(app, dirty);
+                } else {
+                    let _ = self.launch_or_focus_app(app, dirty);
+                }
+            }
+            SearchResultKind::RegistryExternalApp(ridx) => {
+                if let Some(ent) = self.app_registry.entries().get(ridx).cloned() {
+                    let title = alloc::string::String::from(ent.display_name(self.locale()));
+                    let _ = self.launch_external_sandbox_with_arg(
+                        &title,
+                        ent.origin,
+                        ent.exec_path_str(),
+                        ent.format_hint,
+                        ent.distro,
+                        ent.target_arch,
+                        "",
+                        dirty,
+                    );
+                }
+            }
+            SearchResultKind::ManualExternalApp(eslot) => {
+                if let Some(ext) = self.external_apps.get(eslot).cloned() {
+                    if ext.active {
+                        let _ = self.launch_external_sandbox_with_arg(
+                            ext.name_str(),
+                            ext.origin,
+                            "/apps/bin/sandbox-canvas.elf",
+                            Some(abi::ipc_proto::BinaryFormatKind::Elf64),
+                            abi::ipc_proto::LinuxDistroFlavor::Ubuntu,
+                            abi::ipc_proto::TargetCpuArch::X86_64,
+                            "",
+                            dirty,
+                        );
+                    }
+                }
+            }
+            SearchResultKind::SettingsPage(cat) => {
+                let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                self.set_settings_category(cat, dirty);
+            }
+            SearchResultKind::SettingsHubTab(tab) => {
+                let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                self.set_settings_tab(tab, dirty);
+            }
+            SearchResultKind::DesktopVfsEntry(vidx) => {
+                self.open_desktop_vfs_entry(vidx, dirty);
+            }
+            SearchResultKind::FilesVfsEntry(full_path, is_dir) => {
+                if is_dir {
+                    let _ = self.launch_or_focus_app(SystemAppId::Files, dirty);
+                    self.submit_vfs_request(
+                        VfsShellRequest::new(VfsShellOp::ListDir, &full_path, &[]),
+                        dirty,
+                    );
+                } else {
+                    self.submit_vfs_request(
+                        VfsShellRequest::new(VfsShellOp::OpenFileViewer, &full_path, &[]),
+                        dirty,
+                    );
+                }
+            }
+        }
+    }
+
+    fn search_evdev_to_ascii(keycode: u16, shift: bool) -> Option<char> {
+        let ch = match keycode {
+            2 => if shift { '!' } else { '1' },
+            3 => if shift { '@' } else { '2' },
+            4 => if shift { '#' } else { '3' },
+            5 => if shift { '$' } else { '4' },
+            6 => if shift { '%' } else { '5' },
+            7 => if shift { '^' } else { '6' },
+            8 => if shift { '&' } else { '7' },
+            9 => if shift { '*' } else { '8' },
+            10 => if shift { '(' } else { '9' },
+            11 => if shift { ')' } else { '0' },
+            12 => if shift { '_' } else { '-' },
+            13 => if shift { '+' } else { '=' },
+            16 => if shift { 'Q' } else { 'q' },
+            17 => if shift { 'W' } else { 'w' },
+            18 => if shift { 'E' } else { 'e' },
+            19 => if shift { 'R' } else { 'r' },
+            20 => if shift { 'T' } else { 't' },
+            21 => if shift { 'Y' } else { 'y' },
+            22 => if shift { 'U' } else { 'u' },
+            23 => if shift { 'I' } else { 'i' },
+            24 => if shift { 'O' } else { 'o' },
+            25 => if shift { 'P' } else { 'p' },
+            30 => if shift { 'A' } else { 'a' },
+            31 => if shift { 'S' } else { 's' },
+            32 => if shift { 'D' } else { 'd' },
+            33 => if shift { 'F' } else { 'f' },
+            34 => if shift { 'G' } else { 'g' },
+            35 => if shift { 'H' } else { 'h' },
+            36 => if shift { 'J' } else { 'j' },
+            37 => if shift { 'K' } else { 'k' },
+            38 => if shift { 'L' } else { 'l' },
+            44 => if shift { 'Z' } else { 'z' },
+            45 => if shift { 'X' } else { 'x' },
+            46 => if shift { 'C' } else { 'c' },
+            47 => if shift { 'V' } else { 'v' },
+            48 => if shift { 'B' } else { 'b' },
+            49 => if shift { 'N' } else { 'n' },
+            50 => if shift { 'M' } else { 'm' },
+            51 => if shift { '<' } else { ',' },
+            52 => if shift { '>' } else { '.' },
+            53 => if shift { '?' } else { '/' },
+            57 => ' ',
+            _ => return None,
+        };
+        Some(ch)
+    }
+
+    fn handle_search_key_input(
+        &mut self,
+        keycode: u16,
+        modifiers: u8,
+        pressed: bool,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        if pressed {
+            match keycode {
+                103 => {
+                    self.search_selected_idx = self.search_selected_idx.saturating_sub(1);
+                    dirty.mark_dirty(self.search_popup_rect());
+                    return;
+                }
+                108 => {
+                    let cnt = self.search_results_cache.len();
+                    if cnt > 0 {
+                        self.search_selected_idx = (self.search_selected_idx + 1).min(cnt - 1);
+                        dirty.mark_dirty(self.search_popup_rect());
+                    }
+                    return;
+                }
+                28 => {
+                    if !self.search_results_cache.is_empty() {
+                        let pick = self.search_selected_idx.min(self.search_results_cache.len() - 1);
+                        let chosen = self.search_results_cache[pick].clone();
+                        self.execute_search_result(chosen, dirty);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.ime_engine.mode() != self.input_method {
+            self.ime_engine.set_mode(self.input_method);
+        }
+        let ime_res = self.ime_engine.process_key(keycode, modifiers, pressed);
+        if ime_res.consumed {
+            let committed = ime_res.commit_str();
+            if !committed.is_empty() && self.search_query.len() + committed.len() <= 64 {
+                self.search_query.push_str(committed);
+            }
+            self.search_selected_idx = 0;
+            self.refresh_search_results_cache();
+            dirty.mark_full();
+            return;
+        }
+        if !pressed {
+            return;
+        }
+        match keycode {
+            14 => {
+                self.search_query.pop();
+                self.search_selected_idx = 0;
+                self.refresh_search_results_cache();
+                dirty.mark_full();
+            }
+            _ => {
+                let shift = (modifiers & 0x01) != 0;
+                if (modifiers & 0x06) == 0 {
+                    if let Some(ch) = Self::search_evdev_to_ascii(keycode, shift) {
+                        if self.search_query.len() < 64 {
+                            self.search_query.push(ch);
+                            self.search_selected_idx = 0;
+                            self.refresh_search_results_cache();
+                            dirty.mark_full();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_search_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
+        let tb_sr = self.taskbar_search_rect();
+        if !tb_sr.is_empty() && tb_sr.contains_point(x, y) {
+            if self.search_focus == SearchFocus::Taskbar {
+                self.close_search(dirty);
+            } else {
+                if self.all_apps_open {
+                    self.set_all_apps_open(false, dirty);
+                }
+                self.open_search(SearchFocus::Taskbar, dirty);
+            }
+            return true;
+        }
+        if self.is_top_menubar_visible() {
+            let mb_sr = self.menubar_search_rect();
+            if !mb_sr.is_empty() && mb_sr.contains_point(x, y) {
+                if self.search_focus == SearchFocus::MenuBar {
+                    self.close_search(dirty);
+                } else {
+                    self.open_search(SearchFocus::MenuBar, dirty);
+                }
+                return true;
+            }
+        }
+        if self.all_apps_open {
+            let sm_sr = self.start_menu_search_rect();
+            if !sm_sr.is_empty() && sm_sr.contains_point(x, y) {
+                self.open_search(SearchFocus::StartMenu, dirty);
+                return true;
+            }
+        }
+
+        if self.search_focus != SearchFocus::None {
+            let pop = self.search_popup_rect();
+            if !pop.is_empty() && pop.contains_point(x, y) {
+                let results = self.search_results_cache.clone();
+                for (idx, item) in results.into_iter().enumerate() {
+                    let ir = self.search_popup_item_rect(idx);
+                    if !ir.is_empty() && ir.contains_point(x, y) {
+                        self.execute_search_result(item, dirty);
+                        return true;
+                    }
+                }
+                return true;
+            }
+            self.close_search(dirty);
+        }
+        false
+    }
+
+    fn build_search_results_popup<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if self.search_focus == SearchFocus::None {
+            return;
+        }
+        let full_m = self.search_popup_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.search_popup_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(240, 1000)) / 1000).max(40) as u32;
+        let anim_y = if self.search_focus == SearchFocus::Taskbar {
+            full_m.bottom().saturating_sub(anim_h)
+        } else {
+            full_m.y.saturating_sub((((1000 - p).max(0) * 6) / 1000) as u32)
+        };
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 14, 16, 7, RgbaColor::rgba(0x06, 0x05, 0x10, sa(178)));
+        }
+        scene.rounded_rect(
+            m,
+            14,
+            RgbaColor::rgba(0x1B, 0x19, 0x32, self.surface_alpha(sa(244), 255)),
+        );
+        scene.rounded_border(
+            m,
+            14,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(198)),
+        );
+
+        let loc = self.locale();
+        let lh = line_height_for_scale(1);
+        let y_shift = full_m.y.saturating_sub(anim_y);
+
+        if self.search_focus == SearchFocus::MenuBar && m.h >= 40 {
+            let ibox = Rect::new(m.x + 10, m.y + 8, m.w.saturating_sub(20), 28);
+            scene.rounded_rect(
+                ibox,
+                9,
+                RgbaColor::rgba(0x13, 0x11, 0x26, self.surface_alpha(sa(225), 255)),
+            );
+            scene.rounded_border(
+                ibox,
+                9,
+                1,
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, sa(195)),
+            );
+            scene.icon(
+                ibox.x + 8,
+                ibox.y + 7,
+                14,
+                UiIconKind::SearchGlass,
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
+            );
+            let show_q = !self.search_display_cache.is_empty();
+            let lbl = if show_q {
+                Self::truncate_desktop_label(&self.search_display_cache, ibox.w.saturating_sub(36))
+            } else {
+                tr(loc, TextKey::SearchPlaceholder)
+            };
+            scene.text_rgba(
+                ibox.x + 28,
+                ibox.y + ibox.h.saturating_sub(lh) / 2,
+                1,
+                lbl,
+                RgbaColor::from_rgb(
+                    if show_q { LiberatePalette::PURE_WHITE } else { LiberatePalette::SURFACE_MIST },
+                    alpha_scale,
+                ),
+            );
+        }
+
+        let results = &self.search_results_cache;
+        if results.is_empty() {
+            let empty_lbl = match loc {
+                LocaleId::ZhHk => "找不到符合項目",
+                LocaleId::ZhCn => "找不到匹配项目",
+                LocaleId::JaJp => "一致する項目がありません",
+                LocaleId::KoKr => "일치하는 항목이 없습니다",
+                LocaleId::EnUs => "No matching results",
+            };
+            let ew = measure_text_width(empty_lbl, 1);
+            let ey = m.y + if self.search_focus == SearchFocus::MenuBar { 48 } else { 14 };
+            if ey + lh <= m.bottom() {
+                scene.text_rgba(
+                    m.x + m.w.saturating_sub(ew) / 2,
+                    ey,
+                    1,
+                    empty_lbl,
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, sa(185)),
+                );
+            }
+            return;
+        }
+
+        let sel = self.search_selected_idx.min(results.len() - 1);
+        for (idx, item) in results.iter().enumerate() {
+            let base_ir = self.search_popup_item_rect(idx);
+            if base_ir.is_empty() {
+                break;
+            }
+            let ir = Rect::new(base_ir.x, base_ir.y.saturating_sub(y_shift), base_ir.w, base_ir.h);
+            if ir.y < m.y + 4 || ir.bottom() > m.bottom().saturating_sub(4) {
+                continue;
+            }
+            let hov = ir.contains_point(self.cursor_x, self.cursor_y);
+            let active = idx == sel || hov;
+            if active {
+                scene.rounded_rect(
+                    ir,
+                    8,
+                    RgbaColor::from_rgb(
+                        LiberatePalette::ACCENT_VIOLET,
+                        self.surface_alpha(sa(if hov { 225 } else { 185 }), 255),
+                    ),
+                );
+            }
+            scene.icon(
+                ir.x + 8,
+                ir.y + 6,
+                16,
+                item.icon,
+                RgbaColor::from_rgb(
+                    if active { LiberatePalette::SECONDARY } else { LiberatePalette::PURE_WHITE },
+                    alpha_scale,
+                ),
+            );
+            let sub_w = measure_text_width(item.subtitle, 1);
+            let title_max = ir.w.saturating_sub(sub_w + 46).max(60);
+            let t_lbl = Self::truncate_desktop_label(&item.title, title_max);
+            let ty = ir.y + ir.h.saturating_sub(lh) / 2;
+            scene.text_rgba(
+                ir.x + 30,
+                ty,
+                1,
+                t_lbl,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+            scene.text_rgba(
+                ir.right().saturating_sub(sub_w + 8),
+                ty,
+                1,
+                item.subtitle,
+                RgbaColor::from_rgb(
+                    if active { LiberatePalette::SOFT_CREAM } else { LiberatePalette::SURFACE_MIST },
+                    sa(195),
+                ),
+            );
+        }
+    }
+
+    // =========================================================================
+    // 階段 X2-D 批 D1 (#10)：應用程式名稱選單、右上角控制中心與通知中心
+    // =========================================================================
+
+    #[inline]
+    pub fn menubar_app_title_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() || bar.h < 22 || bar.w < 320 {
+            return Rect::EMPTY;
+        }
+        let tw = measure_text_width(self.active_menubar_title(), 1);
+        Rect::new(bar.x + 32, bar.y + 3, tw + 12, bar.h.saturating_sub(6))
+    }
+
+    #[inline]
+    pub fn menubar_control_center_rect(&self) -> Rect {
+        if !self.settings_hub.menubar_show_control_center {
+            return Rect::EMPTY;
+        }
+        let bar = self.top_menubar_rect();
+        let anchor_x = self.menubar_right_tray_anchor_x();
+        if bar.is_empty() || anchor_x < 78 {
+            return Rect::EMPTY;
+        }
+        Rect::new(anchor_x.saturating_sub(72), bar.y + 3, 66, bar.h.saturating_sub(6))
+    }
+
+    #[inline]
+    pub fn menubar_clock_rect(&self) -> Rect {
+        let bar = self.top_menubar_rect();
+        if bar.is_empty() || bar.h < 22 {
+            return Rect::EMPTY;
+        }
+        let clock_w = measure_text_width(self.clock_display_str(), 1);
+        let clock_x = bar.right().saturating_sub(clock_w + 16);
+        Rect::new(clock_x.saturating_sub(8), bar.y + 3, clock_w + 16, bar.h.saturating_sub(6))
+    }
+
+    #[inline]
+    pub fn is_app_title_menu_open(&self) -> bool {
+        self.app_title_menu_open
+    }
+
+    #[inline]
+    pub fn is_control_center_open(&self) -> bool {
+        self.control_center_open
+    }
+
+    #[inline]
+    pub fn is_notif_center_open(&self) -> bool {
+        self.notif_center_open
+    }
+
+    #[inline]
+    pub fn is_dnd_enabled(&self) -> bool {
+        self.dnd_enabled
+    }
+
+    #[inline]
+    pub fn notification_count(&self) -> usize {
+        self.notifications.len()
+    }
+
+    #[inline]
+    pub fn unread_notification_count(&self) -> u16 {
+        self.unread_notifications
+    }
+
+    fn record_system_notification(&mut self, msg: &str, level: NotificationLevel) {
+        if msg.is_empty() {
+            return;
+        }
+        let time_s = if self.clock_display_str().is_empty() {
+            alloc::string::String::from("Now")
+        } else {
+            alloc::string::String::from(self.clock_display_str())
+        };
+        let item = SystemNotification {
+            id: self.next_notif_id,
+            level,
+            time_label: time_s,
+            message: alloc::string::String::from(msg),
+        };
+        self.next_notif_id = self.next_notif_id.wrapping_add(1).max(1);
+        self.notifications.insert(0, item);
+        if self.notifications.len() > 24 {
+            self.notifications.truncate(24);
+        }
+        if !self.notif_center_open {
+            self.unread_notifications = self.unread_notifications.saturating_add(1);
+        }
+    }
+
+    pub fn push_system_notification(
+        &mut self,
+        msg: &str,
+        level: NotificationLevel,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.record_system_notification(msg, level);
+        if self.is_top_menubar_visible() {
+            dirty.mark_dirty(self.menubar_clock_rect());
+        }
+        if self.notif_center_open {
+            dirty.mark_dirty(self.notif_center_rect());
+        }
+    }
+
+    pub fn close_d1_menubar_panels(&mut self, dirty: &mut DirtyRegionSet) {
+        let mut any = false;
+        if self.app_title_menu_open {
+            let r = self.app_title_menu_dropdown_rect();
+            self.app_title_menu_open = false;
+            self.app_title_menu_spring.snap_to(0);
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
+            }
+            any = true;
+        }
+        if self.control_center_open {
+            let r = self.control_center_rect();
+            self.control_center_open = false;
+            self.control_center_spring.snap_to(0);
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(16), r.y.saturating_sub(8), r.w + 32, r.h + 28));
+            }
+            any = true;
+        }
+        if self.notif_center_open {
+            let r = self.notif_center_rect();
+            self.notif_center_open = false;
+            self.notif_center_spring.snap_to(0);
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(16), r.y.saturating_sub(8), r.w + 32, r.h + 28));
+            }
+            any = true;
+        }
+        if any && self.is_top_menubar_visible() {
+            dirty.mark_dirty(self.top_menubar_rect());
+        }
+    }
+
+    pub fn set_app_title_menu_open(&mut self, open: bool, animate: bool, dirty: &mut DirtyRegionSet) {
+        if open {
+            self.close_search(dirty);
+            self.close_system_menu(dirty);
+            self.close_top_menu(dirty);
+            self.close_ime_menu(dirty);
+            self.close_global_ctx_menu(dirty);
+            self.close_d1_menubar_panels(dirty);
+            self.app_title_menu_open = true;
+            if animate && self.vfx.animations {
+                self.app_title_menu_spring.snap_to(0);
+                self.app_title_menu_spring.set_target(1000);
+            } else {
+                self.app_title_menu_spring.snap_to(1000);
+            }
+            let r = self.app_title_menu_dropdown_rect();
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(14), r.y.saturating_sub(6), r.w + 28, r.h + 24));
+            }
+            dirty.mark_dirty(self.top_menubar_rect());
+        } else if self.app_title_menu_open {
+            self.close_d1_menubar_panels(dirty);
+        }
+    }
+
+    pub fn set_control_center_open(&mut self, open: bool, animate: bool, dirty: &mut DirtyRegionSet) {
+        if open {
+            self.close_search(dirty);
+            self.close_system_menu(dirty);
+            self.close_top_menu(dirty);
+            self.close_ime_menu(dirty);
+            self.close_global_ctx_menu(dirty);
+            self.close_d1_menubar_panels(dirty);
+            self.control_center_open = true;
+            if animate && self.vfx.animations {
+                self.control_center_spring.snap_to(0);
+                self.control_center_spring.set_target(1000);
+            } else {
+                self.control_center_spring.snap_to(1000);
+            }
+            let r = self.control_center_rect();
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(16), r.y.saturating_sub(8), r.w + 32, r.h + 28));
+            }
+            dirty.mark_dirty(self.top_menubar_rect());
+        } else if self.control_center_open {
+            self.close_d1_menubar_panels(dirty);
+        }
+    }
+
+    pub fn set_notif_center_open(&mut self, open: bool, animate: bool, dirty: &mut DirtyRegionSet) {
+        if open {
+            self.close_search(dirty);
+            self.close_system_menu(dirty);
+            self.close_top_menu(dirty);
+            self.close_ime_menu(dirty);
+            self.close_global_ctx_menu(dirty);
+            self.close_d1_menubar_panels(dirty);
+            self.notif_center_open = true;
+            self.unread_notifications = 0;
+            self.notif_scroll_idx = 0;
+            if animate && self.vfx.animations {
+                self.notif_center_spring.snap_to(0);
+                self.notif_center_spring.set_target(1000);
+            } else {
+                self.notif_center_spring.snap_to(1000);
+            }
+            let r = self.notif_center_rect();
+            if !r.is_empty() {
+                dirty.mark_dirty(Rect::new(r.x.saturating_sub(16), r.y.saturating_sub(8), r.w + 32, r.h + 28));
+            }
+            dirty.mark_dirty(self.top_menubar_rect());
+        } else if self.notif_center_open {
+            self.close_d1_menubar_panels(dirty);
+        }
+    }
+
+    fn app_title_menu_labels(&self) -> ([&'static str; 4], usize) {
+        let loc = self.locale();
+        let has_focus = self.focused_window().is_some();
+        if has_focus {
+            match loc {
+                LocaleId::ZhHk => (["關於目前程式", "系統設定...", "隱藏其他視窗", "結束目前程式"], 4),
+                LocaleId::ZhCn => (["关于当前应用", "系统设置...", "隐藏其他窗口", "退出当前应用"], 4),
+                LocaleId::JaJp => (["このアプリについて", "システム設定...", "他を隠す", "アプリを終了"], 4),
+                LocaleId::KoKr => (["현재 앱 정보", "시스템 설정...", "기타 창 가리기", "현재 앱 종료"], 4),
+                LocaleId::EnUs => (["About Current App", "Settings...", "Hide Others", "Quit App"], 4),
+            }
+        } else {
+            match loc {
+                LocaleId::ZhHk => (["關於 Liberate", "系統設定...", "隱藏全部視窗", ""], 3),
+                LocaleId::ZhCn => (["关于 Liberate", "系统设置...", "隐藏全部窗口", ""], 3),
+                LocaleId::JaJp => (["Liberate について", "システム設定...", "すべて隠す", ""], 3),
+                LocaleId::KoKr => (["Liberate 정보", "시스템 설정...", "모든 창 가리기", ""], 3),
+                LocaleId::EnUs => (["About Liberate", "Settings...", "Hide All Windows", ""], 3),
+            }
+        }
+    }
+
+    pub fn app_title_menu_dropdown_rect(&self) -> Rect {
+        if !self.is_top_menubar_visible() {
+            return Rect::EMPTY;
+        }
+        let anchor = self.menubar_app_title_rect();
+        if anchor.is_empty() {
+            return Rect::EMPTY;
+        }
+        let (items, count) = self.app_title_menu_labels();
+        let mut max_w = 162u32;
+        for lbl in &items[..count] {
+            max_w = max_w.max(measure_text_width(lbl, 1) + 36);
+        }
+        let w = max_w.min(self.surface.width.saturating_sub(16));
+        let h = 14 + (count as u32) * 28;
+        Rect::new(anchor.x, self.menubar_height() + 4, w, h)
+    }
+
+    pub fn app_title_menu_item_rect(&self, idx: usize) -> Rect {
+        let (_, count) = self.app_title_menu_labels();
+        if idx >= count {
+            return Rect::EMPTY;
+        }
+        let m = self.app_title_menu_dropdown_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 6, m.y + 7 + (idx as u32) * 28, m.w.saturating_sub(12), 26)
+    }
+
+    pub fn control_center_rect(&self) -> Rect {
+        if !self.is_top_menubar_visible() {
+            return Rect::EMPTY;
+        }
+        let w = 276u32.min(self.surface.width.saturating_sub(16)).max(220);
+        let max_h = self.bottom_taskbar_rect().y.saturating_sub(self.menubar_height() + 14);
+        let h = 252u32.min(max_h);
+        if h < 180 {
+            return Rect::EMPTY;
+        }
+        let x = self.surface.width.saturating_sub(w + 10).max(8);
+        Rect::new(x, self.menubar_height() + 6, w, h)
+    }
+
+    pub fn control_center_vfx_tile_rect(&self, idx: usize) -> Rect {
+        if idx >= 4 {
+            return Rect::EMPTY;
+        }
+        let m = self.control_center_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        let tile_w = m.w.saturating_sub(30) / 2;
+        let col = (idx % 2) as u32;
+        let row = (idx / 2) as u32;
+        Rect::new(m.x + 12 + col * (tile_w + 6), m.y + 42 + row * 50, tile_w, 44)
+    }
+
+    pub fn control_center_dnd_rect(&self) -> Rect {
+        let m = self.control_center_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 12, m.y + 144, m.w.saturating_sub(24), 34)
+    }
+
+    pub fn control_center_footer_btn_rect(&self, idx: usize) -> Rect {
+        if idx >= 2 {
+            return Rect::EMPTY;
+        }
+        let m = self.control_center_rect();
+        if m.is_empty() || m.h < 220 {
+            return Rect::EMPTY;
+        }
+        let bw = m.w.saturating_sub(30) / 2;
+        Rect::new(m.x + 12 + (idx as u32) * (bw + 6), m.bottom().saturating_sub(42), bw, 30)
+    }
+
+    pub fn notif_center_rect(&self) -> Rect {
+        if !self.is_top_menubar_visible() {
+            return Rect::EMPTY;
+        }
+        let w = 304u32.min(self.surface.width.saturating_sub(16)).max(230);
+        let max_h = self.bottom_taskbar_rect().y.saturating_sub(self.menubar_height() + 14).min(380);
+        if max_h < 140 {
+            return Rect::EMPTY;
+        }
+        let x = self.surface.width.saturating_sub(w + 10).max(8);
+        Rect::new(x, self.menubar_height() + 6, w, max_h)
+    }
+
+    pub fn notif_center_clear_all_rect(&self) -> Rect {
+        let m = self.notif_center_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.right().saturating_sub(86), m.y + 10, 74, 24)
+    }
+
+    #[inline]
+    fn notif_center_visible_slots(&self) -> usize {
+        let m = self.notif_center_rect();
+        if m.is_empty() {
+            return 0;
+        }
+        (m.h.saturating_sub(56) / 62) as usize
+    }
+
+    pub fn notif_center_card_rect(&self, vis_row: usize) -> Rect {
+        let m = self.notif_center_rect();
+        if m.is_empty() {
+            return Rect::EMPTY;
+        }
+        let y = m.y + 46 + (vis_row as u32) * 62;
+        if y + 54 > m.bottom().saturating_sub(8) {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 12, y, m.w.saturating_sub(24), 54)
+    }
+
+    pub fn notif_center_card_close_rect(&self, vis_row: usize) -> Rect {
+        let cr = self.notif_center_card_rect(vis_row);
+        if cr.is_empty() {
+            return Rect::EMPTY;
+        }
+        Rect::new(cr.right().saturating_sub(22), cr.y + 6, 16, 16)
+    }
+
+    fn handle_d1_menubar_panels_click(&mut self, x: i32, y: i32, dirty: &mut DirtyRegionSet) -> bool {
+        if self.is_top_menubar_visible() {
+            if self.menubar_app_title_rect().contains_point(x, y) {
+                self.set_app_title_menu_open(!self.app_title_menu_open, true, dirty);
+                return true;
+            }
+            if self.menubar_control_center_rect().contains_point(x, y) {
+                self.set_control_center_open(!self.control_center_open, true, dirty);
+                return true;
+            }
+            if self.menubar_clock_rect().contains_point(x, y) {
+                self.set_notif_center_open(!self.notif_center_open, true, dirty);
+                return true;
+            }
+        }
+
+        if self.app_title_menu_open {
+            let m = self.app_title_menu_dropdown_rect();
+            if m.contains_point(x, y) {
+                let (_, count) = self.app_title_menu_labels();
+                for idx in 0..count {
+                    if self.app_title_menu_item_rect(idx).contains_point(x, y) {
+                        self.close_d1_menubar_panels(dirty);
+                        match idx {
+                            0 => {
+                                self.about_dialog_open = true;
+                                let d = self.about_dialog_rect();
+                                dirty.mark_dirty(Rect::new(d.x.saturating_sub(6), d.y.saturating_sub(6), d.w + 12, d.h + 12));
+                            }
+                            1 => {
+                                let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                            }
+                            2 => {
+                                let keep_wid = self.focused_window().map(|w| w.window_id);
+                                let wids: Vec<u32> = self
+                                    .windows
+                                    .iter()
+                                    .filter(|w| w.open && !w.minimized && Some(w.window_id) != keep_wid)
+                                    .map(|w| w.window_id)
+                                    .collect();
+                                for wid in wids {
+                                    let _ = self.minimize_window(wid, dirty);
+                                }
+                            }
+                            3 => {
+                                if let Some(fw) = self.focused_window().copied() {
+                                    let wids: Vec<u32> = self
+                                        .windows
+                                        .iter()
+                                        .filter(|w| w.open && w.app == fw.app)
+                                        .map(|w| w.window_id)
+                                        .collect();
+                                    for wid in wids {
+                                        let _ = self.close_window(wid, dirty);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        return true;
+                    }
+                }
+                return true;
+            }
+            self.close_d1_menubar_panels(dirty);
+            return false;
+        }
+
+        if self.control_center_open {
+            let m = self.control_center_rect();
+            if m.contains_point(x, y) {
+                for idx in 0..4usize {
+                    if self.control_center_vfx_tile_rect(idx).contains_point(x, y) {
+                        let mut next = self.vfx;
+                        match idx {
+                            0 => next.animations = !next.animations,
+                            1 => next.translucency = !next.translucency,
+                            2 => next.hover_jelly = !next.hover_jelly,
+                            _ => next.ambient_shadows = !next.ambient_shadows,
+                        }
+                        self.set_visual_effects(next, dirty);
+                        dirty.mark_dirty(m);
+                        return true;
+                    }
+                }
+                if self.control_center_dnd_rect().contains_point(x, y) {
+                    self.dnd_enabled = !self.dnd_enabled;
+                    dirty.mark_dirty(m);
+                    dirty.mark_dirty(self.top_menubar_rect());
+                    return true;
+                }
+                if self.control_center_footer_btn_rect(0).contains_point(x, y) {
+                    self.close_d1_menubar_panels(dirty);
+                    let _ = self.launch_or_focus_app(SystemAppId::Settings, dirty);
+                    return true;
+                }
+                if self.control_center_footer_btn_rect(1).contains_point(x, y) {
+                    self.close_d1_menubar_panels(dirty);
+                    self.lock_screen_requested = true;
+                    return true;
+                }
+                return true;
+            }
+            self.close_d1_menubar_panels(dirty);
+            return false;
+        }
+
+        if self.notif_center_open {
+            let m = self.notif_center_rect();
+            if m.contains_point(x, y) {
+                if !self.notifications.is_empty()
+                    && self.notif_center_clear_all_rect().contains_point(x, y)
+                {
+                    self.notifications.clear();
+                    self.unread_notifications = 0;
+                    self.notif_scroll_idx = 0;
+                    dirty.mark_dirty(m);
+                    dirty.mark_dirty(self.top_menubar_rect());
+                    return true;
+                }
+                let vis_cap = self.notif_center_visible_slots();
+                for row in 0..vis_cap {
+                    let abs_idx = self.notif_scroll_idx + row;
+                    if abs_idx >= self.notifications.len() {
+                        break;
+                    }
+                    if self.notif_center_card_close_rect(row).contains_point(x, y) {
+                        self.notifications.remove(abs_idx);
+                        let max_s = self.notifications.len().saturating_sub(vis_cap.max(1));
+                        if self.notif_scroll_idx > max_s {
+                            self.notif_scroll_idx = max_s;
+                        }
+                        dirty.mark_dirty(m);
+                        return true;
+                    }
+                }
+                return true;
+            }
+            self.close_d1_menubar_panels(dirty);
+            return false;
+        }
+
+        false
+    }
+
+    fn build_app_title_menu_dropdown<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.app_title_menu_open || !self.is_top_menubar_visible() {
+            return;
+        }
+        let full_m = self.app_title_menu_dropdown_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.app_title_menu_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(220, 1000)) / 1000).max(28) as u32;
+        let anim_y = full_m.y.saturating_sub((((1000 - p).max(0) * 6) / 1000) as u32);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 10, 14, 6, RgbaColor::rgba(0x06, 0x05, 0x10, sa(165)));
+        }
+        scene.rounded_rect(
+            m,
+            10,
+            RgbaColor::rgba(0x1C, 0x1B, 0x33, self.surface_alpha(sa(242), 255)),
+        );
+        scene.rounded_border(
+            m,
+            10,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(185)),
+        );
+
+        let (items, count) = self.app_title_menu_labels();
+        let lh = line_height_for_scale(1);
+        for (idx, &lbl) in items[..count].iter().enumerate() {
+            let base_ir = self.app_title_menu_item_rect(idx);
+            let ir = Rect::new(
+                base_ir.x,
+                base_ir.y.saturating_sub(full_m.y.saturating_sub(anim_y)),
+                base_ir.w,
+                base_ir.h,
+            );
+            if ir.bottom() > m.bottom().saturating_sub(2) {
+                continue;
+            }
+            let hov = ir.contains_point(self.cursor_x, self.cursor_y);
+            if hov {
+                scene.rounded_rect(ir, 6, RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(215)));
+            }
+            let fg = if idx == 3 && !hov {
+                LiberatePalette::SOFT_CREAM
+            } else if hov {
+                LiberatePalette::SECONDARY
+            } else {
+                LiberatePalette::PURE_WHITE
+            };
+            scene.text_rgba(
+                ir.x + 12,
+                ir.y + ir.h.saturating_sub(lh) / 2,
+                1,
+                lbl,
+                RgbaColor::from_rgb(fg, alpha_scale),
+            );
+        }
+    }
+
+    fn build_control_center_panel<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.control_center_open || !self.is_top_menubar_visible() {
+            return;
+        }
+        let full_m = self.control_center_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.control_center_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(240, 1000)) / 1000).max(40) as u32;
+        let anim_y = full_m.y.saturating_sub((((1000 - p).max(0) * 6) / 1000) as u32);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 14, 16, 7, RgbaColor::rgba(0x06, 0x05, 0x10, sa(175)));
+        }
+        scene.rounded_rect(
+            m,
+            14,
+            RgbaColor::rgba(0x1B, 0x19, 0x32, self.surface_alpha(sa(242), 255)),
+        );
+        scene.rounded_border(
+            m,
+            14,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(195)),
+        );
+
+        let loc = self.locale();
+        let (hdr, t_anim, t_glass, t_jelly, t_shadow, t_dnd, b_set, b_lock) = match loc {
+            LocaleId::ZhHk => ("控制中心", "介面動畫", "毛玻璃透明", "離場果凍", "柔和陰影", "勿擾模式", "系統設定...", "鎖定螢幕"),
+            LocaleId::ZhCn => ("控制中心", "界面动画", "毛玻璃透明", "离场果冻", "柔和阴影", "勿扰模式", "系统设置...", "锁定屏幕"),
+            LocaleId::JaJp => ("コントロールセンター", "アニメーション", "すりガラス", "ゼリー効果", "シャドウ", "おやすみモード", "設定...", "画面ロック"),
+            LocaleId::KoKr => ("제어 센터", "애니메이션", "반투명 유리", "젤리 효과", "그림자", "방해 금지", "설정...", "화면 잠금"),
+            LocaleId::EnUs => ("Control Center", "Animations", "Glass Blur", "Hover Jelly", "Shadows", "Do Not Disturb", "Settings...", "Lock Screen"),
+        };
+
+        let y_shift = full_m.y.saturating_sub(anim_y);
+        scene.text_rgba(
+            m.x + 14,
+            m.y + 12,
+            1,
+            hdr,
+            RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
+        );
+
+        let tiles = [
+            (t_anim, self.vfx.animations),
+            (t_glass, self.vfx.translucency),
+            (t_jelly, self.vfx.hover_jelly),
+            (t_shadow, self.vfx.ambient_shadows),
+        ];
+        for (idx, &(lbl, on)) in tiles.iter().enumerate() {
+            let br = self.control_center_vfx_tile_rect(idx);
+            let tr = Rect::new(br.x, br.y.saturating_sub(y_shift), br.w, br.h);
+            if tr.bottom() > m.bottom().saturating_sub(6) {
+                continue;
+            }
+            let hov = tr.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                tr,
+                10,
+                RgbaColor::from_rgb(
+                    if on { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                    self.surface_alpha(sa(if hov { 228 } else if on { 205 } else { 155 }), 255),
+                ),
+            );
+            scene.rounded_border(
+                tr,
+                10,
+                1,
+                RgbaColor::from_rgb(
+                    if on || hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(if on { 215 } else { 90 }),
+                ),
+            );
+            scene.text_rgba(
+                tr.x + 10,
+                tr.y + 7,
+                1,
+                Self::truncate_desktop_label(lbl, tr.w.saturating_sub(18)),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+            let state_lbl = match (loc, on) {
+                (LocaleId::ZhHk, true) => "開啟",
+                (LocaleId::ZhHk, false) => "關閉",
+                (LocaleId::ZhCn, true) => "开启",
+                (LocaleId::ZhCn, false) => "关闭",
+                (LocaleId::JaJp, true) => "オン",
+                (LocaleId::JaJp, false) => "オフ",
+                (LocaleId::KoKr, true) => "켜짐",
+                (LocaleId::KoKr, false) => "꺼짐",
+                (LocaleId::EnUs, true) => "ON",
+                (LocaleId::EnUs, false) => "OFF",
+            };
+            scene.text_rgba(
+                tr.x + 10,
+                tr.y + 24,
+                1,
+                state_lbl,
+                RgbaColor::from_rgb(
+                    if on { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(220),
+                ),
+            );
+        }
+
+        let dnd_base = self.control_center_dnd_rect();
+        let dnd_r = Rect::new(dnd_base.x, dnd_base.y.saturating_sub(y_shift), dnd_base.w, dnd_base.h);
+        if dnd_r.bottom() <= m.bottom().saturating_sub(6) {
+            let dhov = dnd_r.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                dnd_r,
+                9,
+                RgbaColor::from_rgb(
+                    if self.dnd_enabled { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                    self.surface_alpha(sa(if dhov { 220 } else { 180 }), 255),
+                ),
+            );
+            scene.rounded_border(
+                dnd_r,
+                9,
+                1,
+                RgbaColor::from_rgb(
+                    if self.dnd_enabled || dhov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(if self.dnd_enabled { 220 } else { 85 }),
+                ),
+            );
+            scene.text_rgba(
+                dnd_r.x + 12,
+                dnd_r.y + 8,
+                1,
+                t_dnd,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+            let st = if self.dnd_enabled { "ON" } else { "OFF" };
+            let sw = measure_text_width(st, 1);
+            scene.text_rgba(
+                dnd_r.right().saturating_sub(sw + 12),
+                dnd_r.y + 8,
+                1,
+                st,
+                RgbaColor::from_rgb(
+                    if self.dnd_enabled { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    alpha_scale,
+                ),
+            );
+        }
+
+        if m.y + 186 + 16 <= m.bottom() {
+            scene.text_rgba(
+                m.x + 14,
+                m.y + 186,
+                1,
+                self.telemetry.arch_name,
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, sa(185)),
+            );
+            let tier_lbl = tr(loc, perf_tier_key(self.perf_tier));
+            let tw = measure_text_width(tier_lbl, 1);
+            let tx = m.right().saturating_sub(tw + 14).max(m.x + 88);
+            scene.text_rgba(
+                tx,
+                m.y + 186,
+                1,
+                Self::truncate_desktop_label(tier_lbl, m.right().saturating_sub(tx + 12)),
+                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, sa(210)),
+            );
+        }
+
+        for (bi, &blbl) in [b_set, b_lock].iter().enumerate() {
+            let fb = self.control_center_footer_btn_rect(bi);
+            if fb.is_empty() {
+                continue;
+            }
+            let fr = Rect::new(fb.x, fb.y.saturating_sub(y_shift), fb.w, fb.h);
+            if fr.bottom() > m.bottom().saturating_sub(4) {
+                continue;
+            }
+            let fhov = fr.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                fr,
+                8,
+                RgbaColor::from_rgb(
+                    if fhov { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                    self.surface_alpha(sa(if fhov { 225 } else { 175 }), 255),
+                ),
+            );
+            scene.rounded_border(
+                fr,
+                8,
+                1,
+                RgbaColor::from_rgb(
+                    if fhov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    sa(if fhov { 215 } else { 95 }),
+                ),
+            );
+            let lw = measure_text_width(blbl, 1);
+            scene.text_rgba(
+                fr.x + fr.w.saturating_sub(lw) / 2,
+                fr.y + 6,
+                1,
+                blbl,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+        }
+    }
+
+    fn build_notif_center_panel<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.notif_center_open || !self.is_top_menubar_visible() {
+            return;
+        }
+        let full_m = self.notif_center_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.notif_center_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(240, 1000)) / 1000).max(48) as u32;
+        let anim_y = full_m.y.saturating_sub((((1000 - p).max(0) * 6) / 1000) as u32);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 14, 16, 7, RgbaColor::rgba(0x06, 0x05, 0x10, sa(175)));
+        }
+        scene.rounded_rect(
+            m,
+            14,
+            RgbaColor::rgba(0x1B, 0x19, 0x32, self.surface_alpha(sa(242), 255)),
+        );
+        scene.rounded_border(
+            m,
+            14,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(195)),
+        );
+
+        let loc = self.locale();
+        let (hdr, clear_lbl, empty_lbl) = match loc {
+            LocaleId::ZhHk => ("通知中心", "全部清除", "目前沒有新通知"),
+            LocaleId::ZhCn => ("通知中心", "全部清除", "当前没有新通知"),
+            LocaleId::JaJp => ("通知センター", "すべて消去", "新しい通知はありません"),
+            LocaleId::KoKr => ("알림 센터", "모두 지우기", "새 알림이 없습니다"),
+            LocaleId::EnUs => ("Notifications", "Clear All", "No new notifications"),
+        };
+
+        let y_shift = full_m.y.saturating_sub(anim_y);
+        scene.text_rgba(
+            m.x + 14,
+            m.y + 12,
+            1,
+            hdr,
+            RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
+        );
+
+        if !self.notifications.is_empty() {
+            let cb = self.notif_center_clear_all_rect();
+            let cr = Rect::new(cb.x, cb.y.saturating_sub(y_shift), cb.w, cb.h);
+            let chov = cr.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                cr,
+                7,
+                RgbaColor::from_rgb(
+                    if chov { LiberatePalette::ACCENT_VIOLET } else { LiberatePalette::PRIMARY },
+                    self.surface_alpha(sa(if chov { 220 } else { 170 }), 255),
+                ),
+            );
+            let cw = measure_text_width(clear_lbl, 1);
+            scene.text_rgba(
+                cr.x + cr.w.saturating_sub(cw) / 2,
+                cr.y + 4,
+                1,
+                clear_lbl,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+        }
+
+        if self.notifications.is_empty() {
+            if m.h >= 96 {
+                let ew = measure_text_width(empty_lbl, 1);
+                scene.text_rgba(
+                    m.x + m.w.saturating_sub(ew) / 2,
+                    m.y + m.h / 2,
+                    1,
+                    empty_lbl,
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, sa(180)),
+                );
+            }
+            return;
+        }
+
+        let vis_cap = self.notif_center_visible_slots();
+        for row in 0..vis_cap {
+            let abs_idx = self.notif_scroll_idx + row;
+            let Some(item) = self.notifications.get(abs_idx) else {
+                break;
+            };
+            let cb = self.notif_center_card_rect(row);
+            if cb.is_empty() {
+                break;
+            }
+            let cr = Rect::new(cb.x, cb.y.saturating_sub(y_shift), cb.w, cb.h);
+            if cr.bottom() > m.bottom().saturating_sub(6) {
+                continue;
+            }
+            scene.rounded_rect(
+                cr,
+                10,
+                RgbaColor::rgba(0x27, 0x22, 0x48, self.surface_alpha(sa(215), 255)),
+            );
+            let accent = match item.level {
+                NotificationLevel::Alert => LiberatePalette::ALERT_CRIMSON,
+                NotificationLevel::Warning => LiberatePalette::SECONDARY,
+                NotificationLevel::Info => LiberatePalette::ACCENT_VIOLET,
+            };
+            scene.rounded_border(cr, 10, 1, RgbaColor::from_rgb(accent, sa(165)));
+            scene.rounded_rect(
+                Rect::new(cr.x + 8, cr.y + 10, 6, 6),
+                3,
+                RgbaColor::from_rgb(accent, alpha_scale),
+            );
+            scene.text_rgba(
+                cr.x + 20,
+                cr.y + 6,
+                1,
+                Self::truncate_desktop_label(&item.time_label, cr.w.saturating_sub(54)),
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, sa(185)),
+            );
+            scene.text_rgba(
+                cr.x + 10,
+                cr.y + 27,
+                1,
+                Self::truncate_desktop_label(&item.message, cr.w.saturating_sub(20)),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+            let xb = self.notif_center_card_close_rect(row);
+            let xr = Rect::new(xb.x, xb.y.saturating_sub(y_shift), xb.w, xb.h);
+            let xhov = xr.contains_point(self.cursor_x, self.cursor_y);
+            if xhov {
+                scene.rounded_rect(xr, 4, RgbaColor::from_rgb(LiberatePalette::ALERT_CRIMSON, sa(205)));
+            }
+            scene.text_rgba(
+                xr.x + 4,
+                xr.y,
+                1,
+                "x",
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
+            );
+        }
+    }
+
+    fn build_system_menu_dropdown<'a>(&'a self, scene: &mut SceneBuilder<'a>) {
+        if !self.system_menu_open || !self.is_top_menubar_visible() {
+            return;
+        }
+        let full_m = self.system_menu_dropdown_rect();
+        if full_m.is_empty() {
+            return;
+        }
+        let p = self.system_menu_spring.position_px().clamp(0, 1000);
+        let alpha_scale = ((p * 255) / 1000).clamp(40, 255) as u8;
+        let sa = |a: u8| -> u8 { (((a as u32) * (alpha_scale as u32) + 127) / 255) as u8 };
+        let anim_h = (((full_m.h as i32) * p.clamp(220, 1000)) / 1000).max(28) as u32;
+        let anim_y = full_m.y.saturating_sub((((1000 - p).max(0) * 6) / 1000) as u32);
+        let m = Rect::new(full_m.x, anim_y, full_m.w, anim_h);
+
+        let (l0, l1, l2, l3, l4, l5, l6, _) = self.system_menu_labels();
+        let items = [l0, l1, l2, l3, l4, l5, l6];
+
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(m, 10, 14, 6, RgbaColor::rgba(0x06, 0x05, 0x10, sa(165)));
+        }
+        scene.rounded_rect(
+            m,
+            10,
+            RgbaColor::rgba(0x1C, 0x1B, 0x33, self.surface_alpha(sa(242), 255)),
+        );
+        scene.rounded_border(
+            m,
+            10,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(175)),
+        );
+
+        for sep_y in [38u32, 102u32, 166u32] {
+            if m.y + sep_y < m.bottom().saturating_sub(2) {
+                scene.alpha_rect(
+                    Rect::new(m.x + 12, m.y + sep_y, m.w.saturating_sub(24), 1),
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, sa(42)),
+                );
+            }
+        }
+
+        let lh = line_height_for_scale(1);
+        for (idx, &label) in items.iter().enumerate() {
+            let base_ir = self.system_menu_item_rect(idx);
+            let ir = Rect::new(base_ir.x, base_ir.y.saturating_sub(full_m.y.saturating_sub(anim_y)), base_ir.w, base_ir.h);
+            if ir.bottom() > m.bottom().saturating_sub(2) {
+                continue;
+            }
+            let hovered = ir.contains_point(self.cursor_x, self.cursor_y);
+            if hovered {
+                scene.rounded_rect(
+                    ir,
+                    6,
+                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, sa(215)),
                 );
             }
             let fg = if (idx == 4 || idx == 6) && !hovered {
@@ -8912,7 +14627,7 @@ impl LiberateDesktopShell {
                 continue;
             }
             let active = ime == self.input_method;
-            let hovered = base_ir.contains_point(self.cursor_x, self.cursor_y);
+            let hovered = ir.contains_point(self.cursor_x, self.cursor_y);
             if hovered || active {
                 scene.rounded_rect(
                     ir,
@@ -9030,14 +14745,23 @@ impl LiberateDesktopShell {
             RgbaColor::rgba(0xFF, 0xFF, 0xFF, 255),
         );
 
-        let sub1 = "Liberate 0.1  |  LB Kernel";
+        let sub1 = "Liberate v0.1.27";
+        let sub_kern = "Kernel: LB Kernel v0.1.27";
         let sub1_w = measure_text_width(sub1, 1);
         scene.text_rgba(
             d.x + d.w.saturating_sub(sub1_w) / 2,
-            d.y + 116,
+            d.y + 112,
             1,
             sub1,
             RgbaColor::from_rgb(LiberatePalette::SECONDARY, 255),
+        );
+        let sub_kern_w = measure_text_width(sub_kern, 1);
+        scene.text_rgba(
+            d.x + d.w.saturating_sub(sub_kern_w) / 2,
+            d.y + 130,
+            1,
+            sub_kern,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
         );
 
         let gpu_line = if self.gpu_active {
@@ -9048,7 +14772,7 @@ impl LiberateDesktopShell {
         let gw = measure_text_width(gpu_line, 1);
         scene.text_rgba(
             d.x + d.w.saturating_sub(gw) / 2,
-            d.y + 140,
+            d.y + 150,
             1,
             gpu_line,
             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
@@ -9058,7 +14782,7 @@ impl LiberateDesktopShell {
         let cw = measure_text_width(copy, 1);
         scene.text_rgba(
             d.x + d.w.saturating_sub(cw) / 2,
-            d.y + 166,
+            d.y + 172,
             1,
             copy,
             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 175),
@@ -9112,23 +14836,50 @@ impl LiberateDesktopShell {
         let right_tray_left = ime_r.x.saturating_sub(106);
 
         let logo_btn = self.menubar_liberate_logo_rect();
-        if self.system_menu_open || logo_btn.contains_point(self.cursor_x, self.cursor_y) {
-            scene.rounded_rect(
+        let logo_jp = if self.vfx.hover_jelly {
+            self.jelly.dyn_params(DynJellyKey::MenuBarLogo)
+        } else {
+            JellyParams::IDENTITY
+        };
+        if self.system_menu_open
+            || logo_jp.scale_permille > 1004
+            || logo_btn.contains_point(self.cursor_x, self.cursor_y)
+        {
+            scene.jelly_rounded_rect(
                 logo_btn,
                 6,
                 RgbaColor::from_rgb(
                     LiberatePalette::ACCENT_VIOLET,
                     if self.system_menu_open { 210 } else { 115 },
                 ),
+                logo_jp,
             );
         }
+        let (lox, loy) = logo_jp.content_offset();
         scene.liberate_logo(
-            Rect::new(bar.x + 12, bar.y + bar.h.saturating_sub(15) / 2, 17, 15),
+            Rect::new(
+                ((bar.x + 12) as i32 + lox).max(0) as u32,
+                ((bar.y + bar.h.saturating_sub(15) / 2) as i32 + loy).max(0) as u32,
+                17,
+                15,
+            ),
             RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
         );
 
         let mut mx = bar.x + 38;
         let ctx_title = self.active_menubar_title();
+        let title_r = self.menubar_app_title_rect();
+        let title_hov = !title_r.is_empty() && title_r.contains_point(self.cursor_x, self.cursor_y);
+        if self.app_title_menu_open || title_hov {
+            scene.rounded_rect(
+                title_r,
+                6,
+                RgbaColor::from_rgb(
+                    LiberatePalette::ACCENT_VIOLET,
+                    if self.app_title_menu_open { 215 } else { 115 },
+                ),
+            );
+        }
         scene.text(mx, ty, 1, ctx_title, LiberatePalette::PURE_WHITE);
         mx += measure_text_width(ctx_title, 1) + 12;
 
@@ -9191,52 +14942,240 @@ impl LiberateDesktopShell {
             );
         }
 
+        let clk_r = self.menubar_clock_rect();
+        let clk_hov = !clk_r.is_empty() && clk_r.contains_point(self.cursor_x, self.cursor_y);
+        if self.notif_center_open || clk_hov {
+            scene.rounded_rect(
+                clk_r,
+                6,
+                RgbaColor::from_rgb(
+                    LiberatePalette::ACCENT_VIOLET,
+                    if self.notif_center_open { 210 } else { 110 },
+                ),
+            );
+        }
         scene.text(clock_x, ty, 1, clock_str, LiberatePalette::PURE_WHITE);
+        if self.unread_notifications > 0 && self.settings_hub.notif_app_badges {
+            let dot_col = if self.is_effective_dnd_active() {
+                LiberatePalette::SURFACE_MIST
+            } else {
+                LiberatePalette::SECONDARY
+            };
+            scene.rounded_rect(
+                Rect::new(clk_r.right().saturating_sub(7), clk_r.y + 3, 5, 5),
+                3,
+                RgbaColor::from_rgb(dot_col, 245),
+            );
+        }
 
-        let ime_jp = self.jelly_params(JellyBtnId::MenuBarIme);
-        let ime_hov = ime_jp.scale_permille > 1005;
-        scene.jelly_rounded_rect(
-            ime_r,
-            6,
-            RgbaColor::rgba(
-                if ime_hov { 0x48 } else { 0x32 },
-                if ime_hov { 0x41 } else { 0x30 },
-                if ime_hov { 0x78 } else { 0x54 },
-                self.surface_alpha(if ime_hov { 236 } else { 210 }, 255),
-            ),
-            ime_jp,
-        );
-        scene.jelly_rounded_border(
-            ime_r,
-            6,
-            1,
-            RgbaColor::from_rgb(
-                if ime_hov {
+        if !ime_r.is_empty() {
+            let ime_jp = self.jelly_params(JellyBtnId::MenuBarIme);
+            let ime_hov = ime_jp.scale_permille > 1005;
+            scene.jelly_rounded_rect(
+                ime_r,
+                6,
+                RgbaColor::rgba(
+                    if ime_hov { 0x48 } else { 0x32 },
+                    if ime_hov { 0x41 } else { 0x30 },
+                    if ime_hov { 0x78 } else { 0x54 },
+                    self.surface_alpha(if ime_hov { 236 } else { 210 }, 255),
+                ),
+                ime_jp,
+            );
+            scene.jelly_rounded_border(
+                ime_r,
+                6,
+                1,
+                RgbaColor::from_rgb(
+                    if ime_hov {
+                        LiberatePalette::SECONDARY
+                    } else {
+                        LiberatePalette::SURFACE_MIST
+                    },
+                    if ime_hov { 210 } else { 115 },
+                ),
+                ime_jp,
+            );
+            let ibadge = self.input_method.menubar_badge();
+            let ib_w = measure_text_width(ibadge, 1);
+            let (iox, ioy) = ime_jp.content_offset();
+            scene.text(
+                ((ime_r.x + (ime_r.w.saturating_sub(ib_w)) / 2) as i32 + iox).max(0) as u32,
+                (ty as i32 + ioy).max(0) as u32,
+                1,
+                ibadge,
+                LiberatePalette::PURE_WHITE,
+            );
+        }
+
+        let icon_y = bar.y + (bar.h - 15) / 2;
+        let cc_r = self.menubar_control_center_rect();
+        if !cc_r.is_empty() {
+            let cc_hov = cc_r.contains_point(self.cursor_x, self.cursor_y);
+            if self.control_center_open || cc_hov {
+                scene.rounded_rect(
+                    cc_r,
+                    6,
+                    RgbaColor::from_rgb(
+                        LiberatePalette::ACCENT_VIOLET,
+                        if self.control_center_open { 215 } else { 110 },
+                    ),
+                );
+            }
+            let cc_ic_col = RgbaColor::from_rgb(
+                if self.control_center_open || cc_hov {
                     LiberatePalette::SECONDARY
                 } else {
                     LiberatePalette::SURFACE_MIST
                 },
-                if ime_hov { 210 } else { 115 },
-            ),
-            ime_jp,
+                240,
+            );
+            let vol_on = !self.settings_hub.sound_muted && self.settings_hub.sound_volume_idx > 0;
+            let net_on = self.settings_hub.wifi_enabled || self.settings_hub.ppp_connected;
+            let vol_col = if vol_on {
+                cc_ic_col
+            } else {
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 95)
+            };
+            let wifi_col = if net_on {
+                cc_ic_col
+            } else {
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 95)
+            };
+            scene.icon(cc_r.right().saturating_sub(18), icon_y, 15, UiIconKind::ControlSliders, cc_ic_col);
+            scene.icon(cc_r.right().saturating_sub(40), icon_y, 15, UiIconKind::VolumeWave, vol_col);
+            scene.icon(cc_r.right().saturating_sub(62), icon_y, 15, UiIconKind::WifiSignal, wifi_col);
+        }
+        let ic_color = RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235);
+        let ms_r = self.menubar_search_rect();
+        let ms_active = self.search_focus == SearchFocus::MenuBar;
+        let ms_hov = !ms_r.is_empty() && ms_r.contains_point(self.cursor_x, self.cursor_y);
+        if ms_active || ms_hov {
+            scene.rounded_rect(
+                ms_r,
+                6,
+                RgbaColor::from_rgb(
+                    LiberatePalette::ACCENT_VIOLET,
+                    if ms_active { 215 } else { 110 },
+                ),
+            );
+        }
+        scene.icon(
+            ms_r.x.saturating_add(5),
+            icon_y,
+            15,
+            UiIconKind::SearchGlass,
+            if ms_active || ms_hov {
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, 245)
+            } else {
+                ic_color
+            },
         );
-        let ibadge = self.input_method.menubar_badge();
-        let ib_w = measure_text_width(ibadge, 1);
-        let (iox, ioy) = ime_jp.content_offset();
-        scene.text(
-            ((ime_r.x + (ime_r.w.saturating_sub(ib_w)) / 2) as i32 + iox).max(0) as u32,
-            (ty as i32 + ioy).max(0) as u32,
+    }
+
+    fn truncate_desktop_label(text: &str, max_px: u32) -> &str {
+        if measure_text_width(text, 1) <= max_px {
+            return text;
+        }
+        let mut best = 0usize;
+        for (byte_i, ch) in text.char_indices() {
+            let end = byte_i + ch.len_utf8();
+            if measure_text_width(&text[..end], 1) > max_px {
+                break;
+            }
+            best = end;
+        }
+        if best == 0 { text } else { &text[..best] }
+    }
+
+    fn draw_single_desktop_vfs_icon<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        wx: u32,
+        wy: u32,
+        wh: u32,
+        vidx: usize,
+    ) {
+        let Some(ent) = self.desktop_vfs_entries.get(vidx) else {
+            return;
+        };
+        let sq = self.desktop_vfs_icon_rect(vidx);
+        if sq.is_empty() || sq.bottom() + 22 >= wy + wh {
+            return;
+        }
+        let is_selected = self.selected_desktop_vfs_idx == Some(vidx);
+        if is_selected {
+            let sel_box = Rect::new(sq.x.saturating_sub(14), sq.y.saturating_sub(6), sq.w + 28, sq.h + 32);
+            scene.rounded_rect(
+                sel_box,
+                10,
+                RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, self.surface_alpha(96, 255)),
+            );
+            scene.rounded_border(
+                sel_box,
+                10,
+                1,
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, 175),
+            );
+        }
+
+        let is_dir = ent.kind == VfsEntryKind::Dir;
+        let tint = if is_dir {
+            LiberatePalette::ACCENT_VIOLET
+        } else {
+            LiberatePalette::WARM_EARTH
+        };
+        if self.vfx.ambient_shadows {
+            scene.drop_shadow(sq, 12, 8, 3, RgbaColor::rgba(0x09, 0x08, 0x14, 96));
+        }
+        let d_jp = self.desktop_vfs_jelly_params(vidx);
+        let d_hov = is_selected || d_jp.scale_permille > 1008;
+        scene.jelly_rounded_gradient(
+            sq,
+            12,
+            tint.lerp(LiberatePalette::PURE_WHITE, if d_hov { 64 } else { 36 }),
+            tint,
+            self.surface_alpha(if d_hov { 248 } else { 232 }, 255),
+            d_jp,
+        );
+        scene.jelly_rounded_border(
+            sq,
+            12,
             1,
-            ibadge,
-            LiberatePalette::PURE_WHITE,
+            RgbaColor::from_rgb(
+                if d_hov {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::PURE_WHITE
+                },
+                if d_hov { 195 } else { 76 },
+            ),
+            d_jp,
+        );
+        let icon_kind = if is_dir {
+            SystemAppId::Files.icon_kind()
+        } else {
+            UiIconKind::DocumentText
+        };
+        let (gix, giy, gisz) = d_jp.transform_icon(sq.x + 13, sq.y + 13, 22);
+        scene.icon(
+            gix,
+            giy,
+            gisz,
+            icon_kind,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
         );
 
-        let icon_y = bar.y + (bar.h - 15) / 2;
-        let ic_color = RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235);
-        scene.icon(ime_r.x.saturating_sub(24), icon_y, 15, UiIconKind::ControlSliders, ic_color);
-        scene.icon(ime_r.x.saturating_sub(46), icon_y, 15, UiIconKind::VolumeWave, ic_color);
-        scene.icon(ime_r.x.saturating_sub(68), icon_y, 15, UiIconKind::WifiSignal, ic_color);
-        scene.icon(ime_r.x.saturating_sub(90), icon_y, 15, UiIconKind::SearchGlass, ic_color);
+        let label = Self::truncate_desktop_label(ent.name_str(), Self::DESKTOP_ICON_CELL_W.saturating_sub(8));
+        let lw = measure_text_width(label, 1);
+        let lx = (sq.x + sq.w / 2).saturating_sub(lw / 2).max(wx + 6);
+        scene.text_rgba(
+            lx,
+            sq.bottom() + 4,
+            1,
+            label,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
     }
 
     fn draw_single_desktop_icon<'a>(
@@ -9285,9 +15224,7 @@ impl LiberateDesktopShell {
         let d_jp = if is_dragging_ghost {
             JellyParams::IDENTITY
         } else {
-            JellyBtnId::desktop_icon(idx)
-                .map(|id| self.jelly_params(id))
-                .unwrap_or(JellyParams::IDENTITY)
+            self.desktop_icon_jelly_params(idx)
         };
         let d_hov = is_dragging_ghost || is_selected || d_jp.scale_permille > 1008;
         let alpha_mul = if is_dragging_ghost { 210 } else { 255 };
@@ -9350,7 +15287,7 @@ impl LiberateDesktopShell {
         let dragging_idx = self.dragging_icon.and_then(|d| if d.moved { Some(d.app_idx) } else { None });
 
         if let Some(drag) = self.dragging_icon {
-            if drag.moved {
+            if drag.moved && self.settings_hub.desktop_show_system_icons {
                 let (tc, tr_row) = self.snap_point_to_desktop_grid(drag.cur_x + 24, drag.cur_y + 24);
                 let snap_sq = self.desktop_slot_rect(tc, tr_row);
                 let preview = Rect::new(
@@ -9386,7 +15323,7 @@ impl LiberateDesktopShell {
             let Some(win) = self.windows.get(slot) else {
                 continue;
             };
-            if !win.open || win.minimized {
+            if !win.open || win.minimized || win.workspace_idx != self.active_workspace_idx {
                 continue;
             }
             let r = win.current_display_rect();
@@ -9464,13 +15401,46 @@ impl LiberateDesktopShell {
                     break;
                 }
             }
-            if !icon_vis.is_empty() {
+            if self.settings_hub.desktop_show_system_icons && !icon_vis.is_empty() {
                 self.draw_single_desktop_icon(scene, wx, wy, wh, idx, false);
             }
         }
-        if let Some(d_idx) = dragging_idx {
-            self.draw_single_desktop_icon(scene, wx, wy, wh, d_idx, true);
+        for vidx in 0..self.desktop_vfs_entries.len() {
+            let slot_sq = self.desktop_vfs_icon_rect(vidx);
+            if slot_sq.is_empty() {
+                continue;
+            }
+            let icon_bounds = Rect::new(
+                slot_sq.x.saturating_sub(14),
+                slot_sq.y.saturating_sub(6),
+                slot_sq.w + 28,
+                slot_sq.h + 36,
+            );
+            if let Some(vp) = vp_cull {
+                if icon_bounds.intersect(vp).is_empty() {
+                    continue;
+                }
+            }
+            let mut icon_vis = VisibleRegion::from_rect(icon_bounds);
+            for &occ in &occluders {
+                let bb = icon_vis.bounding_box();
+                if bb.intersect(occ) == bb || icon_vis.rects().len() <= 16 {
+                    icon_vis.subtract(occ);
+                }
+                if icon_vis.is_empty() {
+                    break;
+                }
+            }
+            if self.settings_hub.desktop_show_system_icons && !icon_vis.is_empty() {
+                self.draw_single_desktop_vfs_icon(scene, wx, wy, wh, vidx);
+            }
         }
+        if self.settings_hub.desktop_show_system_icons {
+            if let Some(d_idx) = dragging_idx {
+                self.draw_single_desktop_icon(scene, wx, wy, wh, d_idx, true);
+            }
+        }
+        self.build_pinned_desktop_widgets(scene, vp_cull, &occluders);
 
         // 按由底至頂（Back-to-Front）順序僅渲染未被完全遮掩之視窗及其可見裁剪區
         let many_visible_qos = visible_plan.len() > 8 || !self.vfx.translucency;
@@ -9493,6 +15463,40 @@ impl LiberateDesktopShell {
                 win.instance_slot,
                 many_visible_qos,
             );
+            let active_rz_edges = self
+                .resizing_win
+                .filter(|rz| rz.window_id == win.window_id)
+                .map(|rz| rz.edges)
+                .or_else(|| {
+                    self.hover_resize_win
+                        .filter(|&(wid, _)| wid == win.window_id)
+                        .map(|(_, e)| e)
+                })
+                .unwrap_or(0);
+            if active_rz_edges != 0 && !win.maximized && r.w >= 40 && r.h >= 40 {
+                let rz_alpha: u8 = if self.resizing_win.is_some() { 230 } else { 155 };
+                let rz_col = RgbaColor::from_rgb(LiberatePalette::SECONDARY, rz_alpha);
+                if (active_rz_edges & RESIZE_EDGE_LEFT) != 0 {
+                    scene.rounded_rect(Rect::new(r.x, r.y + 8, 2, r.h.saturating_sub(16)), 1, rz_col);
+                }
+                if (active_rz_edges & RESIZE_EDGE_RIGHT) != 0 {
+                    scene.rounded_rect(
+                        Rect::new(r.right().saturating_sub(2), r.y + 8, 2, r.h.saturating_sub(16)),
+                        1,
+                        rz_col,
+                    );
+                }
+                if (active_rz_edges & RESIZE_EDGE_TOP) != 0 {
+                    scene.rounded_rect(Rect::new(r.x + 8, r.y, r.w.saturating_sub(16), 2), 1, rz_col);
+                }
+                if (active_rz_edges & RESIZE_EDGE_BOTTOM) != 0 {
+                    scene.rounded_rect(
+                        Rect::new(r.x + 8, r.bottom().saturating_sub(2), r.w.saturating_sub(16), 2),
+                        1,
+                        rz_col,
+                    );
+                }
+            }
         }
         scene.clear_clip();
 
@@ -9723,8 +15727,24 @@ impl LiberateDesktopShell {
                         let pane_dy: i32 = lerp_i32_q16(14 * (self.settings_pane_dir as i32), 0, ease_pt);
                         let pane_a: u8 = (((body_a as u32) * (lerp_i32_q16(155, 255, ease_pt).clamp(120, 255) as u32) + 127) / 255) as u8;
                         let pa = |a: u8| -> u8 { (((a as u32) * (pane_a as u32) + 127) / 255) as u8 };
-                        let shift_y = |y: u32| -> u32 { ((y as i32) + pane_dy).max((r.y + 42) as i32) as u32 };
-                        let shift_rect = |rc: Rect| -> Rect { Rect::new(rc.x, shift_y(rc.y), rc.w, rc.h) };
+                        let max_scroll = self.settings_max_scroll_for(r);
+                        let eff_scroll = self.settings_scroll_y.min(max_scroll);
+                        let scroll_i = eff_scroll as i32;
+                        let header_y = |y: u32| -> u32 { ((y as i32) + pane_dy).max((r.y + 42) as i32) as u32 };
+                        let shift_y = |y: u32| -> u32 { ((y as i32) + pane_dy - scroll_i).max(0) as u32 };
+                        let shift_rect = |rc: Rect| -> Rect {
+                            let sy = (rc.y as i32) + pane_dy - scroll_i;
+                            if sy >= 0 {
+                                Rect::new(rc.x, sy as u32, rc.w, rc.h)
+                            } else {
+                                let cut = (-sy) as u32;
+                                if cut >= rc.h {
+                                    Rect::EMPTY
+                                } else {
+                                    Rect::new(rc.x, 0, rc.w, rc.h - cut)
+                                }
+                            }
+                        };
 
                         // 左側深紫毛玻璃分類導覽欄底板與細分隔線
                         scene.alpha_rect(
@@ -9736,79 +15756,50 @@ impl LiberateDesktopShell {
                             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(54)),
                         );
 
-                        // 左側阻尼彈簧滑動高亮膠囊與指示條（非線性滑動）
-                        let nav_pill_y = ((r.y + 52) as i32 + self.settings_nav_spring.position_px())
-                            .clamp((r.y + 44) as i32, r.bottom().saturating_sub(36) as i32) as u32;
-                        let nav_pill = Rect::new(r.x + 10, nav_pill_y, side_w.saturating_sub(20), 32);
-                        if nav_pill.bottom() + 4 < r.bottom() {
-                            scene.rounded_rect(
-                                nav_pill,
-                                8,
-                                RgbaColor::from_rgb(
-                                    LiberatePalette::ACCENT_VIOLET,
-                                    self.surface_alpha(212, body_a),
-                                ),
-                            );
-                            scene.rounded_border(
-                                nav_pill,
-                                8,
-                                1,
-                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(215)),
-                            );
-                            scene.rounded_rect(
-                                Rect::new(nav_pill.x + 3, nav_pill.y + 7, 3, nav_pill.h.saturating_sub(14)),
-                                2,
-                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
-                            );
-                        }
+                        let hub_ctx = settings_hub::SettingsRenderCtx {
+                            loc,
+                            dev_mode: self.is_developer_mode_enabled(),
+                            theme: &self.personalization_theme,
+                            vfx: self.vfx,
+                            a11y: &self.a11y,
+                            taskbar_search_visible: self.taskbar_search_visible,
+                            clock_24h: self.clock_use_24h(),
+                            clock_show_seconds: self.clock_show_seconds(),
+                            dnd_enabled: self.dnd_enabled,
+                            slide_curtain_enabled: self.lock_power.slide_curtain_enabled,
+                            current_ime_name: self.input_method.display_name(),
+                            surface_w: self.surface.width,
+                            surface_h: self.surface.height,
+                            cursor_x: if is_focused { self.cursor_x } else { -1 },
+                            cursor_y: if is_focused { self.cursor_y } else { -1 },
+                        };
+                        self.settings_hub.render_header_search_and_sidebar(
+                            scene, r, side_w, cx, cw, &hub_ctx,
+                        );
 
-                        let vis_cats = &SettingsCategory::ALL[..self.visible_settings_category_count()];
-                        for (ci, &cat) in vis_cats.iter().enumerate() {
-                            let nr = Self::settings_nav_item_rect_for(r, ci);
-                            if nr.bottom() + 6 >= r.bottom() {
-                                break;
-                            }
-                            let active = self.settings_category == cat;
-                            let hov = is_focused && nr.contains_point(self.cursor_x, self.cursor_y);
-                            if hov && !active {
-                                scene.rounded_rect(
-                                    nr,
-                                    8,
-                                    RgbaColor::from_rgb(
-                                        LiberatePalette::PRIMARY,
-                                        self.surface_alpha(115, body_a),
-                                    ),
-                                );
-                            }
-                            scene.text_rgba(
-                                nr.x + 14,
-                                nr.y + 7,
-                                1,
-                                Self::settings_nav_label(loc, cat),
-                                RgbaColor::from_rgb(
-                                    if active {
-                                        LiberatePalette::PURE_WHITE
-                                    } else {
-                                        LiberatePalette::SURFACE_MIST
-                                    },
-                                    body_a,
-                                ),
-                            );
-                        }
-
-                        // 右側面板標題列（帶非線性進場位移與淡入）
+                        // 右側面板固定標題列（預留右上角設定搜尋框寬度，不重疊）
+                        let sr_hdr = settings_hub::SettingsHubState::header_search_rect(cx, cw, r.y);
+                        let title_max_w = if sr_hdr.is_empty() {
+                            cw
+                        } else {
+                            sr_hdr.x.saturating_sub(cx + 10).max(48)
+                        };
                         scene.text_rgba(
                             cx,
-                            shift_y(r.y + 50),
+                            header_y(r.y + 50),
                             1,
-                            Self::settings_nav_label(loc, self.settings_category),
+                            settings_hub::clip_str_to_px(self.settings_hub.active_tab.label(loc), title_max_w),
                             RgbaColor::from_rgb(LiberatePalette::SECONDARY, pane_a),
                         );
                         scene.alpha_rect(
-                            Rect::new(cx, shift_y(r.y + 72), cw, 1),
+                            Rect::new(cx, header_y(r.y + 72), cw, 1),
                             RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, pa(48)),
                         );
 
+                        let pane_clip = Self::settings_pane_clip_rect_for(r);
+                        let saved_settings_clip = scene.intersect_clip_rect(pane_clip);
+
+                        if !self.settings_hub.render_pane(scene, r, cx, cw, eff_scroll, &hub_ctx) {
                         match self.settings_category {
                             SettingsCategory::LanguageRegion => {
                                 let dd_none = self.settings_dropdown == SettingsDropdown::None;
@@ -10218,8 +16209,8 @@ impl LiberateDesktopShell {
                                 scene.text_rgba(cx, shift_y(r.y + 176), 1, lbl_tz, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, pane_a));
                                 for (ti, &tz_min) in SETTINGS_TZ_OFFSETS.iter().enumerate() {
                                     let tr_r = shift_rect(Self::settings_tz_item_rect_for(r, ti));
-                                    if tr_r.bottom() + 6 >= r.bottom() {
-                                        break;
+                                    if tr_r.is_empty() || tr_r.y >= r.bottom().saturating_sub(4) {
+                                        continue;
                                     }
                                     let is_cur = self.tz_offset_minutes() == tz_min;
                                     let hov = is_focused && tr_r.contains_point(self.cursor_x, self.cursor_y);
@@ -10268,7 +16259,7 @@ impl LiberateDesktopShell {
                                 ];
                                 for (vi, &(vk, enabled)) in vfx_items.iter().enumerate() {
                                     let tr_btn = shift_rect(Self::settings_vfx_toggle_rect_for(r, vi));
-                                    if tr_btn.bottom() + 6 >= r.bottom() {
+                                    if tr_btn.is_empty() || tr_btn.y >= r.bottom().saturating_sub(4) {
                                         continue;
                                     }
                                     let vjp = JellyBtnId::settings_vfx_toggle(vi)
@@ -10316,8 +16307,9 @@ impl LiberateDesktopShell {
                             SettingsCategory::SystemStorage => {
                                 let (lbl_os, lbl_arch, lbl_fw, lbl_iommu) = Self::settings_sysinfo_labels(loc);
                                 let arch_desc = Self::settings_arch_description(loc, self.telemetry.arch_name);
-                                let info_rows: [(&str, &str); 4] = [
-                                    (lbl_os, "Liberate 0.1 (LB Kernel)"),
+                                let info_rows: [(&str, &str); 5] = [
+                                    (lbl_os, "Liberate v0.1.27"),
+                                    ("Kernel", "LB Kernel v0.1.27"),
                                     (lbl_arch, arch_desc),
                                     (lbl_fw, self.telemetry.firmware_name),
                                     (lbl_iommu, self.telemetry.iommu_mode_name),
@@ -10377,25 +16369,133 @@ impl LiberateDesktopShell {
                                     }
                                     cur_y = cur_y.saturating_add(card_h + 8);
                                 }
+                                let sec_hdr = match loc {
+                                    LocaleId::ZhHk => "可移除儲存裝置 (/Volumes · Win32 A:/B:/D:/E:)",
+                                    LocaleId::ZhCn => "可移动存储设备 (/Volumes · Win32 A:/B:/D:/E:)",
+                                    LocaleId::JaJp => "リムーバブルメディア (/Volumes · A:/B:/D:/E:)",
+                                    LocaleId::KoKr => "이동식 저장장치 (/Volumes · A:/B:/D:/E:)",
+                                    LocaleId::EnUs => "Removable Storage (/Volumes · Win32 A:/B:/D:/E:)",
+                                };
+                                let hdr_ry = shift_y(cur_y + 4);
+                                if hdr_ry + 18 < r.bottom() {
+                                    scene.text_rgba(
+                                        cx,
+                                        hdr_ry,
+                                        1,
+                                        settings_hub::clip_str_to_px(sec_hdr, cw),
+                                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, pane_a),
+                                    );
+                                }
+                                let ej_lbl = match loc {
+                                    LocaleId::ZhHk => "退出",
+                                    LocaleId::ZhCn => "弹出",
+                                    LocaleId::JaJp => "取出",
+                                    LocaleId::KoKr => "제거",
+                                    LocaleId::EnUs => "Eject",
+                                };
+                                let base_rem_y = cur_y + 24;
+                                for (si, rv) in self.removable_views.iter().enumerate() {
+                                    let unscrolled_card = Rect::new(cx, base_rem_y + (si as u32) * 38, cw, 34);
+                                    let card = shift_rect(unscrolled_card);
+                                    if card.h < 20 || card.y >= r.bottom().saturating_sub(4) {
+                                        continue;
+                                    }
+                                    scene.rounded_rect(
+                                        card,
+                                        8,
+                                        RgbaColor::rgba(0x22, 0x1D, 0x42, self.surface_alpha(196, pane_a)),
+                                    );
+                                    scene.rounded_border(
+                                        card,
+                                        8,
+                                        1,
+                                        RgbaColor::from_rgb(
+                                            if rv.mounted { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                                            pa(if rv.mounted { 140 } else { 40 }),
+                                        ),
+                                    );
+                                    let max_tw = if rv.mounted { cw.saturating_sub(86) } else { cw.saturating_sub(24) };
+                                    scene.text_rgba(
+                                        card.x + 12,
+                                        card.y + 9,
+                                        1,
+                                        settings_hub::clip_str_to_px(rv.display_title_str(), max_tw),
+                                        RgbaColor::from_rgb(
+                                            if rv.mounted { LiberatePalette::PURE_WHITE } else { LiberatePalette::SURFACE_MIST },
+                                            pane_a,
+                                        ),
+                                    );
+                                    if rv.mounted {
+                                        let eb = shift_rect(self.settings_storage_eject_rect_for(r, si));
+                                        if eb.h >= 16 {
+                                            scene.rounded_rect(
+                                                eb,
+                                                7,
+                                                RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, self.surface_alpha(225, pane_a)),
+                                            );
+                                            scene.rounded_border(
+                                                eb,
+                                                7,
+                                                1,
+                                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, pa(220)),
+                                            );
+                                            let ew = measure_text_width(ej_lbl, 1);
+                                            scene.text_rgba(
+                                                eb.x + eb.w.saturating_sub(ew) / 2,
+                                                eb.y + 4,
+                                                1,
+                                                ej_lbl,
+                                                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, pane_a),
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             SettingsCategory::AccountsIdentity => {
                                 let (cx, cw) = Self::settings_content_bounds_for(r);
+                                let sec_sc = eff_scroll.min(r.y);
+                                let sr = Rect::new(r.x, r.y - sec_sc, r.w, r.h.saturating_add(sec_sc));
                                 self.security_ui.render_settings_accounts_pane(
-                                    scene, loc, r, cx, cw, pane_a,
+                                    scene, loc, sr, cx, cw, pane_a,
                                 );
                             }
                             SettingsCategory::PrivacyPermissions => {
                                 let (cx, cw) = Self::settings_content_bounds_for(r);
+                                let sec_sc = eff_scroll.min(r.y);
+                                let sr = Rect::new(r.x, r.y - sec_sc, r.w, r.h.saturating_add(sec_sc));
                                 self.security_ui.render_settings_privacy_pane(
-                                    scene, loc, r, cx, cw, pane_a,
+                                    scene, loc, sr, cx, cw, pane_a,
                                 );
                             }
                             SettingsCategory::DeveloperMode => {
                                 let (cx, cw) = Self::settings_content_bounds_for(r);
+                                let sec_sc = eff_scroll.min(r.y);
+                                let sr = Rect::new(r.x, r.y - sec_sc, r.w, r.h.saturating_add(sec_sc));
                                 self.security_ui.render_settings_developer_pane(
-                                    scene, loc, r, cx, cw, pane_a,
+                                    scene, loc, sr, cx, cw, pane_a,
                                 );
                             }
+                        }
+                        }
+
+                        scene.restore_clip(saved_settings_clip);
+                        if max_scroll > 0 && pane_clip.h >= 32 {
+                            let track_x = r.right().saturating_sub(8);
+                            let track_r = Rect::new(track_x, pane_clip.y + 4, 4, pane_clip.h.saturating_sub(8));
+                            scene.rounded_rect(
+                                track_r,
+                                2,
+                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(36)),
+                            );
+                            let total_h = self.active_settings_content_height().max(1);
+                            let thumb_h = ((track_r.h * pane_clip.h) / total_h).clamp(24, track_r.h);
+                            let travel = track_r.h.saturating_sub(thumb_h);
+                            let thumb_y = track_r.y + (travel * eff_scroll) / max_scroll.max(1);
+                            scene.rounded_rect(
+                                Rect::new(track_x, thumb_y, 4, thumb_h),
+                                2,
+                                RgbaColor::from_rgb(LiberatePalette::SECONDARY, ba(175)),
+                            );
                         }
                     }
                     SystemAppId::Files => {
@@ -10410,6 +16510,7 @@ impl LiberateDesktopShell {
                             selected_idx: finst.selected_idx,
                             preview_text: finst.preview_str(),
                             view_mode: finst.view_mode,
+                            scroll_offset: finst.scroll_row,
                         };
                         render_explorer(
                             scene,
@@ -10759,7 +16860,9 @@ impl LiberateDesktopShell {
                             let max_rows = (body_box.h.saturating_sub(16) / row_step).max(1) as usize;
                             let text_x = body_box.x + gutter_w + 10;
                             let max_text_w = body_box.w.saturating_sub(gutter_w + 20);
-                            let content = self.viewers[instance_slot.min(self.viewers.len() - 1)].content_str();
+                            let vinst = &self.viewers[instance_slot.min(self.viewers.len() - 1)];
+                            let content = vinst.content_str();
+                            let scroll_row = vinst.scroll_row;
 
                             const LINE_NUMS: [&str; 24] = [
                                 " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8", " 9", "10", "11", "12",
@@ -10767,6 +16870,7 @@ impl LiberateDesktopShell {
                             ];
 
                             let mut row_i = 0usize;
+                            let mut virt_row = 0usize;
                             for (line_idx, raw_line) in content.lines().enumerate() {
                                 if row_i >= max_rows {
                                     break;
@@ -10777,18 +16881,21 @@ impl LiberateDesktopShell {
                                     if row_i >= max_rows {
                                         break;
                                     }
-                                    let ly = body_box.y + 10 + (row_i as u32) * row_step;
-                                    if first_seg && line_idx < LINE_NUMS.len() {
-                                        scene.text_mono_rgba(
-                                            body_box.x + 8,
-                                            ly,
-                                            1,
-                                            LINE_NUMS[line_idx],
-                                            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(130)),
-                                        );
-                                    }
                                     if rem.is_empty() {
-                                        row_i += 1;
+                                        if virt_row >= scroll_row {
+                                            let ly = body_box.y + 10 + (row_i as u32) * row_step;
+                                            if first_seg && line_idx < LINE_NUMS.len() {
+                                                scene.text_mono_rgba(
+                                                    body_box.x + 8,
+                                                    ly,
+                                                    1,
+                                                    LINE_NUMS[line_idx],
+                                                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(130)),
+                                                );
+                                            }
+                                            row_i += 1;
+                                        }
+                                        virt_row += 1;
                                         break;
                                     }
                                     // 依等寬字元寬度自動折行，避免長文字溢出視窗右邊界
@@ -10803,14 +16910,27 @@ impl LiberateDesktopShell {
                                         acc_w += ch_w;
                                     }
                                     let seg = &rem[..split_at];
-                                    scene.text_mono_rgba(
-                                        text_x,
-                                        ly,
-                                        1,
-                                        seg,
-                                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-                                    );
-                                    row_i += 1;
+                                    if virt_row >= scroll_row {
+                                        let ly = body_box.y + 10 + (row_i as u32) * row_step;
+                                        if first_seg && line_idx < LINE_NUMS.len() {
+                                            scene.text_mono_rgba(
+                                                body_box.x + 8,
+                                                ly,
+                                                1,
+                                                LINE_NUMS[line_idx],
+                                                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, ba(130)),
+                                            );
+                                        }
+                                        scene.text_mono_rgba(
+                                            text_x,
+                                            ly,
+                                            1,
+                                            seg,
+                                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                                        );
+                                        row_i += 1;
+                                    }
+                                    virt_row += 1;
                                     first_seg = false;
                                     if split_at >= rem.len() {
                                         break;
@@ -10857,6 +16977,7 @@ impl LiberateDesktopShell {
 
         let loc = self.locale();
         let lh = line_height_for_scale(1);
+        self.draw_taskbar_workspace_pill(scene, bot_bar);
 
         let start_r = self.start_button_rect();
         let (start_bg, start_ic) = if self.all_apps_open {
@@ -10894,44 +17015,87 @@ impl LiberateDesktopShell {
         );
         scene.icon(six, siy, sisz, UiIconKind::LiberateTiles, start_ic);
 
-        let search_txt = tr(loc, TextKey::SearchPlaceholder);
-        let search_r = Rect::new(start_r.right() + 10, bot_bar.y + 6, 132, bot_bar.h - 12);
-        scene.rounded_rect(
-            search_r,
-            14,
-            RgbaColor::rgba(0x12, 0x11, 0x22, self.surface_alpha(160, 255)),
-        );
-        scene.rounded_border(
-            search_r,
-            14,
-            1,
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 44),
-        );
-        scene.icon(
-            search_r.x + 12,
-            search_r.y + (search_r.h - 14) / 2,
-            14,
-            UiIconKind::SearchGlass,
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 215),
-        );
-        scene.text(
-            search_r.x + 32,
-            search_r.y + (search_r.h.saturating_sub(lh)) / 2,
-            1,
-            search_txt,
-            LiberatePalette::SURFACE_MIST,
-        );
+        let search_r = self.taskbar_search_rect();
+        if !search_r.is_empty() {
+            let s_active = self.search_focus == SearchFocus::Taskbar;
+            let s_hov = search_r.contains_point(self.cursor_x, self.cursor_y);
+            scene.rounded_rect(
+                search_r,
+                14,
+                RgbaColor::rgba(
+                    if s_active { 0x1D } else { 0x12 },
+                    if s_active { 0x19 } else { 0x11 },
+                    if s_active { 0x38 } else { 0x22 },
+                    self.surface_alpha(if s_active { 220 } else { 160 }, 255),
+                ),
+            );
+            scene.rounded_border(
+                search_r,
+                14,
+                1,
+                RgbaColor::from_rgb(
+                    if s_active || s_hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    if s_active { 220 } else if s_hov { 130 } else { 44 },
+                ),
+            );
+            scene.icon(
+                search_r.x + 12,
+                search_r.y + (search_r.h - 14) / 2,
+                14,
+                UiIconKind::SearchGlass,
+                RgbaColor::from_rgb(
+                    if s_active { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    225,
+                ),
+            );
+            let show_query = s_active && !self.search_display_cache.is_empty();
+            let raw_lbl = if show_query {
+                self.search_display_cache.as_str()
+            } else {
+                tr(loc, TextKey::SearchPlaceholder)
+            };
+            let max_tw = search_r.w.saturating_sub(42);
+            let clipped = Self::truncate_desktop_label(raw_lbl, max_tw);
+            let text_x = search_r.x + 32;
+            let text_y = search_r.y + (search_r.h.saturating_sub(lh)) / 2;
+            scene.text(
+                text_x,
+                text_y,
+                1,
+                clipped,
+                if show_query { LiberatePalette::PURE_WHITE } else { LiberatePalette::SURFACE_MIST },
+            );
+            if s_active {
+                let caret_x = text_x + if show_query { measure_text_width(clipped, 1) + 2 } else { 0 };
+                if caret_x + 2 < search_r.right().saturating_sub(6) {
+                    scene.alpha_rect(
+                        Rect::new(caret_x, text_y + 1, 2, lh.saturating_sub(2).max(10)),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 235),
+                    );
+                }
+            }
+        }
 
-        let mut tx = search_r.right() + 14;
+        let mut tx = if search_r.is_empty() {
+            start_r.right() + 14
+        } else {
+            search_r.right() + 14
+        };
         let focused_app = self.focused_window().map(|w| w.app);
         let (tb_items, tb_len) = self.taskbar_items();
         let active_drag = self.dragging_taskbar.filter(|d| d.moved);
         let mut dragged_overlay: Option<(SystemAppId, Rect)> = None;
 
+        let ws_r = self.taskbar_workspace_pill_rect();
+        let right_lim = if ws_r.is_empty() {
+            bot_bar.right()
+        } else {
+            ws_r.x.saturating_sub(8)
+        };
         for (idx, &app) in tb_items[..tb_len].iter().enumerate() {
             let title = tr(loc, app.title_key());
             let pill_w = measure_text_width(title, 1) + 44;
-            if tx + pill_w + 16 >= bot_bar.right() {
+            if tx + pill_w + 12 >= right_lim {
                 break;
             }
             let pr = Rect::new(tx, bot_bar.y + 5, pill_w, bot_bar.h - 10);
@@ -11476,29 +17640,59 @@ impl LiberateDesktopShell {
             RgbaColor::from_rgb(LiberatePalette::SECONDARY, 250),
         );
 
-        if w >= 700 {
+        let sr = self.start_menu_search_rect();
+        if !sr.is_empty() {
             let hint = tr(loc, TextKey::FindSystemAppsHint);
-            let sr_w = (measure_text_width(hint, 1) + 48).max(220);
-            let sr = Rect::new(x0 + w - pad_x - sr_w, hdr_y + 2, sr_w, 32);
+            let sm_active = self.search_focus == SearchFocus::StartMenu;
+            let sm_hov = sr.contains_point(self.cursor_x, self.cursor_y);
             scene.rounded_rect(
                 sr,
                 16,
-                RgbaColor::rgba(0x16, 0x15, 0x2A, self.surface_alpha(180, 255)),
+                RgbaColor::rgba(
+                    if sm_active { 0x22 } else { 0x16 },
+                    if sm_active { 0x1E } else { 0x15 },
+                    if sm_active { 0x42 } else { 0x2A },
+                    self.surface_alpha(if sm_active { 232 } else { 180 }, 255),
+                ),
             );
             scene.rounded_border(
                 sr,
                 16,
                 1,
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 65),
+                RgbaColor::from_rgb(
+                    if sm_active || sm_hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                    if sm_active { 230 } else if sm_hov { 140 } else { 65 },
+                ),
             );
             scene.icon(
                 sr.x + 12,
                 sr.y + 9,
                 14,
                 UiIconKind::SearchGlass,
-                RgbaColor::from_rgb(LiberatePalette::SECONDARY, 240),
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, 245),
             );
-            scene.text(sr.x + 34, sr.y + 7, 1, hint, LiberatePalette::SURFACE_MIST);
+            let show_q = sm_active && !self.search_display_cache.is_empty();
+            let lbl = if show_q {
+                Self::truncate_desktop_label(&self.search_display_cache, sr.w.saturating_sub(48))
+            } else {
+                hint
+            };
+            scene.text(
+                sr.x + 34,
+                sr.y + 7,
+                1,
+                lbl,
+                if show_q { LiberatePalette::PURE_WHITE } else { LiberatePalette::SURFACE_MIST },
+            );
+            if sm_active {
+                let cx_pos = sr.x + 34 + if show_q { measure_text_width(lbl, 1) + 2 } else { 0 };
+                if cx_pos + 2 < sr.right().saturating_sub(8) {
+                    scene.alpha_rect(
+                        Rect::new(cx_pos, sr.y + 8, 2, 16),
+                        RgbaColor::from_rgb(LiberatePalette::SECONDARY, 235),
+                    );
+                }
+            }
         }
 
         let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
@@ -11649,36 +17843,46 @@ impl LiberateDesktopShell {
                 match item_kind {
                     StartMenuItemKind::RegistryExternal(ridx) => {
                         let entry = &self.app_registry.entries()[ridx];
-                        let hovered = row_r.contains_point(self.cursor_x, self.cursor_y);
+                        let r_jp = if self.vfx.hover_jelly {
+                            self.jelly.dyn_params(DynJellyKey::StartRegistryApp(ridx))
+                        } else {
+                            JellyParams::IDENTITY
+                        };
+                        let hovered = r_jp.scale_permille > 1004 || row_r.contains_point(self.cursor_x, self.cursor_y);
                         if hovered {
-                            scene.rounded_rect(
+                            scene.jelly_rounded_rect(
                                 row_r,
                                 8,
                                 RgbaColor::rgba(0xFF, 0xFF, 0xFF, scale_a(32)),
+                                r_jp,
                             );
-                            scene.rounded_border(
+                            scene.jelly_rounded_border(
                                 row_r,
                                 8,
                                 1,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, scale_a(145)),
+                                r_jp,
                             );
                         }
                         let ibox = Rect::new(card_rect.x + 16, iy, 26, 26);
-                        scene.rounded_rect(
+                        scene.jelly_rounded_rect(
                             ibox,
                             7,
                             RgbaColor::from_rgb(LiberatePalette::WARM_EARTH, scale_a(235)),
+                            r_jp,
                         );
+                        let (aix, aiy, aisz) = r_jp.transform_icon(ibox.x + 5, ibox.y + 5, 16);
                         scene.icon(
-                            ibox.x + 5,
-                            ibox.y + 5,
-                            16,
+                            aix,
+                            aiy,
+                            aisz,
                             entry.icon,
                             RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(245)),
                         );
+                        let (rox, roy) = r_jp.content_offset();
                         scene.text_rgba(
-                            card_rect.x + 50,
-                            iy + 4,
+                            ((card_rect.x + 50) as i32 + rox).max(0) as u32,
+                            ((iy + 4) as i32 + roy).max(0) as u32,
                             1,
                             entry.display_name(loc),
                             RgbaColor::from_rgb(
@@ -11693,36 +17897,46 @@ impl LiberateDesktopShell {
                     }
                     StartMenuItemKind::ManualExternal(ext_slot) => {
                         let ext = &self.external_apps[ext_slot];
-                        let hovered = row_r.contains_point(self.cursor_x, self.cursor_y);
+                        let m_jp = if self.vfx.hover_jelly {
+                            self.jelly.dyn_params(DynJellyKey::StartManualApp(ext_slot))
+                        } else {
+                            JellyParams::IDENTITY
+                        };
+                        let hovered = m_jp.scale_permille > 1004 || row_r.contains_point(self.cursor_x, self.cursor_y);
                         if hovered {
-                            scene.rounded_rect(
+                            scene.jelly_rounded_rect(
                                 row_r,
                                 8,
                                 RgbaColor::rgba(0xFF, 0xFF, 0xFF, scale_a(32)),
+                                m_jp,
                             );
-                            scene.rounded_border(
+                            scene.jelly_rounded_border(
                                 row_r,
                                 8,
                                 1,
                                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, scale_a(145)),
+                                m_jp,
                             );
                         }
                         let ibox = Rect::new(card_rect.x + 16, iy, 26, 26);
-                        scene.rounded_rect(
+                        scene.jelly_rounded_rect(
                             ibox,
                             7,
                             RgbaColor::from_rgb(LiberatePalette::WARM_EARTH, scale_a(235)),
+                            m_jp,
                         );
+                        let (aix, aiy, aisz) = m_jp.transform_icon(ibox.x + 5, ibox.y + 5, 16);
                         scene.icon(
-                            ibox.x + 5,
-                            ibox.y + 5,
-                            16,
+                            aix,
+                            aiy,
+                            aisz,
                             UiIconKind::DocumentText,
                             RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, scale_a(245)),
                         );
+                        let (rox, roy) = m_jp.content_offset();
                         scene.text_rgba(
-                            card_rect.x + 50,
-                            iy + 4,
+                            ((card_rect.x + 50) as i32 + rox).max(0) as u32,
+                            ((iy + 4) as i32 + roy).max(0) as u32,
                             1,
                             ext.name_str(),
                             RgbaColor::from_rgb(
@@ -12628,7 +18842,7 @@ mod tests {
         );
         let mut dirty = DirtyRegionSet::new(1024, 768);
 
-        // 1. 滑鼠移近左下角 Start 鍵右邊緣外側 3px：觸發懸浮放大與向右果凍拉扯
+        // 1. 滑鼠靠近 Start 鍵外側 3px：不應提前拉長或放大；進入內部僅微幅放大無拉扯；向右移出才觸發果凍拉伸
         let sb = shell.start_button_rect();
         shell.handle_input(
             InputEventMsg::PointerMove {
@@ -12637,15 +18851,33 @@ mod tests {
             },
             &mut dirty,
         );
-        assert!(shell.has_active_animations());
+        assert!(shell.jelly_params(JellyBtnId::StartButton).is_identity());
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (sb.x + sb.w / 2) as i32,
+                y: (sb.y + sb.h / 2) as i32,
+            },
+            &mut dirty,
+        );
         for _ in 0..8 {
             shell.step_animations(16, 150, 150, &mut dirty);
         }
-        let jp_start = shell.jelly_params(JellyBtnId::StartButton);
-        assert!(jp_start.scale_permille > 1020);
-        assert!(jp_start.pull_x > 0);
+        let jp_start_in = shell.jelly_params(JellyBtnId::StartButton);
+        assert!(jp_start_in.scale_permille > 1015);
+        assert_eq!(jp_start_in.pull_x, 0);
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (sb.right() + 3) as i32,
+                y: (sb.y + sb.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        for _ in 0..3 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        assert!(shell.jelly_params(JellyBtnId::StartButton).pull_x > 0);
 
-        // 2. 滑鼠移近桌面第 0 個圖示下邊緣：Start 鍵自動回彈，桌面圖示觸發向下果凍拉扯
+        // 2. 桌面第 0 個圖示：進入內部微放大，由下邊緣移出才觸發向下果凍拉扯
         let ic0 = shell.desktop_icon_rect(0);
         shell.handle_input(
             InputEventMsg::PointerMove {
@@ -12654,12 +18886,30 @@ mod tests {
             },
             &mut dirty,
         );
+        assert!(shell.jelly_params(JellyBtnId::DesktopIcon0).is_identity());
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (ic0.x + ic0.w / 2) as i32,
+                y: (ic0.y + ic0.h / 2) as i32,
+            },
+            &mut dirty,
+        );
         for _ in 0..8 {
             shell.step_animations(16, 150, 150, &mut dirty);
         }
-        let jp_ic0 = shell.jelly_params(JellyBtnId::DesktopIcon0);
-        assert!(jp_ic0.scale_permille > 1020);
-        assert!(jp_ic0.pull_y > 0);
+        assert!(shell.jelly_params(JellyBtnId::DesktopIcon0).scale_permille > 1015);
+        assert_eq!(shell.jelly_params(JellyBtnId::DesktopIcon0).pull_y, 0);
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (ic0.x + ic0.w / 2) as i32,
+                y: (ic0.bottom() + 2) as i32,
+            },
+            &mut dirty,
+        );
+        for _ in 0..3 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        assert!(shell.jelly_params(JellyBtnId::DesktopIcon0).pull_y > 0);
 
         // 3. 關閉 hover_jelly 特效開關後，所有按鈕果凍參數立即歸零
         let mut vfx = shell.visual_effects();
@@ -12696,11 +18946,11 @@ mod tests {
         }
         let win = *shell.focused_window().unwrap();
 
-        // 3. 滑鼠移近視窗右上角「放大」圓鈕右邊緣：驗證標題列控制鈕觸發果凍放大與邊緣拉扯
+        // 3. 視窗右上角「放大」圓鈕：進入微放大、移出右邊緣觸發向右果凍回彈
         let max_r = LiberateDesktopShell::window_maximize_rect(&win);
         shell.handle_input(
             InputEventMsg::PointerMove {
-                x: (max_r.right() + 2) as i32,
+                x: (max_r.x + max_r.w / 2) as i32,
                 y: (max_r.y + max_r.h / 2) as i32,
             },
             &mut dirty,
@@ -12708,9 +18958,19 @@ mod tests {
         for _ in 0..8 {
             shell.step_animations(16, 150, 150, &mut dirty);
         }
-        let jp_max = shell.jelly_params(JellyBtnId::WinMaximize);
-        assert!(jp_max.scale_permille > 1020);
-        assert!(jp_max.pull_x > 0);
+        assert!(shell.jelly_params(JellyBtnId::WinMaximize).scale_permille > 1015);
+        assert_eq!(shell.jelly_params(JellyBtnId::WinMaximize).pull_x, 0);
+        shell.handle_input(
+            InputEventMsg::PointerMove {
+                x: (max_r.right() + 2) as i32,
+                y: (max_r.y + max_r.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        for _ in 0..3 {
+            shell.step_animations(16, 150, 150, &mut dirty);
+        }
+        assert!(shell.jelly_params(JellyBtnId::WinMaximize).pull_x > 0);
 
         // 4. 滑鼠移至「柔和環境陰影」(idx=3) 開關並點擊 -> 手動開啟環境陰影
         let vfx_nav = LiberateDesktopShell::settings_nav_item_rect(&win, SettingsCategory::AppearanceVfx.index());
@@ -13317,6 +19577,7 @@ mod tests {
                     selected_idx: shell.vfs_selected_index(),
                     preview_text: shell.vfs_preview_str(),
                     view_mode: shell.files_view_mode(),
+                    scroll_offset: 0,
                 },
                 shell.files_motions[shell.active_files_idx()].drawer_height_px(),
             );
@@ -14202,6 +20463,7 @@ name.en-US=Arch Paint
 
         // 1) 開啟使用者登入遮罩：驗證背景 Start 按鈕點擊被攔截，且密碼輸入送出 AttemptSessionLogin
         sh.activate_session_login_overlay(Some("admin"), &mut dirty);
+        sh.lock_power.dismiss_slide_curtain();
         assert!(sh.is_session_login_active());
         let sb_rect = sh.start_button_rect();
         sh.handle_input(
@@ -14492,5 +20754,1541 @@ name.en-US=Arch Paint
         let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
         shell.build_scene(&mut scene);
         assert!(shell.terminal().line_count() >= 320);
+    }
+
+    #[test]
+    fn verify_x2b_wheel_scroll_and_global_context_menu() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 桌面空白處右鍵開啟全局選單 -> ESC 關閉
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: 640,
+                y: 420,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        sh.handle_input(
+            InputEventMsg::KeyInput {
+                keycode: terminal::KEY_ESC,
+                modifiers: 0,
+                pressed: true,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_global_ctx_menu_open());
+
+        // 2. 桌面圖示右鍵選單 -> 點擊第 2 項切換工作列釘選狀態
+        let app0 = sh.desktop_apps[0];
+        let was_pinned = sh.is_app_pinned(app0);
+        let ic0 = sh.desktop_icon_rect(0);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (ic0.x + 12) as i32,
+                y: (ic0.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        let pin_item = sh.global_ctx_menu_item_rect(2);
+        assert!(!pin_item.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (pin_item.x + 10) as i32,
+                y: (pin_item.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_global_ctx_menu_open());
+        assert_eq!(sh.is_app_pinned(app0), !was_pinned);
+
+        // 3. 工作列空白處右鍵選單
+        let tb = sh.bottom_taskbar_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (tb.right() - 24) as i32,
+                y: (tb.y + tb.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        sh.close_global_ctx_menu(&mut dirty);
+
+        // 4. Files 檔案總管滾輪向下／向上 + 右鍵選單
+        sh.launch_or_focus_app(SystemAppId::Files, &mut dirty);
+        for _ in 0..10 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let f_idx = sh.active_files_idx();
+        sh.files_slots[f_idx].entries.clear();
+        for i in 0..40 {
+            let name = if i % 2 == 0 { "doc_even.txt" } else { "doc_odd.txt" };
+            sh.files_slots[f_idx]
+                .entries
+                .push(VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 128, name));
+        }
+        let fvr = sh.focused_window().unwrap().current_display_rect();
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -2,
+                x: (fvr.x + fvr.w / 2) as i32,
+                y: (fvr.y + fvr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.files_slots[f_idx].scroll_row > 0);
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: 5,
+                x: (fvr.x + fvr.w / 2) as i32,
+                y: (fvr.y + fvr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.files_slots[f_idx].scroll_row, 0);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (fvr.x + fvr.w / 2) as i32,
+                y: (fvr.y + fvr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        sh.close_global_ctx_menu(&mut dirty);
+
+        // 5. TextViewer 文字檢視器滾輪向下／向上
+        sh.launch_or_focus_app(SystemAppId::TextViewer, &mut dirty);
+        for _ in 0..10 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let vi = sh.active_viewer_idx();
+        let mut big = alloc::string::String::new();
+        for _ in 0..50 {
+            big.push_str("Liberate OS line content for scroll verification\n");
+        }
+        sh.viewers[vi].content = big.into_bytes();
+        let tvr = sh.focused_window().unwrap().current_display_rect();
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -2,
+                x: (tvr.x + tvr.w / 2) as i32,
+                y: (tvr.y + tvr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.viewers[vi].scroll_row > 0);
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: 10,
+                x: (tvr.x + tvr.w / 2) as i32,
+                y: (tvr.y + tvr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.viewers[vi].scroll_row, 0);
+
+        // 6. Start Menu 滾輪處理安全執行（不 panic）
+        sh.set_all_apps_open(true, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -1,
+                x: 400,
+                y: 300,
+            },
+            &mut dirty,
+        );
+    }
+
+    #[test]
+    fn verify_x2c1_window_four_edge_and_corner_dynamic_resize() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        let wid = sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let r0 = sh.focused_window().unwrap().rect;
+        assert_eq!(sh.focused_window().unwrap().window_id, wid);
+
+        // 1. 拖拉右邊緣往右拉闊 80px
+        let rx = (r0.right() - 2) as i32;
+        let ry = (r0.y + r0.h / 2) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: rx, y: ry }, &mut dirty);
+        assert!(sh.is_resizing_window());
+        sh.handle_input(InputEventMsg::PointerMove { x: rx + 80, y: ry }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: rx + 80, y: ry }, &mut dirty);
+        assert!(!sh.is_resizing_window());
+        let r1 = sh.focused_window().unwrap().rect;
+        assert_eq!(r1.x, r0.x);
+        assert_eq!(r1.w, r0.w + 80);
+        assert_eq!(r1.h, r0.h);
+
+        // 2. 拖拉左邊緣往左拉闊 40px（右邊界維持固定）
+        let lx = (r1.x + 2) as i32;
+        let ly = (r1.y + r1.h / 2) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: lx, y: ly }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerMove { x: lx - 40, y: ly }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: lx - 40, y: ly }, &mut dirty);
+        let r2 = sh.focused_window().unwrap().rect;
+        assert_eq!(r2.right(), r1.right());
+        assert_eq!(r2.w, r1.w + 40);
+
+        // 3. 拖拉右下角同時拉大寬高 (+30, +45)
+        let bx = (r2.right() - 1) as i32;
+        let by = (r2.bottom() - 1) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: bx, y: by }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerMove { x: bx + 30, y: by + 45 }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: bx + 30, y: by + 45 }, &mut dirty);
+        let r3 = sh.focused_window().unwrap().rect;
+        assert_eq!(r3.w, r2.w + 30);
+        assert_eq!(r3.h, r2.h + 45);
+
+        // 4. 過度向內縮小時自動夾緊於 Terminal 最小尺寸 (300x200)
+        let sx = (r3.right() - 1) as i32;
+        let sy = (r3.bottom() - 1) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: sx, y: sy }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerMove { x: r3.x as i32 + 20, y: r3.y as i32 + 20 }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: r3.x as i32 + 20, y: r3.y as i32 + 20 }, &mut dirty);
+        let r4 = sh.focused_window().unwrap().rect;
+        assert_eq!((r4.w, r4.h), LiberateDesktopShell::min_window_size_for(SystemAppId::Terminal));
+
+        // 5. 最大化狀態下不可由邊緣觸發 resize
+        sh.toggle_maximize_window(wid, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let rm = sh.focused_window().unwrap().rect;
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (rm.right() - 1) as i32,
+                y: (rm.y + rm.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_resizing_window());
+    }
+
+    #[test]
+    fn verify_x2c2_settings_pane_wheel_scroll_and_resize_clamp() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.set_settings_category(SettingsCategory::DateTime, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let r0 = sh.focused_window().unwrap().rect;
+        let bx = (r0.right() - 1) as i32;
+        let by = (r0.bottom() - 1) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: bx, y: by }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerMove { x: r0.x as i32 + 420, y: r0.y as i32 + 300 }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: r0.x as i32 + 420, y: r0.y as i32 + 300 }, &mut dirty);
+
+        let vr = sh.focused_window().unwrap().current_display_rect();
+        assert_eq!(sh.settings_scroll_y(), 0);
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -3,
+                x: (vr.x + vr.w / 2) as i32,
+                y: (vr.y + vr.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.settings_scroll_y() > 0);
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        sh.set_settings_category(SettingsCategory::AppearanceVfx, &mut dirty);
+        assert_eq!(sh.settings_scroll_y(), 0);
+    }
+
+    #[test]
+    fn verify_x2c3_desktop_vfs_real_path_bidirectional_sync() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 登入用戶 /Users/kenny -> 自動對應 /Users/kenny/Desktop
+        sh.set_user_home_cwd("/Users/kenny");
+        assert_eq!(sh.desktop_dir_path_str(), "/Users/kenny/Desktop");
+
+        // 2. 載入真實桌面目錄（含資料夾、檔案與隱藏檔）-> 隱藏檔自動濾除、不與系統圖示重疊
+        let snaps = [
+            VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 42, "todo.txt"),
+            VfsEntrySnapshot::from_name(VfsEntryKind::Dir, 0, 0, "Projects"),
+            VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 8, ".hidden"),
+        ];
+        sh.apply_desktop_vfs_dir_result("/Users/kenny/Desktop", &snaps, 7, &mut dirty);
+        assert_eq!(sh.desktop_vfs_entries().len(), 2);
+        assert_eq!(sh.desktop_vfs_entries()[0].name_str(), "Projects");
+        assert_eq!(sh.desktop_vfs_entries()[1].name_str(), "todo.txt");
+
+        let p0 = sh.desktop_vfs_slot_pos(0).unwrap();
+        let p1 = sh.desktop_vfs_slot_pos(1).unwrap();
+        assert_ne!(p0, p1);
+        for i in 0..sh.desktop_apps.len() {
+            assert_ne!(p0, sh.desktop_icon_grid_pos(i));
+            assert_ne!(p1, sh.desktop_icon_grid_pos(i));
+        }
+
+        // 3. 桌面空白右鍵 -> 新增資料夾 (index 1) 同步建立 NewFolder
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 1, pressed: true, x: 700, y: 400 },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        let mk_item = sh.global_ctx_menu_item_rect(1);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (mk_item.x + 8) as i32,
+                y: (mk_item.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.desktop_vfs_entries().iter().any(|e| e.name_str() == "NewFolder"));
+
+        // 4. 切至 live VFS 模式，雙擊桌面資料夾應開啟 Files 並發出 ListDir("/Users/kenny/Desktop/NewFolder")
+        sh.set_live_vfs_state(true, 8, &mut dirty);
+        let dir_idx = sh
+            .desktop_vfs_entries()
+            .iter()
+            .position(|e| e.name_str() == "NewFolder")
+            .unwrap();
+        let dir_r = sh.desktop_vfs_icon_rect(dir_idx);
+        let dx = (dir_r.x + 12) as i32;
+        let dy = (dir_r.y + 12) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: dx, y: dy }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: dx, y: dy }, &mut dirty);
+        let req = sh.take_pending_vfs_request().expect("expected ListDir for desktop folder");
+        assert_eq!(req.op, VfsShellOp::ListDir);
+        assert_eq!(req.path_str(), "/Users/kenny/Desktop/NewFolder");
+
+        // 5. 渲染無 panic
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        // 6. 切換用戶 /Users/alice -> 原用戶桌面圖示立即清場不殘留
+        let _ = sh.reset_session_for_user_switch("/Users/alice", &mut dirty);
+        assert_eq!(sh.desktop_dir_path_str(), "/Users/alice/Desktop");
+        assert!(sh.desktop_vfs_entries().is_empty());
+    }
+
+    #[test]
+    fn verify_x2d1_app_title_menu_control_center_and_notifications() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 開啟終端機後，點擊頂部選單列「應用程式名稱」展開選單 -> 結束目前程式
+        sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        assert_eq!(sh.window_count_for_app(SystemAppId::Terminal), 1);
+        let title_r = sh.menubar_app_title_rect();
+        assert!(!title_r.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (title_r.x + 10) as i32,
+                y: (title_r.y + 6) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_app_title_menu_open());
+        let quit_r = sh.app_title_menu_item_rect(3);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (quit_r.x + 10) as i32,
+                y: (quit_r.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_app_title_menu_open());
+        assert_eq!(sh.window_count_for_app(SystemAppId::Terminal), 0);
+
+        // 2. 點擊右上角控制中心 -> 切換「毛玻璃透明」(idx=1) 與「勿擾模式」
+        let cc_btn = sh.menubar_control_center_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cc_btn.x + 10) as i32,
+                y: (cc_btn.y + 6) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_control_center_open());
+        let was_glass = sh.visual_effects().translucency;
+        let t1 = sh.control_center_vfx_tile_rect(1);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (t1.x + 8) as i32,
+                y: (t1.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.visual_effects().translucency, !was_glass);
+
+        let dnd_r = sh.control_center_dnd_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (dnd_r.x + 8) as i32,
+                y: (dnd_r.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_dnd_enabled());
+
+        // 3. 權限遭拒通知自動寫入通知中心（勿擾模式下仍累積未讀計數）；點擊時鐘開啟通知中心即清零未讀，再按全部清除
+        sh.show_permission_denied_alert("/sys/secret", &mut dirty);
+        sh.push_system_notification("vfsd restarted", NotificationLevel::Warning, &mut dirty);
+        assert_eq!(sh.notification_count(), 2);
+        assert_eq!(sh.unread_notification_count(), 2);
+
+        let clk_r = sh.menubar_clock_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (clk_r.x + 10) as i32,
+                y: (clk_r.y + 6) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_control_center_open());
+        assert!(sh.is_notif_center_open());
+        assert_eq!(sh.unread_notification_count(), 0);
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        let clear_r = sh.notif_center_clear_all_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (clear_r.x + 8) as i32,
+                y: (clear_r.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.notification_count(), 0);
+    }
+
+    #[test]
+    fn verify_x2d2_unified_search_bar_taskbar_toggle_and_start_menu() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 準備桌面真實檔案，點擊工作列搜尋列並鍵入 "term" -> 應命中終端機並按 Enter 啟動
+        sh.set_user_home_cwd("/Users/kenny");
+        sh.apply_desktop_vfs_dir_result(
+            "/Users/kenny/Desktop",
+            &[VfsEntrySnapshot::from_name(VfsEntryKind::File, 0, 16, "roadmap.txt")],
+            3,
+            &mut dirty,
+        );
+        assert!(sh.is_taskbar_search_visible());
+        let sr = sh.taskbar_search_rect();
+        assert!(!sr.is_empty());
+        let pill_x_with_search = sh.taskbar_app_pill_rect(0).x;
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (sr.x + 12) as i32,
+                y: (sr.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.search_focus(), SearchFocus::Taskbar);
+
+        // 預設香港繁體（倉頡）鍵入 't' (20) 應即時顯示字根預編輯「廿」
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 20, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.search_query_str(), "廿");
+        // 退格清除並切至 DirectLatin，鍵入 "term" (evdev: T=20, E=18, R=19, M=50)
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 14, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        sh.set_input_method(InputMethodId::Abc, &mut dirty);
+        for kc in [20u16, 18, 19, 50] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.search_query_str(), "term");
+        let hits = sh.compute_search_results();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].kind, SearchResultKind::SystemApp(SystemAppId::Terminal));
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        // 按 Enter 直接啟動終端機並自動關閉搜尋
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 28, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.search_focus(), SearchFocus::None);
+        assert_eq!(sh.window_count_for_app(SystemAppId::Terminal), 1);
+
+        // 2. 工作列空白處右鍵 -> 切換隱藏搜尋列，工作列程式膠囊自動向左補位
+        let tb = sh.bottom_taskbar_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (tb.right() - 24) as i32,
+                y: (tb.y + tb.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        let toggle_item = sh.global_ctx_menu_item_rect(3);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (toggle_item.x + 8) as i32,
+                y: (toggle_item.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.is_taskbar_search_visible());
+        assert!(sh.taskbar_search_rect().is_empty());
+        assert!(sh.taskbar_app_pill_rect(0).x < pill_x_with_search);
+
+        // 3. Start Menu 直接打字即時搜尋桌面檔案 "road"
+        sh.set_all_apps_open(true, &mut dirty);
+        for kc in [19u16, 24, 30, 32] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.search_focus(), SearchFocus::StartMenu);
+        let sm_hits = sh.compute_search_results();
+        assert!(sm_hits.iter().any(|h| matches!(h.kind, SearchResultKind::DesktopVfsEntry(0))));
+    }
+
+    #[test]
+    fn verify_x2d3_start_menu_widget_drag_pin_move_and_remove() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 開啟 Start Menu 切往「小工具」分頁，拖曳 SystemTelemetry 卡片至桌面 -> 自動收起 Start Menu 並釘選獨立實例
+        sh.set_all_apps_open(true, &mut dirty);
+        sh.set_widgets_tab_active(true, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let card0 = sh.start_menu_widget_card_rect(DesktopWidgetKind::SystemTelemetry);
+        assert!(!card0.is_empty());
+
+        let px = (card0.x + 40) as i32;
+        let py = (card0.y + 30) as i32;
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: px, y: py },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerMove { x: 640, y: 320 },
+            &mut dirty,
+        );
+        assert!(!sh.is_all_apps_open());
+        assert!(sh.is_dragging_widget());
+
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: 640, y: 320 },
+            &mut dirty,
+        );
+        assert!(!sh.is_dragging_widget());
+        assert_eq!(sh.pinned_desktop_widgets().len(), 1);
+        let w1 = sh.pinned_desktop_widgets()[0];
+        assert_eq!(w1.kind, DesktopWidgetKind::SystemTelemetry);
+
+        // 2. Start Menu 模板保持完整，可再拖出第二個 SecurityIme 小工具
+        sh.set_all_apps_open(true, &mut dirty);
+        sh.set_widgets_tab_active(true, &mut dirty);
+        let card1 = sh.start_menu_widget_card_rect(DesktopWidgetKind::SecurityIme);
+        assert!(!card1.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (card1.x + 30) as i32, y: (card1.y + 30) as i32 },
+            &mut dirty,
+        );
+        sh.handle_input(InputEventMsg::PointerMove { x: 300, y: 420 }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: 300, y: 420 }, &mut dirty);
+        assert_eq!(sh.pinned_desktop_widgets().len(), 2);
+
+        // 3. 於桌面拖曳移動第一個小工具
+        let old_pos = sh.pinned_desktop_widgets()[0].rect;
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (old_pos.x + 24) as i32,
+                y: (old_pos.y + 24) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerMove {
+                x: (old_pos.x + 110) as i32,
+                y: (old_pos.y + 60) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (old_pos.x + 110) as i32,
+                y: (old_pos.y + 60) as i32,
+            },
+            &mut dirty,
+        );
+        let moved_w = sh.pinned_desktop_widgets().iter().find(|w| w.id == w1.id).unwrap();
+        assert_ne!((moved_w.rect.x, moved_w.rect.y), (old_pos.x, old_pos.y));
+
+        // 4. 渲染完整桌面（含小工具）無 panic
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        // 5. 右鍵小工具 -> 選擇「從桌面移除」(idx=2)
+        let r_now = sh.pinned_desktop_widgets().iter().find(|w| w.id == w1.id).unwrap().rect;
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (r_now.x + 30) as i32,
+                y: (r_now.y + 30) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_global_ctx_menu_open());
+        let rm_item = sh.global_ctx_menu_item_rect(2);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (rm_item.x + 8) as i32,
+                y: (rm_item.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.pinned_desktop_widgets().len(), 1);
+    }
+
+    #[test]
+    fn verify_x2d4_virtual_workspaces_create_switch_move_and_delete() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 預設單一桌面，開啟終端機於桌面 0
+        assert_eq!(sh.workspace_count(), 1);
+        assert_eq!(sh.active_workspace_idx(), 0);
+        let term_wid = sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        assert_eq!(sh.window_count_in_workspace(0), 1);
+        assert_eq!(sh.focused_window().unwrap().window_id, term_wid);
+
+        // 2. 點擊工作列右側 WS 膠囊展開浮層 -> 按 '+' 新增桌面 1 並自動切換過去
+        let ws_pill = sh.taskbar_workspace_pill_rect();
+        assert!(!ws_pill.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (ws_pill.x + 8) as i32,
+                y: (ws_pill.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_workspace_switcher_open());
+        let add_r = sh.workspace_switcher_add_btn_rect();
+        assert!(!add_r.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (add_r.x + 8) as i32,
+                y: (add_r.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.workspace_count(), 2);
+        assert_eq!(sh.active_workspace_idx(), 1);
+        // 桌面 1 上尚無視窗 -> 焦點應為空（完全隔離桌面 0 的終端機）
+        assert!(sh.focused_window().is_none());
+
+        // 3. 於桌面 1 開啟設定視窗 -> 兩桌面各 1 個視窗
+        let set_wid = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        assert_eq!(sh.window_count_in_workspace(0), 1);
+        assert_eq!(sh.window_count_in_workspace(1), 1);
+        assert_eq!(sh.focused_window().unwrap().window_id, set_wid);
+
+        // 4. Ctrl+Alt+Left 切回桌面 0 -> 焦點自動回復終端機
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 105, modifiers: 0x06, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.active_workspace_idx(), 0);
+        assert_eq!(sh.focused_window().unwrap().window_id, term_wid);
+
+        // 5. 將終端機移至下一個桌面 (桌面 1) -> 桌面 0 清空、桌面 1 變成 2 個視窗
+        assert!(sh.move_window_to_next_workspace(term_wid, &mut dirty));
+        assert_eq!(sh.window_count_in_workspace(0), 0);
+        assert_eq!(sh.window_count_in_workspace(1), 2);
+        assert!(sh.focused_window().is_none());
+
+        // 6. 聚焦終端機 -> 自動跳轉至桌面 1 並取得焦點
+        assert!(sh.focus_window_by_id(term_wid, &mut dirty));
+        assert_eq!(sh.active_workspace_idx(), 1);
+        assert_eq!(sh.focused_window().unwrap().window_id, term_wid);
+
+        // 7. 渲染展開中的 Workspaces 浮層無 panic
+        sh.set_workspace_switcher_open(true, &mut dirty);
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+
+        // 8. 刪除桌面 1 -> 2 個視窗安全遷回桌面 0、不遺失
+        let del_r = sh.workspace_switcher_card_delete_rect(1);
+        assert!(!del_r.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (del_r.x + 4) as i32,
+                y: (del_r.y + 4) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.workspace_count(), 1);
+        assert_eq!(sh.active_workspace_idx(), 0);
+        assert_eq!(sh.window_count_in_workspace(0), 2);
+    }
+
+    #[test]
+    fn verify_x3a_slide_lock_curtain_tablet_power_curtain_and_theme() {
+        use abi::ipc_proto::TouchPhase;
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 個人化外觀主題與獨立桌面／鎖屏桌布路徑
+        let mut th = sh.personalization_theme().clone();
+        th.mode = theme::ThemeMode::Light;
+        th.accent = theme::AccentPreset::Ocean;
+        th.set_desktop_wallpaper("/Users/kenny/Pictures/desk.png");
+        th.set_lock_wallpaper("/Users/kenny/Pictures/lock.png");
+        sh.set_personalization_theme(th, &mut dirty);
+        assert_eq!(sh.personalization_theme().mode, theme::ThemeMode::Light);
+        assert_eq!(sh.personalization_theme().accent, theme::AccentPreset::Ocean);
+        assert_eq!(sh.personalization_theme().desktop_wallpaper_path, "/Users/kenny/Pictures/desk.png");
+        assert_eq!(sh.personalization_theme().lock_wallpaper_path, "/Users/kenny/Pictures/lock.png");
+
+        let mut scene_light = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene_light);
+        assert!(scene_light.command_count() > 0);
+
+        // 2. 兩段式鎖屏：輕微觸控唔解鎖（防誤觸）；向上滑過閾值成功進入登入頁
+        sh.activate_session_login_overlay(Some("kenny"), &mut dirty);
+        assert!(sh.lock_power_state().is_slide_curtain_active());
+        let mut scene_lock = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene_lock);
+        assert!(scene_lock.command_count() > 0);
+
+        sh.handle_input(
+            InputEventMsg::TouchContact { contact_id: 0, phase: TouchPhase::Began, x: 512, y: 620 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::TouchContact { contact_id: 0, phase: TouchPhase::Ended, x: 512, y: 580 },
+            &mut dirty,
+        );
+        assert!(sh.lock_power_state().is_slide_curtain_active());
+
+        sh.handle_input(
+            InputEventMsg::TouchContact { contact_id: 0, phase: TouchPhase::Began, x: 512, y: 640 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::TouchContact { contact_id: 0, phase: TouchPhase::Moved, x: 512, y: 360 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::TouchContact { contact_id: 0, phase: TouchPhase::Ended, x: 512, y: 360 },
+            &mut dirty,
+        );
+        assert!(!sh.lock_power_state().is_slide_curtain_active());
+        assert!(sh.security_ui.is_login_overlay_active());
+
+        // 3. 再次鎖屏，冇觸控裝置直接按空白鍵亦可解開滑動幕簾
+        sh.activate_session_login_overlay(Some("kenny"), &mut dirty);
+        assert!(sh.lock_power_state().is_slide_curtain_active());
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: lock_power::KEY_SPACE_EVDEV, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(!sh.lock_power_state().is_slide_curtain_active());
+
+        // 4. 切換至平板純觸控模式 -> 長按實體電源鍵觸發 Win8/WP 風格下拉關機幕簾
+        sh.handle_input(
+            InputEventMsg::ModalityChanged { active_mask: InputModalityMask::TOUCH },
+            &mut dirty,
+        );
+        assert_eq!(sh.layout_policy(), ShellLayoutPolicy::TiledSplit);
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: lock_power::KEY_POWER_EVDEV, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(!sh.lock_power_state().power_curtain_open);
+        assert!(sh.advance_power_hold_ms(lock_power::POWER_LONG_PRESS_MS, &mut dirty));
+        assert!(sh.lock_power_state().power_curtain_open);
+
+        let mut scene_pwr = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene_pwr);
+        assert!(scene_pwr.command_count() > 0);
+
+        // 下拉距離不足閾值 -> 取消關機、幕簾保持開啟
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: 512, y: 120 },
+            &mut dirty,
+        );
+        sh.handle_input(InputEventMsg::PointerMove { x: 512, y: 200 }, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: 512, y: 200 },
+            &mut dirty,
+        );
+        assert!(sh.lock_power_state().power_curtain_open);
+        assert!(!sh.lock_power_state().shutdown_triggered);
+
+        // 下拉超過閾值 -> 觸發關機
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: 512, y: 120 },
+            &mut dirty,
+        );
+        sh.handle_input(InputEventMsg::PointerMove { x: 512, y: 440 }, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: 512, y: 440 },
+            &mut dirty,
+        );
+        assert!(sh.lock_power_state().shutdown_triggered);
+        assert_eq!(sh.take_power_action(), ShellPowerAction::Shutdown);
+    }
+
+    #[test]
+    fn verify_x3b1_macos_accessibility_core() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. Reduce Motion & Reduce Transparency 即時連動 vfx；設定色盲濾鏡、高對比度、縮放、游標比例
+        let mut cfg = sh.accessibility().clone();
+        cfg.reduce_motion = true;
+        cfg.reduce_transparency = true;
+        cfg.color_filter = accessibility::ColorFilterMode::Deuteranopia;
+        cfg.invert_colors = true;
+        cfg.high_contrast = true;
+        cfg.screen_flash_on_alert = true;
+        cfg.set_zoom_permille(2000);
+        cfg.set_cursor_scale_permille(1750);
+        cfg.voiceover_enabled = true;
+        sh.set_accessibility(cfg, &mut dirty);
+        assert!(!sh.visual_effects().animations);
+        assert!(!sh.visual_effects().hover_jelly);
+        assert!(!sh.visual_effects().translucency);
+        assert_eq!(sh.accessibility().color_filter, accessibility::ColorFilterMode::Deuteranopia);
+        assert_eq!(sh.accessibility().zoom_permille, 2000);
+        assert_eq!(sh.accessibility().cursor_scale_permille, 1750);
+
+        // 2. VoiceOver 焦點框與字幕列 + 權限拒絕自動觸發螢幕閃爍
+        let _ = sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        sh.announce_voiceover("Terminal Window", &mut dirty);
+        sh.show_permission_denied_alert("/sys/secret", &mut dirty);
+        assert!(sh.accessibility().has_active_flash());
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 0);
+        sh.step_animations(accessibility::SCREEN_FLASH_MS + 20, 100, 100, &mut dirty);
+        assert!(!sh.accessibility().has_active_flash());
+
+        // 3. Sticky Keys：單按鎖存 Shift、雙按鎖定、三按解除
+        let mut sk_cfg = sh.accessibility().clone();
+        sk_cfg.sticky_keys_enabled = true;
+        sh.set_accessibility(sk_cfg, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: accessibility::KEY_LSHIFT, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.accessibility().sticky_modifiers_mask(), 0x01);
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 30, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.accessibility().sticky_modifiers_mask(), 0x00);
+
+        // 4. Slow Keys：提前釋放/按下會攔截，達延遲門檻後自動放行
+        let mut sl_cfg = sh.accessibility().clone();
+        sl_cfg.slow_keys_enabled = true;
+        sl_cfg.slow_keys_delay_ms = 250;
+        sh.set_accessibility(sl_cfg, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: 31, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(sh.accessibility().slow_key_pending.is_some());
+        sh.advance_a11y_ms(260, &mut dirty);
+        assert!(sh.accessibility().slow_key_pending.is_none());
+
+        // 5. Mouse Keys：KP6 向右移動游標
+        let mut mk_cfg = sh.accessibility().clone();
+        mk_cfg.slow_keys_enabled = false;
+        mk_cfg.mouse_keys_enabled = true;
+        mk_cfg.mouse_keys_step_px = 20;
+        sh.set_accessibility(mk_cfg, &mut dirty);
+        let old_x = sh.cursor_x;
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: accessibility::KEY_KP6, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert_eq!(sh.cursor_x, old_x + 20);
+
+        // 6. AssistiveTouch：點輔助球開關面板、拖曳改位、點 Zoom 切換縮放
+        let mut at_cfg = sh.accessibility().clone();
+        at_cfg.assistive_touch_enabled = true;
+        at_cfg.set_zoom_permille(1000);
+        sh.set_accessibility(at_cfg, &mut dirty);
+        let (ux, uy, uw, uh) = surface.usable_rect();
+        let usable = Rect::new(ux, uy, uw, uh);
+        let tb_y = sh.bottom_taskbar_rect().y;
+        let orb = sh.accessibility().orb_rect(usable, tb_y);
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (orb.x + 16) as i32, y: (orb.y + 16) as i32 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: (orb.x + 16) as i32, y: (orb.y + 16) as i32 },
+            &mut dirty,
+        );
+        assert!(sh.accessibility().assistive_panel_open);
+        let zbtn = sh.accessibility().assistive_panel_btn_rect(3, usable, tb_y);
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (zbtn.x + 10) as i32, y: (zbtn.y + 10) as i32 },
+            &mut dirty,
+        );
+        assert_eq!(sh.accessibility().zoom_permille, 1500);
+    }
+
+    #[test]
+    fn verify_x3b2_post_fx_pipeline_wired() {
+        let surface = DisplaySurfaceInfo::desktop_default(640, 480, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(640, 480);
+
+        // 預設無輔助使用濾鏡時，SceneBuilder 應保持 identity
+        let mut scene_base = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene_base);
+        assert!(scene_base.display_post_fx().is_identity());
+        let base_cmds = scene_base.command_count();
+
+        // 啟用色盲濾鏡、反轉、高對比度、200% 縮放與 2.0x 放大游標
+        let mut cfg = sh.accessibility().clone();
+        cfg.color_filter = accessibility::ColorFilterMode::Protanopia;
+        cfg.invert_colors = true;
+        cfg.high_contrast = true;
+        cfg.set_zoom_permille(2000);
+        cfg.set_cursor_scale_permille(2000);
+        sh.set_accessibility(cfg, &mut dirty);
+
+        sh.handle_input(InputEventMsg::PointerMove { x: 240, y: 180 }, &mut dirty);
+        assert_eq!(dirty.bounding_box(), Rect::new(0, 0, 640, 480));
+
+        let mut scene_fx = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene_fx);
+        let fx = scene_fx.display_post_fx();
+        assert_eq!(fx.color_filter, DisplayColorFilter::Protanopia);
+        assert!(fx.invert_colors);
+        assert!(fx.high_contrast);
+        assert_eq!(fx.zoom_permille, 2000);
+        assert_eq!((fx.zoom_focus_x, fx.zoom_focus_y), (240, 180));
+        assert_eq!((fx.viewport_w, fx.viewport_h), (640, 480));
+        assert!(scene_fx.command_count() > base_cmds);
+    }
+
+    #[test]
+    fn verify_x3c2_settings_window_26_tabs_live_sync_and_search() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 開啟系統設定視窗，點擊右上角「搜尋設定...」，鍵入 "focus" 並按 Enter 跳至「專注模式」
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..16 {
+            sh.step_animations(20, 300, 300, &mut dirty);
+        }
+        let win = *sh.focused_window().unwrap();
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(win.rect);
+        let sr = settings_hub::SettingsHubState::header_search_rect(cx, cw, win.rect.y);
+        assert!(!sr.is_empty());
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (sr.x + 12) as i32,
+                y: (sr.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.settings_hub().search_focused);
+        // evdev: F=33, O=24, C=46, U=22, S=31, Enter=28
+        for kc in [33u16, 24, 46, 22, 31, 28] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.settings_tab(), settings_hub::SettingsTab::FocusMode);
+
+        // 2. 點擊「專注模式」第一個開關（Do Not Disturb）-> 即時同步控制中心 DND
+        assert!(!sh.is_dnd_enabled());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + 16) as i32,
+                y: (win.rect.y + 96) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_dnd_enabled());
+
+        // 3. 清除設定搜尋並在左側欄用滾輪向下捲動
+        let cr = settings_hub::SettingsHubState::header_search_clear_rect(cx, cw, win.rect.y);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cr.x + 4) as i32,
+                y: (cr.y + 4) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.settings_hub().search_query.is_empty());
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -3,
+                x: (win.rect.x + 30) as i32,
+                y: (win.rect.y + 120) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.settings_hub().sidebar_scroll_y > 0);
+
+        // 4. 切換至「鎖定畫面」分頁，關閉「滑動解鎖幕簾」-> 即時同步 X3-A LockPowerState
+        sh.set_settings_tab(settings_hub::SettingsTab::LockScreen, &mut dirty);
+        assert!(sh.lock_power_state().slide_curtain_enabled);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + 16) as i32,
+                y: (win.rect.y + 96) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(!sh.lock_power_state().slide_curtain_enabled);
+
+        // 5. 切換至「UI 外觀」分頁，點擊淺色主題 -> 即時同步 X3-A PersonalizationTheme
+        sh.set_settings_tab(settings_hub::SettingsTab::UiAppearance, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + cw - 20) as i32,
+                y: (win.rect.y + 220) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.personalization_theme().mode, theme::ThemeMode::Light);
+
+        // 6. 切換至「輔助使用」分頁，點擊 VoiceOver -> 即時同步 X3-B AccessibilityState
+        sh.set_settings_tab(settings_hub::SettingsTab::Accessibility, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + 16) as i32,
+                y: (win.rect.y + 96) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.accessibility().voiceover_enabled);
+
+        // 7. 推進前景計時 -> 螢幕使用時間自動累計
+        let prev_st = sh.settings_hub().total_screen_time_ms();
+        sh.step_animations(65_000, 300, 300, &mut dirty);
+        assert!(sh.settings_hub().total_screen_time_ms() >= prev_st + 65_000);
+
+        // 8. 全域搜尋列直接搜尋新設定分頁 "irda" -> 命中 AdvancedNetwork 並一鍵開啟
+        let tb_sr = sh.taskbar_search_rect();
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (tb_sr.x + 20) as i32,
+                y: (tb_sr.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        sh.set_input_method(InputMethodId::Abc, &mut dirty);
+        // evdev: I=23, R=19, D=32, A=30, Enter=28
+        for kc in [23u16, 19, 32, 30, 28] {
+            sh.handle_input(
+                InputEventMsg::KeyInput { keycode: kc, modifiers: 0, pressed: true },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.settings_tab(), settings_hub::SettingsTab::AdvancedNetwork);
+
+        // 9. 巡迴渲染全部 26 個新設定分頁之完整桌面場景，確認零崩潰
+        for &tab in &settings_hub::SettingsTab::REQUESTED_26 {
+            sh.set_settings_tab(tab, &mut dirty);
+            let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            sh.build_scene(&mut scene);
+            assert!(scene.command_count() > 30);
+        }
+    }
+
+    #[test]
+    fn verify_x3d2_desktop_shell_removable_storage_cards_and_files_eject() {
+        use services_vfs_server::removable::{
+            Fat12Volume, Iso9660Volume, RemovableSlot, RemovableVolumeManager, FLOPPY_144MB_SECTORS,
+        };
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 掛載軟碟 A: 與光碟 D: 並同步至桌面 Shell 快照
+        let mut mgr = RemovableVolumeManager::new();
+        let img_a = Fat12Volume::format_image(FLOPPY_144MB_SECTORS, "BOOT_A");
+        let img_d = Iso9660Volume::build_joliet_disc_image("LIB_DISC", &[("README.TXT", b"HI")]);
+        mgr.insert_and_mount(RemovableSlot::FloppyA, img_a, false).unwrap();
+        mgr.insert_and_mount(RemovableSlot::Optical0, img_d, true).unwrap();
+        sh.sync_removable_from_manager(&mgr, &mut dirty);
+        assert!(sh.removable_volumes()[0].mounted);
+        assert_eq!(sh.removable_volumes()[0].volume_label, "BOOT_A");
+        assert!(sh.removable_volumes()[3].mounted);
+        assert!(sh.removable_volumes()[3].read_only);
+
+        // 2. 開啟「系統與儲存」分頁，捲動至可移除裝置區並點擊軟碟 A:「退出」按鈕
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.set_settings_category(SettingsCategory::SystemStorage, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 300, 300, &mut dirty);
+        }
+        let win = *sh.focused_window().unwrap();
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -6,
+                x: (win.rect.x + 280) as i32,
+                y: (win.rect.y + 200) as i32,
+            },
+            &mut dirty,
+        );
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert!(scene.command_count() > 30);
+
+        let sc = sh.settings_scroll_y();
+        let ej_a = sh.settings_storage_eject_rect_for(win.rect, 0);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (ej_a.x + 12) as i32,
+                y: (ej_a.y + 8 - sc) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.take_pending_removable_eject(), Some(RemovableSlot::FloppyA));
+    }
+
+    #[test]
+    fn verify_x3e2_settings_advanced_network_ppp_and_irda_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        sh.set_settings_tab(SettingsTab::AdvancedNetwork, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 300, 300, &mut dirty);
+        }
+        let win = *sh.focused_window().unwrap();
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(win.rect);
+        // 捲動至底部以點擊 Dial ISP 與 IrDA Scan 按鈕
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: -8,
+                x: (win.rect.x + 280) as i32,
+                y: (win.rect.y + 200) as i32,
+            },
+            &mut dirty,
+        );
+        let sc = sh.settings_scroll_y();
+        let ppp_btn = SettingsHubState::adv_net_ppp_btn_rect(cx, cw, win.rect.y);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (ppp_btn.x + 12) as i32,
+                y: (ppp_btn.y + 10 - sc) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.take_pending_legacy_link_action(), Some(ShellLegacyLinkAction::DialPpp));
+
+        let irda_btn = SettingsHubState::adv_net_irda_btn_rect(cx, cw, win.rect.y);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (irda_btn.x + 12) as i32,
+                y: (irda_btn.y + 10 - sc) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.take_pending_legacy_link_action(), Some(ShellLegacyLinkAction::ScanIrda));
+    }
+
+    #[test]
+    fn verify_x4a_win8_lock_screen_clock_split_and_widgets() {
+        assert_eq!(
+            lock_power::split_lock_clock_parts("12月30日 週三 下午 11:21"),
+            ("11:21", "12月30日 週三 下午")
+        );
+        assert_eq!(
+            lock_power::split_lock_clock_parts("Dec 30 Wed 23:21"),
+            ("23:21", "Dec 30 Wed")
+        );
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        sh.activate_session_login_overlay(Some("kenny"), &mut dirty);
+        assert!(sh.lock_power_state().is_slide_curtain_active());
+
+        // 有小工具時繪製命令應顯著多於關閉小工具時
+        let mut s_with = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut s_with);
+        let cmds_with = s_with.command_count();
+
+        sh.settings_hub.desktop_show_widgets = false;
+        let mut s_without = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut s_without);
+        let cmds_without = s_without.command_count();
+        assert!(cmds_with > cmds_without + 12);
+
+        // Enter 鍵亦可像 Windows 8 一樣解開鎖定幕簾
+        sh.handle_input(
+            InputEventMsg::KeyInput { keycode: lock_power::KEY_ENTER_EVDEV, modifiers: 0, pressed: true },
+            &mut dirty,
+        );
+        assert!(!sh.lock_power_state().is_slide_curtain_active());
+    }
+
+    #[test]
+    fn verify_x4c1_live_wallpaper_night_shift_icons_lock_and_notifs() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        let mut s_base = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut s_base);
+        let base_cmds = s_base.command_count();
+
+        sh.settings_hub.display_night_shift = true;
+        sh.settings_hub.display_warmth_idx = 2;
+        let warm_cmds = {
+            let mut s_warm = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            sh.build_scene(&mut s_warm);
+            s_warm.command_count()
+        };
+        assert_eq!(warm_cmds, base_cmds + 1);
+
+        sh.settings_hub.desktop_show_system_icons = false;
+        let no_icons_cmds = {
+            let mut s_no_icons = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            sh.build_scene(&mut s_no_icons);
+            s_no_icons.command_count()
+        };
+        assert!(no_icons_cmds < warm_cmds);
+
+        let hit0 = sh.desktop_icon_hit_rect(0);
+        let open_before = sh.open_window_count();
+        for _ in 0..2 {
+            sh.handle_input(
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: true,
+                    x: (hit0.x + 12) as i32,
+                    y: (hit0.y + 12) as i32,
+                },
+                &mut dirty,
+            );
+            sh.handle_input(
+                InputEventMsg::PointerButton {
+                    button: 0,
+                    pressed: false,
+                    x: (hit0.x + 12) as i32,
+                    y: (hit0.y + 12) as i32,
+                },
+                &mut dirty,
+            );
+        }
+        assert_eq!(sh.open_window_count(), open_before);
+        sh.settings_hub.desktop_show_system_icons = true;
+
+        let mut th = sh.personalization_theme().clone();
+        th.set_desktop_wallpaper("/sys/wallpapers/harbour_night.png");
+        th.wallpaper_fit = theme::WallpaperFit::Center;
+        sh.set_personalization_theme(th, &mut dirty);
+        let mut s_wp = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut s_wp);
+        assert!(s_wp.command_count() > 0);
+
+        assert!(!sh.security_ui.is_login_overlay_active());
+        sh.settings_hub.lock_timeout_idx = 0;
+        sh.step_animations(61_000, 220, 0, &mut dirty);
+        assert!(sh.security_ui.is_login_overlay_active());
+        assert!(sh.lock_power_state().is_slide_curtain_active());
+
+        let lock_clk_cmds = {
+            let mut s_lock_clk = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            sh.build_scene(&mut s_lock_clk);
+            s_lock_clk.command_count()
+        };
+        sh.settings_hub.lock_show_clock = false;
+        let lock_noclk_cmds = {
+            let mut s_lock_noclk = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+            sh.build_scene(&mut s_lock_noclk);
+            s_lock_noclk.command_count()
+        };
+        assert!(lock_noclk_cmds < lock_clk_cmds);
+    }
+
+    #[test]
+    fn verify_x4c2_menubar_autohide_mouse_prefs_recents_and_blob_roundtrip() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert_eq!(
+            sh.export_persisted_settings_blob(),
+            settings_hub::DEFAULT_PERSISTED_SETTINGS_BLOB
+        );
+
+        let search_x_full = sh.menubar_search_rect().x;
+        sh.settings_hub.menubar_show_ime = false;
+        assert!(sh.menubar_input_method_pill_rect().is_empty());
+        assert!(!sh.menubar_control_center_rect().is_empty());
+        let search_x_no_ime = sh.menubar_search_rect().x;
+        assert!(search_x_no_ime > search_x_full);
+
+        sh.settings_hub.menubar_show_control_center = false;
+        assert!(sh.menubar_control_center_rect().is_empty());
+        assert!(sh.menubar_search_rect().x > search_x_no_ime);
+
+        sh.settings_hub.menubar_autohide_fullscreen = true;
+        let wid = sh.launch_or_focus_app(SystemAppId::Terminal, &mut dirty);
+        if let Some(w) = sh.windows.iter_mut().find(|w| w.window_id == wid) {
+            w.maximized = true;
+        }
+        sh.handle_input(InputEventMsg::PointerMove { x: 512, y: 420 }, &mut dirty);
+        for _ in 0..24 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        assert!(!sh.is_top_menubar_visible());
+
+        sh.handle_input(InputEventMsg::PointerMove { x: 512, y: 2 }, &mut dirty);
+        for _ in 0..24 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        assert!(sh.is_top_menubar_visible());
+
+        let _ = sh.launch_or_focus_app(SystemAppId::TextViewer, &mut dirty);
+        let (items_with, len_with) = sh.taskbar_items();
+        assert!(items_with[..len_with].contains(&SystemAppId::TextViewer));
+        sh.settings_hub.taskbar_show_recents = false;
+        let (items_no_rec, len_no_rec) = sh.taskbar_items();
+        assert!(!items_no_rec[..len_no_rec].contains(&SystemAppId::TextViewer));
+
+        sh.settings_hub.mouse_primary_right = true;
+        let start_btn = sh.start_button_rect();
+        assert!(!sh.is_all_apps_open());
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 1,
+                pressed: true,
+                x: (start_btn.x + 8) as i32,
+                y: (start_btn.y + 8) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.is_all_apps_open());
+        sh.set_all_apps_open(false, &mut dirty);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.settings_hub.mouse_natural_scroll = false;
+        sh.settings_hub.mouse_speed_idx = 3;
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        sh.handle_input(
+            InputEventMsg::PointerWheel {
+                delta_x: 0,
+                delta_y: 2,
+                x: (swin.x + 48) as i32,
+                y: (swin.y + 200) as i32,
+            },
+            &mut dirty,
+        );
+        assert!(sh.settings_hub().sidebar_scroll_y > 0);
+
+        let mut th = sh.personalization_theme().clone();
+        th.mode = theme::ThemeMode::Light;
+        th.accent = theme::AccentPreset::Emerald;
+        th.set_desktop_wallpaper("/sys/wallpapers/mist_peaks.png");
+        th.set_lock_wallpaper("/sys/wallpapers/lock_minimal.png");
+        th.wallpaper_fit = theme::WallpaperFit::Fit;
+        sh.set_personalization_theme(th, &mut dirty);
+        sh.settings_hub.display_night_shift = true;
+        sh.settings_hub.display_warmth_idx = 2;
+        sh.settings_hub.sound_volume_idx = 4;
+        sh.settings_hub.lock_timeout_idx = 2;
+        let blob = sh.export_persisted_settings_blob();
+
+        let mut sh2 = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        sh2.import_persisted_settings_blob(&blob, &mut dirty);
+        assert_eq!(sh2.personalization_theme().mode, theme::ThemeMode::Light);
+        assert_eq!(sh2.personalization_theme().accent, theme::AccentPreset::Emerald);
+        assert_eq!(sh2.personalization_theme().desktop_wallpaper_path, "/sys/wallpapers/mist_peaks.png");
+        assert_eq!(sh2.personalization_theme().lock_wallpaper_path, "/sys/wallpapers/lock_minimal.png");
+        assert_eq!(sh2.personalization_theme().wallpaper_fit, theme::WallpaperFit::Fit);
+        assert!(sh2.settings_hub().display_night_shift);
+        assert_eq!(sh2.settings_hub().display_warmth_idx, 2);
+        assert!(!sh2.settings_hub().menubar_show_ime);
+        assert!(!sh2.settings_hub().menubar_show_control_center);
+        assert!(sh2.settings_hub().menubar_autohide_fullscreen);
+        assert!(!sh2.settings_hub().taskbar_show_recents);
+        assert!(sh2.settings_hub().mouse_primary_right);
+        assert!(!sh2.settings_hub().mouse_natural_scroll);
+        assert_eq!(sh2.settings_hub().mouse_speed_idx, 3);
+        assert_eq!(sh2.settings_hub().lock_timeout_idx, 2);
     }
 }

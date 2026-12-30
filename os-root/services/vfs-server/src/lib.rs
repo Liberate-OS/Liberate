@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 pub mod manifest;
 pub mod pkg;
+pub mod removable;
 pub use manifest::{
     blake3_hash, build_and_save_system_manifest, clear_system_manifest,
     hash_lbfs_file_blake3, load_system_manifest, reconstruct_inode_path,
@@ -738,7 +739,7 @@ impl LbfsVolume {
         self.write_file_with_flags(
             dev,
             "/sys/os-release",
-            b"NAME=Liberate\nVERSION=0.1\nKERNEL=LB Kernel\nFS=LBFSv1\n",
+            alloc::format!("NAME={}\nVERSION={}\nKERNEL={}\nKERNEL_VERSION={}\nFS=LBFSv1\n", abi::branding::OS_NAME, abi::branding::OS_VERSION, abi::branding::KERNEL_NAME, abi::branding::KERNEL_VERSION).as_bytes(),
             INODE_FLAG_SYSTEM,
             now_secs,
         )?;

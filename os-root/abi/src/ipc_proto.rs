@@ -150,6 +150,7 @@ pub enum InputEventMsg {
     TouchContact { contact_id: u8, phase: TouchPhase, x: i32, y: i32 },
     KeyInput { keycode: u16, modifiers: u8, pressed: bool },
     SemanticNav { action: NavAction },
+    PointerWheel { delta_x: i16, delta_y: i16, x: i32, y: i32 },
     ModalityChanged { active_mask: InputModalityMask },
 }
 

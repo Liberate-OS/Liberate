@@ -36,6 +36,14 @@ pub const WIN32_CREATE_ALWAYS: u32 = 2;
 pub const WIN32_OPEN_EXISTING: u32 = 3;
 pub const WIN32_OPEN_ALWAYS: u32 = 4;
 
+pub const WIN32_DRIVE_UNKNOWN: u64 = 0;
+pub const WIN32_DRIVE_NO_ROOT_DIR: u64 = 1;
+pub const WIN32_DRIVE_REMOVABLE: u64 = 2;
+pub const WIN32_DRIVE_FIXED: u64 = 3;
+pub const WIN32_DRIVE_REMOTE: u64 = 4;
+pub const WIN32_DRIVE_CDROM: u64 = 5;
+pub const WIN32_DRIVE_RAMDISK: u64 = 6;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Win32ApiKind {
     GetStdHandle,
@@ -43,6 +51,8 @@ pub enum Win32ApiKind {
     ReadFile,
     CreateFileA,
     CloseHandle,
+    GetLogicalDrives,
+    GetDriveTypeA,
     VirtualAlloc,
     VirtualFree,
     GetProcessHeap,
@@ -98,10 +108,12 @@ pub const fn win32_stdcall_stack_arg_count(api: Win32ApiKind) -> usize {
         | Win32ApiKind::GetCurrentProcessId
         | Win32ApiKind::GetTickCount
         | Win32ApiKind::GetTickCount64
+        | Win32ApiKind::GetLogicalDrives
         | Win32ApiKind::Unknown => 0,
         Win32ApiKind::GetStdHandle
         | Win32ApiKind::CloseHandle
         | Win32ApiKind::Sleep
+        | Win32ApiKind::GetDriveTypeA
         | Win32ApiKind::ExitProcess => 1,
         Win32ApiKind::VirtualFree | Win32ApiKind::HeapAlloc | Win32ApiKind::HeapFree => 3,
         Win32ApiKind::VirtualAlloc | Win32ApiKind::MessageBoxA => 4,
@@ -148,6 +160,8 @@ pub fn classify_win32_api(dll: &str, sym: &str) -> Win32ApiKind {
             "ReadFile" => Win32ApiKind::ReadFile,
             "CreateFileA" => Win32ApiKind::CreateFileA,
             "CloseHandle" => Win32ApiKind::CloseHandle,
+            "GetLogicalDrives" => Win32ApiKind::GetLogicalDrives,
+            "GetDriveTypeA" => Win32ApiKind::GetDriveTypeA,
             "VirtualAlloc" => Win32ApiKind::VirtualAlloc,
             "VirtualFree" => Win32ApiKind::VirtualFree,
             "GetProcessHeap" => Win32ApiKind::GetProcessHeap,
@@ -335,9 +349,39 @@ pub fn parse_pe32plus_image_and_imports(raw: &[u8]) -> Result<ParsedPe32PlusImag
     parse_pe_image_and_imports(raw)
 }
 
-/// 將 Windows 路徑（如 `C:\home\report.txt`、`tmp\a.log`）正規化並套用 Capability 目錄沙盒
+/// 擷取 Windows 路徑（含 `\\.\X:`、`\??\X:`）之磁碟機代號
+pub fn win32_drive_letter_from_path(win_path: &str) -> Option<char> {
+    let trimmed = win_path.trim();
+    let after_dev = if let Some(rest) = trimmed
+        .strip_prefix(r"\\.\")
+        .or_else(|| trimmed.strip_prefix("//./"))
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+    {
+        rest
+    } else {
+        trimmed
+    };
+    let bytes = after_dev.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// 將 Windows 路徑正規化並套用 Capability 目錄沙盒：
+/// - `A:` / `B:` -> `/Volumes/FloppyA` / `/Volumes/FloppyB`（軟碟機）
+/// - `D:` -> `/Volumes/Optical0`（光碟機，唯讀）
+/// - `E:` -> `/Volumes/SD0`（SD 記憶卡）
+/// - `C:` / 相對路徑 -> `/home` 沙盒隔離
 pub fn translate_win32_confined_path(win_path: &str) -> Result<String, i64> {
     let trimmed = win_path.trim();
+    if let Some(letter) = win32_drive_letter_from_path(trimmed) {
+        if matches!(letter, 'A' | 'B' | 'D' | 'E') {
+            return services_vfs_server::removable::RemovableVolumeManager::translate_win32_removable_path(trimmed)
+                .ok_or(crate::linux_abi::LINUX_EACCES);
+        }
+    }
     let stripped = if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
         &trimmed[2..]
     } else {
@@ -373,6 +417,7 @@ pub struct Win32PersonalityState {
     pub api_calls_handled: u32,
     pub console_buf: Vec<u8>,
     pub console_dirty: bool,
+    pub logical_drives_mask: u32,
     handles: Vec<Option<Win32FileHandle>>,
 }
 
@@ -386,8 +431,14 @@ impl Win32PersonalityState {
             api_calls_handled: 0,
             console_buf: Vec::new(),
             console_dirty: false,
+            logical_drives_mask: 1u32 << 2, // C: 系統磁碟預設存在
             handles: alloc::vec![None; 16],
         }
+    }
+
+    #[inline]
+    pub fn set_logical_drives_mask(&mut self, mask: u32) {
+        self.logical_drives_mask = mask | (1u32 << 2);
     }
 
     pub fn console_str(&self) -> &str {
@@ -509,6 +560,9 @@ pub fn dispatch_win32_thunk<M: UserMemAccess, V: SandboxVfsBackend>(
             let disp = args[4] as u32;
             let readable = (access & WIN32_GENERIC_READ) != 0;
             let writable = (access & WIN32_GENERIC_WRITE) != 0;
+            if writable && canon.starts_with("/Volumes/Optical0") {
+                return Win32ThunkOutcome::Continue(WIN32_INVALID_HANDLE_VALUE);
+            }
 
             let Some(slot_idx) = state.handles.iter().position(|h| h.is_none()) else {
                 return Win32ThunkOutcome::Continue(WIN32_INVALID_HANDLE_VALUE);
@@ -619,6 +673,53 @@ pub fn dispatch_win32_thunk<M: UserMemAccess, V: SandboxVfsBackend>(
             }
             Win32ThunkOutcome::Continue(1)
         }
+        Win32ApiKind::GetLogicalDrives => {
+            let mask = probe_effective_logical_drives(state, vfs);
+            Win32ThunkOutcome::Continue(mask as u64)
+        }
+        Win32ApiKind::GetDriveTypeA => {
+            if args[0] == 0 {
+                return Win32ThunkOutcome::Continue(WIN32_DRIVE_FIXED);
+            }
+            let Ok(raw_root) = mem.read_user_cstr(args[0], 64) else {
+                return Win32ThunkOutcome::Continue(WIN32_DRIVE_UNKNOWN);
+            };
+            let mask = probe_effective_logical_drives(state, vfs);
+            let dtype = match win32_drive_letter_from_path(&raw_root) {
+                Some('A') => {
+                    if (mask & (1u32 << 0)) != 0 {
+                        WIN32_DRIVE_REMOVABLE
+                    } else {
+                        WIN32_DRIVE_NO_ROOT_DIR
+                    }
+                }
+                Some('B') => {
+                    if (mask & (1u32 << 1)) != 0 {
+                        WIN32_DRIVE_REMOVABLE
+                    } else {
+                        WIN32_DRIVE_NO_ROOT_DIR
+                    }
+                }
+                Some('C') => WIN32_DRIVE_FIXED,
+                Some('D') => {
+                    if (mask & (1u32 << 3)) != 0 {
+                        WIN32_DRIVE_CDROM
+                    } else {
+                        WIN32_DRIVE_NO_ROOT_DIR
+                    }
+                }
+                Some('E') => {
+                    if (mask & (1u32 << 4)) != 0 {
+                        WIN32_DRIVE_REMOVABLE
+                    } else {
+                        WIN32_DRIVE_NO_ROOT_DIR
+                    }
+                }
+                Some(_) => WIN32_DRIVE_NO_ROOT_DIR,
+                None => WIN32_DRIVE_UNKNOWN,
+            };
+            Win32ThunkOutcome::Continue(dtype)
+        }
         Win32ApiKind::MessageBoxA => {
             // MessageBoxA(hWnd, lpText, lpCaption, uType)
             let text = mem.read_user_cstr(args[1], 128).unwrap_or_else(|_| String::from("(empty)"));
@@ -629,6 +730,28 @@ pub fn dispatch_win32_thunk<M: UserMemAccess, V: SandboxVfsBackend>(
         }
         Win32ApiKind::Unknown => Win32ThunkOutcome::Continue(0),
     }
+}
+
+fn probe_effective_logical_drives<V: crate::linux_abi::SandboxVfsBackend>(
+    state: &Win32PersonalityState,
+    vfs: &mut V,
+) -> u32 {
+    let mut mask = state.logical_drives_mask | (1u32 << 2);
+    for (bit, mount_path) in [
+        (0u32, "/Volumes/FloppyA"),
+        (1u32, "/Volumes/FloppyB"),
+        (3u32, "/Volumes/Optical0"),
+        (4u32, "/Volumes/SD0"),
+    ] {
+        if (mask & (1u32 << bit)) == 0 {
+            if vfs.vfs_stat_meta(mount_path).is_ok()
+                || vfs.vfs_list_dir(mount_path).map(|v| !v.is_empty()).unwrap_or(false)
+            {
+                mask |= 1u32 << bit;
+            }
+        }
+    }
+    mask
 }
 
 /// 繪製 Win32 PE32+ 視窗控制台與 API 跳板統計到 320x200 沙盒畫布
@@ -1204,5 +1327,146 @@ mod tests {
         assert_eq!(win32_stdcall_stack_arg_count(Win32ApiKind::WriteFile), 5);
         assert_eq!(win32_stdcall_stack_arg_count(Win32ApiKind::MessageBoxA), 4);
         assert_eq!(win32_stdcall_stack_arg_count(Win32ApiKind::ExitProcess), 1);
+    }
+
+    #[test]
+    fn verify_x3d2a_win32_removable_drive_path_translation() {
+        assert_eq!(win32_drive_letter_from_path(r"a:\boot.ini"), Some('A'));
+        assert_eq!(win32_drive_letter_from_path(r"\\.\b:"), Some('B'));
+        assert_eq!(win32_drive_letter_from_path(r"\??\d:\README.TXT"), Some('D'));
+        assert_eq!(win32_drive_letter_from_path(r"e:/DCIM/01.RAW"), Some('E'));
+
+        assert_eq!(
+            translate_win32_confined_path(r"A:\DOS\AUTOEXEC.BAT").as_deref(),
+            Ok("/Volumes/FloppyA/DOS/AUTOEXEC.BAT")
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"\\.\B:\SAVE.DAT").as_deref(),
+            Ok("/Volumes/FloppyB/SAVE.DAT")
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"D:\setup.exe").as_deref(),
+            Ok("/Volumes/Optical0/setup.exe")
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"E:\DCIM\photo.jpg").as_deref(),
+            Ok("/Volumes/SD0/DCIM/photo.jpg")
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"A:\..\sys\secret"),
+            Err(crate::linux_abi::LINUX_EACCES)
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"C:\home\win32_note.txt").as_deref(),
+            Ok("/home/win32_note.txt")
+        );
+        assert_eq!(
+            translate_win32_confined_path(r"C:\Windows\System32\cmd.exe"),
+            Err(crate::linux_abi::LINUX_EACCES)
+        );
+    }
+
+    #[test]
+    fn verify_x3d2b_win32_floppy_ab_cdrom_sd_thunks_and_io() {
+        assert_eq!(classify_win32_api("KERNEL32.dll", "GetLogicalDrives"), Win32ApiKind::GetLogicalDrives);
+        assert_eq!(classify_win32_api("KERNEL32.dll", "GetDriveTypeA"), Win32ApiKind::GetDriveTypeA);
+        assert_eq!(win32_stdcall_stack_arg_count(Win32ApiKind::GetLogicalDrives), 0);
+        assert_eq!(win32_stdcall_stack_arg_count(Win32ApiKind::GetDriveTypeA), 1);
+
+        struct RemovableTestVfs {
+            files: BTreeMap<String, Vec<u8>>,
+        }
+        impl crate::linux_abi::SandboxVfsBackend for RemovableTestVfs {
+            fn vfs_read_file(&mut self, p: &str) -> Result<Vec<u8>, i64> {
+                self.files.get(p).cloned().ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+            fn vfs_write_file(&mut self, p: &str, data: &[u8]) -> Result<(), i64> {
+                self.files.insert(String::from(p), data.to_vec());
+                Ok(())
+            }
+            fn vfs_stat_size(&mut self, p: &str) -> Result<u64, i64> {
+                self.files.get(p).map(|v| v.len() as u64).ok_or(crate::linux_abi::LINUX_ENOENT)
+            }
+        }
+
+        let mut vfs = RemovableTestVfs { files: BTreeMap::new() };
+        vfs.files.insert(String::from("/Volumes/Optical0/README.TXT"), b"ISO9660".to_vec());
+        let mem = SimpleMem::new(USER_ABI_HEAP_VADDR, 4096);
+        let mut st = Win32PersonalityState::new(77);
+        // 掛載 A:, B:, C:, D:, E: -> bits 0,1,2,3,4 = 0b11111 = 0x1F
+        st.set_logical_drives_mask(0b1_1111);
+
+        assert_eq!(
+            dispatch_win32_thunk(&mut st, Win32ApiKind::GetLogicalDrives, [0; 7], 1, &mem, &mut vfs),
+            Win32ThunkOutcome::Continue(0x1F)
+        );
+
+        for (off, root, expected) in [
+            (0x10u64, b"A:\\\0".as_slice(), WIN32_DRIVE_REMOVABLE),
+            (0x20u64, b"B:\\\0".as_slice(), WIN32_DRIVE_REMOVABLE),
+            (0x30u64, b"C:\\\0".as_slice(), WIN32_DRIVE_FIXED),
+            (0x40u64, b"D:\\\0".as_slice(), WIN32_DRIVE_CDROM),
+            (0x50u64, b"E:\\\0".as_slice(), WIN32_DRIVE_REMOVABLE),
+            (0x60u64, b"Z:\\\0".as_slice(), WIN32_DRIVE_NO_ROOT_DIR),
+        ] {
+            mem.put(USER_ABI_HEAP_VADDR + off, root);
+            assert_eq!(
+                dispatch_win32_thunk(
+                    &mut st,
+                    Win32ApiKind::GetDriveTypeA,
+                    [USER_ABI_HEAP_VADDR + off, 0, 0, 0, 0, 0, 0],
+                    1,
+                    &mem,
+                    &mut vfs,
+                ),
+                Win32ThunkOutcome::Continue(expected)
+            );
+        }
+
+        // Win32 寫入軟碟 A:\CONFIG.SYS -> 落盤至 /Volumes/FloppyA/CONFIG.SYS
+        let p_a = USER_ABI_HEAP_VADDR + 0x100;
+        let payload_va = USER_ABI_HEAP_VADDR + 0x180;
+        let written_va = USER_ABI_HEAP_VADDR + 0x1C0;
+        mem.put(p_a, b"A:\\CONFIG.SYS\0");
+        mem.put(payload_va, b"FILES=40\r\n");
+        let Win32ThunkOutcome::Continue(h_a) = dispatch_win32_thunk(
+            &mut st,
+            Win32ApiKind::CreateFileA,
+            [p_a, WIN32_GENERIC_WRITE as u64, 0, 0, WIN32_CREATE_ALWAYS as u64, 0, 0],
+            2,
+            &mem,
+            &mut vfs,
+        ) else {
+            panic!("CreateFileA A: failed");
+        };
+        assert_ne!(h_a, WIN32_INVALID_HANDLE_VALUE);
+        assert_eq!(
+            dispatch_win32_thunk(
+                &mut st,
+                Win32ApiKind::WriteFile,
+                [h_a, payload_va, 10, written_va, 0, 0, 0],
+                2,
+                &mem,
+                &mut vfs,
+            ),
+            Win32ThunkOutcome::Continue(1)
+        );
+        let _ = dispatch_win32_thunk(&mut st, Win32ApiKind::CloseHandle, [h_a, 0, 0, 0, 0, 0, 0], 2, &mem, &mut vfs);
+        assert_eq!(vfs.files.get("/Volumes/FloppyA/CONFIG.SYS").map(|v| v.as_slice()), Some(b"FILES=40\r\n".as_slice()));
+
+        // Win32 嘗試以 GENERIC_WRITE 開啟光碟 D:\README.TXT -> 必須拒絕
+        let p_d = USER_ABI_HEAP_VADDR + 0x200;
+        mem.put(p_d, b"D:\\README.TXT\0");
+        assert_eq!(
+            dispatch_win32_thunk(
+                &mut st,
+                Win32ApiKind::CreateFileA,
+                [p_d, WIN32_GENERIC_WRITE as u64, 0, 0, WIN32_CREATE_ALWAYS as u64, 0, 0],
+                3,
+                &mem,
+                &mut vfs,
+            ),
+            Win32ThunkOutcome::Continue(WIN32_INVALID_HANDLE_VALUE)
+        );
     }
 }
