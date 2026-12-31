@@ -562,8 +562,8 @@ impl LockPowerState {
 
         // 2) Windows 8 經典左下角特大時鐘與日期（字級分層 + 柔和文字陰影）
         let (time_str, date_str) = split_lock_clock_parts(ctx.clock_str);
-        let time_scale: u8 = if rect.w >= 860 && rect.h >= 540 { 4 } else { 3 };
-        let date_scale: u8 = if rect.w >= 720 { 2 } else { 1 };
+        let time_scale: u8 = if rect.w >= 860 && rect.h >= 540 { 5 } else { 4 };
+        let date_scale: u8 = if rect.w >= 720 { 3 } else { 2 };
         let time_h = line_height_for_scale(time_scale);
         let date_h = line_height_for_scale(date_scale);
 

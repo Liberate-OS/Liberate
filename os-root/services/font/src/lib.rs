@@ -56,6 +56,27 @@ impl TextStyle {
         line_height: 28,
     };
 
+    pub const UI_TITLE: Self = Self {
+        family: FontFamily::UiSans,
+        weight: FontWeight::Bold,
+        size_px: 30,
+        line_height: 38,
+    };
+
+    pub const UI_DISPLAY_LG: Self = Self {
+        family: FontFamily::UiSans,
+        weight: FontWeight::Bold,
+        size_px: 64,
+        line_height: 76,
+    };
+
+    pub const UI_CLOCK_HERO: Self = Self {
+        family: FontFamily::UiSans,
+        weight: FontWeight::Bold,
+        size_px: 88,
+        line_height: 100,
+    };
+
     pub const MONO_BODY: Self = Self {
         family: FontFamily::Mono,
         weight: FontWeight::Regular,
@@ -1612,8 +1633,8 @@ fn emit_cff_glyph(face: &OpenTypeFace<'_>, gid: u16, sink: &mut OutlineSink) -> 
 // 4x4 超取樣非零環繞 (Non-Zero Winding) 8-bit 抗鋸齒掃描線光柵器
 // ============================================================================
 
-const MAX_GLYPH_W: usize = 36;
-const MAX_GLYPH_H: usize = 36;
+const MAX_GLYPH_W: usize = 96;
+const MAX_GLYPH_H: usize = 112;
 
 fn rasterize_glyph_into(
     face: &OpenTypeFace<'_>,
@@ -1621,7 +1642,7 @@ fn rasterize_glyph_into(
     codepoint: u32,
     size_px: u8,
     line_height: u8,
-    out_pixels: &mut [u8; MAX_GLYPH_W * MAX_GLYPH_H],
+    out_pixels: &mut [u8],
 ) -> RasterizedGlyph {
     let upem = face.units_per_em as i64;
     let px = (size_px.max(8) as i64) * 65_536;
@@ -1632,7 +1653,7 @@ fn rasterize_glyph_into(
     let baseline_y_q8 = (((line_height as i64) * asc_ratio_q8 * 256) / 256) as i32;
 
     let adv_u = face.advance_units(gid) as i64;
-    let adv_px = (((adv_u * (size_px as i64)) + (upem / 2)) / upem).clamp(1, 48) as u8;
+    let adv_px = (((adv_u * (size_px as i64)) + (upem / 2)) / upem).clamp(1, MAX_GLYPH_H as i64) as u8;
 
     let mut sink = OutlineSink::new(scale_q16, baseline_y_q8);
     match face.outline {
@@ -2032,30 +2053,27 @@ impl<'a> FontSystem<'a> {
             probe += 1;
         }
 
-        let mut tmp_px = [0u8; MAX_GLYPH_W * MAX_GLYPH_H];
+        // 零堆疊緩衝直接光柵化至靜態字形池，安全支援 88px 巨型鎖屏時鐘而不佔用核心 stack
+        let max_scratch = MAX_GLYPH_W * MAX_GLYPH_H;
+        if self.pixel_cursor + max_scratch > GLYPH_PIXEL_POOL_SIZE {
+            self.clear_cache();
+        }
+        let alloc_off = self.pixel_cursor;
         let mut g = {
             let face = self.faces[face_idx].as_ref()?;
+            let dst = &mut self.pixels[alloc_off..alloc_off + max_scratch];
             rasterize_glyph_into(
                 face,
                 gid,
                 ch as u32,
                 style.size_px,
                 style.line_height,
-                &mut tmp_px,
+                dst,
             )
         };
 
         let need = (g.width as usize) * (g.height as usize);
-        if self.pixel_cursor + need > GLYPH_PIXEL_POOL_SIZE {
-            // 池滿時重置快取池（768 KiB 可同時容納逾 2,000 個抗鋸齒漢字，遠超單畫面字數）
-            self.clear_cache();
-        }
-
-        let alloc_off = self.pixel_cursor;
-        if need > 0 {
-            self.pixels[alloc_off..alloc_off + need].copy_from_slice(&tmp_px[..need]);
-            self.pixel_cursor += need;
-        }
+        self.pixel_cursor += need;
         g.offset = alloc_off as u32;
 
         // 找空位或覆寫第 0 路

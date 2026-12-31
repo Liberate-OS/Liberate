@@ -38,6 +38,7 @@ struct SealedAccountToken {
     ciphertext: [u8; MAX_CRED_TOKEN_LEN],
     token_len: usize,
     auth_tag: [u8; 32],
+    #[allow(dead_code)]
     key_epoch: u32,
 }
 

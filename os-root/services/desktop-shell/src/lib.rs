@@ -33,6 +33,7 @@ pub enum ShellNetworkAction {
     VpnSelectProfile(u8),
     VpnRekeyOrProbe,
     VpnDropOrReset,
+    VpnResetCounters,
     PrintSetDuplex(bool),
     PrintSetGrayscale(bool),
     PrintSetMdns(bool),
@@ -3850,6 +3851,10 @@ impl LiberateDesktopShell {
                 self.pending_net_ui_actions.push(ShellNetworkAction::VpnDropOrReset);
                 dirty.mark_full();
             }
+            SettingsMutation::VpnResetCounters => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnResetCounters);
+                dirty.mark_full();
+            }
             SettingsMutation::PrintSetDuplex(on) => {
                 self.pending_net_ui_actions.push(ShellNetworkAction::PrintSetDuplex(on));
                 dirty.mark_full();
@@ -4308,7 +4313,7 @@ impl LiberateDesktopShell {
         if m.is_empty() || m.h < 220 {
             return Rect::EMPTY;
         }
-        Rect::new(m.x + 14, m.bottom().saturating_sub(84), m.w.saturating_sub(28), 28)
+        Rect::new(m.x + 12, m.bottom().saturating_sub(76), m.w.saturating_sub(24), 28)
     }
 
     pub fn export_persisted_settings_blob(&self) -> [u8; 16] {
@@ -5815,7 +5820,7 @@ impl LiberateDesktopShell {
             SettingsCategory::SystemStorage => 260,
             SettingsCategory::AccountsIdentity => 400,
             SettingsCategory::PrivacyPermissions => 360,
-            SettingsCategory::DeveloperMode => 360,
+            SettingsCategory::DeveloperMode => 460,
         }
     }
 
@@ -9983,11 +9988,53 @@ impl LiberateDesktopShell {
                                     );
                                 }
                                 SettingsCategory::DeveloperMode => {
-                                    let (cx, cw) = Self::settings_content_bounds_for(vis_r);
-                                    let sec_sc = eff_scroll.min(vis_r.y);
-                                    let _ = self.security_ui.handle_settings_developer_click(
-                                        cx, cw, vis_r.y - sec_sc, x, orig_y,
-                                    );
+                                    if self.security_ui.active_user_developer_mode() {
+                                        let (cx, cw) = Self::settings_content_bounds_for(vis_r);
+                                        let sec_sc = eff_scroll.min(vis_r.y);
+                                        let wy = vis_r.y - sec_sc;
+                                        if let Some(sim_t) = security_ui::SecurityAndIdentityUi::check_dev_sim_click(
+                                            cx, cw, wy, x, orig_y,
+                                        ) {
+                                            match sim_t {
+                                                security_ui::DevSimToggle::BluetoothVhci => {
+                                                    if self.settings_hub.bt_is_virtual_hci {
+                                                        self.pending_bt_actions.push(ShellBluetoothAction::DetachVirtualHci);
+                                                    } else {
+                                                        self.pending_bt_actions.push(ShellBluetoothAction::AttachVirtualHci);
+                                                    }
+                                                }
+                                                security_ui::DevSimToggle::Wifi80211Sim => {
+                                                    if self.settings_hub.wifi_is_virtual_80211 {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::DetachVirtual80211);
+                                                    } else {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::AttachVirtual80211);
+                                                    }
+                                                }
+                                                security_ui::DevSimToggle::PrintEsclSim => {
+                                                    if self.settings_hub.print_sim_attached {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::PrintDetachSim);
+                                                    } else {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::PrintAttachSim);
+                                                    }
+                                                }
+                                                security_ui::DevSimToggle::InetDavSim => {
+                                                    if self.settings_hub.inet_dav_sim_attached {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::InetDetachDavSim);
+                                                    } else {
+                                                        self.pending_net_ui_actions.push(ShellNetworkAction::InetAttachDavSim);
+                                                    }
+                                                }
+                                                security_ui::DevSimToggle::VpnDropDrill => {
+                                                    self.pending_net_ui_actions.push(ShellNetworkAction::VpnDropOrReset);
+                                                }
+                                            }
+                                            dirty.mark_full();
+                                        } else {
+                                            let _ = self.security_ui.handle_settings_developer_click(
+                                                cx, cw, wy, x, orig_y,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             }
@@ -12651,18 +12698,55 @@ impl LiberateDesktopShell {
         }
     }
 
-    fn workspace_pill_label(active: u8, count: u8) -> &'static str {
-        const TABLE: [[&str; 6]; 6] = [
-            ["WS 1/1", "WS 1/2", "WS 1/3", "WS 1/4", "WS 1/5", "WS 1/6"],
-            ["WS 2/1", "WS 2/2", "WS 2/3", "WS 2/4", "WS 2/5", "WS 2/6"],
-            ["WS 3/1", "WS 3/2", "WS 3/3", "WS 3/4", "WS 3/5", "WS 3/6"],
-            ["WS 4/1", "WS 4/2", "WS 4/3", "WS 4/4", "WS 4/5", "WS 4/6"],
-            ["WS 5/1", "WS 5/2", "WS 5/3", "WS 5/4", "WS 5/5", "WS 5/6"],
-            ["WS 6/1", "WS 6/2", "WS 6/3", "WS 6/4", "WS 6/5", "WS 6/6"],
+    pub fn workspace_pill_label(loc: LocaleId, active: u8, count: u8) -> &'static str {
+        if count <= 1 {
+            return match loc {
+                LocaleId::ZhHk | LocaleId::ZhCn => "桌面",
+                LocaleId::JaJp => "デスクトップ",
+                LocaleId::KoKr => "데스크톱",
+                LocaleId::EnUs => "Desktop",
+            };
+        }
+        const ZH: [[&str; 6]; 6] = [
+            ["桌面", "桌面 1/2", "桌面 1/3", "桌面 1/4", "桌面 1/5", "桌面 1/6"],
+            ["桌面 2/1", "桌面 2/2", "桌面 2/3", "桌面 2/4", "桌面 2/5", "桌面 2/6"],
+            ["桌面 3/1", "桌面 3/2", "桌面 3/3", "桌面 3/4", "桌面 3/5", "桌面 3/6"],
+            ["桌面 4/1", "桌面 4/2", "桌面 4/3", "桌面 4/4", "桌面 4/5", "桌面 4/6"],
+            ["桌面 5/1", "桌面 5/2", "桌面 5/3", "桌面 5/4", "桌面 5/5", "桌面 5/6"],
+            ["桌面 6/1", "桌面 6/2", "桌面 6/3", "桌面 6/4", "桌面 6/5", "桌面 6/6"],
+        ];
+        const JA: [[&str; 6]; 6] = [
+            ["デスクトップ", "デスクトップ 1/2", "デスクトップ 1/3", "デスクトップ 1/4", "デスクトップ 1/5", "デスクトップ 1/6"],
+            ["デスクトップ 2/1", "デスクトップ 2/2", "デスクトップ 2/3", "デスクトップ 2/4", "デスクトップ 2/5", "デスクトップ 2/6"],
+            ["デスクトップ 3/1", "デスクトップ 3/2", "デスクトップ 3/3", "デスクトップ 3/4", "デスクトップ 3/5", "デスクトップ 3/6"],
+            ["デスクトップ 4/1", "デスクトップ 4/2", "デスクトップ 4/3", "デスクトップ 4/4", "デスクトップ 4/5", "デスクトップ 4/6"],
+            ["デスクトップ 5/1", "デスクトップ 5/2", "デスクトップ 5/3", "デスクトップ 5/4", "デスクトップ 5/5", "デスクトップ 5/6"],
+            ["デスクトップ 6/1", "デスクトップ 6/2", "デスクトップ 6/3", "デスクトップ 6/4", "デスクトップ 6/5", "デスクトップ 6/6"],
+        ];
+        const KO: [[&str; 6]; 6] = [
+            ["데스크톱", "데스크톱 1/2", "데스크톱 1/3", "데스크톱 1/4", "데스크톱 1/5", "데스크톱 1/6"],
+            ["데스크톱 2/1", "데스크톱 2/2", "데스크톱 2/3", "데스크톱 2/4", "데스크톱 2/5", "데스크톱 2/6"],
+            ["데스크톱 3/1", "데스크톱 3/2", "데스크톱 3/3", "데스크톱 3/4", "데스크톱 3/5", "데스크톱 3/6"],
+            ["데스크톱 4/1", "데스크톱 4/2", "데스크톱 4/3", "데스크톱 4/4", "데스크톱 4/5", "데스크톱 4/6"],
+            ["데스크톱 5/1", "데스크톱 5/2", "데스크톱 5/3", "데스크톱 5/4", "데스크톱 5/5", "데스크톱 5/6"],
+            ["데스크톱 6/1", "데스크톱 6/2", "데스크톱 6/3", "데스크톱 6/4", "데스크톱 6/5", "데스크톱 6/6"],
+        ];
+        const EN: [[&str; 6]; 6] = [
+            ["Desktop", "Desktop 1/2", "Desktop 1/3", "Desktop 1/4", "Desktop 1/5", "Desktop 1/6"],
+            ["Desktop 2/1", "Desktop 2/2", "Desktop 2/3", "Desktop 2/4", "Desktop 2/5", "Desktop 2/6"],
+            ["Desktop 3/1", "Desktop 3/2", "Desktop 3/3", "Desktop 3/4", "Desktop 3/5", "Desktop 3/6"],
+            ["Desktop 4/1", "Desktop 4/2", "Desktop 4/3", "Desktop 4/4", "Desktop 4/5", "Desktop 4/6"],
+            ["Desktop 5/1", "Desktop 5/2", "Desktop 5/3", "Desktop 5/4", "Desktop 5/5", "Desktop 5/6"],
+            ["Desktop 6/1", "Desktop 6/2", "Desktop 6/3", "Desktop 6/4", "Desktop 6/5", "Desktop 6/6"],
         ];
         let a = (active as usize).min(5);
         let c = (count.saturating_sub(1) as usize).min(5);
-        TABLE[a][c]
+        match loc {
+            LocaleId::ZhHk | LocaleId::ZhCn => ZH[a][c],
+            LocaleId::JaJp => JA[a][c],
+            LocaleId::KoKr => KO[a][c],
+            LocaleId::EnUs => EN[a][c],
+        }
     }
 
     fn workspace_card_title(loc: LocaleId, idx: u8) -> &'static str {
@@ -12692,7 +12776,7 @@ impl LiberateDesktopShell {
         if bot_bar.h < 26 || bot_bar.w < 480 {
             return Rect::EMPTY;
         }
-        let lbl = Self::workspace_pill_label(self.active_workspace_idx, self.workspace_count);
+        let lbl = Self::workspace_pill_label(self.locale(), self.active_workspace_idx, self.workspace_count);
         let w = (measure_text_width(lbl, 1) + 22).max(64);
         // 預留右側 42px 空白區供工作列右鍵選單快速點擊，不阻擋右鍵空白區
         let x = bot_bar.right().saturating_sub(w + 42);
@@ -12830,7 +12914,7 @@ impl LiberateDesktopShell {
                 if active { 235 } else if hov { 180 } else { 90 },
             ),
         );
-        let lbl = Self::workspace_pill_label(self.active_workspace_idx, self.workspace_count);
+        let lbl = Self::workspace_pill_label(self.locale(), self.active_workspace_idx, self.workspace_count);
         let lw = measure_text_width(lbl, 1);
         let lh = line_height_for_scale(1);
         scene.text_rgba(
@@ -14404,7 +14488,7 @@ impl LiberateDesktopShell {
         Rect::new(x, self.menubar_height() + 6, w, h)
     }
 
-    pub fn control_center_vfx_tile_rect(&self, idx: usize) -> Rect {
+    pub fn control_center_quick_tile_rect(&self, idx: usize) -> Rect {
         if idx >= 4 {
             return Rect::EMPTY;
         }
@@ -14415,7 +14499,7 @@ impl LiberateDesktopShell {
         let tile_w = m.w.saturating_sub(30) / 2;
         let col = (idx % 2) as u32;
         let row = (idx / 2) as u32;
-        Rect::new(m.x + 12 + col * (tile_w + 6), m.y + 42 + row * 50, tile_w, 44)
+        Rect::new(m.x + 12 + col * (tile_w + 6), m.y + 38 + row * 48, tile_w, 42)
     }
 
     pub fn control_center_dnd_rect(&self) -> Rect {
@@ -14423,7 +14507,7 @@ impl LiberateDesktopShell {
         if m.is_empty() {
             return Rect::EMPTY;
         }
-        Rect::new(m.x + 12, m.y + 144, m.w.saturating_sub(24), 34)
+        Rect::new(m.x + 12, m.y + 138, m.w.saturating_sub(24), 32)
     }
 
     pub fn control_center_footer_btn_rect(&self, idx: usize) -> Rect {
@@ -14560,16 +14644,34 @@ impl LiberateDesktopShell {
             let m = self.control_center_rect();
             if m.contains_point(x, y) {
                 for idx in 0..4usize {
-                    if self.control_center_vfx_tile_rect(idx).contains_point(x, y) {
-                        let mut next = self.vfx;
+                    if self.control_center_quick_tile_rect(idx).contains_point(x, y) {
                         match idx {
-                            0 => next.animations = !next.animations,
-                            1 => next.translucency = !next.translucency,
-                            2 => next.hover_jelly = !next.hover_jelly,
-                            _ => next.ambient_shadows = !next.ambient_shadows,
+                            0 => {
+                                self.settings_hub.wifi_enabled = !self.settings_hub.wifi_enabled;
+                                self.pending_net_ui_actions
+                                    .push(ShellNetworkAction::SetEnabled(self.settings_hub.wifi_enabled));
+                            }
+                            1 => {
+                                if self.settings_hub.bt_adapter_present {
+                                    self.settings_hub.bt_enabled = !self.settings_hub.bt_enabled;
+                                    if !self.settings_hub.bt_enabled {
+                                        self.settings_hub.bt_discoverable = false;
+                                    }
+                                    self.pending_bt_actions
+                                        .push(ShellBluetoothAction::SetPower(self.settings_hub.bt_enabled));
+                                }
+                            }
+                            2 => {
+                                self.settings_hub.vpn_connected = !self.settings_hub.vpn_connected;
+                                self.pending_net_ui_actions
+                                    .push(ShellNetworkAction::VpnSetConnected(self.settings_hub.vpn_connected));
+                            }
+                            _ => {
+                                self.settings_hub.sound_muted = !self.settings_hub.sound_muted;
+                            }
                         }
-                        self.set_visual_effects(next, dirty);
                         dirty.mark_dirty(m);
+                        dirty.mark_dirty(self.top_menubar_rect());
                         return true;
                     }
                 }
@@ -14737,12 +14839,12 @@ impl LiberateDesktopShell {
         );
 
         let loc = self.locale();
-        let (hdr, t_anim, t_glass, t_jelly, t_shadow, t_dnd, b_set, b_lock) = match loc {
-            LocaleId::ZhHk => ("控制中心", "介面動畫", "毛玻璃透明", "離場果凍", "柔和陰影", "勿擾模式", "系統設定...", "鎖定螢幕"),
-            LocaleId::ZhCn => ("控制中心", "界面动画", "毛玻璃透明", "离场果冻", "柔和阴影", "勿扰模式", "系统设置...", "锁定屏幕"),
-            LocaleId::JaJp => ("コントロールセンター", "アニメーション", "すりガラス", "ゼリー効果", "シャドウ", "おやすみモード", "設定...", "画面ロック"),
-            LocaleId::KoKr => ("제어 센터", "애니메이션", "반투명 유리", "젤리 효과", "그림자", "방해 금지", "설정...", "화면 잠금"),
-            LocaleId::EnUs => ("Control Center", "Animations", "Glass Blur", "Hover Jelly", "Shadows", "Do Not Disturb", "Settings...", "Lock Screen"),
+        let (hdr, t_wifi, t_bt, t_vpn, t_mute, t_dnd, b_set, b_lock) = match loc {
+            LocaleId::ZhHk => ("控制中心", "Wi-Fi", "藍牙", "VPN 隧道", "靜音", "專注勿擾模式", "系統設定...", "鎖定畫面"),
+            LocaleId::ZhCn => ("控制中心", "Wi-Fi", "蓝牙", "VPN 隧道", "静音", "专注勿扰模式", "系统设置...", "锁定画面"),
+            LocaleId::JaJp => ("コントロールセンター", "Wi-Fi", "Bluetooth", "VPN", "消音", "集中モード", "システム設定...", "画面をロック"),
+            LocaleId::KoKr => ("제어 센터", "Wi-Fi", "블루투스", "VPN", "음소거", "방해 금지 모드", "시스템 설정...", "화면 잠금"),
+            LocaleId::EnUs => ("Control Center", "Wi-Fi", "Bluetooth", "VPN Tunnel", "Mute Audio", "Focus / Do Not Disturb", "Settings...", "Lock Screen"),
         };
 
         let y_shift = full_m.y.saturating_sub(anim_y);
@@ -14777,16 +14879,46 @@ impl LiberateDesktopShell {
             RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale),
         );
 
-        let tiles = [
-            (t_anim, self.vfx.animations),
-            (t_glass, self.vfx.translucency),
-            (t_jelly, self.vfx.hover_jelly),
-            (t_shadow, self.vfx.ambient_shadows),
+        let tiles: [(&str, bool, bool); 4] = [
+            (t_wifi, self.settings_hub.wifi_enabled, true),
+            (
+                t_bt,
+                self.settings_hub.bt_adapter_present && self.settings_hub.bt_enabled,
+                self.settings_hub.bt_adapter_present,
+            ),
+            (t_vpn, self.settings_hub.vpn_connected, true),
+            (t_mute, self.settings_hub.sound_muted, true),
         ];
-        for (idx, &(lbl, on)) in tiles.iter().enumerate() {
-            let br = self.control_center_vfx_tile_rect(idx);
+        for (idx, &(lbl, on, avail)) in tiles.iter().enumerate() {
+            let br = self.control_center_quick_tile_rect(idx);
             let tr = Rect::new(br.x, br.y.saturating_sub(y_shift), br.w, br.h);
             if tr.bottom() > m.bottom().saturating_sub(6) {
+                continue;
+            }
+            if !avail {
+                scene.rounded_rect(tr, 10, RgbaColor::rgba(0x1A, 0x18, 0x26, sa(125)));
+                scene.rounded_border(tr, 10, 1, RgbaColor::rgba(0x78, 0x76, 0x8C, sa(58)));
+                scene.text_rgba(
+                    tr.x + 10,
+                    tr.y + 6,
+                    1,
+                    Self::truncate_desktop_label(lbl, tr.w.saturating_sub(18)),
+                    RgbaColor::rgba(0x8E, 0x8C, 0xA2, sa(150)),
+                );
+                let no_hw_lbl = match loc {
+                    LocaleId::ZhHk => "無硬件",
+                    LocaleId::ZhCn => "无硬件",
+                    LocaleId::JaJp => "未搭載",
+                    LocaleId::KoKr => "장비 없음",
+                    LocaleId::EnUs => "No HW",
+                };
+                scene.text_rgba(
+                    tr.x + 10,
+                    tr.y + 22,
+                    1,
+                    no_hw_lbl,
+                    RgbaColor::rgba(0x7A, 0x78, 0x8E, sa(140)),
+                );
                 continue;
             }
             let hov = tr.contains_point(self.cursor_x, self.cursor_y);
@@ -14809,7 +14941,7 @@ impl LiberateDesktopShell {
             );
             scene.text_rgba(
                 tr.x + 10,
-                tr.y + 7,
+                tr.y + 6,
                 1,
                 Self::truncate_desktop_label(lbl, tr.w.saturating_sub(18)),
                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale),
@@ -14828,7 +14960,7 @@ impl LiberateDesktopShell {
             };
             scene.text_rgba(
                 tr.x + 10,
-                tr.y + 24,
+                tr.y + 22,
                 1,
                 state_lbl,
                 RgbaColor::from_rgb(
@@ -17171,6 +17303,16 @@ impl LiberateDesktopShell {
                                 let sr = Rect::new(r.x, r.y - sec_sc, r.w, r.h.saturating_add(sec_sc));
                                 self.security_ui.render_settings_developer_pane(
                                     scene, loc, sr, cx, cw, pane_a,
+                                );
+                                let sim_st = security_ui::DevSimStatus {
+                                    bt_vhci_attached: self.settings_hub.bt_is_virtual_hci,
+                                    wifi_sim_attached: self.settings_hub.wifi_is_virtual_80211,
+                                    print_sim_attached: self.settings_hub.print_sim_attached,
+                                    inet_dav_sim_attached: self.settings_hub.inet_dav_sim_attached,
+                                    vpn_connected: self.settings_hub.vpn_connected,
+                                };
+                                self.security_ui.render_settings_developer_simulators(
+                                    scene, loc, sr, cx, cw, pane_a, sim_st,
                                 );
                             }
                         }
@@ -21863,17 +22005,18 @@ name.en-US=Arch Paint
         );
         assert!(sh.is_control_center_open());
         let was_glass = sh.visual_effects().translucency;
-        let t1 = sh.control_center_vfx_tile_rect(1);
+        let t0 = sh.control_center_quick_tile_rect(0);
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
-                x: (t1.x + 8) as i32,
-                y: (t1.y + 8) as i32,
+                x: (t0.x + 8) as i32,
+                y: (t0.y + 8) as i32,
             },
             &mut dirty,
         );
-        assert_eq!(sh.visual_effects().translucency, !was_glass);
+        assert_eq!(sh.visual_effects().translucency, was_glass);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::SetEnabled(false)));
 
         let dnd_r = sh.control_center_dnd_rect();
         sh.handle_input(
@@ -23142,7 +23285,7 @@ name.en-US=Arch Paint
         let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
         let y0 = swin.y + 84;
 
-        // 點擊「掛載虛擬 HCI 迴路控制器 (vhci0)」按鈕 (y0 + 104, h = 32)
+        // 一般藍牙分頁在無控制器硬件時灰階停用，不再暴露 vhci0 測試按鈕
         let bx = (cx + cw / 2) as i32;
         let by = (y0 + 116) as i32;
         sh.handle_input(
@@ -23153,10 +23296,7 @@ name.en-US=Arch Paint
             InputEventMsg::PointerButton { button: 0, pressed: false, x: bx, y: by },
             &mut dirty,
         );
-        assert_eq!(
-            sh.take_pending_bluetooth_action(),
-            Some(ShellBluetoothAction::AttachVirtualHci)
-        );
+        assert_eq!(sh.take_pending_bluetooth_action(), None);
 
         // 2. 注入已探測到之 HCI 控制器與 2 台掃描裝置，點擊第一列觸發配對連線
         let devs = [
@@ -23261,16 +23401,27 @@ name.en-US=Arch Paint
             },
             &mut dirty,
         );
-        assert_eq!(
-            sh.take_pending_network_ui_action(),
-            Some(ShellNetworkAction::DhcpRenew)
-        );
+        assert_eq!(sh.take_pending_network_ui_action(), None);
 
+        sh.sync_network_interface_state(
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            "eth0 (VirtIO-Net)  |  52:54:00:12:34:56",
+            "IPv4 192.168.50.42",
+            "DHCP · 3600s",
+            "192.168.50.1",
+            &[],
+            &mut dirty,
+        );
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
-                x: (cx + cw - 24) as i32,
+                x: (cx + 24) as i32,
                 y: (y0 + 116) as i32,
             },
             &mut dirty,
@@ -23279,14 +23430,14 @@ name.en-US=Arch Paint
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: false,
-                x: (cx + cw - 24) as i32,
+                x: (cx + 24) as i32,
                 y: (y0 + 116) as i32,
             },
             &mut dirty,
         );
         assert_eq!(
             sh.take_pending_network_ui_action(),
-            Some(ShellNetworkAction::AttachVirtual80211)
+            Some(ShellNetworkAction::DhcpRenew)
         );
 
         sh.set_settings_tab(settings_hub::SettingsTab::AdvancedNetwork, &mut dirty);
@@ -23388,7 +23539,7 @@ name.en-US=Arch Paint
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnRekeyOrProbe));
 
         click(&mut sh, &mut dirty, (cx + cw - 24) as i32, (y0 + 116) as i32);
-        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnDropOrReset));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnResetCounters));
 
         // 3. 選擇節點 2 (OpenVPN - DevLab)
         let r2 = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 142, 2, 32, 6);
@@ -23431,15 +23582,12 @@ name.en-US=Arch Paint
             shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
         };
 
-        // 1. 點擊 mDNS / IPP 探索、列印測試頁與掛載 ipp-sim0 (y0 + 96, 3 cols)
-        click(&mut sh, &mut dirty, (cx + cw / 6) as i32, (y0 + 110) as i32);
+        // 1. 點擊 mDNS / IPP 探索與列印測試頁 (y0 + 96, 2 cols；ipp-sim0 已移入開發人員模式)
+        click(&mut sh, &mut dirty, (cx + cw / 4) as i32, (y0 + 110) as i32);
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintDiscoverNow));
 
-        click(&mut sh, &mut dirty, (cx + cw / 2) as i32, (y0 + 110) as i32);
+        click(&mut sh, &mut dirty, (cx + (cw * 3) / 4) as i32, (y0 + 110) as i32);
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintTestPage));
-
-        click(&mut sh, &mut dirty, (cx + (cw * 5) / 6) as i32, (y0 + 110) as i32);
-        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintAttachSim));
 
         // 2. 點擊 600 DPI (col 2 @ y0+278) 與 eSCL 立即掃描 (col 3 @ y0+278)
         click(&mut sh, &mut dirty, (cx + (cw * 5) / 8) as i32, (y0 + 292) as i32);
@@ -23480,19 +23628,87 @@ name.en-US=Arch Paint
             shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
         };
 
-        // 1. 點擊「立即同步」「輪換 KMS 憑證」「掛載虛擬 dav-sim0」(y0 + 140, 3 cols)
-        click(&mut sh, &mut dirty, (cx + cw / 6) as i32, (y0 + 154) as i32);
+        // 1. 點擊「立即同步」與「輪換 KMS 憑證」(y0 + 140, 2 cols；dav-sim0 已移入開發人員模式)
+        click(&mut sh, &mut dirty, (cx + cw / 4) as i32, (y0 + 154) as i32);
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetSyncNow));
 
-        click(&mut sh, &mut dirty, (cx + cw / 2) as i32, (y0 + 154) as i32);
+        click(&mut sh, &mut dirty, (cx + (cw * 3) / 4) as i32, (y0 + 154) as i32);
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetRotateKmsTokens));
-
-        click(&mut sh, &mut dirty, (cx + (cw * 5) / 6) as i32, (y0 + 154) as i32);
-        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetAttachDavSim));
 
         // 2. 切換帳戶列 #1 (Enterprise IMAP / SMTP)
         let row1 = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 178, 1, 30, 5);
         click(&mut sh, &mut dirty, (row1.x + 24) as i32, (row1.y + 12) as i32);
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetToggleAccount(1)));
+    }
+
+    #[test]
+    fn verify_x9_giant_clock_desktop_pill_macos_cc_and_dev_sim_isolation() {
+        // 1. 巨型鎖屏時鐘字級真正解鎖至 88px (line_height = 100px) 與 30px 日期
+        assert_eq!(services_compositor::style_for_scale(5).size_px, 88);
+        assert_eq!(services_compositor::line_height_for_scale(5), 100);
+        assert_eq!(services_compositor::style_for_scale(4).size_px, 64);
+        assert_eq!(services_compositor::style_for_scale(3).size_px, 30);
+
+        // 2. Taskbar 右下角虛擬桌面顯示「桌面」/「桌面 1/2」
+        assert_eq!(
+            LiberateDesktopShell::workspace_pill_label(LocaleId::ZhHk, 0, 1),
+            "桌面"
+        );
+        assert_eq!(
+            LiberateDesktopShell::workspace_pill_label(LocaleId::ZhHk, 0, 2),
+            "桌面 1/2"
+        );
+        assert_eq!(
+            LiberateDesktopShell::workspace_pill_label(LocaleId::EnUs, 0, 1),
+            "Desktop"
+        );
+
+        // 3. 虛擬模擬器只限開發人員模式啟用後於 DeveloperMode 分頁操作
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        assert!(!sh.security_ui.active_user_developer_mode());
+        assert!(!settings_hub::SettingsTab::DeveloperMode.is_visible(false));
+
+        sh.security_ui.enable_dev_mode_for_test();
+        assert!(sh.security_ui.active_user_developer_mode());
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_category(SettingsCategory::DeveloperMode, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let x = (r.x + r.w / 2) as i32;
+            let y = (r.y + r.h / 2) as i32;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 0));
+        assert_eq!(sh.take_pending_bluetooth_action(), Some(ShellBluetoothAction::AttachVirtualHci));
+
+        click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 1));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::AttachVirtual80211));
+
+        click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 2));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintAttachSim));
+
+        click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 3));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetAttachDavSim));
+
+        click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 4));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnDropOrReset));
     }
 }

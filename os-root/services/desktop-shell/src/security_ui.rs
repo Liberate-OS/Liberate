@@ -772,6 +772,15 @@ impl SecurityAndIdentityUi {
         self.defender_threats_found
     }
 
+    #[cfg(test)]
+    pub(crate) fn enable_dev_mode_for_test(&mut self) {
+        for acc in &mut self.accounts {
+            if acc.authority != UiAccountAuthority::Guest {
+                acc.developer_mode = true;
+            }
+        }
+    }
+
     pub fn active_user_developer_mode(&self) -> bool {
         let cur = self.active_account_ref();
         cur.authority != UiAccountAuthority::Guest && cur.developer_mode
@@ -3624,6 +3633,24 @@ impl SecurityAndIdentityUi {
 }
 
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevSimStatus {
+    pub bt_vhci_attached: bool,
+    pub wifi_sim_attached: bool,
+    pub print_sim_attached: bool,
+    pub inet_dav_sim_attached: bool,
+    pub vpn_connected: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DevSimToggle {
+    BluetoothVhci,
+    Wifi80211Sim,
+    PrintEsclSim,
+    InetDavSim,
+    VpnDropDrill,
+}
+
 impl SecurityAndIdentityUi {
     // =========================================================================
     // 6. 「系統設定 -> 開發人員模式」（預設隱藏，經終端機 dev-mode 密碼解鎖後顯示）
@@ -3652,6 +3679,110 @@ impl SecurityAndIdentityUi {
         let gap = 8u32;
         let pw = cw.saturating_sub(gap) / 2;
         Rect::new(cx + (idx as u32) * (pw + gap), win_y + 292, pw, 28)
+    }
+
+    pub fn dev_sim_btn_rect(cx: u32, cw: u32, win_y: u32, idx: usize) -> Rect {
+        if idx < 3 {
+            let gap = 6u32;
+            let pw = cw.saturating_sub(gap * 2) / 3;
+            Rect::new(cx + (idx as u32) * (pw + gap), win_y + 346, pw, 26)
+        } else if idx < 5 {
+            let gap = 8u32;
+            let pw = cw.saturating_sub(gap) / 2;
+            let col = (idx - 3) as u32;
+            Rect::new(cx + col * (pw + gap), win_y + 378, pw, 26)
+        } else {
+            Rect::EMPTY
+        }
+    }
+
+    pub fn check_dev_sim_click(cx: u32, cw: u32, win_y: u32, x: i32, y: i32) -> Option<DevSimToggle> {
+        let items = [
+            DevSimToggle::BluetoothVhci,
+            DevSimToggle::Wifi80211Sim,
+            DevSimToggle::PrintEsclSim,
+            DevSimToggle::InetDavSim,
+            DevSimToggle::VpnDropDrill,
+        ];
+        for (i, &t) in items.iter().enumerate() {
+            if Self::dev_sim_btn_rect(cx, cw, win_y, i).contains_point(x, y) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    pub fn render_settings_developer_simulators<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        loc: LocaleId,
+        win_rect: Rect,
+        cx: u32,
+        cw: u32,
+        body_a: u8,
+        sim: DevSimStatus,
+    ) {
+        let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
+        let hdr = if is_zh {
+            "虛擬硬件與協定迴路模擬器（僅開發人員模式可見）："
+        } else {
+            "Virtual Hardware & Protocol Loopback Simulators (Dev Only):"
+        };
+        scene.text_rgba(
+            cx,
+            win_rect.y + 327,
+            1,
+            fit_str_to_width(hdr, cw),
+            RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
+        );
+
+        let specs: [(&str, bool); 5] = if is_zh {
+            [
+                (if sim.bt_vhci_attached { "卸載 vhci0 藍牙" } else { "掛載 vhci0 藍牙" }, sim.bt_vhci_attached),
+                (if sim.wifi_sim_attached { "卸載 wlan0-sim" } else { "掛載 wlan0-sim" }, sim.wifi_sim_attached),
+                (if sim.print_sim_attached { "卸載 ipp-sim0" } else { "掛載 ipp-sim0" }, sim.print_sim_attached),
+                (if sim.inet_dav_sim_attached { "卸載 dav-sim0 雲端" } else { "掛載 dav-sim0 雲端" }, sim.inet_dav_sim_attached),
+                ("模擬 wg0 隧道意外斷線", sim.vpn_connected),
+            ]
+        } else {
+            [
+                (if sim.bt_vhci_attached { "Detach vhci0 BT" } else { "Attach vhci0 BT" }, sim.bt_vhci_attached),
+                (if sim.wifi_sim_attached { "Detach wlan0-sim" } else { "Attach wlan0-sim" }, sim.wifi_sim_attached),
+                (if sim.print_sim_attached { "Detach ipp-sim0" } else { "Attach ipp-sim0" }, sim.print_sim_attached),
+                (if sim.inet_dav_sim_attached { "Detach dav-sim0" } else { "Attach dav-sim0" }, sim.inet_dav_sim_attached),
+                ("Simulate wg0 Drop", sim.vpn_connected),
+            ]
+        };
+
+        for (i, &(lbl, active)) in specs.iter().enumerate() {
+            let br = Self::dev_sim_btn_rect(cx, cw, win_rect.y, i);
+            scene.rounded_rect(
+                br,
+                7,
+                if active {
+                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, body_a.min(225))
+                } else {
+                    RgbaColor::rgba(0x21, 0x1B, 0x3F, body_a.min(210))
+                },
+            );
+            scene.rounded_border(
+                br,
+                7,
+                1,
+                if active {
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a.min(215))
+                } else {
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a.min(95))
+                },
+            );
+            draw_centered_text(
+                scene,
+                br,
+                1,
+                lbl,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+            );
+        }
     }
 
     pub fn handle_settings_developer_click(
@@ -3885,10 +4016,10 @@ impl SecurityAndIdentityUi {
             RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
         );
 
-        if !self.dev_feedback.is_empty() && win_rect.y + 340 < win_rect.bottom() {
+        if !self.dev_feedback.is_empty() && win_rect.y + 428 < win_rect.bottom() {
             scene.text_rgba(
                 cx,
-                win_rect.y + 324,
+                win_rect.y + 412,
                 1,
                 fit_str_to_width(self.dev_feedback.as_str(), cw),
                 RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),

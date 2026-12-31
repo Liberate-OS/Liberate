@@ -41,10 +41,12 @@ impl RenderBackendTier {
 
 #[inline]
 pub const fn style_for_scale(scale: u8) -> TextStyle {
-    if scale <= 1 {
-        TextStyle::UI_BODY
-    } else {
-        TextStyle::UI_HEADING
+    match scale {
+        0 | 1 => TextStyle::UI_BODY,
+        2 => TextStyle::UI_HEADING,
+        3 => TextStyle::UI_TITLE,
+        4 => TextStyle::UI_DISPLAY_LG,
+        _ => TextStyle::UI_CLOCK_HERO,
     }
 }
 
@@ -1707,7 +1709,7 @@ impl<'a> SceneBuilder<'a> {
     }
 
     pub fn text_rgba(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbaColor) {
-        self.text_styled(x, y, style_for_scale(scale.clamp(1, 3)), text, fg);
+        self.text_styled(x, y, style_for_scale(scale.clamp(1, 5)), text, fg);
     }
 
     pub fn text_mono_rgba(&mut self, x: u32, y: u32, scale: u8, text: &'a str, fg: RgbaColor) {
@@ -3025,11 +3027,7 @@ fn rasterize_cmd_on_strip(
 
 #[inline]
 pub const fn line_height_for_scale(scale: u8) -> u32 {
-    if scale <= 1 {
-        BODY_LINE_HEIGHT
-    } else {
-        HEADING_LINE_HEIGHT
-    }
+    style_for_scale(scale).line_height as u32
 }
 
 /// 以當前系統 UI 字族（Inter + 思源黑體）逐字量度真實像素寬度

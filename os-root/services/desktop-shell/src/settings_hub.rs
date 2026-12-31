@@ -474,9 +474,6 @@ impl SettingsTab {
     }
 }
 
-pub const WIFI_SSIDS: [&str; 3] = ["Liberate-5G", "Office-WPA3", "Guest-Mesh"];
-pub const BT_DEVICES: [&str; 3] = ["Liberate Buds Pro", "Magic Trackpad 2", "Keychron K2"];
-pub const CELLULAR_MODES: [&str; 3] = ["5G Auto", "5G On", "4G LTE"];
 pub const DNS_PROFILES: [&str; 4] = ["1.1.1.1 (Cloudflare)", "8.8.8.8 (Google)", "9.9.9.9 (Quad9)", "DHCP Auto"];
 pub const VPN_PROFILES: [&str; 3] = ["WireGuard - HK Core", "IKEv2 - Enterprise", "OpenVPN - DevLab"];
 pub const DESKTOP_WALLPAPERS: [&str; 4] = [
@@ -490,11 +487,6 @@ pub const LOCK_WALLPAPERS: [&str; 3] = [
     "/sys/wallpapers/lock_aurora.png",
     "/sys/wallpapers/lock_minimal.png",
 ];
-pub const SOUND_OUTPUTS: [&str; 3] = [
-    "VirtIO HD Audio Speaker",
-    "Bluetooth Audio (A2DP)",
-    "DisplayPort Digital Out",
-];
 pub const FOCUS_PROFILES: [&str; 4] = ["Do Not Disturb", "Work Focus", "Sleep", "Gaming"];
 pub const LOCK_TIMEOUTS: [&str; 4] = ["1 min", "5 min", "15 min", "Never"];
 pub const INET_ACCOUNTS: [&str; 4] = [
@@ -502,16 +494,6 @@ pub const INET_ACCOUNTS: [&str; 4] = [
     "Enterprise IMAP / SMTP - Work Mail",
     "CalDAV / CardDAV - Calendar & Contacts",
     "Git / OAuth Token - Developer Sync",
-];
-pub const PAY_CARDS: [&str; 3] = [
-    "Liberate Transit / Octopus",
-    "Visa Signature .... 4821",
-    "Mastercard Debit .... 9034",
-];
-pub const PRINTER_QUEUES: [&str; 3] = [
-    "Liberate LaserJet (IPP-Everywhere)",
-    "Office MFP Scanner (Mopria)",
-    "Save as PDF (Built-in Queue)",
 ];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -744,8 +726,6 @@ enum HubStr {
     GamepadRumbleOffHint,
     BtNoAdapterTitle,
     BtNoAdapterSub,
-    BtAttachVhci,
-    BtDetachVhci,
     BtScanNearby,
     BtScanning,
     BtRadioOffTitle,
@@ -760,8 +740,6 @@ enum HubStr {
     NetNoNicTitle,
     NetNoNicSub,
     WifiDhcpRenew,
-    WifiAttachSim,
-    WifiDetachSim,
     WifiRescan80211,
     WifiNo80211Title,
     WifiNo80211Sub,
@@ -772,21 +750,16 @@ enum HubStr {
     VpnKillSwitchActiveTitle,
     VpnRekeyBtn,
     VpnProbeBtn,
-    VpnDropTestBtn,
     VpnResetStatsBtn,
     PrintNoLanDeviceTitle,
     PrintNoLanDeviceSub,
     PrintDiscoverBtn,
     PrintTestPageBtn,
-    PrintAttachSimBtn,
-    PrintDetachSimBtn,
     PrintScanNowBtn,
     InetDefaultBannerTitle,
     InetDefaultBannerSub,
     InetSyncNowBtn,
     InetRotateKmsBtn,
-    InetAttachSimBtn,
-    InetDetachSimBtn,
 }
 
 const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
@@ -1918,23 +1891,13 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, BtNoAdapterTitle) => "Bluetooth HCI 어댑터를 찾을 수 없음",
         (EnUs, BtNoAdapterTitle) => "No Bluetooth HCI Adapter Detected",
 
-        (ZhHk, BtNoAdapterSub) => "請連接 VirtIO-BT / USB 藍牙硬體，或掛載虛擬 HCI 測試迴路",
-        (ZhCn, BtNoAdapterSub) => "请连接 VirtIO-BT / USB 蓝牙硬件，或挂载虚拟 HCI 测试回路",
-        (JaJp, BtNoAdapterSub) => "VirtIO-BT / USB を接続するか仮想 HCI を有効化してください",
-        (KoKr, BtNoAdapterSub) => "VirtIO-BT / USB를 연결하거나 가상 HCI 루프백을 마운트하세요",
-        (EnUs, BtNoAdapterSub) => "Attach VirtIO-BT / USB hardware or mount Virtual HCI loopback",
+        (ZhHk, BtNoAdapterSub) => "系統未偵測到藍牙控制器硬件，相關選項已停用",
+        (ZhCn, BtNoAdapterSub) => "系统未检测到蓝牙控制器硬件，相关选项已停用",
+        (JaJp, BtNoAdapterSub) => "Bluetooth ハードウェアが検出されないため無効です",
+        (KoKr, BtNoAdapterSub) => "블루투스 하드웨어가 감지되지 않아 비활성화되었습니다",
+        (EnUs, BtNoAdapterSub) => "No Bluetooth controller hardware detected; options disabled",
 
-        (ZhHk, BtAttachVhci) => "掛載虛擬 HCI 迴路控制器 (vhci0)",
-        (ZhCn, BtAttachVhci) => "挂载虚拟 HCI 回路控制器 (vhci0)",
-        (JaJp, BtAttachVhci) => "仮想 HCI ループバックを接続 (vhci0)",
-        (KoKr, BtAttachVhci) => "가상 HCI 루프백 컨트롤러 마운트 (vhci0)",
-        (EnUs, BtAttachVhci) => "Attach Virtual HCI Loopback (vhci0)",
 
-        (ZhHk, BtDetachVhci) => "卸載虛擬 HCI (vhci0)",
-        (ZhCn, BtDetachVhci) => "卸载虚拟 HCI (vhci0)",
-        (JaJp, BtDetachVhci) => "仮想 HCI を切断",
-        (KoKr, BtDetachVhci) => "가상 HCI 분리",
-        (EnUs, BtDetachVhci) => "Detach Virtual HCI",
 
         (ZhHk, BtScanNearby) => "掃描附近藍牙裝置 (HCI Inquiry)",
         (ZhCn, BtScanNearby) => "扫描附近蓝牙设备 (HCI Inquiry)",
@@ -2008,11 +1971,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, NetNoNicTitle) => "네트워크 어댑터를 찾을 수 없음 (No NIC)",
         (EnUs, NetNoNicTitle) => "No Network Interface Card Detected",
 
-        (ZhHk, NetNoNicSub) => "請掛載 VirtIO-Net / PCI 802.11 網卡，或啟用虛擬 802.11 測試射頻",
-        (ZhCn, NetNoNicSub) => "请挂载 VirtIO-Net / PCI 802.11 网卡，或启用虚拟 802.11 测试射频",
-        (JaJp, NetNoNicSub) => "VirtIO-Net / PCI 802.11 を接続するか仮想 802.11 を有効化してください",
-        (KoKr, NetNoNicSub) => "VirtIO-Net / PCI 802.11을 연결하거나 가상 802.11을 마운트하세요",
-        (EnUs, NetNoNicSub) => "Attach VirtIO-Net / PCI 802.11 hardware or mount wlan0-sim",
+        (ZhHk, NetNoNicSub) => "未安裝相容有線或無線網絡介面卡，相關網絡選項已停用",
+        (ZhCn, NetNoNicSub) => "未安装兼容有线或无线网络接口卡，相关网络选项已停用",
+        (JaJp, NetNoNicSub) => "対応ネットワークアダプタが未接続のため無効です",
+        (KoKr, NetNoNicSub) => "호환 네트워크 어댑터가 연결되지 않아 비활성화되었습니다",
+        (EnUs, NetNoNicSub) => "No compatible wired or wireless NIC installed; controls disabled",
 
         (ZhHk, WifiDhcpRenew) => "DHCP 重新取址 / 續租",
         (ZhCn, WifiDhcpRenew) => "DHCP 重新取址 / 续租",
@@ -2020,17 +1983,7 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, WifiDhcpRenew) => "DHCP 임대 갱신",
         (EnUs, WifiDhcpRenew) => "DHCP Acquire / Renew",
 
-        (ZhHk, WifiAttachSim) => "掛載虛擬 802.11 (wlan0-sim)",
-        (ZhCn, WifiAttachSim) => "挂载虚拟 802.11 (wlan0-sim)",
-        (JaJp, WifiAttachSim) => "仮想 802.11 を接続 (wlan0-sim)",
-        (KoKr, WifiAttachSim) => "가상 802.11 마운트 (wlan0-sim)",
-        (EnUs, WifiAttachSim) => "Attach Virtual 802.11 (wlan0-sim)",
 
-        (ZhHk, WifiDetachSim) => "卸載虛擬 802.11 (切回有線)",
-        (ZhCn, WifiDetachSim) => "卸载虚拟 802.11 (切回有线)",
-        (JaJp, WifiDetachSim) => "仮想 802.11 を切断",
-        (KoKr, WifiDetachSim) => "가상 802.11 분리",
-        (EnUs, WifiDetachSim) => "Detach Virtual 802.11",
 
         (ZhHk, WifiRescan80211) => "重新掃描 802.11 信標",
         (ZhCn, WifiRescan80211) => "重新扫描 802.11 信标",
@@ -2044,11 +1997,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, WifiNo80211Title) => "유선 브리지 (eth0 / virtio-net) · 물리 802.11 라디오 없음",
         (EnUs, WifiNo80211Title) => "Wired Bridge Mode (eth0 / virtio-net) · No Physical 802.11 Radio",
 
-        (ZhHk, WifiNo80211Sub) => "現正以真實有線網卡傳輸；可掛載上方 wlan0-sim 測試 WPA3-SAE 與 KMS 封存",
-        (ZhCn, WifiNo80211Sub) => "现正以真实有线网卡传输；可挂载上方 wlan0-sim 测试 WPA3-SAE 与 KMS 封存",
-        (JaJp, WifiNo80211Sub) => "有線 NIC で通信中。上の wlan0-sim で WPA3-SAE + KMS を検証可能",
-        (KoKr, WifiNo80211Sub) => "유선 NIC로 통신 중이며, 위 wlan0-sim으로 WPA3-SAE 및 KMS 검증 가능",
-        (EnUs, WifiNo80211Sub) => "Routing via real wired NIC; mount wlan0-sim above to test WPA3-SAE + KMS",
+        (ZhHk, WifiNo80211Sub) => "現正以有線網卡傳輸；此裝置未安裝實體 802.11 無線射頻模組",
+        (ZhCn, WifiNo80211Sub) => "现正以有线网卡传输；此设备未安装实体 802.11 无线射频模块",
+        (JaJp, WifiNo80211Sub) => "有線 NIC で通信中（物理 802.11 無線モジュール未搭載）",
+        (KoKr, WifiNo80211Sub) => "유선 NIC로 통신 중 (물리 802.11 무선 모듈 미장착)",
+        (EnUs, WifiNo80211Sub) => "Routing via wired NIC; no physical 802.11 wireless module installed",
 
         (ZhHk, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 已連線",
         (ZhCn, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 已连接",
@@ -2092,11 +2045,6 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, VpnProbeBtn) => "유출 차단 프로브 테스트",
         (EnUs, VpnProbeBtn) => "Run Egress Leak Probe",
 
-        (ZhHk, VpnDropTestBtn) => "模擬隧道意外斷線 (Drop Test)",
-        (ZhCn, VpnDropTestBtn) => "模拟隧道意外断线 (Drop Test)",
-        (JaJp, VpnDropTestBtn) => "回線切断テスト (Drop Test)",
-        (KoKr, VpnDropTestBtn) => "터널 끊김 시뮬레이션 (Drop Test)",
-        (EnUs, VpnDropTestBtn) => "Simulate Tunnel Drop",
 
         (ZhHk, VpnResetStatsBtn) => "重設隧道與攔截計數",
         (ZhCn, VpnResetStatsBtn) => "重设隧道与拦截计数",
@@ -2110,11 +2058,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, PrintNoLanDeviceTitle) => "LAN IPP 프린터 또는 eSCL 스캐너 미감지",
         (EnUs, PrintNoLanDeviceTitle) => "No LAN IPP Printer or eSCL Scanner Detected",
 
-        (ZhHk, PrintNoLanDeviceSub) => "內建 PDF 佇列已就緒；可點擊「mDNS / IPP 探索」或掛載 ipp-sim0 驗證協定",
-        (ZhCn, PrintNoLanDeviceSub) => "内置 PDF 队列已就绪；可点击“mDNS / IPP 发现”或挂载 ipp-sim0 验证协议",
-        (JaJp, PrintNoLanDeviceSub) => "内蔵 PDF キュー有効。mDNS 検索または ipp-sim0 で検証可能",
-        (KoKr, PrintNoLanDeviceSub) => "내장 PDF 대기열 준비됨; mDNS 탐색 또는 ipp-sim0 마운트 가능",
-        (EnUs, PrintNoLanDeviceSub) => "Built-in PDF queue ready; run mDNS / IPP discovery or attach ipp-sim0",
+        (ZhHk, PrintNoLanDeviceSub) => "內建 PDF 佇列已就緒；點擊「mDNS / IPP 探索」搜尋區域網絡印表機與掃描器",
+        (ZhCn, PrintNoLanDeviceSub) => "内置 PDF 队列已就绪；点击“mDNS / IPP 发现”搜索局域网打印机与扫描仪",
+        (JaJp, PrintNoLanDeviceSub) => "内蔵 PDF キュー有効。「mDNS / IPP 検索」で LAN 機器を探索します",
+        (KoKr, PrintNoLanDeviceSub) => "내장 PDF 대기열 준비됨; mDNS / IPP 탐색으로 LAN 장치를 검색하세요",
+        (EnUs, PrintNoLanDeviceSub) => "Built-in PDF queue ready; run mDNS / IPP discovery to scan LAN devices",
 
         (ZhHk, PrintDiscoverBtn) => "mDNS / IPP 探索",
         (ZhCn, PrintDiscoverBtn) => "mDNS / IPP 发现",
@@ -2128,17 +2076,7 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, PrintTestPageBtn) => "테스트 페이지 인쇄",
         (EnUs, PrintTestPageBtn) => "Print Test Page",
 
-        (ZhHk, PrintAttachSimBtn) => "掛載虛擬 ipp-sim0",
-        (ZhCn, PrintAttachSimBtn) => "挂载虚拟 ipp-sim0",
-        (JaJp, PrintAttachSimBtn) => "仮想 ipp-sim0 接続",
-        (KoKr, PrintAttachSimBtn) => "가상 ipp-sim0 마운트",
-        (EnUs, PrintAttachSimBtn) => "Attach ipp-sim0",
 
-        (ZhHk, PrintDetachSimBtn) => "卸載虛擬 ipp-sim0",
-        (ZhCn, PrintDetachSimBtn) => "卸载虚拟 ipp-sim0",
-        (JaJp, PrintDetachSimBtn) => "仮想 ipp-sim0 切断",
-        (KoKr, PrintDetachSimBtn) => "가상 ipp-sim0 분리",
-        (EnUs, PrintDetachSimBtn) => "Detach ipp-sim0",
 
         (ZhHk, PrintScanNowBtn) => "eSCL 立即掃描",
         (ZhCn, PrintScanNowBtn) => "eSCL 立即扫描",
@@ -2152,11 +2090,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, InetDefaultBannerTitle) => "KMS AEAD 자격 증명 금고 준비됨  |  HTTPS WebDAV / CalDAV",
         (EnUs, InetDefaultBannerTitle) => "KMS AEAD Credential Vault Ready  |  HTTPS WebDAV / CalDAV / CardDAV",
 
-        (ZhHk, InetDefaultBannerSub) => "點擊「立即同步」經 HTTPS PROPFIND 寫入 CoW VFS，或掛載 dav-sim0 測試",
-        (ZhCn, InetDefaultBannerSub) => "点击“立即同步”经 HTTPS PROPFIND 写入 CoW VFS，或挂载 dav-sim0 测试",
-        (JaJp, InetDefaultBannerSub) => "「今すぐ同期」で CoW VFS に保存、または dav-sim0 で検証できます",
-        (KoKr, InetDefaultBannerSub) => "지금 동기화로 CoW VFS에 저장하거나 dav-sim0을 마운트하세요",
-        (EnUs, InetDefaultBannerSub) => "Click Sync Now for HTTPS PROPFIND to CoW VFS, or attach dav-sim0",
+        (ZhHk, InetDefaultBannerSub) => "點擊「立即同步」透過 HTTPS WebDAV / CalDAV / CardDAV 寫入本機 CoW VFS",
+        (ZhCn, InetDefaultBannerSub) => "点击“立即同步”通过 HTTPS WebDAV / CalDAV / CardDAV 写入本机 CoW VFS",
+        (JaJp, InetDefaultBannerSub) => "「今すぐ同期」で HTTPS DAV からローカル CoW VFS へ同期します",
+        (KoKr, InetDefaultBannerSub) => "지금 동기화를 눌러 HTTPS DAV에서 로컬 CoW VFS로 동기화합니다",
+        (EnUs, InetDefaultBannerSub) => "Click Sync Now to synchronize via HTTPS DAV into local CoW VFS",
 
         (ZhHk, InetSyncNowBtn) => "立即同步 (DAV -> VFS)",
         (ZhCn, InetSyncNowBtn) => "立即同步 (DAV -> VFS)",
@@ -2170,17 +2108,7 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, InetRotateKmsBtn) => "KMS 토큰 교체",
         (EnUs, InetRotateKmsBtn) => "Rotate KMS Tokens",
 
-        (ZhHk, InetAttachSimBtn) => "掛載虛擬 dav-sim0",
-        (ZhCn, InetAttachSimBtn) => "挂载虚拟 dav-sim0",
-        (JaJp, InetAttachSimBtn) => "仮想 dav-sim0 接続",
-        (KoKr, InetAttachSimBtn) => "가상 dav-sim0 마운트",
-        (EnUs, InetAttachSimBtn) => "Attach dav-sim0",
 
-        (ZhHk, InetDetachSimBtn) => "卸載虛擬 dav-sim0",
-        (ZhCn, InetDetachSimBtn) => "卸载虚拟 dav-sim0",
-        (JaJp, InetDetachSimBtn) => "仮想 dav-sim0 切断",
-        (KoKr, InetDetachSimBtn) => "가상 dav-sim0 분리",
-        (EnUs, InetDetachSimBtn) => "Detach dav-sim0",
     }
 }
 
@@ -2478,6 +2406,7 @@ pub enum SettingsMutation {
     VpnSelectProfile(u8),
     VpnRekeyOrProbe,
     VpnDropOrReset,
+    VpnResetCounters,
     PrintSetDuplex(bool),
     PrintSetGrayscale(bool),
     PrintSetMdns(bool),
@@ -3957,7 +3886,8 @@ impl SettingsHubState {
             | SettingsTab::LiberateCloud
             | SettingsTab::Keyboard
             | SettingsTab::MouseTrackpad => 380,
-            SettingsTab::PrivacyPermissions | SettingsTab::DeveloperMode => 360,
+            SettingsTab::PrivacyPermissions => 360,
+            SettingsTab::DeveloperMode => 460,
             SettingsTab::LanguageRegion => 320,
             SettingsTab::SystemStorage => 490,
             _ => 360,
@@ -4071,28 +4001,39 @@ impl SettingsHubState {
         }
         match self.active_tab {
             SettingsTab::Wifi => {
+                let has_hw = self.net_nic_present || self.wifi_80211_present;
                 if Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
+                    if !has_hw && self.wifi_enabled {
+                        return Some(SettingsMutation::None);
+                    }
                     self.wifi_enabled = !self.wifi_enabled;
                     return Some(SettingsMutation::NetworkSetEnabled(self.wifi_enabled));
                 }
                 if Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
+                    if !self.wifi_80211_present {
+                        return Some(SettingsMutation::None);
+                    }
                     self.wifi_auto_join = !self.wifi_auto_join;
                     return Some(SettingsMutation::NetworkSetAutoJoin(self.wifi_auto_join));
                 }
-                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
-                    if self.wifi_enabled {
+                if self.wifi_80211_present {
+                    if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
+                        if self.wifi_enabled && has_hw {
+                            return Some(SettingsMutation::NetworkDhcpRenew);
+                        }
+                        return Some(SettingsMutation::None);
+                    }
+                    if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
+                        if self.wifi_enabled {
+                            return Some(SettingsMutation::WifiScan80211);
+                        }
+                        return Some(SettingsMutation::None);
+                    }
+                } else if Rect::new(cx, y0 + 104, cw, 30).contains_point(x, y_unscrolled) {
+                    if self.wifi_enabled && self.net_nic_present {
                         return Some(SettingsMutation::NetworkDhcpRenew);
                     }
                     return Some(SettingsMutation::None);
-                }
-                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
-                    if !self.wifi_80211_present {
-                        return Some(SettingsMutation::WifiAttachVirtual80211);
-                    } else if self.wifi_is_virtual_80211 {
-                        return Some(SettingsMutation::WifiDetachVirtual80211);
-                    } else {
-                        return Some(SettingsMutation::WifiScan80211);
-                    }
                 }
                 if self.wifi_enabled && self.wifi_80211_present {
                     for i in 0..self.wifi_bss_count {
@@ -4105,6 +4046,9 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::Bluetooth => {
+                if !self.bt_adapter_present {
+                    return Some(SettingsMutation::None);
+                }
                 if Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
                     self.bt_enabled = !self.bt_enabled;
                     if !self.bt_enabled {
@@ -4119,23 +4063,7 @@ impl SettingsHubState {
                     }
                     return Some(SettingsMutation::None);
                 }
-                if !self.bt_adapter_present {
-                    if Rect::new(cx, y0 + 104, cw, 32).contains_point(x, y_unscrolled) {
-                        return Some(SettingsMutation::BluetoothAttachVirtualHci);
-                    }
-                    return Some(SettingsMutation::None);
-                }
-                if self.bt_is_virtual_hci {
-                    if Self::grid_cell_rect(cx, cw, y0 + 96, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
-                        if self.bt_enabled {
-                            return Some(SettingsMutation::BluetoothStartInquiry);
-                        }
-                        return Some(SettingsMutation::None);
-                    }
-                    if Self::grid_cell_rect(cx, cw, y0 + 96, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
-                        return Some(SettingsMutation::BluetoothDetachVirtualHci);
-                    }
-                } else if Rect::new(cx, y0 + 96, cw, 30).contains_point(x, y_unscrolled) {
+                if Rect::new(cx, y0 + 96, cw, 30).contains_point(x, y_unscrolled) {
                     if self.bt_enabled {
                         return Some(SettingsMutation::BluetoothStartInquiry);
                     }
@@ -4210,7 +4138,7 @@ impl SettingsHubState {
                     return Some(SettingsMutation::VpnRekeyOrProbe);
                 }
                 if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
-                    return Some(SettingsMutation::VpnDropOrReset);
+                    return Some(SettingsMutation::VpnResetCounters);
                 }
                 for i in 0..VPN_PROFILES.len() {
                     if Self::list_row_rect(cx, cw, y0 + 142, i, 32, 6).contains_point(x, y_unscrolled) {
@@ -4501,18 +4429,12 @@ impl SettingsHubState {
                         };
                     }
                 }
-                for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 140, 3, i, 30, 6).contains_point(x, y_unscrolled) {
-                        return match i {
-                            0 => Some(SettingsMutation::InetSyncNow),
-                            1 => Some(SettingsMutation::InetRotateKmsTokens),
-                            _ => {
-                                if self.inet_dav_sim_attached {
-                                    Some(SettingsMutation::InetDetachDavSim)
-                                } else {
-                                    Some(SettingsMutation::InetAttachDavSim)
-                                }
-                            }
+                for i in 0..2usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 140, 2, i, 30, 8).contains_point(x, y_unscrolled) {
+                        return if i == 0 {
+                            Some(SettingsMutation::InetSyncNow)
+                        } else {
+                            Some(SettingsMutation::InetRotateKmsTokens)
                         };
                     }
                 }
@@ -4624,18 +4546,12 @@ impl SettingsHubState {
                         };
                     }
                 }
-                for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 96, 3, i, 30, 6).contains_point(x, y_unscrolled) {
-                        return match i {
-                            0 => Some(SettingsMutation::PrintDiscoverNow),
-                            1 => Some(SettingsMutation::PrintTestPage),
-                            _ => {
-                                if self.print_sim_attached {
-                                    Some(SettingsMutation::PrintDetachSim)
-                                } else {
-                                    Some(SettingsMutation::PrintAttachSim)
-                                }
-                            }
+                for i in 0..2usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 96, 2, i, 30, 8).contains_point(x, y_unscrolled) {
+                        return if i == 0 {
+                            Some(SettingsMutation::PrintDiscoverNow)
+                        } else {
+                            Some(SettingsMutation::PrintTestPage)
                         };
                     }
                 }
@@ -4698,6 +4614,39 @@ impl SettingsHubState {
             A11yPatch::ToggleStickyKeys => a11y.sticky_keys_enabled = !a11y.sticky_keys_enabled,
             A11yPatch::ToggleSlowKeys => a11y.slow_keys_enabled = !a11y.slow_keys_enabled,
             A11yPatch::ToggleMouseKeys => a11y.mouse_keys_enabled = !a11y.mouse_keys_enabled,
+        }
+    }
+
+    fn draw_disabled_pill<'a>(
+        scene: &mut SceneBuilder<'a>,
+        r: Rect,
+        label: &'a str,
+        badge: &'a str,
+    ) {
+        if r.is_empty() || r.w < 24 || r.h < 18 {
+            return;
+        }
+        scene.rounded_rect(r, 9, RgbaColor::rgba(0x1A, 0x18, 0x26, 128));
+        scene.rounded_border(r, 9, 1, RgbaColor::rgba(0x78, 0x76, 0x8C, 58));
+        let ty = r.y + r.h.saturating_sub(line_height_for_scale(1)) / 2;
+        scene.text_rgba(
+            r.x + 12,
+            ty,
+            1,
+            label,
+            RgbaColor::rgba(0x8E, 0x8C, 0xA2, 148),
+        );
+        if !badge.is_empty() {
+            let bw = measure_text_width(badge, 1);
+            if r.w > bw + 28 {
+                scene.text_rgba(
+                    r.right().saturating_sub(bw + 12),
+                    ty,
+                    1,
+                    badge,
+                    RgbaColor::rgba(0x7A, 0x78, 0x8E, 138),
+                );
+            }
         }
     }
 
@@ -5099,24 +5048,43 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Wifi => {
-                Self::draw_toggle_pill(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
-                    "Wi-Fi",
-                    self.wifi_enabled,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
-                Self::draw_toggle_pill(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
-                    tr_hub(loc, HubStr::AutoJoin),
-                    self.wifi_auto_join,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
+                let has_hw = self.net_nic_present || self.wifi_80211_present;
+                if has_hw || !self.wifi_enabled {
+                    Self::draw_toggle_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
+                        "Wi-Fi",
+                        self.wifi_enabled && has_hw,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                } else {
+                    Self::draw_disabled_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
+                        "Wi-Fi",
+                        "No NIC",
+                    );
+                }
+                if self.wifi_80211_present {
+                    Self::draw_toggle_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
+                        tr_hub(loc, HubStr::AutoJoin),
+                        self.wifi_auto_join,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                } else {
+                    Self::draw_disabled_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
+                        tr_hub(loc, HubStr::AutoJoin),
+                        "No 802.11",
+                    );
+                }
 
                 if !self.wifi_enabled {
                     Self::draw_info_banner(
@@ -5126,7 +5094,7 @@ impl SettingsHubState {
                         tr_hub(loc, HubStr::NetAdminDisabledSub),
                         secondary,
                     );
-                } else if !self.net_nic_present && !self.wifi_80211_present {
+                } else if !has_hw {
                     Self::draw_info_banner(
                         scene,
                         shift(Rect::new(cx, y0 + 44, cw, 52)),
@@ -5144,33 +5112,46 @@ impl SettingsHubState {
                     );
                 }
 
-                Self::draw_choice_row(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8)),
-                    tr_hub(loc, HubStr::WifiDhcpRenew),
-                    self.wifi_dhcp_badge_cache.as_str(),
-                    self.wifi_enabled && self.net_link_up,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
-                let (radio_btn_lbl, radio_btn_badge) = if !self.wifi_80211_present {
-                    (tr_hub(loc, HubStr::WifiAttachSim), "802.11ax")
-                } else if self.wifi_is_virtual_80211 {
-                    (tr_hub(loc, HubStr::WifiDetachSim), "wlan0-sim")
+                if self.wifi_80211_present {
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8)),
+                        tr_hub(loc, HubStr::WifiDhcpRenew),
+                        self.wifi_dhcp_badge_cache.as_str(),
+                        self.wifi_enabled && self.net_link_up,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8)),
+                        tr_hub(loc, HubStr::WifiRescan80211),
+                        "802.11",
+                        self.wifi_enabled,
+                        secondary,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                } else if has_hw && self.wifi_enabled {
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Rect::new(cx, y0 + 104, cw, 30)),
+                        tr_hub(loc, HubStr::WifiDhcpRenew),
+                        self.wifi_dhcp_badge_cache.as_str(),
+                        self.net_link_up,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
                 } else {
-                    (tr_hub(loc, HubStr::WifiRescan80211), "PCI 802.11")
-                };
-                Self::draw_choice_row(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8)),
-                    radio_btn_lbl,
-                    radio_btn_badge,
-                    self.wifi_80211_present && !self.wifi_is_virtual_80211,
-                    secondary,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
+                    Self::draw_disabled_pill(
+                        scene,
+                        shift(Rect::new(cx, y0 + 104, cw, 30)),
+                        tr_hub(loc, HubStr::WifiDhcpRenew),
+                        "Offline",
+                    );
+                }
 
                 if !self.wifi_80211_present {
                     Self::draw_info_banner(
@@ -5213,25 +5194,19 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Bluetooth => {
-                Self::draw_toggle_pill(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
-                    SettingsTab::Bluetooth.label(loc),
-                    self.bt_enabled,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
-                Self::draw_toggle_pill(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
-                    tr_hub(loc, HubStr::Discoverable),
-                    self.bt_enabled && self.bt_discoverable,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
                 if !self.bt_adapter_present {
+                    Self::draw_disabled_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
+                        SettingsTab::Bluetooth.label(loc),
+                        "No HW",
+                    );
+                    Self::draw_disabled_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
+                        tr_hub(loc, HubStr::Discoverable),
+                        "--",
+                    );
                     Self::draw_info_banner(
                         scene,
                         shift(Rect::new(cx, y0 + 44, cw, 52)),
@@ -5239,17 +5214,25 @@ impl SettingsHubState {
                         tr_hub(loc, HubStr::BtNoAdapterSub),
                         secondary,
                     );
-                    Self::draw_choice_row(
+                } else {
+                    Self::draw_toggle_pill(
                         scene,
-                        shift(Rect::new(cx, y0 + 104, cw, 32)),
-                        tr_hub(loc, HubStr::BtAttachVhci),
-                        "HCI 5.3",
-                        false,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8)),
+                        SettingsTab::Bluetooth.label(loc),
+                        self.bt_enabled,
                         accent,
                         ctx.cursor_x,
                         ctx.cursor_y,
                     );
-                } else {
+                    Self::draw_toggle_pill(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
+                        tr_hub(loc, HubStr::Discoverable),
+                        self.bt_enabled && self.bt_discoverable,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
                     Self::draw_info_banner(
                         scene,
                         shift(Rect::new(cx, y0 + 44, cw, 44)),
@@ -5262,37 +5245,23 @@ impl SettingsHubState {
                     } else {
                         tr_hub(loc, HubStr::BtScanNearby)
                     };
-                    if self.bt_is_virtual_hci {
-                        Self::draw_choice_row(
-                            scene,
-                            shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 0, 30, 8)),
-                            scan_lbl,
-                            "",
-                            self.bt_enabled && self.bt_scanning,
-                            accent,
-                            ctx.cursor_x,
-                            ctx.cursor_y,
-                        );
-                        Self::draw_choice_row(
-                            scene,
-                            shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 1, 30, 8)),
-                            tr_hub(loc, HubStr::BtDetachVhci),
-                            "vhci0",
-                            false,
-                            secondary,
-                            ctx.cursor_x,
-                            ctx.cursor_y,
-                        );
-                    } else {
+                    if self.bt_enabled {
                         Self::draw_choice_row(
                             scene,
                             shift(Rect::new(cx, y0 + 96, cw, 30)),
                             scan_lbl,
-                            "",
-                            self.bt_enabled && self.bt_scanning,
+                            "HCI 5.3",
+                            self.bt_scanning,
                             accent,
                             ctx.cursor_x,
                             ctx.cursor_y,
+                        );
+                    } else {
+                        Self::draw_disabled_pill(
+                            scene,
+                            shift(Rect::new(cx, y0 + 96, cw, 30)),
+                            scan_lbl,
+                            "Off",
                         );
                     }
 
@@ -5500,11 +5469,12 @@ impl SettingsHubState {
                     b_tint,
                 );
 
-                let (a0_lbl, a1_lbl) = if self.vpn_connected {
-                    (tr_hub(loc, HubStr::VpnRekeyBtn), tr_hub(loc, HubStr::VpnDropTestBtn))
+                let a0_lbl = if self.vpn_connected {
+                    tr_hub(loc, HubStr::VpnRekeyBtn)
                 } else {
-                    (tr_hub(loc, HubStr::VpnProbeBtn), tr_hub(loc, HubStr::VpnResetStatsBtn))
+                    tr_hub(loc, HubStr::VpnProbeBtn)
                 };
+                let a1_lbl = tr_hub(loc, HubStr::VpnResetStatsBtn);
                 Self::draw_choice_row(
                     scene,
                     shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8)),
@@ -6219,7 +6189,7 @@ impl SettingsHubState {
 
                 Self::draw_choice_row(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 0, 30, 6)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 2, 0, 30, 8)),
                     tr_hub(loc, HubStr::InetSyncNowBtn),
                     self.inet_sync_badge.as_str(),
                     self.inet_account_mask != 0,
@@ -6229,26 +6199,11 @@ impl SettingsHubState {
                 );
                 Self::draw_choice_row(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 1, 30, 6)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 2, 1, 30, 8)),
                     tr_hub(loc, HubStr::InetRotateKmsBtn),
                     self.inet_kms_badge.as_str(),
                     !self.inet_kms_vault_locked,
                     accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
-                let sim_lbl = if self.inet_dav_sim_attached {
-                    tr_hub(loc, HubStr::InetDetachSimBtn)
-                } else {
-                    tr_hub(loc, HubStr::InetAttachSimBtn)
-                };
-                Self::draw_choice_row(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 2, 30, 6)),
-                    sim_lbl,
-                    "dav-sim0",
-                    self.inet_dav_sim_attached,
-                    secondary,
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );
@@ -6549,7 +6504,7 @@ impl SettingsHubState {
 
                 Self::draw_choice_row(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 0, 30, 6)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 0, 30, 8)),
                     tr_hub(loc, HubStr::PrintDiscoverBtn),
                     self.print_discover_badge.as_str(),
                     self.print_mdns_discovery,
@@ -6559,26 +6514,11 @@ impl SettingsHubState {
                 );
                 Self::draw_choice_row(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 1, 30, 6)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 1, 30, 8)),
                     tr_hub(loc, HubStr::PrintTestPageBtn),
                     self.print_job_badge.as_str(),
                     self.print_queue_count > 0,
                     accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
-                let sim_lbl = if self.print_sim_attached {
-                    tr_hub(loc, HubStr::PrintDetachSimBtn)
-                } else {
-                    tr_hub(loc, HubStr::PrintAttachSimBtn)
-                };
-                Self::draw_choice_row(
-                    scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 2, 30, 6)),
-                    sim_lbl,
-                    "ipp-sim0",
-                    self.print_sim_attached,
-                    secondary,
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );

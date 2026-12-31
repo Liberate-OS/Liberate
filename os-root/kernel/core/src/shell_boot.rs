@@ -1399,6 +1399,9 @@ impl LiveDesktopSession {
                 ShellNetworkAction::VpnDropOrReset => {
                     self.net_sup.vpn_wg.simulate_drop_or_reset();
                 }
+                ShellNetworkAction::VpnResetCounters => {
+                    self.net_sup.vpn_wg.reset_counters();
+                }
                 ShellNetworkAction::PrintSetDuplex(on) => {
                     self.print_scan.duplex = on;
                 }
@@ -3185,6 +3188,14 @@ impl LiveDesktopSession {
                     }]);
                 }
                 ShellSecurityAction::DisableDeveloperMode => {
+                    crate::bt_hci::detach_live_virtual_hci::<H>();
+                    crate::wlan_80211::detach_live_virtual_wlan_sim();
+                    self.print_scan.detach_virtual_sim();
+                    self.inet_accounts.detach_dav_sim();
+                    self.sync_live_bt_and_peripherals();
+                    self.sync_live_network_ui_state();
+                    self.sync_live_print_scan_ui_state();
+                    self.sync_live_inet_accounts_ui_state();
                     if let Some(acc) = self.identity_mgr.active_account().copied() {
                         let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
                             explicit: explicit_alloc.as_deref_mut(),
