@@ -1561,7 +1561,11 @@ fn wrap_mono_text_ranges(
 }
 
 pub struct LiberateDesktopShell {
+    physical_surface: DisplaySurfaceInfo,
     surface: DisplaySurfaceInfo,
+    ui_scale_permille: u16,
+    phys_cursor_x: i32,
+    phys_cursor_y: i32,
     modalities: InputModalityMask,
     policy: ShellLayoutPolicy,
     lang_profile: LanguageProfile,
@@ -1628,6 +1632,7 @@ pub struct LiberateDesktopShell {
     pending_legacy_link_action: Option<ShellLegacyLinkAction>,
     idle_lock_ms: u32,
     dragging_volume_slider: bool,
+    dragging_brightness_slider: bool,
     pending_audio_test_tone: bool,
     gamepad_prev_logical_btns: u16,
     gamepad_prev_dpad: (i8, i8),
@@ -1769,8 +1774,18 @@ impl LiberateDesktopShell {
         };
         let input_method = InputMethodId::default_for_locale(lang_profile.written);
 
+        let mut init_hub = settings_hub::SettingsHubState::default();
+        if surface.width >= 64 && surface.height >= 64 {
+            init_hub.set_display_outputs(&[
+                settings_hub::DisplayOutputInfo::default_primary(surface.width, surface.height, false),
+            ]);
+        }
         let mut sh = Self {
+            physical_surface: surface,
             surface,
+            ui_scale_permille: 1000,
+            phys_cursor_x: (surface.width / 2) as i32,
+            phys_cursor_y: (surface.height / 2) as i32,
             modalities,
             policy,
             lang_profile,
@@ -1831,7 +1846,7 @@ impl LiberateDesktopShell {
             personalization_theme: theme::PersonalizationTheme::default(),
             lock_power: lock_power::LockPowerState::default(),
             a11y: accessibility::AccessibilityState::default(),
-            settings_hub: settings_hub::SettingsHubState::default(),
+            settings_hub: init_hub,
             removable_views: [
                 ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::FloppyA),
                 ShellRemovableSlotView::empty(services_vfs_server::removable::RemovableSlot::FloppyB),
@@ -1842,6 +1857,7 @@ impl LiberateDesktopShell {
             pending_legacy_link_action: None,
             idle_lock_ms: 0,
             dragging_volume_slider: false,
+            dragging_brightness_slider: false,
             pending_audio_test_tone: false,
             gamepad_prev_logical_btns: 0,
             gamepad_prev_dpad: (0, 0),
@@ -3714,6 +3730,17 @@ impl LiberateDesktopShell {
                 next_a11y.set_zoom_permille(zp);
                 self.set_accessibility(next_a11y, dirty);
             }
+            SettingsMutation::SetUiScalePermille(sp) => {
+                self.set_ui_scale_permille(sp, dirty);
+            }
+            SettingsMutation::SetDisplayBrightnessPercent(pct) => {
+                self.settings_hub.set_display_brightness_pct(pct);
+                self.dragging_brightness_slider = true;
+                dirty.mark_full();
+            }
+            SettingsMutation::SetDisplayColorProfile(_) => {
+                dirty.mark_full();
+            }
             SettingsMutation::SetDndEnabled(on) => {
                 self.dnd_enabled = on;
                 dirty.mark_full();
@@ -4490,7 +4517,80 @@ impl LiberateDesktopShell {
     }
 
     pub const fn cursor_pos(&self) -> (i32, i32) {
-        (self.cursor_x, self.cursor_y)
+        (self.phys_cursor_x, self.phys_cursor_y)
+    }
+
+    pub const fn ui_scale_permille(&self) -> u16 {
+        self.ui_scale_permille
+    }
+
+    pub const fn physical_surface(&self) -> DisplaySurfaceInfo {
+        self.physical_surface
+    }
+
+    /// 切換真正之 GUI 邏輯 DPI 縮放比例（1000..=2000），自動重排邏輯桌面尺寸與開啟中視窗，絕不觸發輔助放大鏡
+    pub fn set_ui_scale_permille(&mut self, permille: u16, dirty: &mut DirtyRegionSet) {
+        let clamped = permille.clamp(1000, 2000);
+        self.ui_scale_permille = clamped;
+        self.settings_hub.set_display_ui_scale_permille(clamped);
+
+        if self.physical_surface.width >= 64 && self.physical_surface.height >= 64 {
+            let s = clamped as u32;
+            let lw = if clamped == 1000 {
+                self.physical_surface.width
+            } else {
+                ((self.physical_surface.width.saturating_mul(1000) + s - 1) / s).max(320)
+            };
+            let lh = if clamped == 1000 {
+                self.physical_surface.height
+            } else {
+                ((self.physical_surface.height.saturating_mul(1000) + s - 1) / s).max(240)
+            };
+            let mut logical = self.physical_surface;
+            logical.width = lw;
+            logical.height = lh;
+            logical.dpi = ((96u32 * s) / 1000).clamp(96, 384) as u16;
+            self.surface = logical;
+
+            self.cursor_x = ((self.phys_cursor_x.max(0) as u32 * 1000) / s)
+                .min(lw.saturating_sub(1)) as i32;
+            self.cursor_y = ((self.phys_cursor_y.max(0) as u32 * 1000) / s)
+                .min(lh.saturating_sub(1)) as i32;
+
+            let (ux, uy, uw, uh) = self.surface.usable_rect();
+            let top_h = self.menubar_height();
+            let bot_h = self.bottom_taskbar_rect().h;
+            let work_y = uy + top_h + 4;
+            let work_h = uh.saturating_sub(top_h + bot_h + 8).max(160);
+            for w in &mut self.windows {
+                if !w.open {
+                    continue;
+                }
+                let nw = w.rect.w.min(uw.saturating_sub(12)).max(240.min(uw));
+                let nh = w.rect.h.min(work_h).max(160.min(work_h));
+                let max_x = ux + uw.saturating_sub(nw + 4);
+                let max_y = work_y + work_h.saturating_sub(nh);
+                let nx = w.rect.x.clamp(ux + 4, max_x.max(ux + 4));
+                let ny = w.rect.y.clamp(work_y, max_y.max(work_y));
+                w.rect = Rect::new(nx, ny, nw, nh);
+            }
+        }
+        dirty.mark_full();
+    }
+
+    /// 同步底層 VirtIO-GPU / GOP 真實探測之顯示輸出清單（單螢幕或多螢幕）
+    pub fn set_display_outputs(&mut self, outputs: &[settings_hub::DisplayOutputInfo]) {
+        self.settings_hub.set_display_outputs(outputs);
+    }
+
+    #[inline]
+    fn phys_to_logical_coord(&self, v: i32, max_logical: u32) -> i32 {
+        if self.ui_scale_permille <= 1000 {
+            v.clamp(0, max_logical.saturating_sub(1) as i32)
+        } else {
+            let lv = ((v.max(0) as u64 * 1000) / (self.ui_scale_permille as u64)) as i32;
+            lv.clamp(0, max_logical.saturating_sub(1) as i32)
+        }
     }
 
     pub fn installed_external_app_count(&self) -> usize {
@@ -8538,7 +8638,36 @@ impl LiberateDesktopShell {
         (((base as u32) * (anim_opacity as u32) + 127) / 255) as u8
     }
 
-    pub fn handle_input(&mut self, ev: InputEventMsg, dirty: &mut DirtyRegionSet) -> bool {
+    pub fn handle_input(&mut self, raw_ev: InputEventMsg, dirty: &mut DirtyRegionSet) -> bool {
+        let ev = match raw_ev {
+            InputEventMsg::PointerMove { x, y } => {
+                self.phys_cursor_x = x.clamp(0, self.physical_surface.width.saturating_sub(1) as i32);
+                self.phys_cursor_y = y.clamp(0, self.physical_surface.height.saturating_sub(1) as i32);
+                InputEventMsg::PointerMove {
+                    x: self.phys_to_logical_coord(x, self.surface.width),
+                    y: self.phys_to_logical_coord(y, self.surface.height),
+                }
+            }
+            InputEventMsg::PointerButton { button, pressed, x, y } => {
+                self.phys_cursor_x = x.clamp(0, self.physical_surface.width.saturating_sub(1) as i32);
+                self.phys_cursor_y = y.clamp(0, self.physical_surface.height.saturating_sub(1) as i32);
+                InputEventMsg::PointerButton {
+                    button,
+                    pressed,
+                    x: self.phys_to_logical_coord(x, self.surface.width),
+                    y: self.phys_to_logical_coord(y, self.surface.height),
+                }
+            }
+            other => other,
+        };
+        let res = self.handle_input_logical(ev, dirty);
+        if self.ui_scale_permille > 1000 && !dirty.is_empty() {
+            dirty.mark_full();
+        }
+        res
+    }
+
+    fn handle_input_logical(&mut self, ev: InputEventMsg, dirty: &mut DirtyRegionSet) -> bool {
         if let InputEventMsg::ModalityChanged { active_mask } = ev {
             self.modalities = active_mask;
             self.policy = derive_shell_layout_policy(&self.surface, active_mask);
@@ -8900,6 +9029,28 @@ impl LiberateDesktopShell {
                     dirty.mark_dirty(Rect::new(new_r.x.saturating_sub(4), new_r.y.saturating_sub(4), csz, csz));
                 }
 
+                if self.dragging_brightness_slider {
+                    if let Some(swin_r) = self
+                        .windows
+                        .iter()
+                        .find(|w| w.open && !w.minimized && w.app == SystemAppId::Settings)
+                        .map(|w| w.rect)
+                    {
+                        let (cx_s, cw_s) = Self::settings_content_bounds_for(swin_r);
+                        let br_s = settings_hub::SettingsHubState::display_brightness_slider_rect(
+                            cx_s,
+                            cw_s,
+                            swin_r.y,
+                        );
+                        let pct = settings_hub::SettingsHubState::brightness_pct_from_slider_x(
+                            br_s,
+                            self.cursor_x,
+                        );
+                        self.settings_hub.set_display_brightness_pct(pct);
+                        dirty.mark_full();
+                        return true;
+                    }
+                }
                 if self.dragging_volume_slider {
                     if self.control_center_open {
                         let cc_s = self.control_center_volume_slider_rect();
@@ -9221,6 +9372,11 @@ impl LiberateDesktopShell {
                 let old_r = Rect::new(self.cursor_x.max(0) as u32, self.cursor_y.max(0) as u32, 22, 22);
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                if self.dragging_brightness_slider {
+                    self.dragging_brightness_slider = false;
+                    dirty.mark_full();
+                    return true;
+                }
                 if self.dragging_volume_slider {
                     self.dragging_volume_slider = false;
                     if !self.settings_hub.sound_muted && self.settings_hub.audio_output_count > 0 {
@@ -10861,6 +11017,9 @@ impl LiberateDesktopShell {
             dirty.mark_full();
         }
 
+        if self.ui_scale_permille > 1000 && !dirty.is_empty() {
+            dirty.mark_full();
+        }
         self.has_active_animations()
     }
 
@@ -10894,7 +11053,9 @@ impl LiberateDesktopShell {
         };
         set_global_cjk_region(cjk_reg);
         scene.clear(LiberatePalette::DEEP_CANVAS);
+        scene.set_ui_scale_permille(self.ui_scale_permille);
         let z_active = self.a11y.zoom_permille > 1000;
+        let scaled_active = self.ui_scale_permille > 1000;
         let post_fx = DisplayPostFx {
             color_filter: match self.a11y.color_filter {
                 accessibility::ColorFilterMode::None => DisplayColorFilter::None,
@@ -10903,16 +11064,18 @@ impl LiberateDesktopShell {
                 accessibility::ColorFilterMode::Deuteranopia => DisplayColorFilter::Deuteranopia,
                 accessibility::ColorFilterMode::Tritanopia => DisplayColorFilter::Tritanopia,
             },
+            color_profile: self.settings_hub.active_display_color_profile(),
+            brightness_pct: self.settings_hub.display_brightness_pct,
             invert_colors: self.a11y.invert_colors,
             high_contrast: self.a11y.high_contrast,
             zoom_permille: self.a11y.zoom_permille,
-            zoom_focus_x: self.cursor_x.max(0) as u32,
-            zoom_focus_y: self.cursor_y.max(0) as u32,
-            viewport_w: self.surface.width,
-            viewport_h: self.surface.height,
+            zoom_focus_x: self.phys_cursor_x.max(0) as u32,
+            zoom_focus_y: self.phys_cursor_y.max(0) as u32,
+            viewport_w: self.physical_surface.width,
+            viewport_h: self.physical_surface.height,
         };
         scene.set_display_post_fx(post_fx);
-        scene.set_viewport_cull(if z_active { None } else { dirty_viewport });
+        scene.set_viewport_cull(if z_active || scaled_active { None } else { dirty_viewport });
         if self.policy == ShellLayoutPolicy::Headless {
             return;
         }
@@ -14667,7 +14830,9 @@ impl LiberateDesktopShell {
                                     .push(ShellNetworkAction::VpnSetConnected(self.settings_hub.vpn_connected));
                             }
                             _ => {
-                                self.settings_hub.sound_muted = !self.settings_hub.sound_muted;
+                                if self.settings_hub.audio_output_count > 0 {
+                                    self.settings_hub.sound_muted = !self.settings_hub.sound_muted;
+                                }
                             }
                         }
                         dirty.mark_dirty(m);
@@ -14887,7 +15052,7 @@ impl LiberateDesktopShell {
                 self.settings_hub.bt_adapter_present,
             ),
             (t_vpn, self.settings_hub.vpn_connected, true),
-            (t_mute, self.settings_hub.sound_muted, true),
+            (t_mute, self.settings_hub.audio_output_count > 0 && self.settings_hub.sound_muted, self.settings_hub.audio_output_count > 0),
         ];
         for (idx, &(lbl, on, avail)) in tiles.iter().enumerate() {
             let br = self.control_center_quick_tile_rect(idx);
@@ -23710,5 +23875,131 @@ name.en-US=Arch Paint
 
         click(&mut sh, &mut dirty, security_ui::SecurityAndIdentityUi::dev_sim_btn_rect(cx, cw, swin.y, 4));
         assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnDropOrReset));
+    }
+
+    #[test]
+    fn verify_x10b_sound_greyed_disabled_when_no_audio_hardware() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        assert_eq!(sh.settings_hub().audio_output_count, 0);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Sound, &mut dirty);
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+
+        let init_vol = sh.settings_hub().sound_volume_pct;
+        let sr = settings_hub::SettingsHubState::sound_volume_slider_rect(cx, cw, swin.y);
+        let tr = settings_hub::SettingsHubState::sound_test_tone_rect(cx, cw, swin.y);
+
+        // 無音效輸出裝置時點擊音量滑桿與測試音效按鈕皆應停用無效
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (sr.x + 20) as i32, y: (sr.y + 10) as i32 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: (sr.x + 20) as i32, y: (sr.y + 10) as i32 },
+            &mut dirty,
+        );
+        assert_eq!(sh.settings_hub().sound_volume_pct, init_vol);
+
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: (tr.x + 12) as i32, y: (tr.y + 10) as i32 },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: (tr.x + 12) as i32, y: (tr.y + 10) as i32 },
+            &mut dirty,
+        );
+        assert!(sh.take_audio_test_tone_request().is_none());
+    }
+
+    #[test]
+    fn verify_x10a_logical_dpi_scaling_not_magnifier_and_multi_display_caps() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert_eq!(sh.settings_hub().display_output_count, 1);
+        assert_eq!(sh.ui_scale_permille(), 1000);
+        assert_eq!(sh.accessibility().zoom_permille, 1000);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Displays, &mut dirty);
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let x = (r.x + r.w / 2) as i32;
+            let y = (r.y + r.h / 2) as i32;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 單螢幕下點擊多螢幕模式 (ExtendLeft) 應被灰階攔截
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 88, 3, 1, 30, 6));
+        assert_eq!(sh.settings_hub().display_multi_mode, 0);
+
+        // 2. 切換色彩描述檔至 Display P3
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 290, 3, 1, 30, 6));
+        assert_eq!(
+            sh.settings_hub().active_display_color_profile(),
+            services_compositor::DisplayColorProfile::DisplayP3
+        );
+
+        // 3. 注入 2 台顯示器後多螢幕模式 (Mirror) 解鎖；未支援硬件能力仍保持灰階攔截
+        sh.set_display_outputs(&[
+            settings_hub::DisplayOutputInfo::default_primary(1920, 1080, true),
+            settings_hub::DisplayOutputInfo {
+                scanout_id: 1,
+                name: alloc::string::String::from("VirtIO-GPU 2D · Display 2"),
+                width: 1280,
+                height: 800,
+                refresh_hz: 60,
+                color_depth_bits: 8,
+                primary: false,
+                supports_auto_brightness: false,
+                supports_vrr: false,
+                supports_10bit_hdr: false,
+                supports_120hz: false,
+            },
+        ]);
+        assert_eq!(sh.settings_hub().display_output_count, 2);
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 88, 3, 2, 30, 6));
+        assert_eq!(sh.settings_hub().display_multi_mode, 2);
+        assert!(!sh.settings_hub().display_vrr_enabled);
+        assert!(!sh.settings_hub().display_auto_brightness);
+
+        // 4. 點擊 150% 介面縮放：應啟用真正 GUI 邏輯 DPI 縮放，輔助放大鏡維持 1000
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 146, 5, 2, 32, 6));
+        assert_eq!(sh.ui_scale_permille(), 1500);
+        assert_eq!(sh.accessibility().zoom_permille, 1000);
+        assert_eq!(sh.physical_surface().width, 1024);
+        assert_eq!(sh.surface.width, 683);
+        assert_eq!(sh.surface.height, 512);
+
+        // 物理座標 (600, 300) 於 150% 縮放時精準映射至邏輯座標 (400, 200)
+        sh.handle_input(InputEventMsg::PointerMove { x: 600, y: 300 }, &mut dirty);
+        assert_eq!(sh.cursor_pos(), (600, 300));
+        assert_eq!((sh.cursor_x, sh.cursor_y), (400, 200));
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert_eq!(scene.ui_scale_permille(), 1500);
+        assert_eq!(scene.display_post_fx().zoom_permille, 1000);
     }
 }

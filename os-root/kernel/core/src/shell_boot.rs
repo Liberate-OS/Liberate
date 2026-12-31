@@ -7246,6 +7246,27 @@ impl LiveDesktopSession {
     }
 
     fn sync_shell_gpu_telemetry(&mut self) {
+        let mut synced_outputs = alloc::vec::Vec::new();
+        if self.use_virtio_gpu {
+            for (idx, (sid, sw, sh)) in crate::virtio_gpu::collect_live_gpu_scanouts()
+                .into_iter()
+                .enumerate()
+            {
+                synced_outputs.push(services_desktop_shell::settings_hub::DisplayOutputInfo {
+                    scanout_id: sid as u8,
+                    name: alloc::format!("VirtIO-GPU 2D · Display {}", idx + 1),
+                    width: sw,
+                    height: sh,
+                    refresh_hz: 60,
+                    color_depth_bits: 8,
+                    primary: idx == 0,
+                    supports_auto_brightness: false,
+                    supports_vrr: false,
+                    supports_10bit_hdr: false,
+                    supports_120hz: false,
+                });
+            }
+        }
         if self.gpu_sup.is_online() {
             let st = self.gpu_sup.cached_status();
             if st.width > 0 && st.height > 0 {
@@ -7256,6 +7277,14 @@ impl LiveDesktopSession {
                     st.backing_extents as u16,
                     self.gpu_sup.total_flushed_rects(),
                 );
+                if synced_outputs.is_empty() {
+                    synced_outputs.push(
+                        services_desktop_shell::settings_hub::DisplayOutputInfo::default_primary(
+                            st.width, st.height, true,
+                        ),
+                    );
+                }
+                self.shell.set_display_outputs(&synced_outputs);
                 return;
             }
         }
@@ -7268,7 +7297,27 @@ impl LiveDesktopSession {
                     live_gpu_backing_extents() as u16,
                     live_gpu_flushed_rects(),
                 );
+                if synced_outputs.is_empty() {
+                    synced_outputs.push(
+                        services_desktop_shell::settings_hub::DisplayOutputInfo::default_primary(
+                            gw, gh, true,
+                        ),
+                    );
+                }
             }
+        }
+        if synced_outputs.is_empty() {
+            let ps = self.shell.physical_surface();
+            if ps.width >= 64 && ps.height >= 64 {
+                synced_outputs.push(
+                    services_desktop_shell::settings_hub::DisplayOutputInfo::default_primary(
+                        ps.width, ps.height, false,
+                    ),
+                );
+            }
+        }
+        if !synced_outputs.is_empty() {
+            self.shell.set_display_outputs(&synced_outputs);
         }
     }
 

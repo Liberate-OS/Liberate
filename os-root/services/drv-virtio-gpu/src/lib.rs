@@ -460,6 +460,40 @@ impl VirtioGpuDriver {
         self.submit_ctrl_inline(transport, dma_page, 24, resp_bytes)
     }
 
+    /// 自已完成之 `GPU_RESP_OFFSET` 解析所有已啟用之多螢幕 Scanout 清單（最多 4 輸出）
+    pub fn parse_all_enabled_display_infos(
+        &self,
+        dma_page: &[u8; 4096],
+        out: &mut [Option<GpuScanoutInfo>; 4],
+    ) -> usize {
+        let page = black_box(dma_page);
+        *out = [None; 4];
+        let mut count = 0usize;
+        let limit = (self.num_scanouts as usize).min(VIRTIO_GPU_MAX_SCANOUTS);
+        for idx in 0..limit {
+            let base = GPU_RESP_OFFSET + 24 + idx * 24;
+            let x = u32::from_le_bytes([page[base], page[base + 1], page[base + 2], page[base + 3]]);
+            let y = u32::from_le_bytes([page[base + 4], page[base + 5], page[base + 6], page[base + 7]]);
+            let w = u32::from_le_bytes([page[base + 8], page[base + 9], page[base + 10], page[base + 11]]);
+            let h = u32::from_le_bytes([page[base + 12], page[base + 13], page[base + 14], page[base + 15]]);
+            let enabled =
+                u32::from_le_bytes([page[base + 16], page[base + 17], page[base + 18], page[base + 19]]) != 0;
+            let flags =
+                u32::from_le_bytes([page[base + 20], page[base + 21], page[base + 22], page[base + 23]]);
+
+            if enabled && w > 0 && h > 0 && count < out.len() {
+                out[count] = Some(GpuScanoutInfo {
+                    scanout_id: idx as u32,
+                    rect: GpuRect::new(x, y, w, h),
+                    enabled: true,
+                    flags,
+                });
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// 自已完成之 `GPU_RESP_OFFSET` 解析第一個已啟用之 Scanout 資訊
     pub fn parse_primary_display_info(&self, dma_page: &[u8; 4096]) -> Result<GpuScanoutInfo, GpuError> {
         let page = black_box(dma_page);

@@ -1245,9 +1245,19 @@ pub enum DisplayColorFilter {
     Tritanopia = 4,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DisplayColorProfile {
+    SRgb = 0,
+    DisplayP3 = 1,
+    Rec709 = 2,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DisplayPostFx {
     pub color_filter: DisplayColorFilter,
+    pub color_profile: DisplayColorProfile,
+    pub brightness_pct: u8,
     pub invert_colors: bool,
     pub high_contrast: bool,
     pub zoom_permille: u16,
@@ -1260,6 +1270,8 @@ pub struct DisplayPostFx {
 impl DisplayPostFx {
     pub const IDENTITY: Self = Self {
         color_filter: DisplayColorFilter::None,
+        color_profile: DisplayColorProfile::SRgb,
+        brightness_pct: 100,
         invert_colors: false,
         high_contrast: false,
         zoom_permille: 1000,
@@ -1272,6 +1284,8 @@ impl DisplayPostFx {
     #[inline]
     pub const fn is_color_identity(&self) -> bool {
         matches!(self.color_filter, DisplayColorFilter::None)
+            && matches!(self.color_profile, DisplayColorProfile::SRgb)
+            && self.brightness_pct >= 100
             && !self.invert_colors
             && !self.high_contrast
     }
@@ -1333,10 +1347,37 @@ pub fn apply_display_color_fx(px: RgbColor, fx: &DisplayPostFx) -> RgbColor {
         b = (128 + ((b - 128) * 3) / 2).clamp(0, 255);
     }
 
+    match fx.color_profile {
+        DisplayColorProfile::SRgb => {}
+        DisplayColorProfile::DisplayP3 => {
+            let nr = (1080 * r - 45 * g - 35 * b) / 1000;
+            let ng = (-35 * r + 1070 * g - 35 * b) / 1000;
+            let nb = (-25 * r - 40 * g + 1065 * b) / 1000;
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+        DisplayColorProfile::Rec709 => {
+            let nr = (985 * r + 15 * g) / 1000;
+            let ng = (990 * g + 5 * r + 5 * b) / 1000;
+            let nb = (960 * b + 15 * g) / 1000;
+            r = nr;
+            g = ng;
+            b = nb;
+        }
+    }
+
     if fx.invert_colors {
         r = 255 - r;
         g = 255 - g;
         b = 255 - b;
+    }
+
+    if fx.brightness_pct < 100 {
+        let br = fx.brightness_pct.clamp(20, 100) as i32;
+        r = (r * br) / 100;
+        g = (g * br) / 100;
+        b = (b * br) / 100;
     }
 
     RgbColor::rgb(r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8)
@@ -1347,6 +1388,7 @@ pub struct SceneBuilder<'a> {
     viewport_cull: Option<Rect>,
     active_clip: ClipSpan,
     post_fx: DisplayPostFx,
+    ui_scale_permille: u16,
     cmds: Vec<SceneCmdEntry<'a>>,
     clip_pool: Vec<Rect>,
 }
@@ -1358,6 +1400,7 @@ impl<'a> SceneBuilder<'a> {
             viewport_cull: None,
             active_clip: ClipSpan::UNCLIPPED,
             post_fx: DisplayPostFx::IDENTITY,
+            ui_scale_permille: 1000,
             cmds: Vec::new(),
             clip_pool: Vec::new(),
         }
@@ -1369,6 +1412,7 @@ impl<'a> SceneBuilder<'a> {
             viewport_cull: None,
             active_clip: ClipSpan::UNCLIPPED,
             post_fx: DisplayPostFx::IDENTITY,
+            ui_scale_permille: 1000,
             cmds: Vec::with_capacity(cmd_capacity),
             clip_pool: Vec::new(),
         }
@@ -1377,8 +1421,187 @@ impl<'a> SceneBuilder<'a> {
     pub fn clear(&mut self, bg_color: RgbColor) {
         self.bg_color = bg_color;
         self.active_clip = ClipSpan::UNCLIPPED;
+        self.ui_scale_permille = 1000;
         self.cmds.clear();
         self.clip_pool.clear();
+    }
+
+    /// 設定 GUI 邏輯 DPI 向量縮放千分比 (1000 = 100%, 1250 = 125%, 1500 = 150%, 1750 = 175%, 2000 = 200%)
+    /// 與輔助使用放大鏡完全獨立：所有幾何圖元與 OpenType 字型均以目標解析度原生銳利光柵化
+    #[inline]
+    pub fn set_ui_scale_permille(&mut self, permille: u16) {
+        self.ui_scale_permille = permille.clamp(1000, 2000);
+    }
+
+    #[inline]
+    pub const fn ui_scale_permille(&self) -> u16 {
+        self.ui_scale_permille
+    }
+
+    #[inline]
+    fn scale_u32(v: u32, s: u16) -> u32 {
+        (((v as u64) * (s as u64) + 500) / 1000) as u32
+    }
+
+    #[inline]
+    fn scale_u16(v: u16, s: u16) -> u16 {
+        ((((v as u32) * (s as u32) + 500) / 1000).min(u16::MAX as u32)) as u16
+    }
+
+    #[inline]
+    fn scale_i16(v: i16, s: u16) -> i16 {
+        let scaled = ((v as i32) * (s as i32)) / 1000;
+        scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+    }
+
+    #[inline]
+    fn scale_rect(r: Rect, s: u16) -> Rect {
+        if r.is_empty() || s == 1000 {
+            return r;
+        }
+        let x0 = Self::scale_u32(r.x, s);
+        let y0 = Self::scale_u32(r.y, s);
+        let x1 = Self::scale_u32(r.right(), s);
+        let y1 = Self::scale_u32(r.bottom(), s);
+        Rect::new(x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
+    }
+
+    #[inline]
+    fn scale_jelly(j: JellyParams, s: u16) -> JellyParams {
+        if s == 1000 {
+            return j;
+        }
+        JellyParams {
+            scale_permille: j.scale_permille,
+            shift_x: Self::scale_i16(j.shift_x, s),
+            shift_y: Self::scale_i16(j.shift_y, s),
+            pull_x: Self::scale_i16(j.pull_x, s),
+            pull_y: Self::scale_i16(j.pull_y, s),
+            focus_x: Self::scale_i16(j.focus_x, s),
+            focus_y: Self::scale_i16(j.focus_y, s),
+        }
+    }
+
+    #[inline]
+    fn scale_text_style(st: TextStyle, s: u16) -> TextStyle {
+        if s == 1000 {
+            return st;
+        }
+        let sz = (((st.size_px as u32) * (s as u32) + 500) / 1000).clamp(8, 96) as u8;
+        let lh = (((st.line_height as u32) * (s as u32) + 500) / 1000).clamp(10, 112) as u8;
+        TextStyle {
+            family: st.family,
+            weight: st.weight,
+            size_px: sz,
+            line_height: lh,
+        }
+    }
+
+    fn scale_cmd(&self, cmd: DrawCmd<'a>) -> DrawCmd<'a> {
+        let s = self.ui_scale_permille;
+        if s == 1000 {
+            return cmd;
+        }
+        match cmd {
+            DrawCmd::AuroraBackdrop { rect, dim_alpha } => DrawCmd::AuroraBackdrop {
+                rect: Self::scale_rect(rect, s),
+                dim_alpha,
+            },
+            DrawCmd::SolidRect { rect, color } => DrawCmd::SolidRect {
+                rect: Self::scale_rect(rect, s),
+                color,
+            },
+            DrawCmd::AlphaRect { rect, color } => DrawCmd::AlphaRect {
+                rect: Self::scale_rect(rect, s),
+                color,
+            },
+            DrawCmd::VerticalGradient { rect, top, bottom } => DrawCmd::VerticalGradient {
+                rect: Self::scale_rect(rect, s),
+                top,
+                bottom,
+            },
+            DrawCmd::BorderRect { rect, thickness, color } => DrawCmd::BorderRect {
+                rect: Self::scale_rect(rect, s),
+                thickness: Self::scale_u16(thickness, s).max(1),
+                color,
+            },
+            DrawCmd::DropShadow { caster, radius, blur, offset_y, color } => DrawCmd::DropShadow {
+                caster: Self::scale_rect(caster, s),
+                radius: Self::scale_u16(radius, s),
+                blur: Self::scale_u16(blur, s).max(1),
+                offset_y: Self::scale_i16(offset_y, s),
+                color,
+            },
+            DrawCmd::RoundedRect { rect, radius, color } => DrawCmd::RoundedRect {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                color,
+            },
+            DrawCmd::RoundedGradient { rect, radius, top, bottom, alpha } => DrawCmd::RoundedGradient {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                top,
+                bottom,
+                alpha,
+            },
+            DrawCmd::RoundedBorder { rect, radius, thickness, color } => DrawCmd::RoundedBorder {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                thickness: Self::scale_u16(thickness, s).max(1),
+                color,
+            },
+            DrawCmd::JellyRoundedRect { rect, radius, color, jelly } => DrawCmd::JellyRoundedRect {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                color,
+                jelly: Self::scale_jelly(jelly, s),
+            },
+            DrawCmd::JellyRoundedBorder { rect, radius, thickness, color, jelly } => DrawCmd::JellyRoundedBorder {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                thickness: Self::scale_u16(thickness, s).max(1),
+                color,
+                jelly: Self::scale_jelly(jelly, s),
+            },
+            DrawCmd::JellyRoundedGradient { rect, radius, top, bottom, alpha, jelly } => DrawCmd::JellyRoundedGradient {
+                rect: Self::scale_rect(rect, s),
+                radius: Self::scale_u16(radius, s),
+                top,
+                bottom,
+                alpha,
+                jelly: Self::scale_jelly(jelly, s),
+            },
+            DrawCmd::Icon { x, y, size, kind, color } => DrawCmd::Icon {
+                x: Self::scale_u32(x, s),
+                y: Self::scale_u32(y, s),
+                size: Self::scale_u16(size, s).max(1),
+                kind,
+                color,
+            },
+            DrawCmd::Text { x, y, style, text, fg } => DrawCmd::Text {
+                x: Self::scale_u32(x, s),
+                y: Self::scale_u32(y, s),
+                style: Self::scale_text_style(style, s),
+                text,
+                fg,
+            },
+            DrawCmd::LiberateLogo { rect, color } => DrawCmd::LiberateLogo {
+                rect: Self::scale_rect(rect, s),
+                color,
+            },
+            DrawCmd::LiberateLockup { rect, color } => DrawCmd::LiberateLockup {
+                rect: Self::scale_rect(rect, s),
+                color,
+            },
+            DrawCmd::RgbaSurface { rect, src_w, src_h, pixels, radius, opacity } => DrawCmd::RgbaSurface {
+                rect: Self::scale_rect(rect, s),
+                src_w,
+                src_h,
+                pixels,
+                radius: Self::scale_u16(radius, s),
+                opacity,
+            },
+        }
     }
 
     /// 設定當前幀髒矩形視錐包圍盒：所有與該視錐無交集之繪圖指令將於提交階段直接 O(1) 剔除
@@ -1409,7 +1632,9 @@ impl<'a> SceneBuilder<'a> {
         let start = self.clip_pool.len() as u32;
         let mut union_b = Rect::EMPTY;
         let mut added = 0u16;
-        for &r in rects {
+        let sc = self.ui_scale_permille;
+        for &raw_r in rects {
+            let r = Self::scale_rect(raw_r, sc);
             let clipped = if let Some(vp) = self.viewport_cull {
                 r.intersect(vp)
             } else {
@@ -1438,7 +1663,8 @@ impl<'a> SceneBuilder<'a> {
     }
 
     /// 將當前裁剪區域與指定子視口 `rect` 取交集（保留上層視窗遮擋剔除，不覆蓋前景視窗）
-    pub fn intersect_clip_rect(&mut self, rect: Rect) -> SavedClip {
+    pub fn intersect_clip_rect(&mut self, raw_rect: Rect) -> SavedClip {
+        let rect = Self::scale_rect(raw_rect, self.ui_scale_permille);
         let prev = self.active_clip;
         if prev.len == ClipSpan::CULLED_ALL.len {
             return SavedClip(prev);
@@ -1494,6 +1720,7 @@ impl<'a> SceneBuilder<'a> {
         if self.active_clip.len == ClipSpan::CULLED_ALL.len {
             return;
         }
+        let cmd = self.scale_cmd(cmd);
         let cb = cmd.bounds();
         if cb.is_empty() {
             return;
@@ -3438,6 +3665,8 @@ mod tests {
         assert_eq!(cnt_1x, 100);
 
         scene.set_display_post_fx(DisplayPostFx {
+            color_profile: DisplayColorProfile::SRgb,
+            brightness_pct: 100,
             color_filter: DisplayColorFilter::None,
             invert_colors: false,
             high_contrast: false,
@@ -3466,5 +3695,37 @@ mod tests {
         scene.present_dirty(&dirty, &mut sink_inv).unwrap();
         let inv_red = RgbColor::rgb(35, 215, 235);
         assert_eq!(sink_inv.buf.iter().filter(|&&p| p == inv_red).count(), 400);
+    }
+
+    #[test]
+    fn verify_x10a_vector_dpi_scaling_and_brightness_profile_postfx() {
+        let mut scene = SceneBuilder::new(RgbColor::rgb(0, 0, 0));
+        scene.set_ui_scale_permille(1500);
+        scene.rounded_rect(Rect::new(10, 20, 100, 40), 8, RgbaColor::rgba(200, 100, 50, 255));
+        scene.text_rgba(12, 24, 1, "Hi", RgbaColor::rgba(255, 255, 255, 255));
+        assert_eq!(scene.command_count(), 2);
+        match scene.cmds[0].cmd {
+            DrawCmd::RoundedRect { rect, radius, .. } => {
+                assert_eq!(rect, Rect::new(15, 30, 150, 60));
+                assert_eq!(radius, 12);
+            }
+            _ => panic!("expected RoundedRect"),
+        }
+        match scene.cmds[1].cmd {
+            DrawCmd::Text { x, y, style, .. } => {
+                assert_eq!((x, y), (18, 36));
+                assert_eq!(style.size_px, 21);
+                assert_eq!(style.line_height, 27);
+            }
+            _ => panic!("expected Text"),
+        }
+
+        let dim_fx = DisplayPostFx {
+            brightness_pct: 50,
+            ..DisplayPostFx::IDENTITY
+        };
+        assert!(!dim_fx.is_color_identity());
+        let out = apply_display_color_fx(RgbColor::rgb(200, 100, 50), &dim_fx);
+        assert_eq!(out, RgbColor::rgb(100, 50, 25));
     }
 }

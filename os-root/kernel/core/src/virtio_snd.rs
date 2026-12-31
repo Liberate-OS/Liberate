@@ -83,6 +83,7 @@ pub struct HdaPciControllerInfo {
 
 #[derive(Copy, Clone, Debug)]
 struct ChimeSynthState {
+    tone_frames: u32,
     total_frames: u32,
     frames_played: u32,
     sample_rate_hz: u32,
@@ -95,6 +96,7 @@ struct ChimeSynthState {
 impl ChimeSynthState {
     const fn idle() -> Self {
         Self {
+            tone_frames: 0,
             total_frames: 0,
             frames_played: 0,
             sample_rate_hz: 48_000,
@@ -107,9 +109,12 @@ impl ChimeSynthState {
 
     fn arm(&mut self, sample_rate_hz: u32, vol_pct: u8, mono: bool) {
         let sr = sample_rate_hz.max(8_000);
-        // 220ms 柔和雙音和弦（前段 C5 523Hz，後段 E5 659Hz + G5/B5 泛音）
+        // 420ms 清晰雙和弦提示音（C5+G5 -> E5+C6）+ 480ms 尾段靜音排空，防止 CoreAudio/ALSA 過早被 PCM_STOP 截斷
+        let tone = (sr * 420) / 1000;
+        let drain_silence = (sr * 480) / 1000;
         self.sample_rate_hz = sr;
-        self.total_frames = (sr * 220) / 1000;
+        self.tone_frames = tone;
+        self.total_frames = tone.saturating_add(drain_silence);
         self.frames_played = 0;
         self.phase_a = 0;
         self.phase_b = 0;
@@ -141,26 +146,31 @@ impl ChimeSynthState {
         let ch = channels.clamp(1, 2) as usize;
         let frame_bytes = ch * 2;
         let frames_in_period = SND_PERIOD_BYTES / frame_bytes;
-        let gain_q12 = ((self.vol_pct as i32) * 3072) / 100; // 最高約 -2.5dBFS 防止破音
+        let gain_q12 = ((self.vol_pct as i32) * 3686) / 100; // 最高約 -1dBFS 清晰響亮且不破音
 
-        let split_frame = (self.total_frames * 2) / 5;
+        let split_frame = (self.tone_frames * 2) / 5;
         let attack_frames = (self.sample_rate_hz / 100).max(1); // 10ms 淡入
-        let release_frames = (self.sample_rate_hz / 12).max(1); // ~83ms 淡出
+        let release_frames = (self.sample_rate_hz / 10).max(1); // 100ms 柔和淡出
 
         let step_c5 = Self::phase_step(523, self.sample_rate_hz);
         let step_g5 = Self::phase_step(784, self.sample_rate_hz);
         let step_e5 = Self::phase_step(659, self.sample_rate_hz);
-        let step_b5 = Self::phase_step(988, self.sample_rate_hz);
+        let step_c6 = Self::phase_step(1047, self.sample_rate_hz);
 
         for i in 0..frames_in_period {
             if self.frames_played >= self.total_frames {
                 break;
             }
             let pos = self.frames_played;
+            if pos >= self.tone_frames {
+                // 尾段靜音排空（dst 已填零）
+                self.frames_played += 1;
+                continue;
+            }
             let env_q12: i32 = if pos < attack_frames {
                 ((pos as i32) * 4096) / (attack_frames as i32)
-            } else if pos + release_frames > self.total_frames {
-                let rem = self.total_frames.saturating_sub(pos);
+            } else if pos + release_frames > self.tone_frames {
+                let rem = self.tone_frames.saturating_sub(pos);
                 ((rem as i32) * 4096) / (release_frames as i32)
             } else {
                 4096
@@ -169,7 +179,7 @@ impl ChimeSynthState {
             let (step_a, step_b) = if pos < split_frame {
                 (step_c5, step_g5)
             } else {
-                (step_e5, step_b5)
+                (step_e5, step_c6)
             };
             self.phase_a = self.phase_a.wrapping_add(step_a) & ((64u32 << 16) - 1);
             self.phase_b = self.phase_b.wrapping_add(step_b) & ((64u32 << 16) - 1);
@@ -451,10 +461,19 @@ impl<T: VirtioTransport> BoundVirtioSnd<T> {
         };
         self.synth.arm(st.sample_rate_hz, vol_pct, mono);
         if !self.streaming {
-            self.send_stream_op::<H>(VIRTIO_SND_R_PCM_START, st.stream_id)?;
+            // 先預填首批 PCM 緩衝至 TX 佇列，避免 QEMU CoreAudio 啟動瞬間發生 underrun 靜音
+            self.poll_tx::<H>();
+            if self.send_stream_op::<H>(VIRTIO_SND_R_PCM_START, st.stream_id).is_err() {
+                let _ = self.send_stream_op::<H>(VIRTIO_SND_R_PCM_RELEASE, st.stream_id);
+                self.prepared = false;
+                self.prepare_active_stream::<H>()?;
+                self.send_stream_op::<H>(VIRTIO_SND_R_PCM_START, st.stream_id)?;
+            }
             self.streaming = true;
+            self.transport.notify_queue(SND_TX_QUEUE);
+        } else {
+            self.poll_tx::<H>();
         }
-        self.poll_tx::<H>();
         Ok(())
     }
 
@@ -733,10 +752,26 @@ pub fn bind_live_virtio_snd<H: ArchHal, A: FrameAllocator>(
     hw_device_tag: u32,
     alloc: &mut A,
 ) -> Result<usize, &'static str> {
-    let bound = bind_virtio_snd_device::<H, A, KernelVirtioTransport>(cspace, transport, hw_device_tag, alloc)?;
-    let n = bound.output_stream_count;
-    *LIVE_VIRTIO_SND.lock() = Some(bound);
-    Ok(n)
+    match bind_virtio_snd_device::<H, A, KernelVirtioTransport>(cspace, transport, hw_device_tag, alloc) {
+        Ok(bound) => {
+            let n = bound.output_stream_count;
+            *LIVE_VIRTIO_SND.lock() = Some(bound);
+            H::debug_write_str("[SND] VirtIO-Sound bound successfully (output streams=");
+            let d = (b'0' + (n.min(9) as u8)) as char;
+            let mut b = [0u8; 4];
+            H::debug_write_str(d.encode_utf8(&mut b));
+            H::debug_write_str(")
+");
+            Ok(n)
+        }
+        Err(e) => {
+            H::debug_write_str("[SND] VirtIO-Sound bind failed: ");
+            H::debug_write_str(e);
+            H::debug_write_str("
+");
+            Err(e)
+        }
+    }
 }
 
 pub fn poll_live_virtio_snd<H: ArchHal>() {
@@ -1002,7 +1037,7 @@ mod tests {
         assert!(snd.transport.last_pcm_nonzero);
         assert!(snd.transport.last_pcm_mono_identical);
 
-        for _ in 0..8 {
+        for _ in 0..128 {
             snd.poll_tx::<MockHal>();
         }
         assert!(!snd.streaming);

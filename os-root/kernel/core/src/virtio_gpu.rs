@@ -158,6 +158,8 @@ pub struct BoundVirtioGpu<T: VirtioTransport = KernelVirtioTransport> {
     pub resource_id: u32,
     pub backing_pages: usize,
     pub backing_extents: usize,
+    pub detected_scanouts: [Option<GpuScanoutInfo>; 4],
+    pub detected_scanout_count: usize,
 }
 
 
@@ -278,12 +280,12 @@ where
     }
 }
 
-fn gpu_query_primary_display_nonreentrant<H: ArchHal, T: VirtioTransport>(
+fn gpu_query_all_displays_nonreentrant<H: ArchHal, T: VirtioTransport>(
     driver: &mut VirtioGpuDriver,
     transport: &mut T,
     ctrl_dma_phys: PhysAddr,
     max_polls: u32,
-) -> Result<GpuScanoutInfo, GpuError> {
+) -> Result<(GpuScanoutInfo, [Option<GpuScanoutInfo>; 4], usize), GpuError> {
     let mut cap = DoorbellCapture::new();
     H::with_phys_frame_mut(ctrl_dma_phys, 12, |slice| {
         let Ok(ctrl_page) = <&mut [u8; 4096]>::try_from(slice) else {
@@ -308,7 +310,10 @@ fn gpu_query_primary_display_nonreentrant<H: ArchHal, T: VirtioTransport>(
         let Ok(ctrl_page) = <&[u8; 4096]>::try_from(&*slice) else {
             return Err(GpuError::InvalidDimensions);
         };
-        driver.parse_primary_display_info(ctrl_page)
+        let mut all = [None; 4];
+        let count = driver.parse_all_enabled_display_infos(ctrl_page, &mut all);
+        let primary = driver.parse_primary_display_info(ctrl_page)?;
+        Ok((primary, all, count))
     })
     .map_err(|_| GpuError::InvalidDimensions)?
 }
@@ -441,15 +446,15 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
             .map_err(|_| "VirtioGpuDriver::init_device failed")
     });
 
-    let (scanout_id, native_w, native_h) = match init_res {
-        Ok(Ok(_)) => match gpu_query_primary_display_nonreentrant::<H, T>(
+    let (scanout_id, native_w, native_h, mut detected_scanouts, mut detected_scanout_count) = match init_res {
+        Ok(Ok(_)) => match gpu_query_all_displays_nonreentrant::<H, T>(
             &mut driver,
             &mut transport,
             ctrl_dma_phys,
             GPU_SYNC_POLL_LIMIT,
         ) {
-            Ok(info) => (info.scanout_id, info.rect.width, info.rect.height),
-            Err(_) => (0, DEFAULT_VIRTIO_GPU_WIDTH, DEFAULT_VIRTIO_GPU_HEIGHT),
+            Ok((info, all, cnt)) => (info.scanout_id, info.rect.width, info.rect.height, all, cnt),
+            Err(_) => (0, DEFAULT_VIRTIO_GPU_WIDTH, DEFAULT_VIRTIO_GPU_HEIGHT, [None; 4], 0),
         },
         _ => {
             transport.write_status(0);
@@ -572,6 +577,16 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
         return Err("VirtIO-GPU 2D scanout setup failed");
     }
 
+    if detected_scanout_count == 0 {
+        detected_scanouts[0] = Some(GpuScanoutInfo {
+            scanout_id,
+            rect: GpuRect::new(0, 0, target_w, target_h),
+            enabled: true,
+            flags: 0,
+        });
+        detected_scanout_count = 1;
+    }
+
     Ok(BoundVirtioGpu {
         transport,
         driver,
@@ -585,6 +600,8 @@ pub(crate) fn bind_virtio_gpu_with_tag_and_store<
         resource_id: PRIMARY_RESOURCE_ID,
         backing_pages: needed_pages,
         backing_extents: ext_count,
+        detected_scanouts,
+        detected_scanout_count,
     })
 }
 
@@ -895,6 +912,23 @@ pub fn rebind_live_virtio_gpu_to_kernel<H: ArchHal>() -> bool {
 
 pub fn live_gpu_dimensions() -> Option<(u32, u32)> {
     LIVE_VIRTIO_GPU.lock().as_ref().map(|g| (g.width, g.height))
+}
+
+/// 回傳所有經 VirtIO-GPU 真實探測之已啟用顯示輸出 `(scanout_id, width, height)`
+pub fn collect_live_gpu_scanouts() -> alloc::vec::Vec<(u32, u32, u32)> {
+    let mut out = alloc::vec::Vec::new();
+    let guard = LIVE_VIRTIO_GPU.lock();
+    if let Some(ref g) = *guard {
+        for i in 0..g.detected_scanout_count.min(4) {
+            if let Some(info) = g.detected_scanouts[i] {
+                out.push((info.scanout_id, info.rect.width, info.rect.height));
+            }
+        }
+        if out.is_empty() && g.width > 0 && g.height > 0 {
+            out.push((g.scanout_id, g.width, g.height));
+        }
+    }
+    out
 }
 
 pub fn live_gpu_backing_extents() -> usize {

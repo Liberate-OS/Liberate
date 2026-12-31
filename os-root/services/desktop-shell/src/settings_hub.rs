@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use abi::branding::{LiberatePalette, RgbColor, RgbaColor};
 use abi::ipc_proto::VisualEffectsConfig;
-use services_compositor::{line_height_for_scale, measure_text_width, Rect, SceneBuilder};
+use services_compositor::{DisplayColorProfile, line_height_for_scale, measure_text_width, Rect, SceneBuilder};
 use services_i18n::LocaleId;
 
 use crate::accessibility::{AccessibilityState, ColorFilterMode};
@@ -587,16 +587,30 @@ enum HubStr {
     ShowInputSource,
     ControlCenter,
     AutoHideFullscreen,
-    PrimaryDisplayFhd,
-    PrimaryDisplayWxga,
-    PrimaryDisplayXga,
-    PrimaryDisplayNative,
-    VirtioGpuActive,
     NightShift,
     Vsync60,
     WarmSoft,
     WarmBalanced,
     WarmDeep,
+    DispMultiTitleSingle,
+    DispMultiTitleMulti,
+    DispExtendRight,
+    DispExtendLeft,
+    DispMirror,
+    DispSingleBadge,
+    DispUiScaleHdr,
+    DispBrightnessLbl,
+    DispColorProfileSRgb,
+    DispColorProfileP3,
+    DispColorProfileRec709,
+    DispHwCapsHdr,
+    DispAutoBrightness,
+    DispDynamicRefreshVrr,
+    DispHdr10Bit,
+    DispRefresh120Hz,
+    DispUnsupportedBadge,
+    DispUnsupportedBannerTitle,
+    DispUnsupportedBannerSub,
     // Accessibility
     VoiceOver,
     AssistiveTouch,
@@ -713,6 +727,7 @@ enum HubStr {
     Scan600Dpi,
     MasterVolume,
     TestTone,
+    NoAudioBadge,
     NoAudioOutputTitle,
     NoAudioOutputSub,
     AudioKindVirtio,
@@ -1082,35 +1097,10 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, AutoHideFullscreen) => "전체 화면 자동 숨김",
         (EnUs, AutoHideFullscreen) => "Auto-Hide Fullscreen",
 
-        (ZhHk, PrimaryDisplayFhd) => "主顯示器  |  1920 x 1080 (FHD 32 位元)",
-        (ZhCn, PrimaryDisplayFhd) => "主显示器  |  1920 x 1080 (FHD 32 位)",
-        (JaJp, PrimaryDisplayFhd) => "主ディスプレイ  |  1920 x 1080 (FHD)",
-        (KoKr, PrimaryDisplayFhd) => "주 디스플레이  |  1920 x 1080 (FHD)",
-        (EnUs, PrimaryDisplayFhd) => "Primary Display  |  1920 x 1080 (FHD 32-bit)",
 
-        (ZhHk, PrimaryDisplayWxga) => "主顯示器  |  1280 x 800 (WXGA 32 位元)",
-        (ZhCn, PrimaryDisplayWxga) => "主显示器  |  1280 x 800 (WXGA 32 位)",
-        (JaJp, PrimaryDisplayWxga) => "主ディスプレイ  |  1280 x 800 (WXGA)",
-        (KoKr, PrimaryDisplayWxga) => "주 디스플레이  |  1280 x 800 (WXGA)",
-        (EnUs, PrimaryDisplayWxga) => "Primary Display  |  1280 x 800 (WXGA 32-bit)",
 
-        (ZhHk, PrimaryDisplayXga) => "主顯示器  |  1024 x 768 (XGA 32 位元)",
-        (ZhCn, PrimaryDisplayXga) => "主显示器  |  1024 x 768 (XGA 32 位)",
-        (JaJp, PrimaryDisplayXga) => "主ディスプレイ  |  1024 x 768 (XGA)",
-        (KoKr, PrimaryDisplayXga) => "주 디스플레이  |  1024 x 768 (XGA)",
-        (EnUs, PrimaryDisplayXga) => "Primary Display  |  1024 x 768 (XGA 32-bit)",
 
-        (ZhHk, PrimaryDisplayNative) => "主顯示器  |  原生幀緩衝 (32 位元)",
-        (ZhCn, PrimaryDisplayNative) => "主显示器  |  原生帧缓冲 (32 位)",
-        (JaJp, PrimaryDisplayNative) => "主ディスプレイ  |  ネイティブ FB",
-        (KoKr, PrimaryDisplayNative) => "주 디스플레이  |  네이티브 FB",
-        (EnUs, PrimaryDisplayNative) => "Primary Display  |  Native Framebuffer (32-bit)",
 
-        (ZhHk, VirtioGpuActive) => "VirtIO-GPU 硬體掃描輸出運行中",
-        (ZhCn, VirtioGpuActive) => "VirtIO-GPU 硬件扫描输出运行中",
-        (JaJp, VirtioGpuActive) => "VirtIO-GPU スキャンアウト稼働中",
-        (KoKr, VirtioGpuActive) => "VirtIO-GPU 스캔아웃 활성",
-        (EnUs, VirtioGpuActive) => "VirtIO-GPU Scanout Active",
 
         (ZhHk, NightShift) => "夜覽護眼濾光",
         (ZhCn, NightShift) => "夜览护眼滤光",
@@ -1141,6 +1131,101 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (JaJp, WarmDeep) => "深いアンバー",
         (KoKr, WarmDeep) => "진한 호박색",
         (EnUs, WarmDeep) => "Deep Amber",
+        (ZhHk, DispMultiTitleSingle) => "顯示器排列（已偵測 1 台顯示器 · 單螢幕模式）",
+        (ZhCn, DispMultiTitleSingle) => "显示器排列（已检测 1 台显示器 · 单屏幕模式）",
+        (JaJp, DispMultiTitleSingle) => "ディスプレイ配置（1台検出・シングル画面）",
+        (KoKr, DispMultiTitleSingle) => "디스플레이 배열 (1대 감지 · 단일 화면)",
+        (EnUs, DispMultiTitleSingle) => "Display Arrangement (1 Display Detected · Single)",
+        (ZhHk, DispMultiTitleMulti) => "顯示器排列（多螢幕模式 · 點選螢幕檢視規格）",
+        (ZhCn, DispMultiTitleMulti) => "显示器排列（多屏幕模式 · 点选屏幕查看规格）",
+        (JaJp, DispMultiTitleMulti) => "ディスプレイ配置（マルチ画面・クリックで選択）",
+        (KoKr, DispMultiTitleMulti) => "디스플레이 배열 (다중 화면 · 클릭하여 선택)",
+        (EnUs, DispMultiTitleMulti) => "Display Arrangement (Multi-Display · Click to Select)",
+        (ZhHk, DispExtendRight) => "延伸（右側）",
+        (ZhCn, DispExtendRight) => "扩展（右侧）",
+        (JaJp, DispExtendRight) => "拡張（右）",
+        (KoKr, DispExtendRight) => "확장 (오른쪽)",
+        (EnUs, DispExtendRight) => "Extend Right",
+        (ZhHk, DispExtendLeft) => "延伸（左側）",
+        (ZhCn, DispExtendLeft) => "扩展（左侧）",
+        (JaJp, DispExtendLeft) => "拡張（左）",
+        (KoKr, DispExtendLeft) => "확장 (왼쪽)",
+        (EnUs, DispExtendLeft) => "Extend Left",
+        (ZhHk, DispMirror) => "鏡像顯示",
+        (ZhCn, DispMirror) => "镜像显示",
+        (JaJp, DispMirror) => "ミラーリング",
+        (KoKr, DispMirror) => "미러링",
+        (EnUs, DispMirror) => "Mirror",
+        (ZhHk, DispSingleBadge) => "單螢幕",
+        (ZhCn, DispSingleBadge) => "单屏幕",
+        (JaJp, DispSingleBadge) => "単一",
+        (KoKr, DispSingleBadge) => "단일",
+        (EnUs, DispSingleBadge) => "Single",
+        (ZhHk, DispUiScaleHdr) => "介面縮放比例（原生向量／OpenType 銳利 DPI 縮放，非放大鏡）：",
+        (ZhCn, DispUiScaleHdr) => "界面缩放比例（原生矢量／OpenType 锐利 DPI 缩放，非放大镜）：",
+        (JaJp, DispUiScaleHdr) => "UI スケーリング（ベクター／OpenType 論理 DPI 拡大）：",
+        (KoKr, DispUiScaleHdr) => "UI 배율 (네이티브 벡터/OpenType 논리 DPI 스케일링):",
+        (EnUs, DispUiScaleHdr) => "Interface Scaling (Crisp Logical Vector/Font DPI, Not Magnifier):",
+        (ZhHk, DispBrightnessLbl) => "顯示器亮度",
+        (ZhCn, DispBrightnessLbl) => "显示器亮度",
+        (JaJp, DispBrightnessLbl) => "ディスプレイ輝度",
+        (KoKr, DispBrightnessLbl) => "디스플레이 밝기",
+        (EnUs, DispBrightnessLbl) => "Display Brightness",
+        (ZhHk, DispColorProfileSRgb) => "sRGB 標準",
+        (ZhCn, DispColorProfileSRgb) => "sRGB 标准",
+        (JaJp, DispColorProfileSRgb) => "sRGB 標準",
+        (KoKr, DispColorProfileSRgb) => "sRGB 표준",
+        (EnUs, DispColorProfileSRgb) => "sRGB Standard",
+        (ZhHk, DispColorProfileP3) => "Display P3 廣色域",
+        (ZhCn, DispColorProfileP3) => "Display P3 广色域",
+        (JaJp, DispColorProfileP3) => "Display P3",
+        (KoKr, DispColorProfileP3) => "Display P3",
+        (EnUs, DispColorProfileP3) => "Display P3",
+        (ZhHk, DispColorProfileRec709) => "Rec.709 影視",
+        (ZhCn, DispColorProfileRec709) => "Rec.709 影视",
+        (JaJp, DispColorProfileRec709) => "Rec.709",
+        (KoKr, DispColorProfileRec709) => "Rec.709",
+        (EnUs, DispColorProfileRec709) => "Rec.709",
+        (ZhHk, DispHwCapsHdr) => "硬件顯示特性與支援狀態（不支援之項目已自動灰階停用）：",
+        (ZhCn, DispHwCapsHdr) => "硬件显示特性与支持状态（不支持之项目已自动灰阶停用）：",
+        (JaJp, DispHwCapsHdr) => "ハードウェア表示機能（非対応項目はグレーアウト無効）：",
+        (KoKr, DispHwCapsHdr) => "하드웨어 디스플레이 기능 (미지원 항목은 비활성화됨):",
+        (EnUs, DispHwCapsHdr) => "Display Hardware Capabilities (Unsupported Items Greyed Out):",
+        (ZhHk, DispAutoBrightness) => "自動亮度感測",
+        (ZhCn, DispAutoBrightness) => "自动亮度传感",
+        (JaJp, DispAutoBrightness) => "明るさ自動調節",
+        (KoKr, DispAutoBrightness) => "자동 밝기 조절",
+        (EnUs, DispAutoBrightness) => "Auto-Brightness",
+        (ZhHk, DispDynamicRefreshVrr) => "動態更新率 (VRR)",
+        (ZhCn, DispDynamicRefreshVrr) => "动态刷新率 (VRR)",
+        (JaJp, DispDynamicRefreshVrr) => "可変リフレッシュ (VRR)",
+        (KoKr, DispDynamicRefreshVrr) => "가변 주사율 (VRR)",
+        (EnUs, DispDynamicRefreshVrr) => "Dynamic Refresh (VRR)",
+        (ZhHk, DispHdr10Bit) => "10-bit HDR 輸出",
+        (ZhCn, DispHdr10Bit) => "10-bit HDR 输出",
+        (JaJp, DispHdr10Bit) => "10-bit HDR 出力",
+        (KoKr, DispHdr10Bit) => "10-bit HDR 출력",
+        (EnUs, DispHdr10Bit) => "10-bit HDR Output",
+        (ZhHk, DispRefresh120Hz) => "120 Hz 高更新率",
+        (ZhCn, DispRefresh120Hz) => "120 Hz 高刷新率",
+        (JaJp, DispRefresh120Hz) => "120 Hz 高リフレッシュ",
+        (KoKr, DispRefresh120Hz) => "120 Hz 고주사율",
+        (EnUs, DispRefresh120Hz) => "120 Hz High Refresh",
+        (ZhHk, DispUnsupportedBadge) => "不支援",
+        (ZhCn, DispUnsupportedBadge) => "不支持",
+        (JaJp, DispUnsupportedBadge) => "非対応",
+        (KoKr, DispUnsupportedBadge) => "미지원",
+        (EnUs, DispUnsupportedBadge) => "Unsupported",
+        (ZhHk, DispUnsupportedBannerTitle) => "目前的顯示器不支援上述灰階硬件項目",
+        (ZhCn, DispUnsupportedBannerTitle) => "目前的显示器不支持上述灰阶硬件项目",
+        (JaJp, DispUnsupportedBannerTitle) => "現在のディスプレイはグレーアウト機能に非対応です",
+        (KoKr, DispUnsupportedBannerTitle) => "현재 디스플레이는 비활성화된 하드웨어 기능을 지원하지 않습니다",
+        (EnUs, DispUnsupportedBannerTitle) => "Current display does not support the greyed-out features above",
+        (ZhHk, DispUnsupportedBannerSub) => "已如實偵測：8-bit/色版 (32bpp) · 60 Hz 固定更新率 · 無環境光感測器 · 無 VRR / 10-bit HDR",
+        (ZhCn, DispUnsupportedBannerSub) => "已如实检测：8-bit/通道 (32bpp) · 60 Hz 固定刷新率 · 无环境光传感器 · 无 VRR / 10-bit HDR",
+        (JaJp, DispUnsupportedBannerSub) => "検出仕様：8-bit/ch (32bpp)・60 Hz 固定・環境光センサーなし・VRR/HDR 非対応",
+        (KoKr, DispUnsupportedBannerSub) => "감지 사양: 8-bit/ch (32bpp) · 60 Hz 고정 · 조도 센서 없음 · VRR/HDR 미지원",
+        (EnUs, DispUnsupportedBannerSub) => "Detected: 8-bit/ch (32bpp) · Fixed 60 Hz · No ALS Sensor · No VRR / 10-bit HDR",
 
         // --- 輔助使用 ---
         (ZhHk, VoiceOver) => "旁白朗讀",
@@ -1818,6 +1903,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (JaJp, TestTone) => "テスト音",
         (KoKr, TestTone) => "테스트 음",
         (EnUs, TestTone) => "Test Tone",
+        (ZhHk, NoAudioBadge) => "無裝置",
+        (ZhCn, NoAudioBadge) => "无设备",
+        (JaJp, NoAudioBadge) => "装置なし",
+        (KoKr, NoAudioBadge) => "장치 없음",
+        (EnUs, NoAudioBadge) => "No Device",
 
         (ZhHk, NoAudioOutputTitle) => "未偵測到音訊輸出裝置",
         (ZhCn, NoAudioOutputTitle) => "未检测到音频输出设备",
@@ -1825,11 +1915,11 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, NoAudioOutputTitle) => "오디오 출력 장치를 찾을 수 없음",
         (EnUs, NoAudioOutputTitle) => "No Audio Output Device Detected",
 
-        (ZhHk, NoAudioOutputSub) => "請掛載 VirtIO-Sound / HDA 音效硬體或配對藍牙音訊",
-        (ZhCn, NoAudioOutputSub) => "请挂载 VirtIO-Sound / HDA 音频硬件或配对蓝牙音频",
-        (JaJp, NoAudioOutputSub) => "VirtIO-Sound / HDA を接続するか BT をペアリング",
-        (KoKr, NoAudioOutputSub) => "VirtIO-Sound / HDA를 연결하거나 BT를 페어링하세요",
-        (EnUs, NoAudioOutputSub) => "Attach VirtIO-Sound / HDA or pair Bluetooth audio",
+        (ZhHk, NoAudioOutputSub) => "系統未偵測到任何音效輸出裝置，音量與測試音效選項已灰階停用",
+        (ZhCn, NoAudioOutputSub) => "系统未检测到任何音频输出设备，音量与测试音效选项已灰阶停用",
+        (JaJp, NoAudioOutputSub) => "オーディオ出力装置が未検出のため、音量・テスト音は無効です",
+        (KoKr, NoAudioOutputSub) => "오디오 출력 장치가 감지되지 않아 관련 옵션이 비활성화되었습니다",
+        (EnUs, NoAudioOutputSub) => "No audio output device detected; volume and test controls disabled",
 
         (ZhHk, AudioKindVirtio) => "VirtIO-Sound",
         (ZhCn, AudioKindVirtio) => "VirtIO-Sound",
@@ -2360,6 +2450,43 @@ impl Default for PrintQueueSnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayOutputInfo {
+    pub scanout_id: u8,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub color_depth_bits: u8,
+    pub primary: bool,
+    pub supports_auto_brightness: bool,
+    pub supports_vrr: bool,
+    pub supports_10bit_hdr: bool,
+    pub supports_120hz: bool,
+}
+
+impl DisplayOutputInfo {
+    pub fn default_primary(w: u32, h: u32, virtio_gpu: bool) -> Self {
+        Self {
+            scanout_id: 0,
+            name: String::from(if virtio_gpu {
+                "VirtIO-GPU 2D · Display 1"
+            } else {
+                "UEFI GOP · Display 1"
+            }),
+            width: w.max(64),
+            height: h.max(64),
+            refresh_hz: 60,
+            color_depth_bits: 8,
+            primary: true,
+            supports_auto_brightness: false,
+            supports_vrr: false,
+            supports_10bit_hdr: false,
+            supports_120hz: false,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SettingsMutation {
     None,
@@ -2375,6 +2502,9 @@ pub enum SettingsMutation {
     ToggleClockSeconds,
     PatchA11y(A11yPatch),
     SetZoomPermille(u16),
+    SetUiScalePermille(u16),
+    SetDisplayBrightnessPercent(u8),
+    SetDisplayColorProfile(u8),
     SetDndEnabled(bool),
     SetSlideCurtainEnabled(bool),
     TriggerLockScreen,
@@ -2515,6 +2645,20 @@ pub struct SettingsHubState {
     pub display_night_shift: bool,
     pub display_warmth_idx: usize,
     pub display_vsync: bool,
+    pub display_ui_scale_permille: u16,
+    pub display_brightness_pct: u8,
+    pub display_color_profile_idx: usize,
+    pub display_multi_mode: u8,
+    pub display_selected_idx: usize,
+    pub display_auto_brightness: bool,
+    pub display_vrr_enabled: bool,
+    pub display_hdr10_enabled: bool,
+    pub display_120hz_enabled: bool,
+    pub display_outputs: [DisplayOutputInfo; 4],
+    pub display_output_count: usize,
+    pub display_spec_title_cache: String,
+    pub display_spec_sub_cache: String,
+    pub display_tile_labels: [String; 4],
 
     // Group 3: Voice, Search, Notifications, Sound, Focus, Screen Time
     pub voice_assistant_enabled: bool,
@@ -2725,6 +2869,30 @@ impl Default for SettingsHubState {
             display_night_shift: false,
             display_warmth_idx: 1,
             display_vsync: true,
+            display_ui_scale_permille: 1000,
+            display_brightness_pct: 100,
+            display_color_profile_idx: 0,
+            display_multi_mode: 0,
+            display_selected_idx: 0,
+            display_auto_brightness: false,
+            display_vrr_enabled: false,
+            display_hdr10_enabled: false,
+            display_120hz_enabled: false,
+            display_outputs: [
+                DisplayOutputInfo::default_primary(1024, 768, false),
+                DisplayOutputInfo::default_primary(1024, 768, false),
+                DisplayOutputInfo::default_primary(1024, 768, false),
+                DisplayOutputInfo::default_primary(1024, 768, false),
+            ],
+            display_output_count: 1,
+            display_spec_title_cache: String::from("Display 1 · 1024×768 · 60 Hz"),
+            display_spec_sub_cache: String::from("8-bit/ch (32bpp sRGB) · UI 100% (1024×768)"),
+            display_tile_labels: [
+                String::from("1 · 1024×768"),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
 
             voice_assistant_enabled: true,
             voice_hey_liberate: false,
@@ -3244,6 +3412,104 @@ impl SettingsHubState {
         let track_w = (slider.w - 24) as i32;
         let rel = (x - track_x).clamp(0, track_w);
         (((rel as u32) * 100 + (track_w as u32) / 2) / (track_w as u32)).min(100) as u8
+    }
+
+    pub fn set_display_outputs(&mut self, outputs: &[DisplayOutputInfo]) {
+        if outputs.is_empty() {
+            return;
+        }
+        let n = outputs.len().min(4);
+        for i in 0..n {
+            self.display_outputs[i] = outputs[i].clone();
+        }
+        self.display_output_count = n;
+        if self.display_selected_idx >= n {
+            self.display_selected_idx = 0;
+        }
+        self.rebuild_display_spec_caches();
+    }
+
+    pub fn set_display_ui_scale_permille(&mut self, permille: u16) {
+        self.display_ui_scale_permille = permille.clamp(1000, 2000);
+        self.rebuild_display_spec_caches();
+    }
+
+    pub fn set_display_brightness_pct(&mut self, pct: u8) {
+        self.display_brightness_pct = pct.clamp(20, 100);
+    }
+
+    pub fn active_display_color_profile(&self) -> DisplayColorProfile {
+        match self.display_color_profile_idx {
+            1 => DisplayColorProfile::DisplayP3,
+            2 => DisplayColorProfile::Rec709,
+            _ => DisplayColorProfile::SRgb,
+        }
+    }
+
+    pub fn rebuild_display_spec_caches(&mut self) {
+        let idx = self.display_selected_idx.min(self.display_output_count.saturating_sub(1));
+        let d = &self.display_outputs[idx];
+        let s = self.display_ui_scale_permille.clamp(1000, 2000) as u32;
+        let log_w = (d.width.saturating_mul(1000) + s - 1) / s;
+        let log_h = (d.height.saturating_mul(1000) + s - 1) / s;
+        let scale_pct = s / 10;
+        self.display_spec_title_cache = alloc::format!(
+            "{}  |  {}×{} @ {} Hz",
+            d.name,
+            d.width,
+            d.height,
+            d.refresh_hz
+        );
+        self.display_spec_sub_cache = alloc::format!(
+            "{}-bit/ch (32bpp)  |  UI {}% ({}×{})",
+            d.color_depth_bits,
+            scale_pct,
+            log_w,
+            log_h
+        );
+        for i in 0..self.display_output_count.min(4) {
+            let od = &self.display_outputs[i];
+            self.display_tile_labels[i] = alloc::format!("{} · {}×{}", i + 1, od.width, od.height);
+        }
+    }
+
+    #[inline]
+    pub fn display_brightness_slider_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        Rect::new(cx, win_y + 84 + 244, cw, 38)
+    }
+
+    #[inline]
+    pub fn brightness_pct_from_slider_x(slider_r: Rect, x: i32) -> u8 {
+        let track_x = slider_r.x + 12;
+        let track_w = slider_r.w.saturating_sub(24).max(1);
+        let rel = (x - track_x as i32).clamp(0, track_w as i32) as u32;
+        let pct = 20 + (rel * 80 + track_w / 2) / track_w;
+        pct.clamp(20, 100) as u8
+    }
+
+    fn display_arrangement_tile_rect(cx: u32, cw: u32, y0: u32, count: usize, idx: usize, multi_mode: u8) -> Rect {
+        let canvas = Rect::new(cx, y0, cw, 82);
+        let cnt = count.clamp(1, 4);
+        if idx >= cnt {
+            return Rect::EMPTY;
+        }
+        let inner_y = canvas.y + 24;
+        let inner_h = 48u32;
+        if cnt == 1 {
+            let tw = (cw / 3).clamp(112, 160);
+            Rect::new(canvas.x + canvas.w.saturating_sub(tw) / 2, inner_y, tw, inner_h)
+        } else if multi_mode == 2 {
+            let tw = (cw / 3).clamp(112, 154);
+            let base_x = canvas.x + canvas.w.saturating_sub(tw + 14) / 2;
+            Rect::new(base_x + (idx as u32) * 14, inner_y + (idx as u32) * 3, tw, inner_h.saturating_sub(6))
+        } else {
+            let gap = 8u32;
+            let tw = ((cw.saturating_sub(24 + gap * (cnt as u32 - 1))) / (cnt as u32)).clamp(84, 146);
+            let total_w = tw * (cnt as u32) + gap * (cnt as u32 - 1);
+            let start_x = canvas.x + canvas.w.saturating_sub(total_w) / 2;
+            let visual_slot = if multi_mode == 1 { (cnt - 1 - idx) as u32 } else { idx as u32 };
+            Rect::new(start_x + visual_slot * (tw + gap), inner_y, tw, inner_h)
+        }
     }
 
     pub fn set_audio_output_devices(
@@ -3874,6 +4140,7 @@ impl SettingsHubState {
 
     pub fn content_height_for(tab: SettingsTab) -> u32 {
         match tab {
+            SettingsTab::Displays => 565,
             SettingsTab::Accessibility => 560,
             SettingsTab::AdvancedNetwork => 475,
             SettingsTab::Wallpaper | SettingsTab::ScreenTime | SettingsTab::GameControllers | SettingsTab::Bluetooth | SettingsTab::PrintersScanners | SettingsTab::InternetAccounts => 430,
@@ -3964,7 +4231,7 @@ impl SettingsHubState {
         self.sidebar_scroll_y = 0;
     }
 
-    fn grid_cell_rect(cx: u32, cw: u32, base_y: u32, cols: u32, idx: usize, row_h: u32, gap_y: u32) -> Rect {
+    pub(crate) fn grid_cell_rect(cx: u32, cw: u32, base_y: u32, cols: u32, idx: usize, row_h: u32, gap_y: u32) -> Rect {
         let gap_x = 12u32;
         let cols = cols.max(1);
         let cell_w = cw.saturating_sub(gap_x * (cols - 1)) / cols;
@@ -4221,25 +4488,76 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::Displays => {
-                let zooms = [1000u16, 1250, 1500, 2000];
-                for (i, &zp) in zooms.iter().enumerate() {
-                    if Self::grid_cell_rect(cx, cw, y0 + 64, 4, i, 32, 6).contains_point(x, y_unscrolled) {
-                        return Some(SettingsMutation::SetZoomPermille(zp));
+                for i in 0..self.display_output_count.min(4) {
+                    if Self::display_arrangement_tile_rect(
+                        cx,
+                        cw,
+                        y0,
+                        self.display_output_count,
+                        i,
+                        self.display_multi_mode,
+                    )
+                    .contains_point(x, y_unscrolled)
+                    {
+                        self.display_selected_idx = i;
+                        self.rebuild_display_spec_caches();
+                        return Some(SettingsMutation::None);
                     }
                 }
-                if Self::grid_cell_rect(cx, cw, y0 + 128, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
+                if self.display_output_count >= 2 {
+                    for i in 0..3usize {
+                        if Self::grid_cell_rect(cx, cw, y0 + 88, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                            self.display_multi_mode = i as u8;
+                            return Some(SettingsMutation::None);
+                        }
+                    }
+                }
+                let scales = [1000u16, 1250, 1500, 1750, 2000];
+                for (i, &sp) in scales.iter().enumerate() {
+                    if Self::grid_cell_rect(cx, cw, y0 + 146, 5, i, 32, 6).contains_point(x, y_unscrolled) {
+                        self.set_display_ui_scale_permille(sp);
+                        return Some(SettingsMutation::SetUiScalePermille(sp));
+                    }
+                }
+                let br_rect = Self::display_brightness_slider_rect(cx, cw, win_r.y);
+                if br_rect.contains_point(x, y_unscrolled) {
+                    let pct = Self::brightness_pct_from_slider_x(br_rect, x);
+                    self.set_display_brightness_pct(pct);
+                    return Some(SettingsMutation::SetDisplayBrightnessPercent(pct));
+                }
+                for i in 0..3usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 290, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                        self.display_color_profile_idx = i;
+                        return Some(SettingsMutation::SetDisplayColorProfile(i as u8));
+                    }
+                }
+                if Self::grid_cell_rect(cx, cw, y0 + 328, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
                     self.display_night_shift = !self.display_night_shift;
                     return Some(SettingsMutation::None);
                 }
-                if Self::grid_cell_rect(cx, cw, y0 + 128, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
+                if Self::grid_cell_rect(cx, cw, y0 + 328, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
                     self.display_vsync = !self.display_vsync;
                     return Some(SettingsMutation::None);
                 }
                 for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 194, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                    if Self::grid_cell_rect(cx, cw, y0 + 370, 3, i, 28, 6).contains_point(x, y_unscrolled) {
                         self.display_warmth_idx = i;
                         return Some(SettingsMutation::None);
                     }
+                }
+                let sel_idx = self.display_selected_idx.min(self.display_output_count.saturating_sub(1));
+                let cap_auto = self.display_outputs[sel_idx].supports_auto_brightness;
+                let cap_vrr = self.display_outputs[sel_idx].supports_vrr;
+                let cap_hdr = self.display_outputs[sel_idx].supports_10bit_hdr;
+                let cap_120 = self.display_outputs[sel_idx].supports_120hz;
+                if cap_auto && Self::grid_cell_rect(cx, cw, y0 + 424, 2, 0, 32, 8).contains_point(x, y_unscrolled) {
+                    self.display_auto_brightness = !self.display_auto_brightness;
+                } else if cap_vrr && Self::grid_cell_rect(cx, cw, y0 + 424, 2, 1, 32, 8).contains_point(x, y_unscrolled) {
+                    self.display_vrr_enabled = !self.display_vrr_enabled;
+                } else if cap_hdr && Self::grid_cell_rect(cx, cw, y0 + 424, 2, 2, 32, 8).contains_point(x, y_unscrolled) {
+                    self.display_hdr10_enabled = !self.display_hdr10_enabled;
+                } else if cap_120 && Self::grid_cell_rect(cx, cw, y0 + 424, 2, 3, 32, 8).contains_point(x, y_unscrolled) {
+                    self.display_120hz_enabled = !self.display_120hz_enabled;
                 }
                 Some(SettingsMutation::None)
             }
@@ -4302,6 +4620,9 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::Sound => {
+                if self.audio_output_count == 0 {
+                    return Some(SettingsMutation::None);
+                }
                 let s_rect = Self::sound_volume_slider_rect(cx, cw, win_r.y);
                 if s_rect.contains_point(x, y_unscrolled) {
                     let pct = Self::volume_pct_from_slider_x(s_rect, x);
@@ -5692,35 +6013,207 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Displays => {
-                let res_lbl = match (ctx.surface_w, ctx.surface_h) {
-                    (1920, 1080) => tr_hub(loc, HubStr::PrimaryDisplayFhd),
-                    (1280, 800) => tr_hub(loc, HubStr::PrimaryDisplayWxga),
-                    (1024, 768) => tr_hub(loc, HubStr::PrimaryDisplayXga),
-                    _ => tr_hub(loc, HubStr::PrimaryDisplayNative),
-                };
-                Self::draw_info_banner(
-                    scene,
-                    shift(Rect::new(cx, y0, cw, 50)),
-                    res_lbl,
-                    tr_hub(loc, HubStr::VirtioGpuActive),
-                    secondary,
-                );
-                let zooms = [(1000u16, "100%"), (1250, "125%"), (1500, "150%"), (2000, "200%")];
-                for (i, &(zp, zlbl)) in zooms.iter().enumerate() {
+                let multi = self.display_output_count >= 2;
+                let canvas_r = shift(Rect::new(cx, y0, cw, 82));
+                if !canvas_r.is_empty() && canvas_r.h >= 24 {
+                    scene.rounded_rect(canvas_r, 10, RgbaColor::rgba(0x12, 0x10, 0x24, 220));
+                    scene.rounded_border(
+                        canvas_r,
+                        10,
+                        1,
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 78),
+                    );
+                    let arr_hdr = if multi {
+                        tr_hub(loc, HubStr::DispMultiTitleMulti)
+                    } else {
+                        tr_hub(loc, HubStr::DispMultiTitleSingle)
+                    };
+                    scene.text_rgba(
+                        canvas_r.x + 10,
+                        canvas_r.y + 4,
+                        1,
+                        clip_str_to_px(arr_hdr, canvas_r.w.saturating_sub(20)),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 235),
+                    );
+                    for i in 0..self.display_output_count.min(4) {
+                        let tr = shift(Self::display_arrangement_tile_rect(
+                            cx,
+                            cw,
+                            y0,
+                            self.display_output_count,
+                            i,
+                            self.display_multi_mode,
+                        ));
+                        if tr.is_empty() {
+                            continue;
+                        }
+                        let sel = i == self.display_selected_idx;
+                        scene.rounded_rect(
+                            tr,
+                            7,
+                            if sel {
+                                RgbaColor::from_rgb(accent, 205)
+                            } else {
+                                RgbaColor::rgba(0x28, 0x22, 0x48, 210)
+                            },
+                        );
+                        scene.rounded_border(
+                            tr,
+                            7,
+                            if sel { 2 } else { 1 },
+                            RgbaColor::from_rgb(
+                                if sel { secondary } else { LiberatePalette::SURFACE_MIST },
+                                if sel { 245 } else { 120 },
+                            ),
+                        );
+                        let lbl = self.display_tile_labels[i].as_str();
+                        let lw = measure_text_width(lbl, 1);
+                        let ty = tr.y + tr.h.saturating_sub(line_height_for_scale(1)) / 2;
+                        scene.text_rgba(
+                            tr.x + tr.w.saturating_sub(lw) / 2,
+                            ty,
+                            1,
+                            clip_str_to_px(lbl, tr.w.saturating_sub(8)),
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                        );
+                    }
+                }
+
+                let multi_modes = [
+                    tr_hub(loc, HubStr::DispExtendRight),
+                    tr_hub(loc, HubStr::DispExtendLeft),
+                    tr_hub(loc, HubStr::DispMirror),
+                ];
+                for (i, &mlbl) in multi_modes.iter().enumerate() {
+                    let r = shift(Self::grid_cell_rect(cx, cw, y0 + 88, 3, i, 30, 6));
+                    if !multi {
+                        Self::draw_disabled_pill(scene, r, mlbl, tr_hub(loc, HubStr::DispSingleBadge));
+                    } else {
+                        Self::draw_choice_row(
+                            scene,
+                            r,
+                            mlbl,
+                            "",
+                            self.display_multi_mode as usize == i,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
+                }
+
+                let shdr_r = shift(Rect::new(cx, y0 + 124, cw, 18));
+                if !shdr_r.is_empty() {
+                    scene.text_rgba(
+                        shdr_r.x,
+                        shdr_r.y,
+                        1,
+                        clip_str_to_px(tr_hub(loc, HubStr::DispUiScaleHdr), cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 235),
+                    );
+                }
+                let scales = [
+                    (1000u16, "100%"),
+                    (1250, "125%"),
+                    (1500, "150%"),
+                    (1750, "175%"),
+                    (2000, "200%"),
+                ];
+                for (i, &(sp, slbl)) in scales.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 64, 4, i, 32, 6)),
-                        zlbl,
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 146, 5, i, 32, 6)),
+                        slbl,
                         "",
-                        ctx.a11y.zoom_permille == zp,
+                        self.display_ui_scale_permille == sp,
                         accent,
                         ctx.cursor_x,
                         ctx.cursor_y,
                     );
                 }
+
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 186, cw, 50)),
+                    self.display_spec_title_cache.as_str(),
+                    self.display_spec_sub_cache.as_str(),
+                    secondary,
+                );
+
+                let br_rect = shift(Self::display_brightness_slider_rect(cx, cw, win_r.y));
+                if !br_rect.is_empty() && br_rect.h >= 20 {
+                    let br_pct = self.display_brightness_pct.clamp(20, 100);
+                    let hov = br_rect.contains_point(ctx.cursor_x, ctx.cursor_y);
+                    scene.rounded_rect(br_rect, 9, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 206));
+                    scene.rounded_border(
+                        br_rect,
+                        9,
+                        1,
+                        RgbaColor::from_rgb(
+                            if hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                            if hov { 190 } else { 72 },
+                        ),
+                    );
+                    let track_x = br_rect.x + 12;
+                    let track_w = br_rect.w.saturating_sub(24).max(16);
+                    let track_y = br_rect.y + br_rect.h / 2 + 4;
+                    scene.rounded_rect(
+                        Rect::new(track_x, track_y, track_w, 6),
+                        3,
+                        RgbaColor::rgba(0x10, 0x0E, 0x24, 220),
+                    );
+                    let fill_w = (track_w * ((br_pct - 20) as u32)) / 80;
+                    if fill_w > 0 {
+                        scene.rounded_rect(
+                            Rect::new(track_x, track_y, fill_w, 6),
+                            3,
+                            RgbaColor::from_rgb(secondary, 245),
+                        );
+                    }
+                    let knob_x = track_x + fill_w.saturating_sub(7).min(track_w.saturating_sub(14));
+                    scene.rounded_rect(
+                        Rect::new(knob_x, track_y.saturating_sub(4), 14, 14),
+                        7,
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+                    );
+                    let pct_lbl = VOLUME_PCT_STRS[(br_pct as usize).min(100)];
+                    scene.text_rgba(
+                        track_x,
+                        br_rect.y + 4,
+                        1,
+                        tr_hub(loc, HubStr::DispBrightnessLbl),
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
+                    );
+                    scene.text_rgba(
+                        br_rect.right().saturating_sub(measure_text_width(pct_lbl, 1) + 12),
+                        br_rect.y + 4,
+                        1,
+                        pct_lbl,
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                    );
+                }
+
+                let profiles = [
+                    tr_hub(loc, HubStr::DispColorProfileSRgb),
+                    tr_hub(loc, HubStr::DispColorProfileP3),
+                    tr_hub(loc, HubStr::DispColorProfileRec709),
+                ];
+                for (i, &plbl) in profiles.iter().enumerate() {
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 290, 3, i, 30, 6)),
+                        plbl,
+                        "",
+                        self.display_color_profile_idx == i,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                }
+
                 Self::draw_toggle_pill(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 128, 2, 0, 34, 8)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 328, 2, 0, 34, 8)),
                     tr_hub(loc, HubStr::NightShift),
                     self.display_night_shift,
                     accent,
@@ -5729,7 +6222,7 @@ impl SettingsHubState {
                 );
                 Self::draw_toggle_pill(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 128, 2, 1, 34, 8)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 328, 2, 1, 34, 8)),
                     tr_hub(loc, HubStr::Vsync60),
                     self.display_vsync,
                     accent,
@@ -5744,13 +6237,60 @@ impl SettingsHubState {
                 for (i, &wlbl) in warmths.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 194, 3, i, 30, 6)),
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 370, 3, i, 28, 6)),
                         wlbl,
                         "",
                         self.display_warmth_idx == i,
                         accent,
                         ctx.cursor_x,
                         ctx.cursor_y,
+                    );
+                }
+
+                let hhdr_r = shift(Rect::new(cx, y0 + 404, cw, 18));
+                if !hhdr_r.is_empty() {
+                    scene.text_rgba(
+                        hhdr_r.x,
+                        hhdr_r.y,
+                        1,
+                        clip_str_to_px(tr_hub(loc, HubStr::DispHwCapsHdr), cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 230),
+                    );
+                }
+                let sel_idx = self.display_selected_idx.min(self.display_output_count.saturating_sub(1));
+                let cur_d = &self.display_outputs[sel_idx];
+                let hw_caps: [(&str, bool, bool); 4] = [
+                    (tr_hub(loc, HubStr::DispAutoBrightness), cur_d.supports_auto_brightness, self.display_auto_brightness),
+                    (tr_hub(loc, HubStr::DispDynamicRefreshVrr), cur_d.supports_vrr, self.display_vrr_enabled),
+                    (tr_hub(loc, HubStr::DispHdr10Bit), cur_d.supports_10bit_hdr, self.display_hdr10_enabled),
+                    (tr_hub(loc, HubStr::DispRefresh120Hz), cur_d.supports_120hz, self.display_120hz_enabled),
+                ];
+                let unsup_badge = tr_hub(loc, HubStr::DispUnsupportedBadge);
+                let mut any_unsupported = false;
+                for (i, &(lbl, supported, on)) in hw_caps.iter().enumerate() {
+                    let r = shift(Self::grid_cell_rect(cx, cw, y0 + 424, 2, i, 32, 8));
+                    if !supported {
+                        any_unsupported = true;
+                        Self::draw_disabled_pill(scene, r, lbl, unsup_badge);
+                    } else {
+                        Self::draw_toggle_pill(
+                            scene,
+                            r,
+                            lbl,
+                            on,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
+                }
+                if any_unsupported {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 502, cw, 52)),
+                        tr_hub(loc, HubStr::DispUnsupportedBannerTitle),
+                        tr_hub(loc, HubStr::DispUnsupportedBannerSub),
+                        secondary,
                     );
                 }
                 true
@@ -5864,66 +6404,85 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Sound => {
-                let eff_pct = if self.sound_muted { 0u8 } else { self.sound_volume_pct.min(100) };
+                let has_audio = self.audio_output_count > 0;
+                let eff_pct = if !has_audio || self.sound_muted { 0u8 } else { self.sound_volume_pct.min(100) };
                 let s_rect = shift(Self::sound_volume_slider_rect(cx, cw, win_r.y));
                 if !s_rect.is_empty() && s_rect.h >= 20 {
-                    let hov = s_rect.contains_point(ctx.cursor_x, ctx.cursor_y);
-                    scene.rounded_rect(s_rect, 9, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 206));
-                    scene.rounded_border(
-                        s_rect,
-                        9,
-                        1,
-                        RgbaColor::from_rgb(
-                            if hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
-                            if hov { 190 } else { 72 },
-                        ),
-                    );
-                    let track_x = s_rect.x + 12;
-                    let track_w = s_rect.w.saturating_sub(24).max(16);
-                    let track_y = s_rect.y + s_rect.h / 2 + 4;
-                    let track = Rect::new(track_x, track_y, track_w, 6);
-                    scene.rounded_rect(track, 3, RgbaColor::rgba(0x10, 0x0E, 0x24, 220));
-                    let fill_w = (track_w * (eff_pct as u32)) / 100;
-                    if fill_w > 0 {
+                    if !has_audio {
+                        Self::draw_disabled_pill(
+                            scene,
+                            s_rect,
+                            tr_hub(loc, HubStr::MasterVolume),
+                            tr_hub(loc, HubStr::NoAudioBadge),
+                        );
+                    } else {
+                        let hov = s_rect.contains_point(ctx.cursor_x, ctx.cursor_y);
+                        scene.rounded_rect(s_rect, 9, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 206));
+                        scene.rounded_border(
+                            s_rect,
+                            9,
+                            1,
+                            RgbaColor::from_rgb(
+                                if hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                                if hov { 190 } else { 72 },
+                            ),
+                        );
+                        let track_x = s_rect.x + 12;
+                        let track_w = s_rect.w.saturating_sub(24).max(16);
+                        let track_y = s_rect.y + s_rect.h / 2 + 4;
+                        let track = Rect::new(track_x, track_y, track_w, 6);
+                        scene.rounded_rect(track, 3, RgbaColor::rgba(0x10, 0x0E, 0x24, 220));
+                        let fill_w = (track_w * (eff_pct as u32)) / 100;
+                        if fill_w > 0 {
+                            scene.rounded_rect(
+                                Rect::new(track_x, track_y, fill_w, 6),
+                                3,
+                                RgbaColor::from_rgb(accent, 245),
+                            );
+                        }
+                        let knob_x = track_x + fill_w.saturating_sub(7).min(track_w.saturating_sub(14));
                         scene.rounded_rect(
-                            Rect::new(track_x, track_y, fill_w, 6),
-                            3,
-                            RgbaColor::from_rgb(accent, 245),
+                            Rect::new(knob_x, track_y.saturating_sub(4), 14, 14),
+                            7,
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+                        );
+                        let pct_lbl = VOLUME_PCT_STRS[(eff_pct as usize).min(100)];
+                        scene.text_rgba(
+                            track_x,
+                            s_rect.y + 4,
+                            1,
+                            tr_hub(loc, HubStr::MasterVolume),
+                            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
+                        );
+                        scene.text_rgba(
+                            s_rect.right().saturating_sub(measure_text_width(pct_lbl, 1) + 12),
+                            s_rect.y + 4,
+                            1,
+                            pct_lbl,
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
                         );
                     }
-                    let knob_x = track_x + fill_w.saturating_sub(7).min(track_w.saturating_sub(14));
-                    scene.rounded_rect(
-                        Rect::new(knob_x, track_y.saturating_sub(4), 14, 14),
-                        7,
-                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
-                    );
-                    let pct_lbl = VOLUME_PCT_STRS[(eff_pct as usize).min(100)];
-                    scene.text_rgba(
-                        track_x,
-                        s_rect.y + 4,
-                        1,
-                        tr_hub(loc, HubStr::MasterVolume),
-                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
-                    );
-                    scene.text_rgba(
-                        s_rect.right().saturating_sub(measure_text_width(pct_lbl, 1) + 12),
-                        s_rect.y + 4,
-                        1,
-                        pct_lbl,
-                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
-                    );
                 }
                 let t_rect = shift(Self::sound_test_tone_rect(cx, cw, win_r.y));
-                Self::draw_choice_row(
-                    scene,
-                    t_rect,
-                    tr_hub(loc, HubStr::TestTone),
-                    "",
-                    self.audio_output_count > 0 && !self.sound_muted,
-                    accent,
-                    ctx.cursor_x,
-                    ctx.cursor_y,
-                );
+                if !has_audio {
+                    Self::draw_disabled_pill(
+                        scene,
+                        t_rect,
+                        tr_hub(loc, HubStr::TestTone),
+                        tr_hub(loc, HubStr::NoAudioBadge),
+                    );
+                } else {
+                    Self::draw_choice_row(
+                        scene,
+                        t_rect,
+                        tr_hub(loc, HubStr::TestTone),
+                        "",
+                        !self.sound_muted,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                }
                 let items = [
                     (tr_hub(loc, HubStr::MuteOutput), self.sound_muted),
                     (tr_hub(loc, HubStr::MuteMic), self.mic_muted),
@@ -5931,15 +6490,20 @@ impl SettingsHubState {
                     (tr_hub(loc, HubStr::MonoAudio), self.sound_mono_audio),
                 ];
                 for (i, &(lbl, on)) in items.iter().enumerate() {
-                    Self::draw_toggle_pill(
-                        scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 48, 2, i, 34, 8)),
-                        lbl,
-                        on,
-                        accent,
-                        ctx.cursor_x,
-                        ctx.cursor_y,
-                    );
+                    let r = shift(Self::grid_cell_rect(cx, cw, y0 + 48, 2, i, 34, 8));
+                    if !has_audio {
+                        Self::draw_disabled_pill(scene, r, lbl, "--");
+                    } else {
+                        Self::draw_toggle_pill(
+                            scene,
+                            r,
+                            lbl,
+                            on,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
                 }
                 if self.audio_output_count == 0 {
                     Self::draw_info_banner(
