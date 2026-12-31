@@ -324,6 +324,8 @@ pub struct LiveDesktopSession {
     last_reported_vfs_restarts: u32,
     net_sup: crate::net_sup::NetServiceSupervisor,
     net_sup_boot_attempted: bool,
+    print_scan: crate::print_scan::PrintScanSubsystem,
+    inet_accounts: crate::inet_accounts::InetAccountsSubsystem,
     last_reported_net_restarts: u32,
     gpu_sup: crate::gpu_sup::GpuServiceSupervisor,
     gpu_sup_boot_attempted: bool,
@@ -1120,6 +1122,471 @@ impl LiveDesktopSession {
         }
         self.sync_legacy_link_ui_state();
         res
+    }
+
+    fn sync_live_network_ui_state(&mut self) {
+        crate::wlan_80211::sync_live_wlan_kms_key(self.active_volume_key);
+        let wlan = crate::wlan_80211::export_live_wlan_snapshot();
+        let hw_nic = crate::virtio_bus::live_net_info();
+        let st = self.net_sup.cached_status();
+        let lease = self.net_sup.cached_dhcp_lease();
+        let admin_on = self.net_sup.nic_admin_enabled();
+
+        let nic_present = hw_nic.is_some() || st.nic_online;
+        let mac = if let Some((hw_mac, _, _)) = hw_nic {
+            hw_mac
+        } else {
+            st.mac
+        };
+        let hw_link = hw_nic.map(|(_, l, _)| l).unwrap_or(st.link_up);
+        let (tx_pkts, rx_pkts) = hw_nic
+            .map(|(_, _, s)| (s.tx_packets, s.rx_packets))
+            .unwrap_or((st.tx_packets, st.rx_packets));
+        let eff_link = admin_on
+            && ((nic_present && hw_link) || (wlan.radio_present && wlan.associated_idx.is_some()));
+
+        let mac_str = alloc::format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+
+        let title = if wlan.radio_present {
+            if let Some(aidx) = wlan.associated_idx {
+                let bss = &wlan.bss_list[aidx];
+                let ptk = wlan.ptk_fingerprint.unwrap_or([0; 4]);
+                alloc::format!(
+                    "{} (Ch {} · {} dBm)  |  {}  [PTK {:02X}{:02X}]",
+                    bss.ssid, bss.channel, bss.rssi_dbm, wlan.adapter_label, ptk[0], ptk[1]
+                )
+            } else {
+                alloc::format!("{}  |  802.11 未關聯 (MAC {})", wlan.adapter_label, mac_str)
+            }
+        } else if nic_present {
+            alloc::format!("eth0 (VirtIO-Net 有線橋接)  |  MAC {}", mac_str)
+        } else {
+            alloc::string::String::new()
+        };
+
+        let (ipv4, gw) = if nic_present {
+            (st.ipv4, st.gateway)
+        } else {
+            ([0, 0, 0, 0], [0, 0, 0, 0])
+        };
+        let dns = if nic_present {
+            self.net_sup.effective_dns_ipv4()
+        } else {
+            [0, 0, 0, 0]
+        };
+
+        let v6_suffix = if let Some(v6) = self.net_sup.ipv6_link_local_eui64(if nic_present { Some(mac) } else { None }) {
+            alloc::format!(
+                "  |  fe80::{:02x}{:02x}:{:02x}ff:fe{:02x}:{:02x}{:02x}",
+                v6[8], v6[9], v6[10], v6[13], v6[14], v6[15]
+            )
+        } else {
+            alloc::string::String::from("  |  IPv6 Off")
+        };
+
+        let sub = if nic_present || wlan.radio_present {
+            alloc::format!(
+                "IPv4 {}.{}.{}.{}  GW {}.{}.{}.{}  DNS {}.{}.{}.{}{}  |  TX:{} RX:{}",
+                ipv4[0], ipv4[1], ipv4[2], ipv4[3],
+                gw[0], gw[1], gw[2], gw[3],
+                dns[0], dns[1], dns[2], dns[3],
+                v6_suffix,
+                tx_pkts, rx_pkts
+            )
+        } else {
+            alloc::string::String::new()
+        };
+
+        let dhcp_badge = if let Some(l) = lease {
+            alloc::format!("DHCP · {}s", l.lease_secs)
+        } else if nic_present {
+            alloc::string::String::from("SLIRP / Static")
+        } else {
+            alloc::string::String::from("Offline")
+        };
+
+        let active_dns_badge = if nic_present {
+            alloc::format!("{}.{}.{}.{}", dns[0], dns[1], dns[2], dns[3])
+        } else {
+            alloc::string::String::from("Offline")
+        };
+
+        self.shell.sync_network_interface_state(
+            nic_present,
+            eff_link,
+            admin_on,
+            wlan.auto_join,
+            wlan.radio_present,
+            wlan.is_virtual_sim,
+            title.as_str(),
+            sub.as_str(),
+            dhcp_badge.as_str(),
+            active_dns_badge.as_str(),
+            &wlan.bss_list,
+            &mut self.dirty,
+        );
+    }
+
+    fn sync_live_inet_accounts_ui_state(&mut self) {
+        self.inet_accounts.sync_kms_root_key(self.active_volume_key);
+        let snap = self.inet_accounts.export_shell_snapshot();
+        self.shell.sync_inet_accounts_state(
+            snap.push_sync,
+            snap.sync_mail,
+            snap.sync_calendar,
+            snap.sync_contacts,
+            snap.account_mask,
+            snap.dav_sim_attached,
+            snap.kms_vault_locked,
+            snap.kms_key_epoch,
+            snap.vfs_files_written,
+            snap.banner_title.as_str(),
+            snap.banner_sub.as_str(),
+            snap.sync_badge.as_str(),
+            snap.kms_badge.as_str(),
+            &snap.accounts,
+            &mut self.dirty,
+        );
+    }
+
+    fn sync_live_print_scan_ui_state(&mut self) {
+        let ps = self.print_scan.export_shell_snapshot();
+        self.shell.sync_print_scan_state(
+            ps.has_network_device,
+            ps.sim_attached,
+            ps.scanner_available,
+            ps.default_idx,
+            ps.duplex,
+            ps.grayscale,
+            ps.mdns_discovery,
+            ps.scanner_dpi_idx,
+            ps.banner_title.as_str(),
+            ps.banner_sub.as_str(),
+            ps.discover_badge.as_str(),
+            ps.job_badge.as_str(),
+            ps.scanner_badge.as_str(),
+            &ps.queues,
+            &mut self.dirty,
+        );
+    }
+
+    fn sync_live_vpn_ui_state(&mut self) {
+        self.net_sup.vpn_wg.sync_kms_root_key(self.active_volume_key);
+        let vpn = self.net_sup.vpn_wg.export_shell_snapshot();
+        self.shell.sync_vpn_state(
+            vpn.connected,
+            vpn.kill_switch,
+            vpn.split_tunnel,
+            vpn.profile_idx,
+            vpn.banner_title.as_str(),
+            vpn.banner_sub.as_str(),
+            vpn.action0_badge.as_str(),
+            vpn.action1_badge.as_str(),
+            vpn.kill_switch_blocked_packets,
+            &mut self.dirty,
+        );
+    }
+
+    fn drain_network_ui_actions_with_net<
+        H: ArchHal,
+        A: FrameAllocator,
+        B: crate::net_sup::NetNicBackend,
+    >(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        net_backend: &mut B,
+        now_ms: u64,
+    ) {
+        use services_desktop_shell::ShellNetworkAction;
+        let mut changed = false;
+        while let Some(act) = self.shell.take_pending_network_ui_action() {
+            changed = true;
+            match act {
+                ShellNetworkAction::SetEnabled(on) => {
+                    self.net_sup.set_nic_admin_enabled(on);
+                    if on && self.net_sup.is_online() {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        let _ = self.net_sup.get_status::<H, _, B>(net_backend, &mut rt_alloc);
+                    }
+                }
+                ShellNetworkAction::SetAutoJoin(on) => {
+                    crate::wlan_80211::live_wlan_set_auto_join(on);
+                }
+                ShellNetworkAction::DhcpRenew => {
+                    if self.net_sup.is_online() && self.net_sup.nic_admin_enabled() {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        if self.net_sup.cached_dhcp_lease().is_some() {
+                            let _ = self.net_sup.dhcp_renew::<H, _, B>(
+                                now_ms,
+                                96,
+                                2,
+                                net_backend,
+                                &mut rt_alloc,
+                            );
+                        } else {
+                            let _ = self.net_sup.dhcp_acquire::<H, _, B>(
+                                now_ms,
+                                96,
+                                2,
+                                net_backend,
+                                &mut rt_alloc,
+                            );
+                        }
+                    }
+                }
+                ShellNetworkAction::AttachVirtual80211 => {
+                    crate::wlan_80211::sync_live_wlan_kms_key(self.active_volume_key);
+                    crate::wlan_80211::attach_live_virtual_wlan_sim();
+                }
+                ShellNetworkAction::DetachVirtual80211 => {
+                    crate::wlan_80211::detach_live_virtual_wlan_sim();
+                }
+                ShellNetworkAction::Scan80211 => {
+                    crate::wlan_80211::live_wlan_rescan();
+                }
+                ShellNetworkAction::SelectBss(idx) => {
+                    crate::wlan_80211::sync_live_wlan_kms_key(self.active_volume_key);
+                    let _ = crate::wlan_80211::live_wlan_select_bss(idx as usize);
+                }
+                ShellNetworkAction::SetIpv6(on) => {
+                    self.net_sup.set_ipv6_dual_stack(on);
+                }
+                ShellNetworkAction::SetHttpProxy(on) => {
+                    self.net_sup.set_http_proxy_enabled(on);
+                }
+                ShellNetworkAction::SetDnsProfile(idx) => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    let _ = self.net_sup.apply_dns_profile::<H, _, B>(
+                        idx as usize,
+                        net_backend,
+                        &mut rt_alloc,
+                    );
+                }
+                ShellNetworkAction::VpnSetConnected(on) => {
+                    self.net_sup.vpn_wg.sync_kms_root_key(self.active_volume_key);
+                    if on {
+                        let _ = self.net_sup.vpn_wg.connect_or_rekey();
+                    } else {
+                        self.net_sup.vpn_wg.disconnect(false);
+                    }
+                }
+                ShellNetworkAction::VpnSetKillSwitch(on) => {
+                    self.net_sup.vpn_wg.kill_switch = on;
+                }
+                ShellNetworkAction::VpnSetSplitTunnel(on) => {
+                    self.net_sup.vpn_wg.split_tunnel = on;
+                }
+                ShellNetworkAction::VpnSelectProfile(idx) => {
+                    self.net_sup.vpn_wg.sync_kms_root_key(self.active_volume_key);
+                    self.net_sup.vpn_wg.select_profile(idx as usize);
+                }
+                ShellNetworkAction::VpnRekeyOrProbe => {
+                    self.net_sup.vpn_wg.sync_kms_root_key(self.active_volume_key);
+                    self.net_sup.vpn_wg.rekey_or_probe();
+                }
+                ShellNetworkAction::VpnDropOrReset => {
+                    self.net_sup.vpn_wg.simulate_drop_or_reset();
+                }
+                ShellNetworkAction::PrintSetDuplex(on) => {
+                    self.print_scan.duplex = on;
+                }
+                ShellNetworkAction::PrintSetGrayscale(on) => {
+                    self.print_scan.grayscale = on;
+                }
+                ShellNetworkAction::PrintSetMdns(on) => {
+                    self.print_scan.mdns_discovery = on;
+                }
+                ShellNetworkAction::PrintSelectQueue(idx) => {
+                    self.print_scan.select_queue(idx as usize);
+                }
+                ShellNetworkAction::PrintDiscoverNow => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    let _ = self.print_scan.discover_via_net::<H, _, B>(
+                        &mut self.net_sup,
+                        net_backend,
+                        &mut rt_alloc,
+                        now_ms,
+                    );
+                }
+                ShellNetworkAction::PrintTestPage => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    let _ = self.print_scan.submit_test_page::<H, _, B>(
+                        &mut self.net_sup,
+                        net_backend,
+                        &mut rt_alloc,
+                        now_ms,
+                    );
+                }
+                ShellNetworkAction::PrintAttachSim => {
+                    self.print_scan.attach_virtual_sim();
+                }
+                ShellNetworkAction::PrintDetachSim => {
+                    self.print_scan.detach_virtual_sim();
+                }
+                ShellNetworkAction::ScannerSetDpi(idx) => {
+                    self.print_scan.scanner_dpi_idx = (idx as usize).min(2);
+                }
+                ShellNetworkAction::ScannerTriggerEsclScan => {
+                    let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                        explicit: alloc.as_deref_mut(),
+                        _hal: core::marker::PhantomData,
+                    };
+                    let _ = self.print_scan.trigger_escl_scan::<H, _, B>(
+                        &mut self.net_sup,
+                        net_backend,
+                        &mut rt_alloc,
+                        now_ms,
+                    );
+                }
+                ShellNetworkAction::InetSetPushSync(on) => {
+                    self.inet_accounts.push_sync = on;
+                }
+                ShellNetworkAction::InetSetSyncMail(on) => {
+                    self.inet_accounts.sync_mail = on;
+                }
+                ShellNetworkAction::InetSetSyncCalendar(on) => {
+                    self.inet_accounts.sync_calendar = on;
+                }
+                ShellNetworkAction::InetSetSyncContacts(on) => {
+                    self.inet_accounts.sync_contacts = on;
+                }
+                ShellNetworkAction::InetToggleAccount(idx) => {
+                    self.inet_accounts.toggle_account(idx as usize);
+                }
+                ShellNetworkAction::InetRotateKmsTokens => {
+                    self.inet_accounts.sync_kms_root_key(self.active_volume_key);
+                    self.inet_accounts.rotate_kms_tokens();
+                }
+                ShellNetworkAction::InetAttachDavSim => {
+                    self.inet_accounts.sync_kms_root_key(self.active_volume_key);
+                    self.inet_accounts.attach_dav_sim();
+                }
+                ShellNetworkAction::InetDetachDavSim => {
+                    self.inet_accounts.detach_dav_sim();
+                }
+                ShellNetworkAction::InetSyncNow => {
+                    self.inet_accounts.sync_kms_root_key(self.active_volume_key);
+                    let tls_cfg = services_net_stack::Tls13ClientConfig::default_client();
+                    let rep = {
+                        let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
+                            explicit: alloc.as_deref_mut(),
+                            _hal: core::marker::PhantomData,
+                        };
+                        self.inet_accounts.sync_enabled_accounts_via_net::<H, _, B>(
+                            &mut self.net_sup,
+                            &tls_cfg,
+                            net_backend,
+                            &mut rt_alloc,
+                            now_ms,
+                        )
+                    };
+                    if !rep.vfs_files.is_empty()
+                        && self.lbfs_mounted
+                        && live_blk_capacity_sectors() >= MIN_PERSIST_DISK_SECTORS
+                    {
+                        let now_s = self.rtc_boot_unix_secs.unwrap_or(1_797_200_000);
+                        let mut live_dev = LiveVirtioBlkIo::<H>::new();
+                        let mut adapter = LbfsBlkAdapter(&mut live_dev);
+                        let _ = self.dual_mkdir::<H, A, _>(alloc.as_deref_mut(), &mut adapter, "/home", now_s);
+                        let _ = self.dual_mkdir::<H, A, _>(alloc.as_deref_mut(), &mut adapter, "/home/user", now_s);
+                        let _ = self.dual_mkdir::<H, A, _>(
+                            alloc.as_deref_mut(),
+                            &mut adapter,
+                            crate::inet_accounts::INET_SYNC_VFS_DIR,
+                            now_s,
+                        );
+                        let mut written = 0usize;
+                        for (path, data) in &rep.vfs_files {
+                            if self
+                                .dual_write_file::<H, A, _>(
+                                    alloc.as_deref_mut(),
+                                    &mut adapter,
+                                    path,
+                                    data,
+                                    now_s,
+                                )
+                                .is_ok()
+                            {
+                                written += 1;
+                            }
+                        }
+                        self.inet_accounts.record_vfs_persisted_count(written);
+                    }
+                }
+            }
+        }
+        if changed {
+            self.sync_live_network_ui_state();
+            self.sync_live_vpn_ui_state();
+            self.sync_live_print_scan_ui_state();
+            self.sync_live_inet_accounts_ui_state();
+            self.persist_dirty = true;
+        }
+    }
+
+    fn sync_live_bt_and_peripherals(&mut self) {
+        let bt_snap = crate::bt_hci::export_live_bt_shell_snapshot();
+        self.shell.sync_bluetooth_state(
+            bt_snap.adapter_present,
+            bt_snap.is_virtual_hci,
+            bt_snap.radio_enabled,
+            bt_snap.discoverable,
+            bt_snap.scanning,
+            bt_snap.adapter_title.as_str(),
+            bt_snap.adapter_sub.as_str(),
+            &bt_snap.devices,
+            &mut self.dirty,
+        );
+        self.shell
+            .set_audio_output_devices(&crate::virtio_snd::collect_live_audio_output_devices());
+        self.shell
+            .sync_gamepads(&crate::virtio_bus::collect_live_gamepad_snapshots(), &mut self.dirty);
+    }
+
+    fn drain_bluetooth_ui_actions<H: ArchHal>(&mut self) {
+        use services_desktop_shell::ShellBluetoothAction;
+        let mut any = false;
+        while let Some(act) = self.shell.take_pending_bluetooth_action() {
+            any = true;
+            match act {
+                ShellBluetoothAction::SetPower(on) => crate::bt_hci::live_bt_set_power::<H>(on),
+                ShellBluetoothAction::SetDiscoverable(d) => {
+                    crate::bt_hci::live_bt_set_discoverable::<H>(d);
+                }
+                ShellBluetoothAction::StartInquiry => crate::bt_hci::live_bt_start_inquiry::<H>(),
+                ShellBluetoothAction::ToggleDevice(idx) => {
+                    crate::bt_hci::live_bt_toggle_device::<H>(idx as usize);
+                }
+                ShellBluetoothAction::AttachVirtualHci => {
+                    crate::bt_hci::attach_live_virtual_hci::<H>();
+                }
+                ShellBluetoothAction::DetachVirtualHci => {
+                    crate::bt_hci::detach_live_virtual_hci::<H>();
+                }
+            }
+        }
+        if any {
+            self.sync_live_bt_and_peripherals();
+            self.persist_dirty = true;
+        }
     }
 
     fn drain_legacy_link_ui_actions<H: ArchHal>(&mut self) {
@@ -10688,11 +11155,35 @@ impl LiveDesktopSession {
         if n > 0 {
             self.apply_input_batch(&msgs[..n]);
         }
+        {
+            let gp_snaps = crate::virtio_bus::collect_live_gamepad_snapshots();
+            if !gp_snaps.is_empty() || self.shell.settings_hub().gamepad_count > 0 {
+                self.shell.sync_gamepads(&gp_snaps, &mut self.dirty);
+            }
+            if let Some(rumble_ms) = self.shell.take_gamepad_rumble_request() {
+                crate::virtio_bus::trigger_live_gamepad_rumble(rumble_ms);
+            }
+        }
+        crate::bt_hci::poll_live_bt_hci::<H>();
+        self.drain_bluetooth_ui_actions::<H>();
+        crate::virtio_snd::poll_live_virtio_snd::<H>();
+        if let Some((vol_pct, _kind_code)) = self.shell.take_audio_test_tone_request() {
+            let mono = self.shell.settings_hub().sound_mono_audio;
+            let _ = crate::virtio_snd::play_live_test_tone::<H>(vol_pct, mono);
+            if self.shell.settings_hub().bt_adapter_present {
+                self.sync_live_bt_and_peripherals();
+            }
+        }
         self.ensure_user_vfsd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         self.ensure_user_netd_ready::<H, GlobalPmmFrameAlloc<H>>(None);
         {
             let now_ms = monotonic_micros() / 1000;
             let mut live_net = crate::net_sup::LiveVirtioNetBackend::<H>::new(now_ms);
+            self.drain_network_ui_actions_with_net::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                &mut live_net,
+                now_ms,
+            );
             self.drain_net_requests_inner_with_net::<H, GlobalPmmFrameAlloc<H>, _>(
                 None,
                 &mut live_net,
@@ -10701,6 +11192,13 @@ impl LiveDesktopSession {
                 explicit: None,
                 _hal: core::marker::PhantomData,
             };
+            if self.net_sup.is_online()
+                && crate::virtio_bus::live_net_is_online()
+                && self.net_sup.take_needs_live_initial_probe()
+            {
+                let _ = self.net_sup.get_status::<H, _, _>(&mut live_net, &mut rt_alloc);
+                self.sync_live_network_ui_state();
+            }
             self.net_sup
                 .poll_background_if_due::<H, _, _>(now_ms, &mut live_net, &mut rt_alloc);
             self.check_and_announce_netd_recovery::<H>();
@@ -11145,6 +11643,8 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             last_reported_vfs_restarts: 0,
             net_sup: crate::net_sup::NetServiceSupervisor::new(),
             net_sup_boot_attempted: false,
+            print_scan: crate::print_scan::PrintScanSubsystem::new(),
+            inet_accounts: crate::inet_accounts::InetAccountsSubsystem::new(),
             last_reported_net_restarts: 0,
             gpu_sup: crate::gpu_sup::GpuServiceSupervisor::new(),
             gpu_sup_boot_attempted: false,
@@ -11183,6 +11683,11 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
 
     session.sync_shell_storage_telemetry();
     session.sync_shell_gpu_telemetry();
+    session.sync_live_bt_and_peripherals();
+    session.sync_live_network_ui_state();
+    session.sync_live_vpn_ui_state();
+    session.sync_live_print_scan_ui_state();
+    session.sync_live_inet_accounts_ui_state();
     if let Some(base_secs) = session.rtc_boot_unix_secs {
         session.last_rtc_sec = base_secs;
         let _ = session.shell.update_wall_clock(base_secs, &mut session.dirty);
@@ -11294,6 +11799,8 @@ pub fn start_custom_virtio_gpu_desktop(
             last_reported_vfs_restarts: 0,
             net_sup: crate::net_sup::NetServiceSupervisor::new(),
             net_sup_boot_attempted: false,
+            print_scan: crate::print_scan::PrintScanSubsystem::new(),
+            inet_accounts: crate::inet_accounts::InetAccountsSubsystem::new(),
             last_reported_net_restarts: 0,
             gpu_sup: crate::gpu_sup::GpuServiceSupervisor::new(),
             gpu_sup_boot_attempted: false,

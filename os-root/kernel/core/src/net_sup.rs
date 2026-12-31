@@ -247,6 +247,8 @@ pub enum NetHttpMethod {
     Get,
     Put,
     Post,
+    Options,
+    Propfind,
 }
 
 impl NetHttpMethod {
@@ -255,6 +257,8 @@ impl NetHttpMethod {
             Self::Get => b"GET",
             Self::Put => b"PUT",
             Self::Post => b"POST",
+            Self::Options => b"OPTIONS",
+            Self::Propfind => b"PROPFIND",
         }
     }
 }
@@ -335,6 +339,12 @@ pub struct NetServiceSupervisor {
     cached_dhcp_lease: Option<NetDhcpLease>,
     active_tcp_conns: alloc::vec::Vec<Option<NetTcpConn>>,
     last_bg_poll_ms: u64,
+    nic_admin_enabled: bool,
+    ipv6_dual_stack: bool,
+    http_proxy_enabled: bool,
+    dns_override: Option<[u8; 4]>,
+    live_initial_probed: bool,
+    pub vpn_wg: crate::vpn_wg::VpnWgSubsystem,
 }
 
 impl Default for NetServiceSupervisor {
@@ -373,6 +383,12 @@ impl NetServiceSupervisor {
             cached_dhcp_lease: None,
             active_tcp_conns: alloc::vec::Vec::new(),
             last_bg_poll_ms: 0,
+            nic_admin_enabled: true,
+            ipv6_dual_stack: true,
+            http_proxy_enabled: false,
+            dns_override: None,
+            live_initial_probed: false,
+            vpn_wg: crate::vpn_wg::VpnWgSubsystem::new(),
         }
     }
 
@@ -415,6 +431,126 @@ impl NetServiceSupervisor {
 
     pub const fn cached_dhcp_lease(&self) -> Option<NetDhcpLease> {
         self.cached_dhcp_lease
+    }
+
+    pub const fn nic_admin_enabled(&self) -> bool {
+        self.nic_admin_enabled
+    }
+
+    pub fn set_nic_admin_enabled(&mut self, enabled: bool) {
+        self.nic_admin_enabled = enabled;
+        if !enabled {
+            self.cached_status.link_up = false;
+        }
+    }
+
+    pub const fn ipv6_dual_stack(&self) -> bool {
+        self.ipv6_dual_stack
+    }
+
+    pub fn set_ipv6_dual_stack(&mut self, enabled: bool) {
+        self.ipv6_dual_stack = enabled;
+    }
+
+    pub const fn http_proxy_enabled(&self) -> bool {
+        self.http_proxy_enabled
+    }
+
+    pub fn set_http_proxy_enabled(&mut self, enabled: bool) {
+        self.http_proxy_enabled = enabled;
+    }
+
+    pub const fn dns_override(&self) -> Option<[u8; 4]> {
+        self.dns_override
+    }
+
+    pub fn effective_dns_ipv4(&self) -> [u8; 4] {
+        self.dns_override.unwrap_or(self.cached_status.dns_server)
+    }
+
+    pub const fn take_needs_live_initial_probe(&mut self) -> bool {
+        if self.live_initial_probed {
+            false
+        } else {
+            self.live_initial_probed = true;
+            true
+        }
+    }
+
+    /// 依真實網卡 MAC 位址推導 RFC 4291 Modified EUI-64 IPv6 Link-Local (`fe80::/64`)
+    pub fn ipv6_link_local_eui64(&self, hw_mac_fallback: Option<[u8; 6]>) -> Option<[u8; 16]> {
+        if !self.ipv6_dual_stack {
+            return None;
+        }
+        let mac = if self.cached_status.mac != [0; 6] {
+            self.cached_status.mac
+        } else {
+            hw_mac_fallback?
+        };
+        if mac == [0; 6] {
+            return None;
+        }
+        Some([
+            0xfe,
+            0x80,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            mac[0] ^ 0x02,
+            mac[1],
+            mac[2],
+            0xff,
+            0xfe,
+            mac[3],
+            mac[4],
+            mac[5],
+        ])
+    }
+
+    pub const fn dns_ipv4_for_profile(profile_idx: usize) -> Option<[u8; 4]> {
+        match profile_idx {
+            0 => Some([1, 1, 1, 1]),
+            1 => Some([8, 8, 8, 8]),
+            2 => Some([9, 9, 9, 9]),
+            _ => None, // DHCP Auto
+        }
+    }
+
+    /// 套用系統設定「進階網絡」DNS 設定檔 (0=1.1.1.1, 1=8.8.8.8, 2=9.9.9.9, 3=DHCP Auto) 至 user-space `netd`
+    pub fn apply_dns_profile<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        profile_idx: usize,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> [u8; 4] {
+        let ovr = Self::dns_ipv4_for_profile(profile_idx);
+        self.dns_override = ovr;
+        let eff_dns = ovr
+            .or_else(|| self.cached_dhcp_lease.map(|l| l.dns_server))
+            .unwrap_or(Self::DEFAULT_FALLBACK_DNS);
+        self.cached_status.dns_server = eff_dns;
+
+        if self.is_online() {
+            let (ip, mask, gw) = if let Some(lease) = self.cached_dhcp_lease {
+                (lease.ipv4, lease.netmask, lease.gateway)
+            } else {
+                (
+                    self.cached_status.ipv4,
+                    self.cached_status.netmask,
+                    self.cached_status.gateway,
+                )
+            };
+            let mut hdr = NetRpcHeader::new_request(NetRpcOp::ConfigureIpv4, 0, 0);
+            hdr.ipv4 = ip;
+            hdr.netmask = mask;
+            hdr.gateway = gw;
+            hdr.dns_server = eff_dns;
+            let _ = self.call_rpc_with_auto_restart::<H, A, B>(hdr, &[], backend, alloc);
+        }
+        eff_dns
     }
 
     pub fn active_tcp_conn(&self) -> Option<NetTcpConn> {
@@ -497,6 +633,7 @@ impl NetServiceSupervisor {
         }
         self.active_tcp_conns.clear();
         self.cached_dhcp_lease = None;
+        self.live_initial_probed = false;
         self.last_bg_poll_ms = 0;
         freed
     }
@@ -634,7 +771,7 @@ impl NetServiceSupervisor {
                 Ok(info) => {
                     hdr.status = NET_RPC_OK;
                     hdr.mac = info.mac;
-                    hdr.link_up = info.link_up;
+                    hdr.link_up = self.nic_admin_enabled && info.link_up;
                     hdr.now_ms = info.now_ms;
                     hdr.tx_packets = info.tx_packets;
                     hdr.rx_packets = info.rx_packets;
@@ -649,7 +786,11 @@ impl NetServiceSupervisor {
             },
             NetNicOp::TxFrame => {
                 let flen = hdr.frame_len as usize;
-                if flen == 0 || flen > USER_NET_NIC_MAX_FRAME {
+                if !self.nic_admin_enabled {
+                    hdr.link_up = false;
+                    hdr.status = NET_RPC_ERR_LINK_DOWN;
+                    NET_RPC_ERR_LINK_DOWN
+                } else if flen == 0 || flen > USER_NET_NIC_MAX_FRAME {
                     hdr.status = NET_RPC_ERR_INVALID_ARG;
                     NET_RPC_ERR_INVALID_ARG
                 } else if read_shm_bytes::<H>(
@@ -661,6 +802,12 @@ impl NetServiceSupervisor {
                 {
                     hdr.status = NET_RPC_ERR_TX_FAILED;
                     NET_RPC_ERR_TX_FAILED
+                } else if matches!(
+                    self.vpn_wg.inspect_outbound_ethernet_frame(&frame_buf[..flen]),
+                    crate::vpn_wg::VpnTxVerdict::BlockKillSwitch
+                ) {
+                    hdr.status = NET_RPC_ERR_PERM_DENIED;
+                    NET_RPC_ERR_PERM_DENIED
                 } else {
                     match backend.tx_frame(&frame_buf[..flen]) {
                         Ok(()) => {
@@ -681,6 +828,19 @@ impl NetServiceSupervisor {
                     }
                 }
             }
+            NetNicOp::RxPollFrame if !self.nic_admin_enabled => {
+                if let Ok(info) = backend.query_info() {
+                    hdr.mac = info.mac;
+                    hdr.now_ms = info.now_ms;
+                    hdr.tx_packets = info.tx_packets;
+                    hdr.rx_packets = info.rx_packets;
+                }
+                hdr.link_up = false;
+                hdr.status = NET_RPC_OK;
+                hdr.frame_len = 0;
+                hdr.has_more = false;
+                NET_RPC_OK
+            }
             NetNicOp::RxPollFrame => match backend.rx_poll_frame(&mut frame_buf) {
                 Ok(Some(n)) => {
                     let write_ok = n <= USER_NET_NIC_MAX_FRAME
@@ -695,6 +855,7 @@ impl NetServiceSupervisor {
                         hdr.frame_len = 0;
                         NET_RPC_ERR_BUF_TOO_SMALL
                     } else {
+                        self.vpn_wg.account_inbound_ethernet_frame(&frame_buf[..n]);
                         if let Ok(info) = backend.query_info() {
                             hdr.mac = info.mac;
                             hdr.link_up = info.link_up;
@@ -1067,7 +1228,7 @@ impl NetServiceSupervisor {
         backend: &mut B,
         alloc: &mut A,
     ) {
-        if !self.is_online() {
+        if !self.is_online() || !self.nic_admin_enabled {
             return;
         }
         let has_tcp = self.active_tcp_count() > 0;
@@ -1189,6 +1350,14 @@ impl NetServiceSupervisor {
             rtt_ms: rep.rtt_ms,
         };
         self.cached_dhcp_lease = Some(lease);
+        if let Some(ovr) = self.dns_override {
+            let mut chdr = NetRpcHeader::new_request(NetRpcOp::ConfigureIpv4, 0, now_ms);
+            chdr.ipv4 = lease.ipv4;
+            chdr.netmask = lease.netmask;
+            chdr.gateway = lease.gateway;
+            chdr.dns_server = ovr;
+            let _ = self.call_rpc_with_auto_restart::<H, A, B>(chdr, &[], backend, alloc);
+        }
         Ok(lease)
     }
 
@@ -1216,6 +1385,14 @@ impl NetServiceSupervisor {
             rtt_ms: rep.rtt_ms,
         };
         self.cached_dhcp_lease = Some(lease);
+        if let Some(ovr) = self.dns_override {
+            let mut chdr = NetRpcHeader::new_request(NetRpcOp::ConfigureIpv4, 0, now_ms);
+            chdr.ipv4 = lease.ipv4;
+            chdr.netmask = lease.netmask;
+            chdr.gateway = lease.gateway;
+            chdr.dns_server = ovr;
+            let _ = self.call_rpc_with_auto_restart::<H, A, B>(chdr, &[], backend, alloc);
+        }
         Ok(lease)
     }
 
@@ -1642,6 +1819,39 @@ impl NetServiceSupervisor {
         backend: &mut B,
         alloc: &mut A,
     ) -> Result<NetHttpStreamOutcome, NetServiceError> {
+        self.http_request_streaming_with_headers_and_tls::<H, A, B>(
+            method,
+            url,
+            &[],
+            None,
+            req_body,
+            max_body_bytes,
+            tls_cfg,
+            now_ms,
+            polls_per_try,
+            max_retries,
+            backend,
+            alloc,
+        )
+    }
+
+    /// 階段 X8-B：支援 WebDAV / CalDAV / CardDAV (OPTIONS / PROPFIND) 與自訂標頭之 TLS 1.3 / HTTP/1.1 傳輸引擎
+    #[allow(clippy::too_many_arguments)]
+    pub fn http_request_streaming_with_headers_and_tls<H: ArchHal, A: FrameAllocator, B: NetNicBackend>(
+        &mut self,
+        method: NetHttpMethod,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        content_type: Option<&str>,
+        req_body: Option<&[u8]>,
+        max_body_bytes: usize,
+        tls_cfg: &services_net_stack::Tls13ClientConfig,
+        now_ms: u64,
+        polls_per_try: u32,
+        max_retries: u16,
+        backend: &mut B,
+        alloc: &mut A,
+    ) -> Result<NetHttpStreamOutcome, NetServiceError> {
         use alloc::boxed::Box;
         use alloc::vec::Vec;
         use services_net_stack::tls13::{
@@ -1837,12 +2047,25 @@ impl NetServiceSupervisor {
             req_bytes.extend_from_slice(pbuf.as_bytes());
         }
         req_bytes.extend_from_slice(b"\r\nUser-Agent: LiberateOS/0.1\r\n");
-        if !body_slice.is_empty() || matches!(method, NetHttpMethod::Put | NetHttpMethod::Post) {
+        for &(hk, hv) in extra_headers {
+            req_bytes.extend_from_slice(hk.as_bytes());
+            req_bytes.extend_from_slice(b": ");
+            req_bytes.extend_from_slice(hv.as_bytes());
+            req_bytes.extend_from_slice(b"\r\n");
+        }
+        if !body_slice.is_empty()
+            || matches!(
+                method,
+                NetHttpMethod::Put | NetHttpMethod::Post | NetHttpMethod::Propfind
+            )
+        {
             use core::fmt::Write;
+            let ct = content_type.unwrap_or("application/octet-stream");
             let mut cl_buf = alloc::string::String::new();
             let _ = write!(
                 cl_buf,
-                "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
+                "Content-Type: {}\r\nContent-Length: {}\r\n",
+                ct,
                 body_slice.len()
             );
             req_bytes.extend_from_slice(cl_buf.as_bytes());
@@ -3934,6 +4157,660 @@ mod tests {
         }
 
         let _ = sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_x7a_nic_admin_gate_dns_profile_override_and_ipv6_eui64() {
+        let _lock = crate::syscall::BOOT_TEST_MUTEX.lock();
+        let mut alloc = NetRecyclingAlloc::new(0x2200_0000);
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot real riscv64 netd");
+
+        let mut nic = VirtualTransportNic::new();
+        let lease = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire");
+        assert_eq!(lease.ipv4, [192, 168, 50, 42]);
+        assert_eq!(sup.effective_dns_ipv4(), [192, 168, 50, 1]);
+
+        // 1. IPv6 Dual-Stack 依真實 MAC 推導 RFC 4291 EUI-64，關閉後即時為 None
+        let v6 = sup.ipv6_link_local_eui64(None).expect("ipv6 link-local");
+        assert_eq!(&v6[0..2], &[0xfe, 0x80]);
+        assert_eq!(&v6[11..13], &[0xff, 0xfe]);
+        sup.set_ipv6_dual_stack(false);
+        assert!(sup.ipv6_link_local_eui64(None).is_none());
+        sup.set_ipv6_dual_stack(true);
+
+        // 2. 切換 DNS 設定檔至 1.1.1.1 (idx=0) 並驗證保留 DHCP 租約且切回 DHCP Auto (idx=3) 恢復 192.168.50.1
+        let d0 = sup.apply_dns_profile::<MockHal, _, _>(0, &mut nic, &mut alloc);
+        assert_eq!(d0, [1, 1, 1, 1]);
+        assert_eq!(sup.cached_status().dns_server, [1, 1, 1, 1]);
+        assert_eq!(sup.cached_dhcp_lease().unwrap().ipv4, [192, 168, 50, 42]);
+
+        let d_auto = sup.apply_dns_profile::<MockHal, _, _>(3, &mut nic, &mut alloc);
+        assert_eq!(d_auto, [192, 168, 50, 1]);
+        let dns_res = sup
+            .dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 64, &mut nic, &mut alloc)
+            .expect("dns_query_a after DHCP Auto restore");
+        assert_eq!(dns_res.resolved_ipv4, [192, 168, 50, 1]);
+
+        // 3. 關閉 NIC 管理開關後，底層受控 NIC IPC 閘門真實回報 LinkDown 並阻斷出站 DNS 查詢
+        sup.set_nic_admin_enabled(false);
+        let st_down = sup
+            .get_status::<MockHal, _, _>(&mut nic, &mut alloc)
+            .expect("get_status while disabled");
+        assert!(!st_down.link_up);
+        let err = sup
+            .dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 16, &mut nic, &mut alloc)
+            .expect_err("dns_query_a must fail when NIC admin disabled");
+        assert_eq!(err, NetServiceError::LinkDown);
+
+        sup.set_nic_admin_enabled(true);
+        let st_up = sup
+            .get_status::<MockHal, _, _>(&mut nic, &mut alloc)
+            .expect("get_status while re-enabled");
+        assert!(st_up.link_up);
+        let ok = sup
+            .dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 64, &mut nic, &mut alloc)
+            .expect("dns_query_a recovers when NIC re-enabled");
+        assert_eq!(ok.resolved_ipv4, [192, 168, 50, 1]);
+
+        sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_x7b_vpn_kill_switch_blocks_plaintext_and_wg0_recovers_on_real_netd() {
+        let _lock = crate::syscall::BOOT_TEST_MUTEX.lock();
+        let mut alloc = NetRecyclingAlloc::new(0x2400_0000);
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot real riscv64 netd");
+
+        let mut nic = VirtualTransportNic::new();
+        let lease = sup
+            .dhcp_acquire::<MockHal, _, _>(nic.now_ms, 64, 2, &mut nic, &mut alloc)
+            .expect("dhcp_acquire");
+        assert_eq!(lease.ipv4, [192, 168, 50, 42]);
+
+        // 先做一次正常 DNS 解析，同時把網關 ARP 寫入快取
+        let d_ok = sup
+            .dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 64, &mut nic, &mut alloc)
+            .expect("baseline dns_query_a");
+        assert_eq!(d_ok.resolved_ipv4, [192, 168, 50, 1]);
+
+        // 1. 開啟 VPN Kill-Switch（但 VPN 未連線）：所有出站明文 DNS 查詢必被核心閘門攔截，底層 NIC TX 封包增量為 0
+        sup.vpn_wg.kill_switch = true;
+        let tx_before_ks = nic.query_info().unwrap().tx_packets;
+        let blocked_before = sup.vpn_wg.kill_switch_blocked_packets;
+        let ks_err = sup.dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 16, &mut nic, &mut alloc);
+        assert!(ks_err.is_err(), "Kill-Switch must block outbound plaintext DNS");
+        assert!(
+            sup.vpn_wg.kill_switch_blocked_packets > blocked_before,
+            "Kill-Switch blocked counter must increment"
+        );
+        assert_eq!(
+            nic.query_info().unwrap().tx_packets,
+            tx_before_ks,
+            "Zero plaintext IPv4 packets may leak to NIC while Kill-Switch is engaged"
+        );
+
+        // 2. 建立 wg0 AEAD 隧道連線：DNS 流量經 wg0 加密計數並恢復成功
+        let _ = sup.vpn_wg.connect_or_rekey();
+        let enc_before = sup.vpn_wg.tx_encrypted_packets;
+        let d_vpn = sup
+            .dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 64, &mut nic, &mut alloc)
+            .expect("dns_query_a must succeed once wg0 tunnel is connected");
+        assert_eq!(d_vpn.resolved_ipv4, [192, 168, 50, 1]);
+        assert!(sup.vpn_wg.tx_encrypted_packets > enc_before);
+
+        // 3. 模擬 wg0 意外斷線（Kill-Switch 仍保持開啟）：下一次 DNS 立即再次被零洩漏攔截
+        sup.vpn_wg.simulate_drop_or_reset();
+        let tx_before_drop = nic.query_info().unwrap().tx_packets;
+        let blocked_before_drop = sup.vpn_wg.kill_switch_blocked_packets;
+        let drop_err = sup.dns_query_a::<MockHal, _, _>("liberate.os", nic.now_ms, 16, &mut nic, &mut alloc);
+        assert!(drop_err.is_err(), "Post-drop Kill-Switch must block immediately");
+        assert!(sup.vpn_wg.kill_switch_blocked_packets > blocked_before_drop);
+        assert_eq!(nic.query_info().unwrap().tx_packets, tx_before_drop);
+        sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_x8a_real_netd_mdns_udp5353_ipp631_raw9100_and_escl_http_scan() {
+        use alloc::collections::VecDeque;
+
+        struct MockLanMfpNic {
+            now_ms: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            tx_packets: u64,
+            rx_packets: u64,
+            mdns_seen: bool,
+            ipp_duplex_seen: bool,
+            escl_300dpi_seen: bool,
+            srv_seq: u32,
+        }
+
+        impl MockLanMfpNic {
+            fn new() -> Self {
+                Self {
+                    now_ms: 5_000,
+                    rx_q: VecDeque::new(),
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    mdns_seen: false,
+                    ipp_duplex_seen: false,
+                    escl_300dpi_seen: false,
+                    srv_seq: 0x1000_0000,
+                }
+            }
+
+            fn tcp_checksum(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+                let mut pseudo = Vec::with_capacity(12 + seg.len());
+                pseudo.extend_from_slice(&src);
+                pseudo.extend_from_slice(&dst);
+                pseudo.push(0);
+                pseudo.push(6);
+                pseudo.extend_from_slice(&(seg.len() as u16).to_be_bytes());
+                pseudo.extend_from_slice(seg);
+                rfc1071_checksum(&pseudo)
+            }
+
+            fn push_ip_frame(&mut self, dst_mac: [u8; 6], src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, l4: &[u8]) {
+                let total_len = (20 + l4.len()) as u16;
+                let mut ip = [0u8; 20];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+                ip[8] = 64;
+                ip[9] = proto;
+                ip[12..16].copy_from_slice(&src_ip);
+                ip[16..20].copy_from_slice(&dst_ip);
+                let csum = rfc1071_checksum(&ip);
+                ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+                let mut frame = Vec::with_capacity(14 + 20 + l4.len());
+                frame.extend_from_slice(&dst_mac);
+                frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x88, 0x80, 0x01]);
+                frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                frame.extend_from_slice(&ip);
+                frame.extend_from_slice(l4);
+                self.rx_q.push_back(frame);
+            }
+
+            fn push_tcp_seg(
+                &mut self,
+                dst_mac: [u8; 6],
+                src_ip: [u8; 4],
+                dst_ip: [u8; 4],
+                sport: u16,
+                dport: u16,
+                seq: u32,
+                ack: u32,
+                flags: u8,
+                payload: &[u8],
+            ) {
+                let mut seg = vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 5 << 4;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&16384u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let csum = Self::tcp_checksum(src_ip, dst_ip, &seg);
+                seg[16..18].copy_from_slice(&csum.to_be_bytes());
+                self.push_ip_frame(dst_mac, src_ip, dst_ip, 6, &seg);
+            }
+        }
+
+        impl NetNicBackend for MockLanMfpNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x8A],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                if frame.len() < 14 {
+                    return Ok(());
+                }
+                let cli_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let eth = u16::from_be_bytes([frame[12], frame[13]]);
+                if eth == 0x0806 && frame.len() >= 42 && u16::from_be_bytes([frame[20], frame[21]]) == 1 {
+                    let sender_ip: [u8; 4] = frame[28..32].try_into().unwrap();
+                    let target_ip: [u8; 4] = frame[38..42].try_into().unwrap();
+                    let mut arp = vec![0u8; 42];
+                    arp[0..6].copy_from_slice(&cli_mac);
+                    arp[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x88, 0x80, 0x01]);
+                    arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                    arp[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                    arp[22..28].copy_from_slice(&[0x52, 0x54, 0x00, 0x88, 0x80, 0x01]);
+                    arp[28..32].copy_from_slice(&target_ip);
+                    arp[32..38].copy_from_slice(&cli_mac);
+                    arp[38..42].copy_from_slice(&sender_ip);
+                    self.rx_q.push_back(arp);
+                    return Ok(());
+                }
+                if eth != 0x0800 || frame.len() < 34 {
+                    return Ok(());
+                }
+                let ihl = ((frame[14] & 0x0F) as usize) * 4;
+                let proto = frame[23];
+                let src_ip: [u8; 4] = frame[26..30].try_into().unwrap();
+                let dst_ip: [u8; 4] = frame[30..34].try_into().unwrap();
+                let l4 = &frame[14 + ihl..];
+
+                if proto == 17 && l4.len() >= 12 {
+                    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    if dst_ip == [224, 0, 0, 251] && dport == 5353 {
+                        self.mdns_seen = true;
+                        let tx_id = u16::from_be_bytes([l4[8], l4[9]]);
+                        let mdns_body = crate::print_scan::tests::build_sample_mdns_ipp_escl_response(tx_id);
+                        let ulen = (8 + mdns_body.len()) as u16;
+                        let mut udp = vec![0u8; 8 + mdns_body.len()];
+                        udp[0..2].copy_from_slice(&5353u16.to_be_bytes());
+                        udp[2..4].copy_from_slice(&sport.to_be_bytes());
+                        udp[4..6].copy_from_slice(&ulen.to_be_bytes());
+                        udp[8..].copy_from_slice(&mdns_body);
+                        let csum = udp_checksum([224, 0, 0, 251], src_ip, &udp);
+                        udp[6..8].copy_from_slice(&csum.to_be_bytes());
+                        self.push_ip_frame(cli_mac, [224, 0, 0, 251], src_ip, 17, &udp);
+                    }
+                    return Ok(());
+                }
+
+                if proto == 6 && l4.len() >= 20 {
+                    let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                    let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                    let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                    let doff = ((l4[12] >> 4) as usize) * 4;
+                    let flags = l4[13];
+                    let payload = if doff <= l4.len() { &l4[doff..] } else { &[] };
+
+                    if (flags & 0x02) != 0 {
+                        let s = self.srv_seq;
+                        self.push_tcp_seg(cli_mac, dst_ip, src_ip, dport, sport, s, seq.wrapping_add(1), 0x12, &[]);
+                        self.srv_seq = self.srv_seq.wrapping_add(1);
+                    } else if !payload.is_empty() {
+                        let ack_next = seq.wrapping_add(payload.len() as u32);
+                        let http_reply: Vec<u8> = if dport == 631 {
+                            if payload.windows(b"two-sided-long-edge".len()).any(|w| w == b"two-sided-long-edge")
+                                && payload.windows(b"%PDF-1.4".len()).any(|w| w == b"%PDF-1.4")
+                            {
+                                self.ipp_duplex_seen = true;
+                            }
+                            let mut ipp = vec![0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x21];
+                            ipp.extend_from_slice(&6u16.to_be_bytes());
+                            ipp.extend_from_slice(b"job-id");
+                            ipp.extend_from_slice(&4u16.to_be_bytes());
+                            ipp.extend_from_slice(&88u32.to_be_bytes());
+                            ipp.push(0x03);
+                            let mut r = alloc::format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                ipp.len()
+                            ).into_bytes();
+                            r.extend_from_slice(&ipp);
+                            r
+                        } else {
+                            let req_txt = core::str::from_utf8(payload).unwrap_or("");
+                            if req_txt.starts_with("GET /eSCL/ScannerCapabilities") {
+                                let xml = b"<scan:ScannerCapabilities><pwg:MakeAndModel>LAN AirScan MFP</pwg:MakeAndModel><scan:MinResolution>150</scan:MinResolution><scan:MaxResolution>600</scan:MaxResolution></scan:ScannerCapabilities>";
+                                let mut r = alloc::format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    xml.len()
+                                ).into_bytes();
+                                r.extend_from_slice(xml);
+                                r
+                            } else if req_txt.starts_with("POST /eSCL/ScanJobs") {
+                                if req_txt.contains("<scan:XResolution>300</scan:XResolution>") {
+                                    self.escl_300dpi_seen = true;
+                                }
+                                Vec::from(&b"HTTP/1.1 201 Created\r\nLocation: http://192.168.50.80:8080/eSCL/ScanJobs/7/NextDocument\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
+                            } else {
+                                let doc = b"%PDF-1.4\n%Liberate-eSCL-300DPI-Scan\n%%EOF\n";
+                                let mut r = alloc::format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    doc.len()
+                                ).into_bytes();
+                                r.extend_from_slice(doc);
+                                r
+                            }
+                        };
+                        let s = self.srv_seq;
+                        self.push_tcp_seg(cli_mac, dst_ip, src_ip, dport, sport, s, ack_next, 0x10, &[]);
+                        self.push_tcp_seg(cli_mac, dst_ip, src_ip, dport, sport, s, ack_next, 0x19, &http_reply);
+                        self.srv_seq = self.srv_seq.wrapping_add((http_reply.len() as u32) + 1);
+                    } else if (flags & 0x01) != 0 {
+                        let s = self.srv_seq;
+                        self.push_tcp_seg(cli_mac, dst_ip, src_ip, dport, sport, s, seq.wrapping_add(1), 0x10, &[]);
+                    }
+                }
+                Ok(())
+            }
+
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                self.now_ms += 1;
+                let Some(f) = self.rx_q.pop_front() else {
+                    return Ok(None);
+                };
+                self.rx_packets += 1;
+                dst[..f.len()].copy_from_slice(&f);
+                Ok(Some(f.len()))
+            }
+        }
+
+        let _lock = crate::syscall::BOOT_TEST_MUTEX.lock();
+        let mut alloc = NetRecyclingAlloc::new(0x2600_0000);
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot real riscv64 netd");
+
+        let mut nic = MockLanMfpNic::new();
+        sup.configure_ipv4::<MockHal, _, _>(
+            [192, 168, 50, 42],
+            [255, 255, 255, 0],
+            [192, 168, 50, 1],
+            [192, 168, 50, 1],
+            &mut nic,
+            &mut alloc,
+        )
+        .expect("configure_ipv4");
+
+        let mut ps = crate::print_scan::PrintScanSubsystem::new();
+        let t0 = nic.now_ms;
+        let found = ps.discover_via_net::<MockHal, _, _>(&mut sup, &mut nic, &mut alloc, t0);
+        assert!(nic.mdns_seen, "must transmit real mDNS query to 224.0.0.251:5353");
+        assert_eq!(found, 2, "must discover both IPP printer and eSCL scanner via mDNS + HTTP caps");
+        assert_eq!(ps.scanner().unwrap().name, "LAN AirScan MFP");
+
+        let t1 = nic.now_ms;
+        let job = ps
+            .submit_test_page::<MockHal, _, _>(&mut sup, &mut nic, &mut alloc, t1)
+            .expect("real IPP/1.1 Print-Job over TCP 631");
+        assert!(nic.ipp_duplex_seen, "IPP Print-Job must transmit duplex keyword and %PDF-1.4 payload");
+        assert_eq!(job.job_id, 88);
+
+        let t2 = nic.now_ms;
+        let scan = ps
+            .trigger_escl_scan::<MockHal, _, _>(&mut sup, &mut nic, &mut alloc, t2)
+            .expect("real eSCL ScanJobs -> 201 Location -> NextDocument over TCP 8080");
+        assert!(nic.escl_300dpi_seen, "eSCL XML must request 300 DPI");
+        assert_eq!(scan.dpi, 300);
+        assert!(ps.last_pdf_spool.starts_with(b"%PDF-1.4"));
+        assert_eq!(sup.active_tcp_count(), 0, "zero TCP socket leak after mDNS + IPP + eSCL");
+
+        sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
+        assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_x8b_real_netd_webdav_caldav_propfind_kms_bearer_and_cow_vfs_sync() {
+        use alloc::collections::VecDeque;
+        use services_vfs_server::{LbfsBlockDevice, LbfsError, LbfsVolume};
+
+        struct MockDavServerNic {
+            now_ms: u64,
+            rx_q: VecDeque<Vec<u8>>,
+            tx_packets: u64,
+            rx_packets: u64,
+            options_seen: bool,
+            propfind_auth_seen: bool,
+            depth1_seen: bool,
+            srv_seq: u32,
+        }
+
+        impl MockDavServerNic {
+            fn new() -> Self {
+                Self {
+                    now_ms: 9_000,
+                    rx_q: VecDeque::new(),
+                    tx_packets: 0,
+                    rx_packets: 0,
+                    options_seen: false,
+                    propfind_auth_seen: false,
+                    depth1_seen: false,
+                    srv_seq: 0x2000_0000,
+                }
+            }
+
+            fn tcp_csum(src: [u8; 4], dst: [u8; 4], seg: &[u8]) -> u16 {
+                let mut pseudo = Vec::with_capacity(12 + seg.len());
+                pseudo.extend_from_slice(&src);
+                pseudo.extend_from_slice(&dst);
+                pseudo.push(0);
+                pseudo.push(6);
+                pseudo.extend_from_slice(&(seg.len() as u16).to_be_bytes());
+                pseudo.extend_from_slice(seg);
+                rfc1071_checksum(&pseudo)
+            }
+
+            fn push_tcp(
+                &mut self,
+                dst_mac: [u8; 6],
+                src_ip: [u8; 4],
+                dst_ip: [u8; 4],
+                sport: u16,
+                dport: u16,
+                seq: u32,
+                ack: u32,
+                flags: u8,
+                payload: &[u8],
+            ) {
+                let mut seg = vec![0u8; 20 + payload.len()];
+                seg[0..2].copy_from_slice(&sport.to_be_bytes());
+                seg[2..4].copy_from_slice(&dport.to_be_bytes());
+                seg[4..8].copy_from_slice(&seq.to_be_bytes());
+                seg[8..12].copy_from_slice(&ack.to_be_bytes());
+                seg[12] = 5 << 4;
+                seg[13] = flags;
+                seg[14..16].copy_from_slice(&16384u16.to_be_bytes());
+                seg[20..].copy_from_slice(payload);
+                let csum = Self::tcp_csum(src_ip, dst_ip, &seg);
+                seg[16..18].copy_from_slice(&csum.to_be_bytes());
+
+                let total_len = (20 + seg.len()) as u16;
+                let mut ip = [0u8; 20];
+                ip[0] = 0x45;
+                ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+                ip[8] = 64;
+                ip[9] = 6;
+                ip[12..16].copy_from_slice(&src_ip);
+                ip[16..20].copy_from_slice(&dst_ip);
+                let icsum = rfc1071_checksum(&ip);
+                ip[10..12].copy_from_slice(&icsum.to_be_bytes());
+
+                let mut frame = Vec::with_capacity(14 + 20 + seg.len());
+                frame.extend_from_slice(&dst_mac);
+                frame.extend_from_slice(&[0x52, 0x54, 0x00, 0x8B, 0x00, 0x01]);
+                frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                frame.extend_from_slice(&ip);
+                frame.extend_from_slice(&seg);
+                self.rx_q.push_back(frame);
+            }
+        }
+
+        impl NetNicBackend for MockDavServerNic {
+            fn query_info(&mut self) -> Result<NicBackendInfo, i32> {
+                Ok(NicBackendInfo {
+                    mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x8B],
+                    link_up: true,
+                    now_ms: self.now_ms,
+                    tx_packets: self.tx_packets,
+                    rx_packets: self.rx_packets,
+                })
+            }
+
+            fn tx_frame(&mut self, frame: &[u8]) -> Result<(), i32> {
+                self.tx_packets += 1;
+                if frame.len() < 14 {
+                    return Ok(());
+                }
+                let cli_mac: [u8; 6] = frame[6..12].try_into().unwrap();
+                let eth = u16::from_be_bytes([frame[12], frame[13]]);
+                if eth == 0x0806 && frame.len() >= 42 && u16::from_be_bytes([frame[20], frame[21]]) == 1 {
+                    let sender_ip: [u8; 4] = frame[28..32].try_into().unwrap();
+                    let target_ip: [u8; 4] = frame[38..42].try_into().unwrap();
+                    let mut arp = vec![0u8; 42];
+                    arp[0..6].copy_from_slice(&cli_mac);
+                    arp[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x8B, 0x00, 0x01]);
+                    arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+                    arp[14..22].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 2]);
+                    arp[22..28].copy_from_slice(&[0x52, 0x54, 0x00, 0x8B, 0x00, 0x01]);
+                    arp[28..32].copy_from_slice(&target_ip);
+                    arp[32..38].copy_from_slice(&cli_mac);
+                    arp[38..42].copy_from_slice(&sender_ip);
+                    self.rx_q.push_back(arp);
+                    return Ok(());
+                }
+                if eth != 0x0800 || frame.len() < 34 {
+                    return Ok(());
+                }
+                let ihl = ((frame[14] & 0x0F) as usize) * 4;
+                let proto = frame[23];
+                let src_ip: [u8; 4] = frame[26..30].try_into().unwrap();
+                let dst_ip: [u8; 4] = frame[30..34].try_into().unwrap();
+                let l4 = &frame[14 + ihl..];
+                if proto != 6 || l4.len() < 20 {
+                    return Ok(());
+                }
+                let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
+                let doff = ((l4[12] >> 4) as usize) * 4;
+                let flags = l4[13];
+                let payload = if doff <= l4.len() { &l4[doff..] } else { &[] };
+
+                if (flags & 0x02) != 0 {
+                    let s = self.srv_seq;
+                    self.push_tcp(cli_mac, dst_ip, src_ip, dport, sport, s, seq.wrapping_add(1), 0x12, &[]);
+                    self.srv_seq = self.srv_seq.wrapping_add(1);
+                } else if !payload.is_empty() {
+                    let ack_next = seq.wrapping_add(payload.len() as u32);
+                    let req = core::str::from_utf8(payload).unwrap_or("");
+                    let reply: Vec<u8> = if req.starts_with("OPTIONS ") {
+                        self.options_seen = true;
+                        Vec::from(&b"HTTP/1.1 200 OK\r\nDAV: 1, 2, calendar-access, addressbook\r\nAllow: OPTIONS, PROPFIND, GET, PUT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
+                    } else if req.starts_with("PROPFIND ") {
+                        if req.contains("Authorization: Bearer liberate-x8b-kms-bearer-token-v1") {
+                            self.propfind_auth_seen = true;
+                        }
+                        if req.contains("Depth: 1") {
+                            self.depth1_seen = true;
+                        }
+                        let xml = b"<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response><d:href>/dav/calendars/x8b.ics</d:href><d:propstat><d:prop><d:displayname>X8-B Live Event</d:displayname><d:getetag>\"etag-live-8b\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR\nSUMMARY:Live DAV Sync OK\nEND:VCALENDAR</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+                        let mut r = alloc::format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xml.len()
+                        ).into_bytes();
+                        r.extend_from_slice(xml);
+                        r
+                    } else {
+                        Vec::from(&b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..])
+                    };
+                    let s = self.srv_seq;
+                    self.push_tcp(cli_mac, dst_ip, src_ip, dport, sport, s, ack_next, 0x10, &[]);
+                    self.push_tcp(cli_mac, dst_ip, src_ip, dport, sport, s, ack_next, 0x19, &reply);
+                    self.srv_seq = self.srv_seq.wrapping_add((reply.len() as u32) + 1);
+                } else if (flags & 0x01) != 0 {
+                    let s = self.srv_seq;
+                    self.push_tcp(cli_mac, dst_ip, src_ip, dport, sport, s, seq.wrapping_add(1), 0x10, &[]);
+                }
+                Ok(())
+            }
+
+            fn rx_poll_frame(&mut self, dst: &mut [u8]) -> Result<Option<usize>, i32> {
+                self.now_ms += 1;
+                let Some(f) = self.rx_q.pop_front() else {
+                    return Ok(None);
+                };
+                self.rx_packets += 1;
+                dst[..f.len()].copy_from_slice(&f);
+                Ok(Some(f.len()))
+            }
+        }
+
+        struct TestVfsDisk(Vec<u8>);
+        impl LbfsBlockDevice for TestVfsDisk {
+            fn capacity_sectors(&self) -> u64 {
+                (self.0.len() / 512) as u64
+            }
+            fn read_sectors(&mut self, start_lba: u64, dst: &mut [u8]) -> Result<(), LbfsError> {
+                let off = (start_lba as usize) * 512;
+                dst.copy_from_slice(&self.0[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write_sectors_and_flush(&mut self, start_lba: u64, src: &[u8]) -> Result<(), LbfsError> {
+                let off = (start_lba as usize) * 512;
+                self.0[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+
+        let _lock = crate::syscall::BOOT_TEST_MUTEX.lock();
+        let mut alloc = NetRecyclingAlloc::new(0x2800_0000);
+        let lbp = load_real_riscv64_netd_lbp();
+        let mut sup = NetServiceSupervisor::new();
+        sup.boot_from_lbp_bytes::<MockHal, _>(&lbp, &mut alloc)
+            .expect("boot real riscv64 netd");
+
+        let mut nic = MockDavServerNic::new();
+        sup.configure_ipv4::<MockHal, _, _>(
+            [192, 168, 50, 42],
+            [255, 255, 255, 0],
+            [192, 168, 50, 1],
+            [192, 168, 50, 1],
+            &mut nic,
+            &mut alloc,
+        )
+        .expect("configure_ipv4");
+
+        let mut inet = crate::inet_accounts::InetAccountsSubsystem::new();
+        // 僅開啟 slot 2 (CalDAV/CardDAV) 指向測試 DAV 端點
+        inet.toggle_account(0); // disable slot 0
+        inet.set_account_endpoint_for_test(2, "http://192.168.50.90:8080/dav/calendars/");
+
+        let tls_cfg = services_net_stack::Tls13ClientConfig::default_client();
+        let t0 = nic.now_ms;
+        let rep = inet.sync_enabled_accounts_via_net::<MockHal, _, _>(
+            &mut sup,
+            &tls_cfg,
+            &mut nic,
+            &mut alloc,
+            t0,
+        );
+        assert!(nic.options_seen, "must send DAV OPTIONS handshake");
+        assert!(nic.propfind_auth_seen, "must send KMS-unsealed Bearer token in PROPFIND");
+        assert!(nic.depth1_seen, "must send Depth: 1 header in PROPFIND");
+        assert_eq!(rep.succeeded_accounts, 1);
+        assert_eq!(rep.total_dav_items, 1);
+
+        let mut disk = TestVfsDisk(vec![0u8; 2048 * 512]);
+        let mut vol = LbfsVolume::new_unmounted();
+        vol.mount_or_format(&mut disk, 1_797_200_100).expect("format LBFS");
+        let written = inet
+            .persist_report_to_lbfs(&mut vol, &mut disk, &rep, 1_797_200_101)
+            .expect("persist live DAV result to CoW VFS");
+        assert_eq!(written, 1);
+
+        let mut ics_txt_buf = alloc::vec![0u8; 2048];
+        let ics_txt_n = vol.read_file(&mut disk, "/home/user/sync/caldav_carddav.ics", &mut ics_txt_buf).expect("read synced .ics from CoW VFS");
+        let ics_txt = core::str::from_utf8(&ics_txt_buf[..ics_txt_n]).unwrap();
+        assert!(ics_txt.contains("Live DAV Sync OK"));
+        assert_eq!(sup.active_tcp_count(), 0, "zero TCP socket leak after DAV sync");
+
+        sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live_frames(), 0);
     }
 }

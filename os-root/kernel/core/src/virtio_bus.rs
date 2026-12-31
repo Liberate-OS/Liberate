@@ -1,6 +1,8 @@
 // kernel/core/src/virtio_bus.rs
 // 100% 零 unsafe：繼承自 kernel/core 頂層 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 use crate::cspace::{CSpace, CapHandle, CapRights};
 use crate::fb::FRAMEBUFFER_MGR;
 use kernel_hal::sync::SpinLock;
@@ -27,7 +29,9 @@ use services_drv_virtio_blk::{BlkError, VirtioBlkDriver};
 use services_drv_virtio_input::VirtioInputDriver;
 use services_virtio_core::{
     VirtioError, VirtioTransport, AVAIL_OFFSET, DESC_OFFSET, QUEUE_ALIGN_V1, USED_OFFSET,
-    VIRTIO_DEV_BLK, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET, VIRTIO_MMIO_MAGIC,
+    VIRTIO_DEV_BLK, VIRTIO_DEV_BT, VIRTIO_DEV_GPU, VIRTIO_DEV_INPUT, VIRTIO_DEV_NET,
+    VIRTIO_DEV_SND,
+    VIRTIO_MMIO_MAGIC,
 };
 
 pub const MAX_DISCOVERED_VIRTIO: usize = 12;
@@ -796,6 +800,9 @@ fn probe_pci_bus0<H: ArchHal, A: FrameAllocator>(
     pci_funcs_seen: &mut usize,
     alloc: &mut A,
 ) {
+    crate::virtio_snd::reset_detected_hda_controllers();
+    crate::bt_hci::reset_detected_pci_bt_controllers();
+    crate::wlan_80211::reset_detected_pci_wlan_controllers();
     for dev in 0..32u8 {
         for func in 0..8u8 {
             let id_reg = pci_rd32::<H, A>(0, dev, func, 0x00, alloc);
@@ -817,6 +824,17 @@ fn probe_pci_bus0<H: ArchHal, A: FrameAllocator>(
                             *found_len += 1;
                         }
                     }
+                }
+            } else {
+                let class_reg = pci_rd32::<H, A>(0, dev, func, 0x08, alloc);
+                let base_class = (class_reg >> 24) as u8;
+                let sub_class = ((class_reg >> 16) & 0xFF) as u8;
+                if base_class == 0x04 && sub_class == 0x03 {
+                    crate::virtio_snd::record_detected_hda_controller(vendor, pci_dev_id, 0, dev, func);
+                } else if base_class == 0x0D && sub_class == 0x11 {
+                    crate::bt_hci::record_detected_pci_bt_controller(vendor, pci_dev_id, 0, dev, func);
+                } else if base_class == 0x02 && sub_class == 0x80 {
+                    crate::wlan_80211::record_detected_pci_wlan_controller(vendor, pci_dev_id, 0, dev, func);
                 }
             }
 
@@ -1765,6 +1783,54 @@ pub fn live_bound_input_count() -> usize {
     LIVE_VIRTIO_INPUTS.lock().count
 }
 
+/// 收集所有已綁定且識別為 `InputDeviceKind::Gamepad` 之真實 VirtIO 手把快照
+pub fn collect_live_gamepad_snapshots() -> alloc::vec::Vec<services_desktop_shell::settings_hub::GamepadDeviceSnapshot> {
+    use services_desktop_shell::settings_hub::{GamepadDeviceSnapshot, GamepadTransportKind};
+    use services_drv_virtio_input::InputDeviceKind;
+    let pool = LIVE_VIRTIO_INPUTS.lock();
+    let mut out = alloc::vec::Vec::new();
+    for slot in &pool.devices[..pool.count] {
+        if let Some(ref bound) = *slot {
+            if bound.driver.device_kind() == InputDeviceKind::Gamepad {
+                let st = bound.driver.gamepad_state();
+                out.push(GamepadDeviceSnapshot {
+                    name: alloc::string::String::from(st.name_str()),
+                    transport: GamepadTransportKind::VirtioHid,
+                    vendor_id: st.vendor_id,
+                    product_id: st.product_id,
+                    lx_permille: st.lx_permille,
+                    ly_permille: st.ly_permille,
+                    rx_permille: st.rx_permille,
+                    ry_permille: st.ry_permille,
+                    lt_permille: st.lt_permille,
+                    rt_permille: st.rt_permille,
+                    hat_x: st.hat_x,
+                    hat_y: st.hat_y,
+                    raw_buttons: st.raw_buttons,
+                    rumble_capable: st.has_ff_queue,
+                });
+            }
+        }
+    }
+    for bt_pad in crate::bt_hci::collect_connected_bt_gamepads() {
+        out.push(bt_pad);
+    }
+    out
+}
+
+pub fn trigger_live_gamepad_rumble(duration_ms: u16) {
+    use services_drv_virtio_input::InputDeviceKind;
+    let mut pool = LIVE_VIRTIO_INPUTS.lock();
+    let count = pool.count;
+    for slot in &mut pool.devices[..count] {
+        if let Some(ref mut bound) = *slot {
+            if bound.driver.device_kind() == InputDeviceKind::Gamepad {
+                bound.driver.trigger_rumble_pulse(duration_ms);
+            }
+        }
+    }
+}
+
 /// 同步當前游標基準並輪詢所有已綁定之 VirtIO 鍵盤／滑鼠／平板裝置
 #[inline(never)]
 pub fn poll_all_live_virtio_inputs<H: ArchHal>(
@@ -1863,6 +1929,9 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
     let mut eff_scr_w = scr_w;
     let mut eff_scr_h = scr_h;
     crate::virtio_gpu::reset_live_virtio_gpu();
+    crate::virtio_snd::reset_live_virtio_snd();
+    crate::bt_hci::reset_live_bt_hci();
+    crate::wlan_80211::reset_live_wlan_80211();
 
     // 先探測並綁定 VIRTIO_DEV_GPU，讓無 UEFI GOP 平台亦能取得真實顯示解析度供滑鼠座標對齊
     for slot in &mut disc.transports[..disc.active_count] {
@@ -1893,6 +1962,48 @@ pub fn run_step13b2_virtio_bus_boot_test<H: ArchHal, A: FrameAllocator>(
                             gpu_bind_err = e;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 探測並綁定 VIRTIO_DEV_BT（真實 VirtIO Bluetooth HCI 控制器）
+    for slot in &mut disc.transports[..disc.active_count] {
+        if !crate::bt_hci::has_live_virtio_bt() {
+            let is_bt = slot
+                .as_ref()
+                .map(|t| t.device_id() == VIRTIO_DEV_BT)
+                .unwrap_or(false);
+            if is_bt {
+                if let Some(tr) = slot.take() {
+                    let tag = tr.hw_device_tag();
+                    let _ = crate::bt_hci::bind_live_virtio_bt::<H, A>(
+                        &mut rt.cspaces[0],
+                        tr,
+                        tag,
+                        alloc,
+                    );
+                }
+            }
+        }
+    }
+
+    // 探測並綁定 VIRTIO_DEV_SND（真實音訊輸出裝置與 PCM 佇列）
+    for slot in &mut disc.transports[..disc.active_count] {
+        if !crate::virtio_snd::has_live_virtio_snd() {
+            let is_snd = slot
+                .as_ref()
+                .map(|t| t.device_id() == VIRTIO_DEV_SND)
+                .unwrap_or(false);
+            if is_snd {
+                if let Some(tr) = slot.take() {
+                    let tag = tr.hw_device_tag();
+                    let _ = crate::virtio_snd::bind_live_virtio_snd::<H, A>(
+                        &mut rt.cspaces[0],
+                        tr,
+                        tag,
+                        alloc,
+                    );
                 }
             }
         }
@@ -1978,6 +2089,7 @@ mod tests {
 
     #[test]
     fn verify_step13b2_pci_modern_cap_discovery_iommu_dma_and_input_driver_bind() {
+        let _b = BOOT_TEST_MUTEX.lock();
         // 構造模擬 PCI Slot 2: Vendor=0x1AF4, Device=0x1052 (VirtIO-Input Modern), BAR4=0xFEBC_0000 (64-bit)
         let mut cfg = [0u8; 256];
         cfg[0..2].copy_from_slice(&PCI_VENDOR_VIRTIO.to_le_bytes());
@@ -2033,7 +2145,6 @@ mod tests {
         assert_eq!(transport.device_id(), VIRTIO_DEV_INPUT);
 
         // 透過 IOMMU_GATE 授權真實 4KB DMA 頁並綁定 VirtioInputDriver
-        let _b = BOOT_TEST_MUTEX.lock();
         let mut rt = KERNEL_RUNTIME.lock();
         rt.reset();
         IOMMU_GATE.lock().reset();

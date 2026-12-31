@@ -15,7 +15,7 @@ use crate::{SettingsCategory, SystemAppId};
 pub const X4_SETTINGS_BLOB_MAGIC: u8 = 0xB4;
 pub const DEFAULT_PERSISTED_SETTINGS_BLOB: [u8; 16] = [
     0xB4, 0x00, 0xBC, 0x6B, 0x04, 0xFC, 0xFF, 0xE3,
-    0xAB, 0xEB, 0x79, 0xA1, 0x5C, 0x14, 0x05, 0x00,
+    0xAB, 0xEB, 0x09, 0x81, 0x5C, 0x14, 0x05, 0x4B,
 ];
 
 #[repr(u8)]
@@ -557,7 +557,6 @@ enum HubStr {
     // Network
     AutoJoin,
     WifiDisconnected,
-    WifiBannerSub,
     Connected,
     Discoverable,
     Paired,
@@ -716,7 +715,6 @@ enum HubStr {
     TwoFingerRightClick,
     PalmRejection,
     SwapPrimaryButton,
-    GamepadReadyTitle,
     GamepadReadySub,
     Deadzone5,
     Deadzone10,
@@ -731,6 +729,64 @@ enum HubStr {
     Scan150Dpi,
     Scan300Dpi,
     Scan600Dpi,
+    MasterVolume,
+    TestTone,
+    NoAudioOutputTitle,
+    NoAudioOutputSub,
+    AudioKindVirtio,
+    AudioKindHda,
+    AudioKindBtA2dp,
+    AudioKindDp,
+    AudioKindBeep,
+    NoGamepadTitle,
+    NoGamepadSub,
+    GamepadTestRumble,
+    GamepadRumbleOffHint,
+    BtNoAdapterTitle,
+    BtNoAdapterSub,
+    BtAttachVhci,
+    BtDetachVhci,
+    BtScanNearby,
+    BtScanning,
+    BtRadioOffTitle,
+    BtRadioOffSub,
+    BtNoDevicesTitle,
+    BtNoDevicesSub,
+    BtA2dpConnected,
+    BtGamepadConnected,
+    BtHidConnected,
+    BtPairNow,
+    NetAdminDisabledSub,
+    NetNoNicTitle,
+    NetNoNicSub,
+    WifiDhcpRenew,
+    WifiAttachSim,
+    WifiDetachSim,
+    WifiRescan80211,
+    WifiNo80211Title,
+    WifiNo80211Sub,
+    WifiWpa3KmsConnected,
+    WifiWpa3KmsSaved,
+    VpnDisconnectedTitle,
+    VpnDisconnectedSub,
+    VpnKillSwitchActiveTitle,
+    VpnRekeyBtn,
+    VpnProbeBtn,
+    VpnDropTestBtn,
+    VpnResetStatsBtn,
+    PrintNoLanDeviceTitle,
+    PrintNoLanDeviceSub,
+    PrintDiscoverBtn,
+    PrintTestPageBtn,
+    PrintAttachSimBtn,
+    PrintDetachSimBtn,
+    PrintScanNowBtn,
+    InetDefaultBannerTitle,
+    InetDefaultBannerSub,
+    InetSyncNowBtn,
+    InetRotateKmsBtn,
+    InetAttachSimBtn,
+    InetDetachSimBtn,
 }
 
 const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
@@ -769,11 +825,6 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, WifiDisconnected) => "Wi-Fi 연결 안 됨",
         (EnUs, WifiDisconnected) => "Wi-Fi Disconnected",
 
-        (ZhHk, WifiBannerSub) => "WPA3-SAE  |  IPv4 10.0.2.15  |  訊號良好 (-46 dBm)",
-        (ZhCn, WifiBannerSub) => "WPA3-SAE  |  IPv4 10.0.2.15  |  信号良好 (-46 dBm)",
-        (JaJp, WifiBannerSub) => "WPA3-SAE  |  IPv4 10.0.2.15  |  良好 (-46 dBm)",
-        (KoKr, WifiBannerSub) => "WPA3-SAE  |  IPv4 10.0.2.15  |  신호 좋음 (-46 dBm)",
-        (EnUs, WifiBannerSub) => "WPA3-SAE  |  IPv4 10.0.2.15  |  -46 dBm",
 
         (ZhHk, Connected) => "已連線",
         (ZhCn, Connected) => "已连接",
@@ -1698,11 +1749,6 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (KoKr, SwapPrimaryButton) => "주/보조 버튼 바꾸기",
         (EnUs, SwapPrimaryButton) => "Swap Primary Button",
 
-        (ZhHk, GamepadReadyTitle) => "VirtIO-HID / 無線手把  |  已就緒",
-        (ZhCn, GamepadReadyTitle) => "VirtIO-HID / 无线手柄  |  已就绪",
-        (JaJp, GamepadReadyTitle) => "VirtIO-HID / ゲームパッド  |  準備完了",
-        (KoKr, GamepadReadyTitle) => "VirtIO-HID / 게임패드  |  준비됨",
-        (EnUs, GamepadReadyTitle) => "VirtIO-HID / Wireless Gamepad  |  Ready",
 
         (ZhHk, GamepadReadySub) => "4 軸類比搖桿 + 16 按鍵  |  低延遲輪詢",
         (ZhCn, GamepadReadySub) => "4 轴模拟摇杆 + 16 按键  |  低延迟轮询",
@@ -1787,6 +1833,602 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (JaJp, Scan600Dpi) => "スキャン 600 DPI",
         (KoKr, Scan600Dpi) => "스캔 600 DPI",
         (EnUs, Scan600Dpi) => "Scan 600 DPI",
+
+        (ZhHk, MasterVolume) => "主輸出音量",
+        (ZhCn, MasterVolume) => "主输出音量",
+        (JaJp, MasterVolume) => "マスター音量",
+        (KoKr, MasterVolume) => "마스터 볼륨",
+        (EnUs, MasterVolume) => "Output Volume",
+
+        (ZhHk, TestTone) => "測試音效",
+        (ZhCn, TestTone) => "测试音效",
+        (JaJp, TestTone) => "テスト音",
+        (KoKr, TestTone) => "테스트 음",
+        (EnUs, TestTone) => "Test Tone",
+
+        (ZhHk, NoAudioOutputTitle) => "未偵測到音訊輸出裝置",
+        (ZhCn, NoAudioOutputTitle) => "未检测到音频输出设备",
+        (JaJp, NoAudioOutputTitle) => "音声出力デバイスが検出されません",
+        (KoKr, NoAudioOutputTitle) => "오디오 출력 장치를 찾을 수 없음",
+        (EnUs, NoAudioOutputTitle) => "No Audio Output Device Detected",
+
+        (ZhHk, NoAudioOutputSub) => "請掛載 VirtIO-Sound / HDA 音效硬體或配對藍牙音訊",
+        (ZhCn, NoAudioOutputSub) => "请挂载 VirtIO-Sound / HDA 音频硬件或配对蓝牙音频",
+        (JaJp, NoAudioOutputSub) => "VirtIO-Sound / HDA を接続するか BT をペアリング",
+        (KoKr, NoAudioOutputSub) => "VirtIO-Sound / HDA를 연결하거나 BT를 페어링하세요",
+        (EnUs, NoAudioOutputSub) => "Attach VirtIO-Sound / HDA or pair Bluetooth audio",
+
+        (ZhHk, AudioKindVirtio) => "VirtIO-Sound",
+        (ZhCn, AudioKindVirtio) => "VirtIO-Sound",
+        (JaJp, AudioKindVirtio) => "VirtIO-Sound",
+        (KoKr, AudioKindVirtio) => "VirtIO-Sound",
+        (EnUs, AudioKindVirtio) => "VirtIO-Sound",
+
+        (ZhHk, AudioKindHda) => "Intel HDA",
+        (ZhCn, AudioKindHda) => "Intel HDA",
+        (JaJp, AudioKindHda) => "Intel HDA",
+        (KoKr, AudioKindHda) => "Intel HDA",
+        (EnUs, AudioKindHda) => "Intel HDA",
+
+        (ZhHk, AudioKindBtA2dp) => "藍牙 A2DP",
+        (ZhCn, AudioKindBtA2dp) => "蓝牙 A2DP",
+        (JaJp, AudioKindBtA2dp) => "BT A2DP",
+        (KoKr, AudioKindBtA2dp) => "BT A2DP",
+        (EnUs, AudioKindBtA2dp) => "BT A2DP",
+
+        (ZhHk, AudioKindDp) => "DisplayPort",
+        (ZhCn, AudioKindDp) => "DisplayPort",
+        (JaJp, AudioKindDp) => "DisplayPort",
+        (KoKr, AudioKindDp) => "DisplayPort",
+        (EnUs, AudioKindDp) => "DisplayPort",
+
+        (ZhHk, AudioKindBeep) => "蜂鳴器後備",
+        (ZhCn, AudioKindBeep) => "蜂鸣器后备",
+        (JaJp, AudioKindBeep) => "PC スピーカー",
+        (KoKr, AudioKindBeep) => "PC 스피커",
+        (EnUs, AudioKindBeep) => "PC Speaker",
+
+        (ZhHk, NoGamepadTitle) => "未偵測到遊戲控制器",
+        (ZhCn, NoGamepadTitle) => "未检测到游戏控制器",
+        (JaJp, NoGamepadTitle) => "ゲームコントローラが検出されません",
+        (KoKr, NoGamepadTitle) => "게임 컨트롤러를 찾을 수 없음",
+        (EnUs, NoGamepadTitle) => "No Game Controller Detected",
+
+        (ZhHk, NoGamepadSub) => "請連接 VirtIO-HID / USB 手把或配對藍牙控制器",
+        (ZhCn, NoGamepadSub) => "请连接 VirtIO-HID / USB 手柄或配对蓝牙控制器",
+        (JaJp, NoGamepadSub) => "VirtIO-HID / USB または Bluetooth で接続してください",
+        (KoKr, NoGamepadSub) => "VirtIO-HID / USB 또는 Bluetooth 컨트롤러를 연결하세요",
+        (EnUs, NoGamepadSub) => "Attach a VirtIO-HID / USB gamepad or pair via Bluetooth",
+
+        (ZhHk, GamepadTestRumble) => "測試震動回饋",
+        (ZhCn, GamepadTestRumble) => "测试震动反馈",
+        (JaJp, GamepadTestRumble) => "振動テスト",
+        (KoKr, GamepadTestRumble) => "진동 테스트",
+        (EnUs, GamepadTestRumble) => "Test Haptic Rumble",
+
+        (ZhHk, GamepadRumbleOffHint) => "震動回饋已關閉",
+        (ZhCn, GamepadRumbleOffHint) => "震动反馈已关闭",
+        (JaJp, GamepadRumbleOffHint) => "振動オフ",
+        (KoKr, GamepadRumbleOffHint) => "진동 꺼짐",
+        (EnUs, GamepadRumbleOffHint) => "Haptic Rumble Off",
+
+        (ZhHk, BtNoAdapterTitle) => "未偵測到藍牙 HCI 控制器",
+        (ZhCn, BtNoAdapterTitle) => "未检测到蓝牙 HCI 控制器",
+        (JaJp, BtNoAdapterTitle) => "Bluetooth HCI アダプタ未検出",
+        (KoKr, BtNoAdapterTitle) => "Bluetooth HCI 어댑터를 찾을 수 없음",
+        (EnUs, BtNoAdapterTitle) => "No Bluetooth HCI Adapter Detected",
+
+        (ZhHk, BtNoAdapterSub) => "請連接 VirtIO-BT / USB 藍牙硬體，或掛載虛擬 HCI 測試迴路",
+        (ZhCn, BtNoAdapterSub) => "请连接 VirtIO-BT / USB 蓝牙硬件，或挂载虚拟 HCI 测试回路",
+        (JaJp, BtNoAdapterSub) => "VirtIO-BT / USB を接続するか仮想 HCI を有効化してください",
+        (KoKr, BtNoAdapterSub) => "VirtIO-BT / USB를 연결하거나 가상 HCI 루프백을 마운트하세요",
+        (EnUs, BtNoAdapterSub) => "Attach VirtIO-BT / USB hardware or mount Virtual HCI loopback",
+
+        (ZhHk, BtAttachVhci) => "掛載虛擬 HCI 迴路控制器 (vhci0)",
+        (ZhCn, BtAttachVhci) => "挂载虚拟 HCI 回路控制器 (vhci0)",
+        (JaJp, BtAttachVhci) => "仮想 HCI ループバックを接続 (vhci0)",
+        (KoKr, BtAttachVhci) => "가상 HCI 루프백 컨트롤러 마운트 (vhci0)",
+        (EnUs, BtAttachVhci) => "Attach Virtual HCI Loopback (vhci0)",
+
+        (ZhHk, BtDetachVhci) => "卸載虛擬 HCI (vhci0)",
+        (ZhCn, BtDetachVhci) => "卸载虚拟 HCI (vhci0)",
+        (JaJp, BtDetachVhci) => "仮想 HCI を切断",
+        (KoKr, BtDetachVhci) => "가상 HCI 분리",
+        (EnUs, BtDetachVhci) => "Detach Virtual HCI",
+
+        (ZhHk, BtScanNearby) => "掃描附近藍牙裝置 (HCI Inquiry)",
+        (ZhCn, BtScanNearby) => "扫描附近蓝牙设备 (HCI Inquiry)",
+        (JaJp, BtScanNearby) => "周辺デバイスをスキャン (HCI Inquiry)",
+        (KoKr, BtScanNearby) => "주변 기기 스캔 (HCI Inquiry)",
+        (EnUs, BtScanNearby) => "Scan Nearby Devices (HCI Inquiry)",
+
+        (ZhHk, BtScanning) => "HCI Inquiry 掃描中...",
+        (ZhCn, BtScanning) => "HCI Inquiry 扫描中...",
+        (JaJp, BtScanning) => "HCI スキャン中...",
+        (KoKr, BtScanning) => "HCI 스캔 중...",
+        (EnUs, BtScanning) => "HCI Inquiry Scanning...",
+
+        (ZhHk, BtRadioOffTitle) => "藍牙射頻已關閉",
+        (ZhCn, BtRadioOffTitle) => "蓝牙射频已关闭",
+        (JaJp, BtRadioOffTitle) => "Bluetooth オフ",
+        (KoKr, BtRadioOffTitle) => "Bluetooth 꺼짐",
+        (EnUs, BtRadioOffTitle) => "Bluetooth Radio Off",
+
+        (ZhHk, BtRadioOffSub) => "開啟上方藍牙開關以恢復 HCI 掃描及音訊／手把連線",
+        (ZhCn, BtRadioOffSub) => "开启上方蓝牙开关以恢复 HCI 扫描及音频／手柄连接",
+        (JaJp, BtRadioOffSub) => "上のスイッチをオンにして再接続します",
+        (KoKr, BtRadioOffSub) => "상단 스위치를 켜서 연결을 복원하세요",
+        (EnUs, BtRadioOffSub) => "Turn on Bluetooth above to scan and connect peripherals",
+
+        (ZhHk, BtNoDevicesTitle) => "尚未發現附近藍牙裝置",
+        (ZhCn, BtNoDevicesTitle) => "尚未发现附近蓝牙设备",
+        (JaJp, BtNoDevicesTitle) => "周辺デバイスが見つかりません",
+        (KoKr, BtNoDevicesTitle) => "발견된 주변 기기 없음",
+        (EnUs, BtNoDevicesTitle) => "No Nearby Bluetooth Devices Found",
+
+        (ZhHk, BtNoDevicesSub) => "請點擊上方「掃描附近藍牙裝置」發送 HCI Inquiry 廣播查詢",
+        (ZhCn, BtNoDevicesSub) => "请点击上方“扫描附近蓝牙设备”发送 HCI Inquiry 广播查询",
+        (JaJp, BtNoDevicesSub) => "上のスキャンボタンを押して HCI Inquiry を送信してください",
+        (KoKr, BtNoDevicesSub) => "위 스캔 버튼을 눌러 HCI Inquiry를 실행하세요",
+        (EnUs, BtNoDevicesSub) => "Click Scan Nearby Devices above to run HCI Inquiry",
+
+        (ZhHk, BtA2dpConnected) => "A2DP 音訊 · 已連線",
+        (ZhCn, BtA2dpConnected) => "A2DP 音频 · 已连接",
+        (JaJp, BtA2dpConnected) => "A2DP 音声 · 接続済",
+        (KoKr, BtA2dpConnected) => "A2DP 오디오 · 연결됨",
+        (EnUs, BtA2dpConnected) => "A2DP Audio · Connected",
+
+        (ZhHk, BtGamepadConnected) => "BT-HID 手把 · 已連線",
+        (ZhCn, BtGamepadConnected) => "BT-HID 手柄 · 已连接",
+        (JaJp, BtGamepadConnected) => "BT-HID パッド · 接続済",
+        (KoKr, BtGamepadConnected) => "BT-HID 패드 · 연결됨",
+        (EnUs, BtGamepadConnected) => "BT-HID Pad · Connected",
+
+        (ZhHk, BtHidConnected) => "BT-HID · 已連線",
+        (ZhCn, BtHidConnected) => "BT-HID · 已连接",
+        (JaJp, BtHidConnected) => "BT-HID · 接続済",
+        (KoKr, BtHidConnected) => "BT-HID · 연결됨",
+        (EnUs, BtHidConnected) => "BT-HID · Connected",
+
+        (ZhHk, BtPairNow) => "點擊配對",
+        (ZhCn, BtPairNow) => "点击配对",
+        (JaJp, BtPairNow) => "ペアリング",
+        (KoKr, BtPairNow) => "페어링",
+        (EnUs, BtPairNow) => "Click to Pair",
+
+        (ZhHk, NetAdminDisabledSub) => "底層網卡收發閘門已停用；開啟上方開關以恢復 DHCP 與連線",
+        (ZhCn, NetAdminDisabledSub) => "底层网卡收发闸门已停用；开启上方开关以恢复 DHCP 与连接",
+        (JaJp, NetAdminDisabledSub) => "NIC 送受信ゲート停止中。上のスイッチで再開します",
+        (KoKr, NetAdminDisabledSub) => "NIC 송수신 게이트가 비활성화되었습니다. 위 스위치로 복원하세요",
+        (EnUs, NetAdminDisabledSub) => "NIC TX/RX gate disabled; turn on switch above to resume",
+
+        (ZhHk, NetNoNicTitle) => "未偵測到網絡介面卡 (No NIC)",
+        (ZhCn, NetNoNicTitle) => "未检测到网络接口卡 (No NIC)",
+        (JaJp, NetNoNicTitle) => "ネットワークアダプタ未検出 (No NIC)",
+        (KoKr, NetNoNicTitle) => "네트워크 어댑터를 찾을 수 없음 (No NIC)",
+        (EnUs, NetNoNicTitle) => "No Network Interface Card Detected",
+
+        (ZhHk, NetNoNicSub) => "請掛載 VirtIO-Net / PCI 802.11 網卡，或啟用虛擬 802.11 測試射頻",
+        (ZhCn, NetNoNicSub) => "请挂载 VirtIO-Net / PCI 802.11 网卡，或启用虚拟 802.11 测试射频",
+        (JaJp, NetNoNicSub) => "VirtIO-Net / PCI 802.11 を接続するか仮想 802.11 を有効化してください",
+        (KoKr, NetNoNicSub) => "VirtIO-Net / PCI 802.11을 연결하거나 가상 802.11을 마운트하세요",
+        (EnUs, NetNoNicSub) => "Attach VirtIO-Net / PCI 802.11 hardware or mount wlan0-sim",
+
+        (ZhHk, WifiDhcpRenew) => "DHCP 重新取址 / 續租",
+        (ZhCn, WifiDhcpRenew) => "DHCP 重新取址 / 续租",
+        (JaJp, WifiDhcpRenew) => "DHCP リース更新",
+        (KoKr, WifiDhcpRenew) => "DHCP 임대 갱신",
+        (EnUs, WifiDhcpRenew) => "DHCP Acquire / Renew",
+
+        (ZhHk, WifiAttachSim) => "掛載虛擬 802.11 (wlan0-sim)",
+        (ZhCn, WifiAttachSim) => "挂载虚拟 802.11 (wlan0-sim)",
+        (JaJp, WifiAttachSim) => "仮想 802.11 を接続 (wlan0-sim)",
+        (KoKr, WifiAttachSim) => "가상 802.11 마운트 (wlan0-sim)",
+        (EnUs, WifiAttachSim) => "Attach Virtual 802.11 (wlan0-sim)",
+
+        (ZhHk, WifiDetachSim) => "卸載虛擬 802.11 (切回有線)",
+        (ZhCn, WifiDetachSim) => "卸载虚拟 802.11 (切回有线)",
+        (JaJp, WifiDetachSim) => "仮想 802.11 を切断",
+        (KoKr, WifiDetachSim) => "가상 802.11 분리",
+        (EnUs, WifiDetachSim) => "Detach Virtual 802.11",
+
+        (ZhHk, WifiRescan80211) => "重新掃描 802.11 信標",
+        (ZhCn, WifiRescan80211) => "重新扫描 802.11 信标",
+        (JaJp, WifiRescan80211) => "802.11 再スキャン",
+        (KoKr, WifiRescan80211) => "802.11 비콘 재스캔",
+        (EnUs, WifiRescan80211) => "Rescan 802.11 Beacons",
+
+        (ZhHk, WifiNo80211Title) => "有線橋接模式 (eth0 / virtio-net) · 未偵測到實體 802.11 射頻",
+        (ZhCn, WifiNo80211Title) => "有线桥接模式 (eth0 / virtio-net) · 未检测到实体 802.11 射频",
+        (JaJp, WifiNo80211Title) => "有線ブリッジ (eth0 / virtio-net) · 物理 802.11 未検出",
+        (KoKr, WifiNo80211Title) => "유선 브리지 (eth0 / virtio-net) · 물리 802.11 라디오 없음",
+        (EnUs, WifiNo80211Title) => "Wired Bridge Mode (eth0 / virtio-net) · No Physical 802.11 Radio",
+
+        (ZhHk, WifiNo80211Sub) => "現正以真實有線網卡傳輸；可掛載上方 wlan0-sim 測試 WPA3-SAE 與 KMS 封存",
+        (ZhCn, WifiNo80211Sub) => "现正以真实有线网卡传输；可挂载上方 wlan0-sim 测试 WPA3-SAE 与 KMS 封存",
+        (JaJp, WifiNo80211Sub) => "有線 NIC で通信中。上の wlan0-sim で WPA3-SAE + KMS を検証可能",
+        (KoKr, WifiNo80211Sub) => "유선 NIC로 통신 중이며, 위 wlan0-sim으로 WPA3-SAE 및 KMS 검증 가능",
+        (EnUs, WifiNo80211Sub) => "Routing via real wired NIC; mount wlan0-sim above to test WPA3-SAE + KMS",
+
+        (ZhHk, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 已連線",
+        (ZhCn, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 已连接",
+        (JaJp, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 接続済",
+        (KoKr, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · 연결됨",
+        (EnUs, WifiWpa3KmsConnected) => "WPA3-SAE · KMS · Connected",
+
+        (ZhHk, WifiWpa3KmsSaved) => "WPA3-SAE · KMS 已封存",
+        (ZhCn, WifiWpa3KmsSaved) => "WPA3-SAE · KMS 已封存",
+        (JaJp, WifiWpa3KmsSaved) => "WPA3-SAE · KMS 保存済",
+        (KoKr, WifiWpa3KmsSaved) => "WPA3-SAE · KMS 봉인됨",
+        (EnUs, WifiWpa3KmsSaved) => "WPA3-SAE · KMS Sealed",
+
+        (ZhHk, VpnDisconnectedTitle) => "VPN 隧道待機中 (wg0 未連線)",
+        (ZhCn, VpnDisconnectedTitle) => "VPN 隧道待命中 (wg0 未连接)",
+        (JaJp, VpnDisconnectedTitle) => "VPN トンネル待機中 (wg0 未接続)",
+        (KoKr, VpnDisconnectedTitle) => "VPN 터널 대기 중 (wg0 미연결)",
+        (EnUs, VpnDisconnectedTitle) => "VPN Tunnel Standby (wg0 Disconnected)",
+
+        (ZhHk, VpnDisconnectedSub) => "開啟「VPN 加密通道」啟動 WireGuard AEAD 握手，或開啟「斷線防洩漏」鎖定出站明文",
+        (ZhCn, VpnDisconnectedSub) => "开启“VPN 加密通道”启动 WireGuard AEAD 握手，或开启“断线防泄漏”锁定出站明文",
+        (JaJp, VpnDisconnectedSub) => "VPN トンネルをオンにして AEAD 接続するかキルスイッチで保護してください",
+        (KoKr, VpnDisconnectedSub) => "VPN 터널을 켜서 AEAD 핸드셰이크를 시작하거나 킬 스위치를 활성화하세요",
+        (EnUs, VpnDisconnectedSub) => "Enable VPN Tunnel for AEAD handshake or arm Kill-Switch to block plaintext",
+
+        (ZhHk, VpnKillSwitchActiveTitle) => "Kill-Switch 已鎖定出站明文流量 (Fail-Closed)",
+        (ZhCn, VpnKillSwitchActiveTitle) => "Kill-Switch 已锁定出站明文流量 (Fail-Closed)",
+        (JaJp, VpnKillSwitchActiveTitle) => "キルスイッチ作動中 · 平文送信を遮断 (Fail-Closed)",
+        (KoKr, VpnKillSwitchActiveTitle) => "킬 스위치 작동 중 · 평문 송신 차단 (Fail-Closed)",
+        (EnUs, VpnKillSwitchActiveTitle) => "Kill-Switch Active · Plaintext Egress Blocked (Fail-Closed)",
+
+        (ZhHk, VpnRekeyBtn) => "輪換會話金鑰 (Rekey)",
+        (ZhCn, VpnRekeyBtn) => "轮换会话密钥 (Rekey)",
+        (JaJp, VpnRekeyBtn) => "セッション鍵更新 (Rekey)",
+        (KoKr, VpnRekeyBtn) => "세션 키 교체 (Rekey)",
+        (EnUs, VpnRekeyBtn) => "Rotate Session Keys (Rekey)",
+
+        (ZhHk, VpnProbeBtn) => "測試出站防洩漏探測",
+        (ZhCn, VpnProbeBtn) => "测试出站防泄漏探测",
+        (JaJp, VpnProbeBtn) => "リーク遮断テスト",
+        (KoKr, VpnProbeBtn) => "유출 차단 프로브 테스트",
+        (EnUs, VpnProbeBtn) => "Run Egress Leak Probe",
+
+        (ZhHk, VpnDropTestBtn) => "模擬隧道意外斷線 (Drop Test)",
+        (ZhCn, VpnDropTestBtn) => "模拟隧道意外断线 (Drop Test)",
+        (JaJp, VpnDropTestBtn) => "回線切断テスト (Drop Test)",
+        (KoKr, VpnDropTestBtn) => "터널 끊김 시뮬레이션 (Drop Test)",
+        (EnUs, VpnDropTestBtn) => "Simulate Tunnel Drop",
+
+        (ZhHk, VpnResetStatsBtn) => "重設隧道與攔截計數",
+        (ZhCn, VpnResetStatsBtn) => "重设隧道与拦截计数",
+        (JaJp, VpnResetStatsBtn) => "統計カウンタをリセット",
+        (KoKr, VpnResetStatsBtn) => "통계 카운터 초기화",
+        (EnUs, VpnResetStatsBtn) => "Reset Tunnel Counters",
+
+        (ZhHk, PrintNoLanDeviceTitle) => "未偵測到區域網絡 IPP 打印機或 eSCL 掃描器",
+        (ZhCn, PrintNoLanDeviceTitle) => "未检测到局域网 IPP 打印机或 eSCL 扫描仪",
+        (JaJp, PrintNoLanDeviceTitle) => "LAN 上の IPP プリンタ / eSCL スキャナ未検出",
+        (KoKr, PrintNoLanDeviceTitle) => "LAN IPP 프린터 또는 eSCL 스캐너 미감지",
+        (EnUs, PrintNoLanDeviceTitle) => "No LAN IPP Printer or eSCL Scanner Detected",
+
+        (ZhHk, PrintNoLanDeviceSub) => "內建 PDF 佇列已就緒；可點擊「mDNS / IPP 探索」或掛載 ipp-sim0 驗證協定",
+        (ZhCn, PrintNoLanDeviceSub) => "内置 PDF 队列已就绪；可点击“mDNS / IPP 发现”或挂载 ipp-sim0 验证协议",
+        (JaJp, PrintNoLanDeviceSub) => "内蔵 PDF キュー有効。mDNS 検索または ipp-sim0 で検証可能",
+        (KoKr, PrintNoLanDeviceSub) => "내장 PDF 대기열 준비됨; mDNS 탐색 또는 ipp-sim0 마운트 가능",
+        (EnUs, PrintNoLanDeviceSub) => "Built-in PDF queue ready; run mDNS / IPP discovery or attach ipp-sim0",
+
+        (ZhHk, PrintDiscoverBtn) => "mDNS / IPP 探索",
+        (ZhCn, PrintDiscoverBtn) => "mDNS / IPP 发现",
+        (JaJp, PrintDiscoverBtn) => "mDNS / IPP 検索",
+        (KoKr, PrintDiscoverBtn) => "mDNS / IPP 탐색",
+        (EnUs, PrintDiscoverBtn) => "mDNS / IPP Discover",
+
+        (ZhHk, PrintTestPageBtn) => "列印測試頁",
+        (ZhCn, PrintTestPageBtn) => "打印测试页",
+        (JaJp, PrintTestPageBtn) => "テストページ印刷",
+        (KoKr, PrintTestPageBtn) => "테스트 페이지 인쇄",
+        (EnUs, PrintTestPageBtn) => "Print Test Page",
+
+        (ZhHk, PrintAttachSimBtn) => "掛載虛擬 ipp-sim0",
+        (ZhCn, PrintAttachSimBtn) => "挂载虚拟 ipp-sim0",
+        (JaJp, PrintAttachSimBtn) => "仮想 ipp-sim0 接続",
+        (KoKr, PrintAttachSimBtn) => "가상 ipp-sim0 마운트",
+        (EnUs, PrintAttachSimBtn) => "Attach ipp-sim0",
+
+        (ZhHk, PrintDetachSimBtn) => "卸載虛擬 ipp-sim0",
+        (ZhCn, PrintDetachSimBtn) => "卸载虚拟 ipp-sim0",
+        (JaJp, PrintDetachSimBtn) => "仮想 ipp-sim0 切断",
+        (KoKr, PrintDetachSimBtn) => "가상 ipp-sim0 분리",
+        (EnUs, PrintDetachSimBtn) => "Detach ipp-sim0",
+
+        (ZhHk, PrintScanNowBtn) => "eSCL 立即掃描",
+        (ZhCn, PrintScanNowBtn) => "eSCL 立即扫描",
+        (JaJp, PrintScanNowBtn) => "eSCL スキャン実行",
+        (KoKr, PrintScanNowBtn) => "eSCL 즉시 스캔",
+        (EnUs, PrintScanNowBtn) => "eSCL Scan Now",
+
+        (ZhHk, InetDefaultBannerTitle) => "KMS AEAD 憑證封存就緒  |  HTTPS WebDAV / CalDAV / CardDAV",
+        (ZhCn, InetDefaultBannerTitle) => "KMS AEAD 凭证封存就绪  |  HTTPS WebDAV / CalDAV / CardDAV",
+        (JaJp, InetDefaultBannerTitle) => "KMS AEAD 認証庫準備完了  |  HTTPS WebDAV / CalDAV / CardDAV",
+        (KoKr, InetDefaultBannerTitle) => "KMS AEAD 자격 증명 금고 준비됨  |  HTTPS WebDAV / CalDAV",
+        (EnUs, InetDefaultBannerTitle) => "KMS AEAD Credential Vault Ready  |  HTTPS WebDAV / CalDAV / CardDAV",
+
+        (ZhHk, InetDefaultBannerSub) => "點擊「立即同步」經 HTTPS PROPFIND 寫入 CoW VFS，或掛載 dav-sim0 測試",
+        (ZhCn, InetDefaultBannerSub) => "点击“立即同步”经 HTTPS PROPFIND 写入 CoW VFS，或挂载 dav-sim0 测试",
+        (JaJp, InetDefaultBannerSub) => "「今すぐ同期」で CoW VFS に保存、または dav-sim0 で検証できます",
+        (KoKr, InetDefaultBannerSub) => "지금 동기화로 CoW VFS에 저장하거나 dav-sim0을 마운트하세요",
+        (EnUs, InetDefaultBannerSub) => "Click Sync Now for HTTPS PROPFIND to CoW VFS, or attach dav-sim0",
+
+        (ZhHk, InetSyncNowBtn) => "立即同步 (DAV -> VFS)",
+        (ZhCn, InetSyncNowBtn) => "立即同步 (DAV -> VFS)",
+        (JaJp, InetSyncNowBtn) => "今すぐ同期 (DAV)",
+        (KoKr, InetSyncNowBtn) => "지금 동기화 (DAV)",
+        (EnUs, InetSyncNowBtn) => "Sync Now (DAV -> VFS)",
+
+        (ZhHk, InetRotateKmsBtn) => "輪換 KMS 憑證",
+        (ZhCn, InetRotateKmsBtn) => "轮换 KMS 凭证",
+        (JaJp, InetRotateKmsBtn) => "KMS 鍵ローテート",
+        (KoKr, InetRotateKmsBtn) => "KMS 토큰 교체",
+        (EnUs, InetRotateKmsBtn) => "Rotate KMS Tokens",
+
+        (ZhHk, InetAttachSimBtn) => "掛載虛擬 dav-sim0",
+        (ZhCn, InetAttachSimBtn) => "挂载虚拟 dav-sim0",
+        (JaJp, InetAttachSimBtn) => "仮想 dav-sim0 接続",
+        (KoKr, InetAttachSimBtn) => "가상 dav-sim0 마운트",
+        (EnUs, InetAttachSimBtn) => "Attach dav-sim0",
+
+        (ZhHk, InetDetachSimBtn) => "卸載虛擬 dav-sim0",
+        (ZhCn, InetDetachSimBtn) => "卸载虚拟 dav-sim0",
+        (JaJp, InetDetachSimBtn) => "仮想 dav-sim0 切断",
+        (KoKr, InetDetachSimBtn) => "가상 dav-sim0 분리",
+        (EnUs, InetDetachSimBtn) => "Detach dav-sim0",
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AudioDeviceKind {
+    NoneDetected,
+    VirtioSoundPci,
+    IntelHda,
+    BluetoothA2dp,
+    DisplayPortAudio,
+    PcSpeakerBeep,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioOutputDeviceInfo {
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub connected: bool,
+}
+
+impl Default for AudioOutputDeviceInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: AudioDeviceKind::NoneDetected,
+            connected: false,
+        }
+    }
+}
+
+pub const MAX_AUDIO_OUTPUT_DEVICES: usize = 4;
+
+const VOLUME_PCT_STRS: [&str; 101] = [
+    "0%", "1%", "2%", "3%", "4%", "5%", "6%", "7%", "8%", "9%",
+    "10%", "11%", "12%", "13%", "14%", "15%", "16%", "17%", "18%", "19%",
+    "20%", "21%", "22%", "23%", "24%", "25%", "26%", "27%", "28%", "29%",
+    "30%", "31%", "32%", "33%", "34%", "35%", "36%", "37%", "38%", "39%",
+    "40%", "41%", "42%", "43%", "44%", "45%", "46%", "47%", "48%", "49%",
+    "50%", "51%", "52%", "53%", "54%", "55%", "56%", "57%", "58%", "59%",
+    "60%", "61%", "62%", "63%", "64%", "65%", "66%", "67%", "68%", "69%",
+    "70%", "71%", "72%", "73%", "74%", "75%", "76%", "77%", "78%", "79%",
+    "80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%",
+    "90%", "91%", "92%", "93%", "94%", "95%", "96%", "97%", "98%", "99%",
+    "100%",
+];
+
+
+pub const MAX_GAMEPAD_DEVICES: usize = 4;
+
+pub const RAW_GP_BTN_SOUTH: u16 = 1 << 0;
+pub const RAW_GP_BTN_EAST: u16 = 1 << 1;
+pub const RAW_GP_BTN_WEST: u16 = 1 << 2;
+pub const RAW_GP_BTN_NORTH: u16 = 1 << 3;
+pub const RAW_GP_BTN_LB: u16 = 1 << 4;
+pub const RAW_GP_BTN_RB: u16 = 1 << 5;
+pub const RAW_GP_BTN_SELECT: u16 = 1 << 6;
+pub const RAW_GP_BTN_START: u16 = 1 << 7;
+pub const RAW_GP_BTN_GUIDE: u16 = 1 << 8;
+pub const RAW_GP_BTN_L3: u16 = 1 << 9;
+pub const RAW_GP_BTN_R3: u16 = 1 << 10;
+
+pub const LOG_GP_CONFIRM: u16 = 1 << 0;
+pub const LOG_GP_BACK: u16 = 1 << 1;
+pub const LOG_GP_ACTION_X: u16 = 1 << 2;
+pub const LOG_GP_ACTION_Y: u16 = 1 << 3;
+pub const LOG_GP_LB: u16 = 1 << 4;
+pub const LOG_GP_RB: u16 = 1 << 5;
+pub const LOG_GP_SELECT: u16 = 1 << 6;
+pub const LOG_GP_START: u16 = 1 << 7;
+pub const LOG_GP_GUIDE: u16 = 1 << 8;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GamepadTransportKind {
+    VirtioHid = 0,
+    UsbHid = 1,
+    BluetoothHid = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadDeviceSnapshot {
+    pub name: String,
+    pub transport: GamepadTransportKind,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub lx_permille: i16,
+    pub ly_permille: i16,
+    pub rx_permille: i16,
+    pub ry_permille: i16,
+    pub lt_permille: u16,
+    pub rt_permille: u16,
+    pub hat_x: i8,
+    pub hat_y: i8,
+    pub raw_buttons: u16,
+    pub rumble_capable: bool,
+}
+
+impl Default for GamepadDeviceSnapshot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: GamepadTransportKind::VirtioHid,
+            vendor_id: 0,
+            product_id: 0,
+            lx_permille: 0,
+            ly_permille: 0,
+            rx_permille: 0,
+            ry_permille: 0,
+            lt_permille: 0,
+            rt_permille: 0,
+            hat_x: 0,
+            hat_y: 0,
+            raw_buttons: 0,
+            rumble_capable: false,
+        }
+    }
+}
+
+pub const MAX_BT_DEVICES: usize = 6;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BtProfileKind {
+    Generic = 0,
+    AudioSinkA2dp = 1,
+    HidGamepad = 2,
+    HidPeripheral = 3,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BtPeripheralSnapshot {
+    pub name: String,
+    pub bd_addr_str: String,
+    pub profile: BtProfileKind,
+    pub rssi_dbm: i8,
+    pub paired: bool,
+    pub connected: bool,
+}
+
+impl Default for BtPeripheralSnapshot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            bd_addr_str: String::new(),
+            profile: BtProfileKind::Generic,
+            rssi_dbm: -60,
+            paired: false,
+            connected: false,
+        }
+    }
+}
+
+pub const MAX_WIFI_BSS: usize = 6;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WifiSecurityKind {
+    Open = 0,
+    Wpa2Psk = 1,
+    Wpa3Sae = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WifiBssSnapshot {
+    pub ssid: String,
+    pub bssid_str: String,
+    pub channel: u8,
+    pub rssi_dbm: i8,
+    pub security: WifiSecurityKind,
+    pub kms_sealed: bool,
+    pub connected: bool,
+}
+
+impl Default for WifiBssSnapshot {
+    fn default() -> Self {
+        Self {
+            ssid: String::new(),
+            bssid_str: String::new(),
+            channel: 0,
+            rssi_dbm: -70,
+            security: WifiSecurityKind::Wpa3Sae,
+            kms_sealed: false,
+            connected: false,
+        }
+    }
+}
+
+pub const MAX_INET_ACCOUNTS: usize = 4;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InetAccountProtoKind {
+    WebDav = 0,
+    MailHttps = 1,
+    CalCardDav = 2,
+    OAuthWebDav = 3,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InetAccountSnapshot {
+    pub label: String,
+    pub proto: InetAccountProtoKind,
+    pub enabled: bool,
+    pub kms_sealed: bool,
+    pub synced_items: u32,
+    pub last_sync_ok: bool,
+}
+
+impl Default for InetAccountSnapshot {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            proto: InetAccountProtoKind::WebDav,
+            enabled: false,
+            kms_sealed: false,
+            synced_items: 0,
+            last_sync_ok: false,
+        }
+    }
+}
+
+pub const MAX_PRINT_QUEUES: usize = 4;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PrintQueueProtoKind {
+    BuiltInPdf = 0,
+    IppEverywhere = 1,
+    RawTcp9100 = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintQueueSnapshot {
+    pub name: String,
+    pub uri_label: String,
+    pub proto: PrintQueueProtoKind,
+    pub online: bool,
+}
+
+impl Default for PrintQueueSnapshot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            uri_label: String::new(),
+            proto: PrintQueueProtoKind::BuiltInPdf,
+            online: true,
+        }
     }
 }
 
@@ -1811,6 +2453,50 @@ pub enum SettingsMutation {
     TogglePppModemReady,
     TriggerPppDialOrHangup,
     TriggerIrdaScan,
+    SetAudioVolumePercent(u8),
+    PlayAudioTestTone,
+    TriggerGamepadRumble,
+    BluetoothSetPower(bool),
+    BluetoothSetDiscoverable(bool),
+    BluetoothStartInquiry,
+    BluetoothToggleDevice(u8),
+    BluetoothAttachVirtualHci,
+    BluetoothDetachVirtualHci,
+    NetworkSetEnabled(bool),
+    NetworkSetAutoJoin(bool),
+    NetworkDhcpRenew,
+    WifiAttachVirtual80211,
+    WifiDetachVirtual80211,
+    WifiScan80211,
+    WifiSelectBss(u8),
+    NetworkSetIpv6(bool),
+    NetworkSetHttpProxy(bool),
+    NetworkSetDnsProfile(u8),
+    VpnSetConnected(bool),
+    VpnSetKillSwitch(bool),
+    VpnSetSplitTunnel(bool),
+    VpnSelectProfile(u8),
+    VpnRekeyOrProbe,
+    VpnDropOrReset,
+    PrintSetDuplex(bool),
+    PrintSetGrayscale(bool),
+    PrintSetMdns(bool),
+    PrintSelectQueue(u8),
+    PrintDiscoverNow,
+    PrintTestPage,
+    PrintAttachSim,
+    PrintDetachSim,
+    ScannerSetDpi(u8),
+    ScannerTriggerEsclScan,
+    InetSetPushSync(bool),
+    InetSetSyncMail(bool),
+    InetSetSyncCalendar(bool),
+    InetSetSyncContacts(bool),
+    InetToggleAccount(u8),
+    InetSyncNow,
+    InetRotateKmsTokens,
+    InetAttachDavSim,
+    InetDetachDavSim,
 }
 
 pub struct SettingsRenderCtx<'a> {
@@ -1842,9 +2528,28 @@ pub struct SettingsHubState {
     pub wifi_enabled: bool,
     pub wifi_auto_join: bool,
     pub wifi_selected_ssid: usize,
+    pub net_nic_present: bool,
+    pub net_link_up: bool,
+    pub wifi_80211_present: bool,
+    pub wifi_is_virtual_80211: bool,
+    pub wifi_banner_title: String,
+    pub wifi_banner_sub: String,
+    pub wifi_dhcp_badge_cache: String,
+    pub net_active_dns_badge: String,
+    pub wifi_bss_list: [WifiBssSnapshot; MAX_WIFI_BSS],
+    pub wifi_bss_count: usize,
+    wifi_bss_row_cache: [String; MAX_WIFI_BSS],
     pub bt_enabled: bool,
     pub bt_discoverable: bool,
     pub bt_connected_mask: u8,
+    pub bt_adapter_present: bool,
+    pub bt_is_virtual_hci: bool,
+    pub bt_scanning: bool,
+    pub bt_adapter_title: String,
+    pub bt_adapter_sub: String,
+    pub bt_devices: [BtPeripheralSnapshot; MAX_BT_DEVICES],
+    pub bt_device_count: usize,
+    bt_row_label_cache: [String; MAX_BT_DEVICES],
     pub cellular_enabled: bool,
     pub cellular_roaming: bool,
     pub cellular_low_data: bool,
@@ -1865,6 +2570,11 @@ pub struct SettingsHubState {
     pub vpn_kill_switch: bool,
     pub vpn_split_tunnel: bool,
     pub vpn_profile_idx: usize,
+    pub vpn_banner_title: String,
+    pub vpn_banner_sub: String,
+    pub vpn_action0_badge: String,
+    pub vpn_action1_badge: String,
+    pub vpn_kill_switch_blocked: u64,
 
     // Group 2: Desktop / MenuBar / Displays
     pub desktop_show_system_icons: bool,
@@ -1893,7 +2603,10 @@ pub struct SettingsHubState {
     pub notif_sound_enabled: bool,
     pub notif_app_badges: bool,
     pub notif_app_mask: u8,
-    pub sound_volume_idx: usize, // 0..5 -> 0, 25, 50, 75, 100%
+    pub sound_volume_idx: usize, // 0..4 -> 0, 25, 50, 75, 100% (向後相容)
+    pub sound_volume_pct: u8,   // 0..=100 連續滑桿百分比
+    pub audio_output_devices: [AudioOutputDeviceInfo; MAX_AUDIO_OUTPUT_DEVICES],
+    pub audio_output_count: usize,
     pub sound_muted: bool,
     pub mic_muted: bool,
     pub sound_output_idx: usize,
@@ -1925,6 +2638,16 @@ pub struct SettingsHubState {
     pub inet_sync_calendar: bool,
     pub inet_sync_contacts: bool,
     pub inet_sync_mail: bool,
+    pub inet_dav_sim_attached: bool,
+    pub inet_kms_vault_locked: bool,
+    pub inet_kms_key_epoch: u32,
+    pub inet_vfs_files_written: u32,
+    pub inet_banner_title: String,
+    pub inet_banner_sub: String,
+    pub inet_sync_badge: String,
+    pub inet_kms_badge: String,
+    pub inet_accounts: [InetAccountSnapshot; MAX_INET_ACCOUNTS],
+    inet_account_badge_cache: [String; MAX_INET_ACCOUNTS],
     pub pay_enabled: bool,
     pub pay_double_press_shortcut: bool,
     pub pay_require_biometric: bool,
@@ -1953,11 +2676,28 @@ pub struct SettingsHubState {
     pub gamepad_deadzone_idx: usize,
     pub gamepad_rumble: bool,
     pub gamepad_desktop_navigation: bool,
+    pub gamepads: [GamepadDeviceSnapshot; MAX_GAMEPAD_DEVICES],
+    pub gamepad_count: usize,
+    pub gamepad_active_idx: usize,
+    pub gamepad_rumble_test_count: u32,
+    gamepad_banner_cache: String,
+    gamepad_telemetry_cache: String,
     pub printer_default_idx: usize,
     pub print_duplex: bool,
     pub print_grayscale: bool,
     pub print_mdns_discovery: bool,
     pub scanner_dpi_idx: usize,
+    pub print_has_network_device: bool,
+    pub print_sim_attached: bool,
+    pub print_scanner_available: bool,
+    pub print_banner_title: String,
+    pub print_banner_sub: String,
+    pub print_discover_badge: String,
+    pub print_job_badge: String,
+    pub scanner_status_badge: String,
+    pub print_queues: [PrintQueueSnapshot; MAX_PRINT_QUEUES],
+    pub print_queue_count: usize,
+    print_queue_row_cache: [String; MAX_PRINT_QUEUES],
 }
 
 impl Default for SettingsHubState {
@@ -1971,9 +2711,56 @@ impl Default for SettingsHubState {
             wifi_enabled: true,
             wifi_auto_join: true,
             wifi_selected_ssid: 0,
+            net_nic_present: false,
+            net_link_up: false,
+            wifi_80211_present: false,
+            wifi_is_virtual_80211: false,
+            wifi_banner_title: String::new(),
+            wifi_banner_sub: String::new(),
+            wifi_dhcp_badge_cache: String::new(),
+            net_active_dns_badge: String::new(),
+            wifi_bss_list: [
+                WifiBssSnapshot::default(),
+                WifiBssSnapshot::default(),
+                WifiBssSnapshot::default(),
+                WifiBssSnapshot::default(),
+                WifiBssSnapshot::default(),
+                WifiBssSnapshot::default(),
+            ],
+            wifi_bss_count: 0,
+            wifi_bss_row_cache: [
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
             bt_enabled: true,
-            bt_discoverable: true,
-            bt_connected_mask: 0b011,
+            bt_discoverable: false,
+            bt_connected_mask: 0,
+            bt_adapter_present: false,
+            bt_is_virtual_hci: false,
+            bt_scanning: false,
+            bt_adapter_title: String::new(),
+            bt_adapter_sub: String::new(),
+            bt_devices: [
+                BtPeripheralSnapshot::default(),
+                BtPeripheralSnapshot::default(),
+                BtPeripheralSnapshot::default(),
+                BtPeripheralSnapshot::default(),
+                BtPeripheralSnapshot::default(),
+                BtPeripheralSnapshot::default(),
+            ],
+            bt_device_count: 0,
+            bt_row_label_cache: [
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
             cellular_enabled: true,
             cellular_roaming: false,
             cellular_low_data: false,
@@ -1991,9 +2778,14 @@ impl Default for SettingsHubState {
             irda_status_line1: String::from("IrDA SIR 115.2k: Listening (IrLAP/TinyTP/OBEX)"),
             irda_status_line2: String::from("No peer cached  |  Click [IrDA Scan] or 'irda-scan'"),
             vpn_connected: false,
-            vpn_kill_switch: true,
+            vpn_kill_switch: false,
             vpn_split_tunnel: false,
             vpn_profile_idx: 0,
+            vpn_banner_title: String::new(),
+            vpn_banner_sub: String::new(),
+            vpn_action0_badge: String::new(),
+            vpn_action1_badge: String::new(),
+            vpn_kill_switch_blocked: 0,
 
             desktop_show_system_icons: true,
             desktop_show_widgets: true,
@@ -2021,6 +2813,14 @@ impl Default for SettingsHubState {
             notif_app_badges: true,
             notif_app_mask: 0b1111,
             sound_volume_idx: 3, // 75%
+            sound_volume_pct: 75,
+            audio_output_devices: [
+                AudioOutputDeviceInfo::default(),
+                AudioOutputDeviceInfo::default(),
+                AudioOutputDeviceInfo::default(),
+                AudioOutputDeviceInfo::default(),
+            ],
+            audio_output_count: 0,
             sound_muted: false,
             mic_muted: false,
             sound_output_idx: 0,
@@ -2058,6 +2858,54 @@ impl Default for SettingsHubState {
             inet_sync_calendar: true,
             inet_sync_contacts: true,
             inet_sync_mail: true,
+            inet_dav_sim_attached: false,
+            inet_kms_vault_locked: false,
+            inet_kms_key_epoch: 1,
+            inet_vfs_files_written: 0,
+            inet_banner_title: String::new(),
+            inet_banner_sub: String::new(),
+            inet_sync_badge: String::from("Sync:0"),
+            inet_kms_badge: String::from("KMS v1"),
+            inet_accounts: [
+                InetAccountSnapshot {
+                    label: String::from(INET_ACCOUNTS[0]),
+                    proto: InetAccountProtoKind::WebDav,
+                    enabled: true,
+                    kms_sealed: true,
+                    synced_items: 0,
+                    last_sync_ok: false,
+                },
+                InetAccountSnapshot {
+                    label: String::from(INET_ACCOUNTS[1]),
+                    proto: InetAccountProtoKind::MailHttps,
+                    enabled: false,
+                    kms_sealed: true,
+                    synced_items: 0,
+                    last_sync_ok: false,
+                },
+                InetAccountSnapshot {
+                    label: String::from(INET_ACCOUNTS[2]),
+                    proto: InetAccountProtoKind::CalCardDav,
+                    enabled: true,
+                    kms_sealed: true,
+                    synced_items: 0,
+                    last_sync_ok: false,
+                },
+                InetAccountSnapshot {
+                    label: String::from(INET_ACCOUNTS[3]),
+                    proto: InetAccountProtoKind::OAuthWebDav,
+                    enabled: false,
+                    kms_sealed: true,
+                    synced_items: 0,
+                    last_sync_ok: false,
+                },
+            ],
+            inet_account_badge_cache: [
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
             pay_enabled: true,
             pay_double_press_shortcut: true,
             pay_require_biometric: true,
@@ -2085,11 +2933,48 @@ impl Default for SettingsHubState {
             gamepad_deadzone_idx: 1,
             gamepad_rumble: true,
             gamepad_desktop_navigation: false,
+            gamepads: [
+                GamepadDeviceSnapshot::default(),
+                GamepadDeviceSnapshot::default(),
+                GamepadDeviceSnapshot::default(),
+                GamepadDeviceSnapshot::default(),
+            ],
+            gamepad_count: 0,
+            gamepad_active_idx: 0,
+            gamepad_rumble_test_count: 0,
+            gamepad_banner_cache: String::new(),
+            gamepad_telemetry_cache: String::new(),
             printer_default_idx: 0,
             print_duplex: true,
             print_grayscale: false,
             print_mdns_discovery: true,
             scanner_dpi_idx: 1,
+            print_has_network_device: false,
+            print_sim_attached: false,
+            print_scanner_available: false,
+            print_banner_title: String::new(),
+            print_banner_sub: String::new(),
+            print_discover_badge: String::from("UDP:0"),
+            print_job_badge: String::from("Jobs:0"),
+            scanner_status_badge: String::from("Offline"),
+            print_queues: [
+                PrintQueueSnapshot {
+                    name: String::from("Save as PDF (Built-in Queue)"),
+                    uri_label: String::from("local://pdf-spool"),
+                    proto: PrintQueueProtoKind::BuiltInPdf,
+                    online: true,
+                },
+                PrintQueueSnapshot::default(),
+                PrintQueueSnapshot::default(),
+                PrintQueueSnapshot::default(),
+            ],
+            print_queue_count: 1,
+            print_queue_row_cache: [
+                String::from("Save as PDF (Built-in Queue)  [local://pdf-spool]"),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
         };
         st.refresh_screen_time_cache();
         st
@@ -2264,11 +3149,9 @@ impl SettingsHubState {
             | ((a11y.invert_colors as u8) << 5)
             | ((a11y.reduce_motion as u8) << 6)
             | ((a11y.reduce_transparency as u8) << 7);
-        b[15] = (a11y.voiceover_enabled as u8)
-            | ((a11y.assistive_touch_enabled as u8) << 1)
-            | (((a11y.color_filter as u8).min(4) & 0x07) << 2)
-            | ((zoom_bucket & 0x03) << 5)
-            | ((a11y.sticky_keys_enabled as u8) << 7);
+        b[15] = (self.sound_volume_pct.min(100) & 0x7F)
+            | (((self.sound_output_idx.min(3) as u8) & 0x01) << 7);
+        let _ = zoom_bucket;
         b
     }
 
@@ -2391,21 +3274,477 @@ impl SettingsHubState {
         a11y.reduce_motion = (b[14] & (1 << 6)) != 0;
         a11y.reduce_transparency = (b[14] & (1 << 7)) != 0;
 
-        a11y.voiceover_enabled = (b[15] & 1) != 0;
-        a11y.assistive_touch_enabled = (b[15] & (1 << 1)) != 0;
-        a11y.color_filter = ColorFilterMode::ALL
-            .get(((b[15] >> 2) & 0x07) as usize)
-            .copied()
-            .unwrap_or(ColorFilterMode::None);
-        let zp = match (b[15] >> 5) & 0x03 {
-            1 => 1250,
-            2 => 1500,
-            3 => 2000,
-            _ => 1000,
-        };
-        a11y.set_zoom_permille(zp);
-        a11y.sticky_keys_enabled = (b[15] & (1 << 7)) != 0;
+        let restored_pct = (b[15] & 0x7F).min(100);
+        self.set_sound_volume_pct(restored_pct);
+        self.sound_output_idx = ((b[15] >> 7) & 0x01) as usize;
         true
+    }
+
+    #[inline]
+    pub fn sound_volume_slider_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        let btn_w = 96u32.min(cw / 4).max(64);
+        Rect::new(cx, y0, cw.saturating_sub(btn_w + 10), 36)
+    }
+
+    #[inline]
+    pub fn sound_test_tone_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        let btn_w = 96u32.min(cw / 4).max(64);
+        Rect::new(cx + cw.saturating_sub(btn_w), y0, btn_w, 36)
+    }
+
+    pub fn set_sound_volume_pct(&mut self, pct: u8) {
+        let clamped = pct.min(100);
+        self.sound_volume_pct = clamped;
+        self.sound_volume_idx = match clamped {
+            0 => 0,
+            1..=37 => 1,
+            38..=62 => 2,
+            63..=87 => 3,
+            _ => 4,
+        };
+        self.sound_muted = clamped == 0;
+    }
+
+    pub fn volume_pct_from_slider_x(slider: Rect, x: i32) -> u8 {
+        if slider.w <= 20 {
+            return 0;
+        }
+        let track_x = (slider.x + 12) as i32;
+        let track_w = (slider.w - 24) as i32;
+        let rel = (x - track_x).clamp(0, track_w);
+        (((rel as u32) * 100 + (track_w as u32) / 2) / (track_w as u32)).min(100) as u8
+    }
+
+    pub fn set_audio_output_devices(
+        &mut self,
+        devices: &[AudioOutputDeviceInfo],
+    ) {
+        self.audio_output_devices = [
+            AudioOutputDeviceInfo::default(),
+            AudioOutputDeviceInfo::default(),
+            AudioOutputDeviceInfo::default(),
+            AudioOutputDeviceInfo::default(),
+        ];
+        let n = devices.len().min(MAX_AUDIO_OUTPUT_DEVICES);
+        for i in 0..n {
+            self.audio_output_devices[i] = devices[i].clone();
+        }
+        self.audio_output_count = n;
+        if n == 0 {
+            self.sound_output_idx = 0;
+        } else if self.sound_output_idx >= n {
+            self.sound_output_idx = 0;
+        }
+    }
+
+    pub fn active_audio_output_device(&self) -> Option<&AudioOutputDeviceInfo> {
+        if self.audio_output_count == 0 {
+            return None;
+        }
+        let idx = self.sound_output_idx.min(self.audio_output_count - 1);
+        Some(&self.audio_output_devices[idx])
+    }
+
+    #[inline]
+    pub const fn active_deadzone_permille(&self) -> i16 {
+        match self.gamepad_deadzone_idx {
+            0 => 50,
+            1 => 100,
+            _ => 180,
+        }
+    }
+
+    #[inline]
+    pub fn apply_axis_deadzone(raw_permille: i16, dz_permille: i16) -> i16 {
+        let dz = dz_permille.clamp(0, 900) as i32;
+        let v = (raw_permille as i32).clamp(-1000, 1000);
+        let av = v.abs();
+        if av <= dz {
+            0
+        } else {
+            let scaled = ((av - dz) * 1000) / (1000 - dz);
+            (v.signum() * scaled).clamp(-1000, 1000) as i16
+        }
+    }
+
+    /// 依當前控制器按鍵佈局（Xbox ABXY / PlayStation / Nintendo BAYX）轉換實體鍵位為邏輯動作鍵位
+    #[inline]
+    pub const fn map_logical_gamepad_buttons(&self, raw_buttons: u16) -> u16 {
+        let south = (raw_buttons & RAW_GP_BTN_SOUTH) != 0;
+        let east = (raw_buttons & RAW_GP_BTN_EAST) != 0;
+        let west = (raw_buttons & RAW_GP_BTN_WEST) != 0;
+        let north = (raw_buttons & RAW_GP_BTN_NORTH) != 0;
+
+        let (confirm, back, act_x, act_y) = if self.gamepad_layout_idx == 2 {
+            // Nintendo (BAYX)：右側為 A(確認)、下方為 B(返回)、上方為 X、左側為 Y
+            (east, south, north, west)
+        } else {
+            // Xbox (ABXY) / PlayStation (X/O)：下方為確認、右側為返回
+            (south, east, west, north)
+        };
+
+        let mut out = raw_buttons & !(RAW_GP_BTN_SOUTH | RAW_GP_BTN_EAST | RAW_GP_BTN_WEST | RAW_GP_BTN_NORTH);
+        if confirm {
+            out |= LOG_GP_CONFIRM;
+        }
+        if back {
+            out |= LOG_GP_BACK;
+        }
+        if act_x {
+            out |= LOG_GP_ACTION_X;
+        }
+        if act_y {
+            out |= LOG_GP_ACTION_Y;
+        }
+        out
+    }
+
+    pub fn active_gamepad(&self) -> Option<&GamepadDeviceSnapshot> {
+        if self.gamepad_count == 0 {
+            return None;
+        }
+        Some(&self.gamepads[self.gamepad_active_idx.min(self.gamepad_count - 1)])
+    }
+
+    pub fn filtered_active_gamepad_axes(&self) -> Option<(i16, i16, i16, i16)> {
+        let gp = self.active_gamepad()?;
+        let dz = self.active_deadzone_permille();
+        Some((
+            Self::apply_axis_deadzone(gp.lx_permille, dz),
+            Self::apply_axis_deadzone(gp.ly_permille, dz),
+            Self::apply_axis_deadzone(gp.rx_permille, dz),
+            Self::apply_axis_deadzone(gp.ry_permille, dz),
+        ))
+    }
+
+    pub fn refresh_gamepad_telemetry_cache(&mut self) {
+        let Some(idx) = (if self.gamepad_count > 0 {
+            Some(self.gamepad_active_idx.min(self.gamepad_count - 1))
+        } else {
+            None
+        }) else {
+            self.gamepad_banner_cache.clear();
+            self.gamepad_telemetry_cache.clear();
+            return;
+        };
+        let dz = self.active_deadzone_permille();
+        let gp = &self.gamepads[idx];
+        let bus_lbl = match gp.transport {
+            GamepadTransportKind::VirtioHid => "VirtIO-HID",
+            GamepadTransportKind::UsbHid => "USB-HID",
+            GamepadTransportKind::BluetoothHid => "BT-HID",
+        };
+        let banner = if gp.vendor_id != 0 || gp.product_id != 0 {
+            format!(
+                "{}  |  {} ({:04X}:{:04X})  [{}/{}]",
+                gp.name,
+                bus_lbl,
+                gp.vendor_id,
+                gp.product_id,
+                idx + 1,
+                self.gamepad_count
+            )
+        } else {
+            format!("{}  |  {}  [{}/{}]", gp.name, bus_lbl, idx + 1, self.gamepad_count)
+        };
+        let lx = Self::apply_axis_deadzone(gp.lx_permille, dz) / 10;
+        let ly = Self::apply_axis_deadzone(gp.ly_permille, dz) / 10;
+        let rx = Self::apply_axis_deadzone(gp.rx_permille, dz) / 10;
+        let ry = Self::apply_axis_deadzone(gp.ry_permille, dz) / 10;
+        let lt = gp.lt_permille / 10;
+        let rt = gp.rt_permille / 10;
+        let log_btns = self.map_logical_gamepad_buttons(gp.raw_buttons);
+        let (ok_lbl, back_lbl, x_lbl, y_lbl) = match self.gamepad_layout_idx {
+            1 => ("X:OK", "O:Back", "[]", "^"),
+            2 => ("A(E):OK", "B(S):Back", "X(N)", "Y(W)"),
+            _ => ("A:OK", "B:Back", "X", "Y"),
+        };
+        let mut btn_str = String::new();
+        for (bit, tag) in [
+            (LOG_GP_CONFIRM, ok_lbl),
+            (LOG_GP_BACK, back_lbl),
+            (LOG_GP_ACTION_X, x_lbl),
+            (LOG_GP_ACTION_Y, y_lbl),
+            (LOG_GP_LB, "LB"),
+            (LOG_GP_RB, "RB"),
+            (LOG_GP_SELECT, "SEL"),
+            (LOG_GP_START, "START"),
+            (LOG_GP_GUIDE, "HOME"),
+        ] {
+            if (log_btns & bit) != 0 {
+                if !btn_str.is_empty() {
+                    btn_str.push(' ');
+                }
+                btn_str.push_str(tag);
+            }
+        }
+        if btn_str.is_empty() {
+            btn_str.push('-');
+        }
+        let telem = format!(
+            "LS({:+3}%,{:+3}%) RS({:+3}%,{:+3}%) LT:{}% RT:{}% BTN:[{}]",
+            lx, ly, rx, ry, lt, rt, btn_str
+        );
+        self.gamepad_banner_cache = banner;
+        self.gamepad_telemetry_cache = telem;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_inet_accounts_snapshot(
+        &mut self,
+        push_sync: bool,
+        sync_mail: bool,
+        sync_calendar: bool,
+        sync_contacts: bool,
+        account_mask: u8,
+        dav_sim_attached: bool,
+        kms_vault_locked: bool,
+        kms_key_epoch: u32,
+        vfs_files_written: u32,
+        banner_title: &str,
+        banner_sub: &str,
+        sync_badge: &str,
+        kms_badge: &str,
+        accounts: &[InetAccountSnapshot],
+    ) {
+        self.inet_push_sync = push_sync;
+        self.inet_sync_mail = sync_mail;
+        self.inet_sync_calendar = sync_calendar;
+        self.inet_sync_contacts = sync_contacts;
+        self.inet_account_mask = account_mask & 0x0F;
+        self.inet_dav_sim_attached = dav_sim_attached;
+        self.inet_kms_vault_locked = kms_vault_locked;
+        self.inet_kms_key_epoch = kms_key_epoch;
+        self.inet_vfs_files_written = vfs_files_written;
+        self.inet_banner_title.clear();
+        self.inet_banner_title.push_str(banner_title);
+        self.inet_banner_sub.clear();
+        self.inet_banner_sub.push_str(banner_sub);
+        self.inet_sync_badge.clear();
+        self.inet_sync_badge.push_str(sync_badge);
+        self.inet_kms_badge.clear();
+        self.inet_kms_badge.push_str(kms_badge);
+
+        let n = accounts.len().min(MAX_INET_ACCOUNTS);
+        for i in 0..n {
+            self.inet_accounts[i] = accounts[i].clone();
+            if accounts[i].enabled {
+                if accounts[i].last_sync_ok {
+                    self.inet_account_badge_cache[i] =
+                        format!("KMS · VFS ({})", accounts[i].synced_items);
+                } else if accounts[i].kms_sealed {
+                    self.inet_account_badge_cache[i] = String::from("KMS Sealed");
+                } else {
+                    self.inet_account_badge_cache[i].clear();
+                }
+            } else {
+                self.inet_account_badge_cache[i].clear();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_print_scan_snapshot(
+        &mut self,
+        has_network_device: bool,
+        sim_attached: bool,
+        scanner_available: bool,
+        default_idx: usize,
+        duplex: bool,
+        grayscale: bool,
+        mdns_discovery: bool,
+        scanner_dpi_idx: usize,
+        banner_title: &str,
+        banner_sub: &str,
+        discover_badge: &str,
+        job_badge: &str,
+        scanner_badge: &str,
+        queues: &[PrintQueueSnapshot],
+    ) {
+        self.print_has_network_device = has_network_device;
+        self.print_sim_attached = sim_attached;
+        self.print_scanner_available = scanner_available;
+        self.print_duplex = duplex;
+        self.print_grayscale = grayscale;
+        self.print_mdns_discovery = mdns_discovery;
+        self.scanner_dpi_idx = scanner_dpi_idx.min(2);
+        self.print_banner_title.clear();
+        self.print_banner_title.push_str(banner_title);
+        self.print_banner_sub.clear();
+        self.print_banner_sub.push_str(banner_sub);
+        self.print_discover_badge.clear();
+        self.print_discover_badge.push_str(discover_badge);
+        self.print_job_badge.clear();
+        self.print_job_badge.push_str(job_badge);
+        self.scanner_status_badge.clear();
+        self.scanner_status_badge.push_str(scanner_badge);
+
+        let n = queues.len().min(MAX_PRINT_QUEUES);
+        for i in 0..n {
+            self.print_queues[i] = queues[i].clone();
+            self.print_queue_row_cache[i] = if queues[i].uri_label.is_empty() {
+                queues[i].name.clone()
+            } else {
+                format!("{}  [{}]", queues[i].name, queues[i].uri_label)
+            };
+        }
+        for i in n..MAX_PRINT_QUEUES {
+            self.print_queues[i] = PrintQueueSnapshot::default();
+            self.print_queue_row_cache[i].clear();
+        }
+        self.print_queue_count = n;
+        self.printer_default_idx = if n > 0 { default_idx.min(n - 1) } else { 0 };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_vpn_snapshot(
+        &mut self,
+        connected: bool,
+        kill_switch: bool,
+        split_tunnel: bool,
+        profile_idx: usize,
+        banner_title: &str,
+        banner_sub: &str,
+        action0_badge: &str,
+        action1_badge: &str,
+        kill_switch_blocked: u64,
+    ) {
+        self.vpn_connected = connected;
+        self.vpn_kill_switch = kill_switch;
+        self.vpn_split_tunnel = split_tunnel;
+        self.vpn_profile_idx = profile_idx.min(VPN_PROFILES.len() - 1);
+        self.vpn_banner_title.clear();
+        self.vpn_banner_title.push_str(banner_title);
+        self.vpn_banner_sub.clear();
+        self.vpn_banner_sub.push_str(banner_sub);
+        self.vpn_action0_badge.clear();
+        self.vpn_action0_badge.push_str(action0_badge);
+        self.vpn_action1_badge.clear();
+        self.vpn_action1_badge.push_str(action1_badge);
+        self.vpn_kill_switch_blocked = kill_switch_blocked;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_network_interface_snapshot(
+        &mut self,
+        nic_present: bool,
+        link_up: bool,
+        wifi_enabled: bool,
+        auto_join: bool,
+        radio_80211_present: bool,
+        is_virtual_80211: bool,
+        banner_title: &str,
+        banner_sub: &str,
+        dhcp_badge: &str,
+        active_dns_badge: &str,
+        bss_items: &[WifiBssSnapshot],
+    ) {
+        self.net_nic_present = nic_present;
+        self.net_link_up = link_up;
+        self.wifi_enabled = wifi_enabled;
+        self.wifi_auto_join = auto_join;
+        self.wifi_80211_present = radio_80211_present;
+        self.wifi_is_virtual_80211 = is_virtual_80211;
+        self.wifi_banner_title.clear();
+        self.wifi_banner_title.push_str(banner_title);
+        self.wifi_banner_sub.clear();
+        self.wifi_banner_sub.push_str(banner_sub);
+        self.wifi_dhcp_badge_cache.clear();
+        self.wifi_dhcp_badge_cache.push_str(dhcp_badge);
+        self.net_active_dns_badge.clear();
+        self.net_active_dns_badge.push_str(active_dns_badge);
+
+        let n = bss_items.len().min(MAX_WIFI_BSS);
+        for i in 0..n {
+            self.wifi_bss_list[i] = bss_items[i].clone();
+            if bss_items[i].connected {
+                self.wifi_selected_ssid = i;
+            }
+            self.wifi_bss_row_cache[i] = format!(
+                "{}  [Ch {} · {} dBm · {}]",
+                bss_items[i].ssid,
+                bss_items[i].channel,
+                bss_items[i].rssi_dbm,
+                bss_items[i].bssid_str
+            );
+        }
+        for i in n..MAX_WIFI_BSS {
+            self.wifi_bss_list[i] = WifiBssSnapshot::default();
+            self.wifi_bss_row_cache[i].clear();
+        }
+        self.wifi_bss_count = n;
+    }
+
+    pub fn set_bluetooth_snapshot(
+        &mut self,
+        adapter_present: bool,
+        is_virtual_hci: bool,
+        bt_enabled: bool,
+        discoverable: bool,
+        scanning: bool,
+        adapter_title: &str,
+        adapter_sub: &str,
+        devices: &[BtPeripheralSnapshot],
+    ) {
+        self.bt_adapter_present = adapter_present;
+        self.bt_is_virtual_hci = is_virtual_hci;
+        self.bt_enabled = bt_enabled;
+        self.bt_discoverable = discoverable;
+        self.bt_scanning = scanning;
+        self.bt_adapter_title.clear();
+        self.bt_adapter_title.push_str(adapter_title);
+        self.bt_adapter_sub.clear();
+        self.bt_adapter_sub.push_str(adapter_sub);
+
+        let n = devices.len().min(MAX_BT_DEVICES);
+        let mut mask = 0u8;
+        for i in 0..n {
+            self.bt_devices[i] = devices[i].clone();
+            self.bt_row_label_cache[i] = if devices[i].bd_addr_str.is_empty() {
+                devices[i].name.clone()
+            } else {
+                format!("{}  [{}]", devices[i].name, devices[i].bd_addr_str)
+            };
+            if devices[i].connected && i < 8 {
+                mask |= 1u8 << i;
+            }
+        }
+        for i in n..MAX_BT_DEVICES {
+            self.bt_devices[i] = BtPeripheralSnapshot::default();
+            self.bt_row_label_cache[i].clear();
+        }
+        self.bt_device_count = n;
+        self.bt_connected_mask = mask;
+    }
+
+    pub fn set_gamepads(&mut self, pads: &[GamepadDeviceSnapshot]) -> bool {
+        let n = pads.len().min(MAX_GAMEPAD_DEVICES);
+        let mut changed = n != self.gamepad_count;
+        for i in 0..n {
+            if self.gamepads[i] != pads[i] {
+                self.gamepads[i] = pads[i].clone();
+                changed = true;
+            }
+        }
+        for i in n..MAX_GAMEPAD_DEVICES {
+            if !self.gamepads[i].name.is_empty() {
+                self.gamepads[i] = GamepadDeviceSnapshot::default();
+                changed = true;
+            }
+        }
+        self.gamepad_count = n;
+        if n == 0 {
+            self.gamepad_active_idx = 0;
+        } else if self.gamepad_active_idx >= n {
+            self.gamepad_active_idx = 0;
+            changed = true;
+        }
+        if changed {
+            self.refresh_gamepad_telemetry_cache();
+        }
+        changed
     }
 
     pub fn set_ppp_telemetry(
@@ -2608,22 +3947,16 @@ impl SettingsHubState {
         match tab {
             SettingsTab::Accessibility => 560,
             SettingsTab::AdvancedNetwork => 475,
-            SettingsTab::Wallpaper | SettingsTab::ScreenTime => 430,
-            SettingsTab::UiAppearance | SettingsTab::LockScreen | SettingsTab::Sound => 410,
+            SettingsTab::Wallpaper | SettingsTab::ScreenTime | SettingsTab::GameControllers | SettingsTab::Bluetooth | SettingsTab::PrintersScanners | SettingsTab::InternetAccounts => 430,
+            SettingsTab::UiAppearance | SettingsTab::LockScreen | SettingsTab::Sound | SettingsTab::Wifi | SettingsTab::Vpn => 410,
             SettingsTab::AccountsIdentity => 400,
             SettingsTab::DateTime => 390,
-            SettingsTab::Wifi
-            | SettingsTab::Bluetooth
-            | SettingsTab::Cellular
-            | SettingsTab::Vpn
+            SettingsTab::Cellular
             | SettingsTab::Notifications
-            | SettingsTab::InternetAccounts
             | SettingsTab::LiberatePay
             | SettingsTab::LiberateCloud
             | SettingsTab::Keyboard
-            | SettingsTab::MouseTrackpad
-            | SettingsTab::GameControllers
-            | SettingsTab::PrintersScanners => 380,
+            | SettingsTab::MouseTrackpad => 380,
             SettingsTab::PrivacyPermissions | SettingsTab::DeveloperMode => 360,
             SettingsTab::LanguageRegion => 320,
             SettingsTab::SystemStorage => 490,
@@ -2715,7 +4048,7 @@ impl SettingsHubState {
         )
     }
 
-    fn list_row_rect(cx: u32, cw: u32, base_y: u32, idx: usize, row_h: u32, gap_y: u32) -> Rect {
+    pub(crate) fn list_row_rect(cx: u32, cw: u32, base_y: u32, idx: usize, row_h: u32, gap_y: u32) -> Rect {
         Rect::new(cx, base_y + (idx as u32) * (row_h + gap_y), cw, row_h)
     }
 
@@ -2740,17 +4073,33 @@ impl SettingsHubState {
             SettingsTab::Wifi => {
                 if Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
                     self.wifi_enabled = !self.wifi_enabled;
-                    return Some(SettingsMutation::None);
+                    return Some(SettingsMutation::NetworkSetEnabled(self.wifi_enabled));
                 }
                 if Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
                     self.wifi_auto_join = !self.wifi_auto_join;
+                    return Some(SettingsMutation::NetworkSetAutoJoin(self.wifi_auto_join));
+                }
+                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
+                    if self.wifi_enabled {
+                        return Some(SettingsMutation::NetworkDhcpRenew);
+                    }
                     return Some(SettingsMutation::None);
                 }
-                for i in 0..WIFI_SSIDS.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 118, i, 32, 6).contains_point(x, y_unscrolled) {
-                        self.wifi_selected_ssid = i;
-                        self.wifi_enabled = true;
-                        return Some(SettingsMutation::None);
+                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
+                    if !self.wifi_80211_present {
+                        return Some(SettingsMutation::WifiAttachVirtual80211);
+                    } else if self.wifi_is_virtual_80211 {
+                        return Some(SettingsMutation::WifiDetachVirtual80211);
+                    } else {
+                        return Some(SettingsMutation::WifiScan80211);
+                    }
+                }
+                if self.wifi_enabled && self.wifi_80211_present {
+                    for i in 0..self.wifi_bss_count {
+                        if Self::list_row_rect(cx, cw, y0 + 142, i, 32, 6).contains_point(x, y_unscrolled) {
+                            self.wifi_selected_ssid = i;
+                            return Some(SettingsMutation::WifiSelectBss(i as u8));
+                        }
                     }
                 }
                 Some(SettingsMutation::None)
@@ -2758,16 +4107,45 @@ impl SettingsHubState {
             SettingsTab::Bluetooth => {
                 if Self::grid_cell_rect(cx, cw, y0, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
                     self.bt_enabled = !self.bt_enabled;
-                    return Some(SettingsMutation::None);
+                    if !self.bt_enabled {
+                        self.bt_discoverable = false;
+                    }
+                    return Some(SettingsMutation::BluetoothSetPower(self.bt_enabled));
                 }
                 if Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
-                    self.bt_discoverable = !self.bt_discoverable;
+                    if self.bt_enabled {
+                        self.bt_discoverable = !self.bt_discoverable;
+                        return Some(SettingsMutation::BluetoothSetDiscoverable(self.bt_discoverable));
+                    }
                     return Some(SettingsMutation::None);
                 }
-                for i in 0..BT_DEVICES.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 72, i, 34, 6).contains_point(x, y_unscrolled) {
-                        self.bt_connected_mask ^= 1u8 << i;
+                if !self.bt_adapter_present {
+                    if Rect::new(cx, y0 + 104, cw, 32).contains_point(x, y_unscrolled) {
+                        return Some(SettingsMutation::BluetoothAttachVirtualHci);
+                    }
+                    return Some(SettingsMutation::None);
+                }
+                if self.bt_is_virtual_hci {
+                    if Self::grid_cell_rect(cx, cw, y0 + 96, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
+                        if self.bt_enabled {
+                            return Some(SettingsMutation::BluetoothStartInquiry);
+                        }
                         return Some(SettingsMutation::None);
+                    }
+                    if Self::grid_cell_rect(cx, cw, y0 + 96, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
+                        return Some(SettingsMutation::BluetoothDetachVirtualHci);
+                    }
+                } else if Rect::new(cx, y0 + 96, cw, 30).contains_point(x, y_unscrolled) {
+                    if self.bt_enabled {
+                        return Some(SettingsMutation::BluetoothStartInquiry);
+                    }
+                    return Some(SettingsMutation::None);
+                }
+                if self.bt_enabled {
+                    for i in 0..self.bt_device_count {
+                        if Self::list_row_rect(cx, cw, y0 + 134, i, 32, 6).contains_point(x, y_unscrolled) {
+                            return Some(SettingsMutation::BluetoothToggleDevice(i as u8));
+                        }
                     }
                 }
                 Some(SettingsMutation::None)
@@ -2776,21 +4154,29 @@ impl SettingsHubState {
                 for i in 0..4usize {
                     if Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8).contains_point(x, y_unscrolled) {
                         match i {
-                            0 => self.net_ipv6_enabled = !self.net_ipv6_enabled,
-                            1 => self.net_http_proxy = !self.net_http_proxy,
+                            0 => {
+                                self.net_ipv6_enabled = !self.net_ipv6_enabled;
+                                return Some(SettingsMutation::NetworkSetIpv6(self.net_ipv6_enabled));
+                            }
+                            1 => {
+                                self.net_http_proxy = !self.net_http_proxy;
+                                return Some(SettingsMutation::NetworkSetHttpProxy(self.net_http_proxy));
+                            }
                             2 => {
                                 self.ppp_dialup_ready = !self.ppp_dialup_ready;
                                 return Some(SettingsMutation::TogglePppModemReady);
                             }
-                            _ => self.irda_obex_enabled = !self.irda_obex_enabled,
+                            _ => {
+                                self.irda_obex_enabled = !self.irda_obex_enabled;
+                                return Some(SettingsMutation::None);
+                            }
                         }
-                        return Some(SettingsMutation::None);
                     }
                 }
                 for i in 0..DNS_PROFILES.len() {
                     if Self::list_row_rect(cx, cw, y0 + 92, i, 28, 5).contains_point(x, y_unscrolled) {
                         self.net_dns_idx = i;
-                        return Some(SettingsMutation::None);
+                        return Some(SettingsMutation::NetworkSetDnsProfile(i as u8));
                     }
                 }
                 if Self::adv_net_ppp_btn_rect(cx, cw, win_r.y).contains_point(x, y_unscrolled) {
@@ -2804,18 +4190,32 @@ impl SettingsHubState {
             SettingsTab::Vpn => {
                 for i in 0..3usize {
                     if Self::grid_cell_rect(cx, cw, y0, 3, i, 34, 8).contains_point(x, y_unscrolled) {
-                        match i {
-                            0 => self.vpn_connected = !self.vpn_connected,
-                            1 => self.vpn_kill_switch = !self.vpn_kill_switch,
-                            _ => self.vpn_split_tunnel = !self.vpn_split_tunnel,
-                        }
-                        return Some(SettingsMutation::None);
+                        return match i {
+                            0 => {
+                                self.vpn_connected = !self.vpn_connected;
+                                Some(SettingsMutation::VpnSetConnected(self.vpn_connected))
+                            }
+                            1 => {
+                                self.vpn_kill_switch = !self.vpn_kill_switch;
+                                Some(SettingsMutation::VpnSetKillSwitch(self.vpn_kill_switch))
+                            }
+                            _ => {
+                                self.vpn_split_tunnel = !self.vpn_split_tunnel;
+                                Some(SettingsMutation::VpnSetSplitTunnel(self.vpn_split_tunnel))
+                            }
+                        };
                     }
                 }
+                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8).contains_point(x, y_unscrolled) {
+                    return Some(SettingsMutation::VpnRekeyOrProbe);
+                }
+                if Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8).contains_point(x, y_unscrolled) {
+                    return Some(SettingsMutation::VpnDropOrReset);
+                }
                 for i in 0..VPN_PROFILES.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 70, i, 34, 6).contains_point(x, y_unscrolled) {
+                    if Self::list_row_rect(cx, cw, y0 + 142, i, 32, 6).contains_point(x, y_unscrolled) {
                         self.vpn_profile_idx = i;
-                        return Some(SettingsMutation::None);
+                        return Some(SettingsMutation::VpnSelectProfile(i as u8));
                     }
                 }
                 Some(SettingsMutation::None)
@@ -2974,17 +4374,25 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::Sound => {
-                for i in 0..5usize {
-                    if Self::grid_cell_rect(cx, cw, y0, 5, i, 32, 6).contains_point(x, y_unscrolled) {
-                        self.sound_volume_idx = i;
-                        self.sound_muted = i == 0;
-                        return Some(SettingsMutation::None);
-                    }
+                let s_rect = Self::sound_volume_slider_rect(cx, cw, win_r.y);
+                if s_rect.contains_point(x, y_unscrolled) {
+                    let pct = Self::volume_pct_from_slider_x(s_rect, x);
+                    self.set_sound_volume_pct(pct);
+                    return Some(SettingsMutation::SetAudioVolumePercent(pct));
+                }
+                let t_rect = Self::sound_test_tone_rect(cx, cw, win_r.y);
+                if t_rect.contains_point(x, y_unscrolled) {
+                    return Some(SettingsMutation::PlayAudioTestTone);
                 }
                 for i in 0..4usize {
                     if Self::grid_cell_rect(cx, cw, y0 + 48, 2, i, 34, 8).contains_point(x, y_unscrolled) {
                         match i {
-                            0 => self.sound_muted = !self.sound_muted,
+                            0 => {
+                                self.sound_muted = !self.sound_muted;
+                                if !self.sound_muted && self.sound_volume_pct == 0 {
+                                    self.set_sound_volume_pct(50);
+                                }
+                            }
                             1 => self.mic_muted = !self.mic_muted,
                             2 => self.sound_alert_sfx = !self.sound_alert_sfx,
                             _ => self.sound_mono_audio = !self.sound_mono_audio,
@@ -2992,7 +4400,7 @@ impl SettingsHubState {
                         return Some(SettingsMutation::None);
                     }
                 }
-                for i in 0..SOUND_OUTPUTS.len() {
+                for i in 0..self.audio_output_count {
                     if Self::list_row_rect(cx, cw, y0 + 148, i, 30, 6).contains_point(x, y_unscrolled) {
                         self.sound_output_idx = i;
                         return Some(SettingsMutation::None);
@@ -3073,19 +4481,45 @@ impl SettingsHubState {
             SettingsTab::InternetAccounts => {
                 for i in 0..4usize {
                     if Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8).contains_point(x, y_unscrolled) {
-                        match i {
-                            0 => self.inet_push_sync = !self.inet_push_sync,
-                            1 => self.inet_sync_mail = !self.inet_sync_mail,
-                            2 => self.inet_sync_calendar = !self.inet_sync_calendar,
-                            _ => self.inet_sync_contacts = !self.inet_sync_contacts,
-                        }
-                        return Some(SettingsMutation::None);
+                        return match i {
+                            0 => {
+                                self.inet_push_sync = !self.inet_push_sync;
+                                Some(SettingsMutation::InetSetPushSync(self.inet_push_sync))
+                            }
+                            1 => {
+                                self.inet_sync_mail = !self.inet_sync_mail;
+                                Some(SettingsMutation::InetSetSyncMail(self.inet_sync_mail))
+                            }
+                            2 => {
+                                self.inet_sync_calendar = !self.inet_sync_calendar;
+                                Some(SettingsMutation::InetSetSyncCalendar(self.inet_sync_calendar))
+                            }
+                            _ => {
+                                self.inet_sync_contacts = !self.inet_sync_contacts;
+                                Some(SettingsMutation::InetSetSyncContacts(self.inet_sync_contacts))
+                            }
+                        };
+                    }
+                }
+                for i in 0..3usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 140, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                        return match i {
+                            0 => Some(SettingsMutation::InetSyncNow),
+                            1 => Some(SettingsMutation::InetRotateKmsTokens),
+                            _ => {
+                                if self.inet_dav_sim_attached {
+                                    Some(SettingsMutation::InetDetachDavSim)
+                                } else {
+                                    Some(SettingsMutation::InetAttachDavSim)
+                                }
+                            }
+                        };
                     }
                 }
                 for i in 0..INET_ACCOUNTS.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 98, i, 30, 6).contains_point(x, y_unscrolled) {
+                    if Self::list_row_rect(cx, cw, y0 + 178, i, 30, 5).contains_point(x, y_unscrolled) {
                         self.inet_account_mask ^= 1u8 << i;
-                        return Some(SettingsMutation::None);
+                        return Some(SettingsMutation::InetToggleAccount(i as u8));
                     }
                 }
                 Some(SettingsMutation::None)
@@ -3135,49 +4569,90 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::GameControllers => {
+                if self.gamepad_count > 1 && Rect::new(cx, y0, cw, 44).contains_point(x, y_unscrolled) {
+                    self.gamepad_active_idx = (self.gamepad_active_idx + 1) % self.gamepad_count;
+                    self.refresh_gamepad_telemetry_cache();
+                    return Some(SettingsMutation::None);
+                }
                 for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 50, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                    if Self::grid_cell_rect(cx, cw, y0 + 114, 3, i, 30, 6).contains_point(x, y_unscrolled) {
                         self.gamepad_layout_idx = i;
+                        self.refresh_gamepad_telemetry_cache();
                         return Some(SettingsMutation::None);
                     }
                 }
                 for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 90, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                    if Self::grid_cell_rect(cx, cw, y0 + 152, 3, i, 30, 6).contains_point(x, y_unscrolled) {
                         self.gamepad_deadzone_idx = i;
+                        self.refresh_gamepad_telemetry_cache();
                         return Some(SettingsMutation::None);
                     }
                 }
-                if Self::grid_cell_rect(cx, cw, y0 + 132, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
+                if Self::grid_cell_rect(cx, cw, y0 + 190, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
                     self.gamepad_rumble = !self.gamepad_rumble;
                     return Some(SettingsMutation::None);
                 }
-                if Self::grid_cell_rect(cx, cw, y0 + 132, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
+                if Self::grid_cell_rect(cx, cw, y0 + 190, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
                     self.gamepad_desktop_navigation = !self.gamepad_desktop_navigation;
                     return Some(SettingsMutation::None);
+                }
+                if self.gamepad_count > 0
+                    && self.gamepad_rumble
+                    && Rect::new(cx, y0 + 234, cw, 30).contains_point(x, y_unscrolled)
+                {
+                    self.gamepad_rumble_test_count = self.gamepad_rumble_test_count.saturating_add(1);
+                    return Some(SettingsMutation::TriggerGamepadRumble);
                 }
                 Some(SettingsMutation::None)
             }
             SettingsTab::PrintersScanners => {
                 for i in 0..3usize {
                     if Self::grid_cell_rect(cx, cw, y0, 3, i, 32, 6).contains_point(x, y_unscrolled) {
-                        match i {
-                            0 => self.print_duplex = !self.print_duplex,
-                            1 => self.print_grayscale = !self.print_grayscale,
-                            _ => self.print_mdns_discovery = !self.print_mdns_discovery,
-                        }
-                        return Some(SettingsMutation::None);
-                    }
-                }
-                for i in 0..PRINTER_QUEUES.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 46, i, 30, 6).contains_point(x, y_unscrolled) {
-                        self.printer_default_idx = i;
-                        return Some(SettingsMutation::None);
+                        return match i {
+                            0 => {
+                                self.print_duplex = !self.print_duplex;
+                                Some(SettingsMutation::PrintSetDuplex(self.print_duplex))
+                            }
+                            1 => {
+                                self.print_grayscale = !self.print_grayscale;
+                                Some(SettingsMutation::PrintSetGrayscale(self.print_grayscale))
+                            }
+                            _ => {
+                                self.print_mdns_discovery = !self.print_mdns_discovery;
+                                Some(SettingsMutation::PrintSetMdns(self.print_mdns_discovery))
+                            }
+                        };
                     }
                 }
                 for i in 0..3usize {
-                    if Self::grid_cell_rect(cx, cw, y0 + 162, 3, i, 30, 6).contains_point(x, y_unscrolled) {
-                        self.scanner_dpi_idx = i;
-                        return Some(SettingsMutation::None);
+                    if Self::grid_cell_rect(cx, cw, y0 + 96, 3, i, 30, 6).contains_point(x, y_unscrolled) {
+                        return match i {
+                            0 => Some(SettingsMutation::PrintDiscoverNow),
+                            1 => Some(SettingsMutation::PrintTestPage),
+                            _ => {
+                                if self.print_sim_attached {
+                                    Some(SettingsMutation::PrintDetachSim)
+                                } else {
+                                    Some(SettingsMutation::PrintAttachSim)
+                                }
+                            }
+                        };
+                    }
+                }
+                for i in 0..self.print_queue_count {
+                    if Self::list_row_rect(cx, cw, y0 + 134, i, 30, 5).contains_point(x, y_unscrolled) {
+                        self.printer_default_idx = i;
+                        return Some(SettingsMutation::PrintSelectQueue(i as u8));
+                    }
+                }
+                for i in 0..4usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 278, 4, i, 30, 6).contains_point(x, y_unscrolled) {
+                        if i < 3 {
+                            self.scanner_dpi_idx = i;
+                            return Some(SettingsMutation::ScannerSetDpi(i as u8));
+                        } else {
+                            return Some(SettingsMutation::ScannerTriggerEsclScan);
+                        }
                     }
                 }
                 Some(SettingsMutation::None)
@@ -3642,30 +5117,98 @@ impl SettingsHubState {
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );
-                let cur_ssid = if self.wifi_enabled {
-                    WIFI_SSIDS[self.wifi_selected_ssid.min(WIFI_SSIDS.len() - 1)]
-                } else {
-                    tr_hub(loc, HubStr::WifiDisconnected)
-                };
-                Self::draw_info_banner(
-                    scene,
-                    shift(Rect::new(cx, y0 + 48, cw, 54)),
-                    cur_ssid,
-                    tr_hub(loc, HubStr::WifiBannerSub),
-                    secondary,
-                );
-                for (i, &ssid) in WIFI_SSIDS.iter().enumerate() {
-                    let sel = self.wifi_enabled && self.wifi_selected_ssid == i;
-                    Self::draw_choice_row(
+
+                if !self.wifi_enabled {
+                    Self::draw_info_banner(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 118, i, 32, 6)),
-                        ssid,
-                        if sel { tr_hub(loc, HubStr::Connected) } else { "WPA3" },
-                        sel,
-                        accent,
-                        ctx.cursor_x,
-                        ctx.cursor_y,
+                        shift(Rect::new(cx, y0 + 44, cw, 52)),
+                        tr_hub(loc, HubStr::WifiDisconnected),
+                        tr_hub(loc, HubStr::NetAdminDisabledSub),
+                        secondary,
                     );
+                } else if !self.net_nic_present && !self.wifi_80211_present {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 44, cw, 52)),
+                        tr_hub(loc, HubStr::NetNoNicTitle),
+                        tr_hub(loc, HubStr::NetNoNicSub),
+                        secondary,
+                    );
+                } else {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 44, cw, 52)),
+                        self.wifi_banner_title.as_str(),
+                        self.wifi_banner_sub.as_str(),
+                        if self.net_link_up { accent } else { secondary },
+                    );
+                }
+
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8)),
+                    tr_hub(loc, HubStr::WifiDhcpRenew),
+                    self.wifi_dhcp_badge_cache.as_str(),
+                    self.wifi_enabled && self.net_link_up,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                let (radio_btn_lbl, radio_btn_badge) = if !self.wifi_80211_present {
+                    (tr_hub(loc, HubStr::WifiAttachSim), "802.11ax")
+                } else if self.wifi_is_virtual_80211 {
+                    (tr_hub(loc, HubStr::WifiDetachSim), "wlan0-sim")
+                } else {
+                    (tr_hub(loc, HubStr::WifiRescan80211), "PCI 802.11")
+                };
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8)),
+                    radio_btn_lbl,
+                    radio_btn_badge,
+                    self.wifi_80211_present && !self.wifi_is_virtual_80211,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                if !self.wifi_80211_present {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 144, cw, 52)),
+                        tr_hub(loc, HubStr::WifiNo80211Title),
+                        tr_hub(loc, HubStr::WifiNo80211Sub),
+                        secondary,
+                    );
+                } else if self.wifi_enabled {
+                    for i in 0..self.wifi_bss_count {
+                        let bss = &self.wifi_bss_list[i];
+                        let badge = if bss.connected {
+                            if bss.kms_sealed {
+                                tr_hub(loc, HubStr::WifiWpa3KmsConnected)
+                            } else {
+                                tr_hub(loc, HubStr::Connected)
+                            }
+                        } else if bss.kms_sealed {
+                            tr_hub(loc, HubStr::WifiWpa3KmsSaved)
+                        } else {
+                            match bss.security {
+                                WifiSecurityKind::Wpa3Sae => "WPA3-SAE",
+                                WifiSecurityKind::Wpa2Psk => "WPA2-PSK",
+                                WifiSecurityKind::Open => "OPEN",
+                            }
+                        };
+                        Self::draw_choice_row(
+                            scene,
+                            shift(Self::list_row_rect(cx, cw, y0 + 142, i, 32, 6)),
+                            self.wifi_bss_row_cache[i].as_str(),
+                            badge,
+                            bss.connected,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
                 }
                 true
             }
@@ -3683,23 +5226,121 @@ impl SettingsHubState {
                     scene,
                     shift(Self::grid_cell_rect(cx, cw, y0, 2, 1, 34, 8)),
                     tr_hub(loc, HubStr::Discoverable),
-                    self.bt_discoverable,
+                    self.bt_enabled && self.bt_discoverable,
                     accent,
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );
-                for (i, &dev) in BT_DEVICES.iter().enumerate() {
-                    let conn = self.bt_enabled && ((self.bt_connected_mask & (1u8 << i)) != 0);
+                if !self.bt_adapter_present {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 44, cw, 52)),
+                        tr_hub(loc, HubStr::BtNoAdapterTitle),
+                        tr_hub(loc, HubStr::BtNoAdapterSub),
+                        secondary,
+                    );
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 72, i, 34, 6)),
-                        dev,
-                        if conn { tr_hub(loc, HubStr::Connected) } else { tr_hub(loc, HubStr::Paired) },
-                        conn,
+                        shift(Rect::new(cx, y0 + 104, cw, 32)),
+                        tr_hub(loc, HubStr::BtAttachVhci),
+                        "HCI 5.3",
+                        false,
                         accent,
                         ctx.cursor_x,
                         ctx.cursor_y,
                     );
+                } else {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0 + 44, cw, 44)),
+                        self.bt_adapter_title.as_str(),
+                        self.bt_adapter_sub.as_str(),
+                        accent,
+                    );
+                    let scan_lbl = if self.bt_scanning {
+                        tr_hub(loc, HubStr::BtScanning)
+                    } else {
+                        tr_hub(loc, HubStr::BtScanNearby)
+                    };
+                    if self.bt_is_virtual_hci {
+                        Self::draw_choice_row(
+                            scene,
+                            shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 0, 30, 8)),
+                            scan_lbl,
+                            "",
+                            self.bt_enabled && self.bt_scanning,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                        Self::draw_choice_row(
+                            scene,
+                            shift(Self::grid_cell_rect(cx, cw, y0 + 96, 2, 1, 30, 8)),
+                            tr_hub(loc, HubStr::BtDetachVhci),
+                            "vhci0",
+                            false,
+                            secondary,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    } else {
+                        Self::draw_choice_row(
+                            scene,
+                            shift(Rect::new(cx, y0 + 96, cw, 30)),
+                            scan_lbl,
+                            "",
+                            self.bt_enabled && self.bt_scanning,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
+
+                    if !self.bt_enabled {
+                        Self::draw_info_banner(
+                            scene,
+                            shift(Rect::new(cx, y0 + 134, cw, 50)),
+                            tr_hub(loc, HubStr::BtRadioOffTitle),
+                            tr_hub(loc, HubStr::BtRadioOffSub),
+                            secondary,
+                        );
+                    } else if self.bt_device_count == 0 {
+                        Self::draw_info_banner(
+                            scene,
+                            shift(Rect::new(cx, y0 + 134, cw, 50)),
+                            tr_hub(loc, HubStr::BtNoDevicesTitle),
+                            tr_hub(loc, HubStr::BtNoDevicesSub),
+                            secondary,
+                        );
+                    } else {
+                        for i in 0..self.bt_device_count {
+                            let dev = &self.bt_devices[i];
+                            let row_title = &self.bt_row_label_cache[i];
+                            let badge = if dev.connected {
+                                match dev.profile {
+                                    BtProfileKind::AudioSinkA2dp => tr_hub(loc, HubStr::BtA2dpConnected),
+                                    BtProfileKind::HidGamepad => tr_hub(loc, HubStr::BtGamepadConnected),
+                                    BtProfileKind::HidPeripheral | BtProfileKind::Generic => {
+                                        tr_hub(loc, HubStr::BtHidConnected)
+                                    }
+                                }
+                            } else if dev.paired {
+                                tr_hub(loc, HubStr::Paired)
+                            } else {
+                                tr_hub(loc, HubStr::BtPairNow)
+                            };
+                            Self::draw_choice_row(
+                                scene,
+                                shift(Self::list_row_rect(cx, cw, y0 + 134, i, 32, 6)),
+                                row_title.as_str(),
+                                badge,
+                                dev.connected,
+                                accent,
+                                ctx.cursor_x,
+                                ctx.cursor_y,
+                            );
+                        }
+                    }
                 }
                 true
             }
@@ -3726,7 +5367,15 @@ impl SettingsHubState {
                         scene,
                         shift(Self::list_row_rect(cx, cw, y0 + 92, i, 28, 5)),
                         dns,
-                        if self.net_dns_idx == i { "DNS" } else { "" },
+                        if self.net_dns_idx == i {
+                            if !self.net_active_dns_badge.is_empty() {
+                                self.net_active_dns_badge.as_str()
+                            } else {
+                                "DNS"
+                            }
+                        } else {
+                            ""
+                        },
                         self.net_dns_idx == i,
                         accent,
                         ctx.cursor_x,
@@ -3815,6 +5464,68 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
+
+                let (b_title, b_sub, b_tint) = if self.vpn_connected {
+                    (
+                        if !self.vpn_banner_title.is_empty() {
+                            self.vpn_banner_title.as_str()
+                        } else {
+                            VPN_PROFILES[self.vpn_profile_idx.min(VPN_PROFILES.len() - 1)]
+                        },
+                        self.vpn_banner_sub.as_str(),
+                        accent,
+                    )
+                } else if self.vpn_kill_switch {
+                    (
+                        tr_hub(loc, HubStr::VpnKillSwitchActiveTitle),
+                        if !self.vpn_banner_sub.is_empty() {
+                            self.vpn_banner_sub.as_str()
+                        } else {
+                            tr_hub(loc, HubStr::VpnDisconnectedSub)
+                        },
+                        RgbColor::rgb(0xE0, 0x56, 0x66),
+                    )
+                } else {
+                    (
+                        tr_hub(loc, HubStr::VpnDisconnectedTitle),
+                        tr_hub(loc, HubStr::VpnDisconnectedSub),
+                        secondary,
+                    )
+                };
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 44, cw, 52)),
+                    b_title,
+                    b_sub,
+                    b_tint,
+                );
+
+                let (a0_lbl, a1_lbl) = if self.vpn_connected {
+                    (tr_hub(loc, HubStr::VpnRekeyBtn), tr_hub(loc, HubStr::VpnDropTestBtn))
+                } else {
+                    (tr_hub(loc, HubStr::VpnProbeBtn), tr_hub(loc, HubStr::VpnResetStatsBtn))
+                };
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 0, 30, 8)),
+                    a0_lbl,
+                    self.vpn_action0_badge.as_str(),
+                    self.vpn_connected,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 104, 2, 1, 30, 8)),
+                    a1_lbl,
+                    self.vpn_action1_badge.as_str(),
+                    !self.vpn_connected && self.vpn_kill_switch_blocked > 0,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
                 for (i, &prof) in VPN_PROFILES.iter().enumerate() {
                     let sel = self.vpn_profile_idx == i;
                     let badge = if sel && self.vpn_connected {
@@ -3826,7 +5537,7 @@ impl SettingsHubState {
                     };
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 70, i, 34, 6)),
+                        shift(Self::list_row_rect(cx, cw, y0 + 142, i, 32, 6)),
                         prof,
                         badge,
                         sel,
@@ -4183,20 +5894,66 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Sound => {
-                let vols = ["0%", "25%", "50%", "75%", "100%"];
-                for (i, &vlbl) in vols.iter().enumerate() {
-                    let sel = !self.sound_muted && self.sound_volume_idx == i;
-                    Self::draw_choice_row(
-                        scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0, 5, i, 32, 6)),
-                        vlbl,
-                        "",
-                        sel,
-                        accent,
-                        ctx.cursor_x,
-                        ctx.cursor_y,
+                let eff_pct = if self.sound_muted { 0u8 } else { self.sound_volume_pct.min(100) };
+                let s_rect = shift(Self::sound_volume_slider_rect(cx, cw, win_r.y));
+                if !s_rect.is_empty() && s_rect.h >= 20 {
+                    let hov = s_rect.contains_point(ctx.cursor_x, ctx.cursor_y);
+                    scene.rounded_rect(s_rect, 9, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 206));
+                    scene.rounded_border(
+                        s_rect,
+                        9,
+                        1,
+                        RgbaColor::from_rgb(
+                            if hov { LiberatePalette::SECONDARY } else { LiberatePalette::SURFACE_MIST },
+                            if hov { 190 } else { 72 },
+                        ),
+                    );
+                    let track_x = s_rect.x + 12;
+                    let track_w = s_rect.w.saturating_sub(24).max(16);
+                    let track_y = s_rect.y + s_rect.h / 2 + 4;
+                    let track = Rect::new(track_x, track_y, track_w, 6);
+                    scene.rounded_rect(track, 3, RgbaColor::rgba(0x10, 0x0E, 0x24, 220));
+                    let fill_w = (track_w * (eff_pct as u32)) / 100;
+                    if fill_w > 0 {
+                        scene.rounded_rect(
+                            Rect::new(track_x, track_y, fill_w, 6),
+                            3,
+                            RgbaColor::from_rgb(accent, 245),
+                        );
+                    }
+                    let knob_x = track_x + fill_w.saturating_sub(7).min(track_w.saturating_sub(14));
+                    scene.rounded_rect(
+                        Rect::new(knob_x, track_y.saturating_sub(4), 14, 14),
+                        7,
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+                    );
+                    let pct_lbl = VOLUME_PCT_STRS[(eff_pct as usize).min(100)];
+                    scene.text_rgba(
+                        track_x,
+                        s_rect.y + 4,
+                        1,
+                        tr_hub(loc, HubStr::MasterVolume),
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 235),
+                    );
+                    scene.text_rgba(
+                        s_rect.right().saturating_sub(measure_text_width(pct_lbl, 1) + 12),
+                        s_rect.y + 4,
+                        1,
+                        pct_lbl,
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
                     );
                 }
+                let t_rect = shift(Self::sound_test_tone_rect(cx, cw, win_r.y));
+                Self::draw_choice_row(
+                    scene,
+                    t_rect,
+                    tr_hub(loc, HubStr::TestTone),
+                    "",
+                    self.audio_output_count > 0 && !self.sound_muted,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
                 let items = [
                     (tr_hub(loc, HubStr::MuteOutput), self.sound_muted),
                     (tr_hub(loc, HubStr::MuteMic), self.mic_muted),
@@ -4214,18 +5971,38 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
-                for (i, &out_dev) in SOUND_OUTPUTS.iter().enumerate() {
-                    let sel = self.sound_output_idx == i;
-                    Self::draw_choice_row(
+                if self.audio_output_count == 0 {
+                    Self::draw_info_banner(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 148, i, 30, 6)),
-                        out_dev,
-                        if sel { tr_hub(loc, HubStr::Active) } else { "" },
-                        sel,
-                        accent,
-                        ctx.cursor_x,
-                        ctx.cursor_y,
+                        shift(Rect::new(cx, y0 + 148, cw, 54)),
+                        tr_hub(loc, HubStr::NoAudioOutputTitle),
+                        tr_hub(loc, HubStr::NoAudioOutputSub),
+                        secondary,
                     );
+                } else {
+                    for i in 0..self.audio_output_count {
+                        let dev = &self.audio_output_devices[i];
+                        let sel = self.sound_output_idx == i;
+                        let kind_lbl = match dev.kind {
+                            AudioDeviceKind::VirtioSoundPci => tr_hub(loc, HubStr::AudioKindVirtio),
+                            AudioDeviceKind::IntelHda => tr_hub(loc, HubStr::AudioKindHda),
+                            AudioDeviceKind::BluetoothA2dp => tr_hub(loc, HubStr::AudioKindBtA2dp),
+                            AudioDeviceKind::DisplayPortAudio => tr_hub(loc, HubStr::AudioKindDp),
+                            AudioDeviceKind::PcSpeakerBeep => tr_hub(loc, HubStr::AudioKindBeep),
+                            AudioDeviceKind::NoneDetected => "",
+                        };
+                        let badge = if sel { tr_hub(loc, HubStr::Active) } else { kind_lbl };
+                        Self::draw_choice_row(
+                            scene,
+                            shift(Self::list_row_rect(cx, cw, y0 + 148, i, 30, 6)),
+                            dev.name.as_str(),
+                            badge,
+                            sel,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
                 }
                 true
             }
@@ -4421,13 +6198,77 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
+
+                let b_title = if !self.inet_banner_title.is_empty() {
+                    self.inet_banner_title.as_str()
+                } else {
+                    tr_hub(loc, HubStr::InetDefaultBannerTitle)
+                };
+                let b_sub = if !self.inet_banner_sub.is_empty() {
+                    self.inet_banner_sub.as_str()
+                } else {
+                    tr_hub(loc, HubStr::InetDefaultBannerSub)
+                };
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 84, cw, 48)),
+                    b_title,
+                    b_sub,
+                    if self.inet_vfs_files_written > 0 { accent } else { secondary },
+                );
+
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 0, 30, 6)),
+                    tr_hub(loc, HubStr::InetSyncNowBtn),
+                    self.inet_sync_badge.as_str(),
+                    self.inet_account_mask != 0,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 1, 30, 6)),
+                    tr_hub(loc, HubStr::InetRotateKmsBtn),
+                    self.inet_kms_badge.as_str(),
+                    !self.inet_kms_vault_locked,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                let sim_lbl = if self.inet_dav_sim_attached {
+                    tr_hub(loc, HubStr::InetDetachSimBtn)
+                } else {
+                    tr_hub(loc, HubStr::InetAttachSimBtn)
+                };
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 140, 3, 2, 30, 6)),
+                    sim_lbl,
+                    "dav-sim0",
+                    self.inet_dav_sim_attached,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
                 for (i, &acc) in INET_ACCOUNTS.iter().enumerate() {
                     let on = (self.inet_account_mask & (1u8 << i)) != 0;
+                    let badge = if on {
+                        if !self.inet_account_badge_cache[i].is_empty() {
+                            self.inet_account_badge_cache[i].as_str()
+                        } else {
+                            tr_hub(loc, HubStr::Active)
+                        }
+                    } else {
+                        tr_hub(loc, HubStr::Paused)
+                    };
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 98, i, 30, 6)),
+                        shift(Self::list_row_rect(cx, cw, y0 + 178, i, 30, 5)),
                         acc,
-                        if on { tr_hub(loc, HubStr::Active) } else { tr_hub(loc, HubStr::Paused) },
+                        badge,
                         on,
                         accent,
                         ctx.cursor_x,
@@ -4530,18 +6371,77 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::GameControllers => {
-                Self::draw_info_banner(
-                    scene,
-                    shift(Rect::new(cx, y0, cw, 42)),
-                    tr_hub(loc, HubStr::GamepadReadyTitle),
-                    tr_hub(loc, HubStr::GamepadReadySub),
-                    secondary,
-                );
-                let layouts = ["Xbox (ABXY)", "PlayStation", "Nintendo (BAYX)"];
+                if self.gamepad_count == 0 {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0, cw, 50)),
+                        tr_hub(loc, HubStr::NoGamepadTitle),
+                        tr_hub(loc, HubStr::NoGamepadSub),
+                        secondary,
+                    );
+                } else {
+                    Self::draw_info_banner(
+                        scene,
+                        shift(Rect::new(cx, y0, cw, 44)),
+                        self.gamepad_banner_cache.as_str(),
+                        tr_hub(loc, HubStr::GamepadReadySub),
+                        accent,
+                    );
+                }
+
+                // 雙類比搖桿十字準星與按鍵即時讀數預覽卡
+                let tcard = shift(Rect::new(cx, y0 + 52, cw, 54));
+                if !tcard.is_empty() && tcard.h >= 36 {
+                    scene.rounded_rect(tcard, 9, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 196));
+                    scene.rounded_border(tcard, 9, 1, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 64));
+                    let (lx, ly, rx, ry) = self.filtered_active_gamepad_axes().unwrap_or((0, 0, 0, 0));
+                    for (sidx, (ax_x, ax_y)) in [(lx, ly), (rx, ry)].iter().copied().enumerate() {
+                        let bx = tcard.x + 10 + (sidx as u32) * 46;
+                        let by = tcard.y + 8;
+                        let sbox = Rect::new(bx, by, 38, 38);
+                        scene.rounded_rect(sbox, 7, RgbaColor::rgba(0x0F, 0x0D, 0x20, 225));
+                        scene.rounded_border(sbox, 7, 1, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 85));
+                        scene.rounded_rect(Rect::new(bx + 18, by + 4, 2, 30), 0, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 45));
+                        scene.rounded_rect(Rect::new(bx + 4, by + 18, 30, 2), 0, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 45));
+                        let dx = ((ax_x as i32) * 13) / 1000;
+                        let dy = ((ax_y as i32) * 13) / 1000;
+                        let dot_x = ((bx as i32) + 16 + dx).max(0) as u32;
+                        let dot_y = ((by as i32) + 16 + dy).max(0) as u32;
+                        scene.rounded_rect(
+                            Rect::new(dot_x, dot_y, 6, 6),
+                            3,
+                            RgbaColor::from_rgb(
+                                if self.gamepad_count > 0 { accent } else { LiberatePalette::SURFACE_MIST },
+                                if self.gamepad_count > 0 { 250 } else { 110 },
+                            ),
+                        );
+                    }
+                    let telem_lbl = if self.gamepad_count > 0 {
+                        self.gamepad_telemetry_cache.as_str()
+                    } else {
+                        "LS(  0%,  0%) RS(  0%,  0%) LT:0% RT:0% BTN:[-]"
+                    };
+                    let text_x = tcard.x + 106;
+                    if tcard.right() > text_x + 40 {
+                        let lh = line_height_for_scale(1);
+                        scene.text_rgba(
+                            text_x,
+                            tcard.y + tcard.h.saturating_sub(lh) / 2,
+                            1,
+                            telem_lbl,
+                            RgbaColor::from_rgb(
+                                if self.gamepad_count > 0 { LiberatePalette::PURE_WHITE } else { LiberatePalette::SURFACE_MIST },
+                                if self.gamepad_count > 0 { 242 } else { 150 },
+                            ),
+                        );
+                    }
+                }
+
+                let layouts = ["Xbox (ABXY)", "PlayStation (X/O)", "Nintendo (BAYX)"];
                 for (i, &llbl) in layouts.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 50, 3, i, 30, 6)),
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 114, 3, i, 30, 6)),
                         llbl,
                         "",
                         self.gamepad_layout_idx == i,
@@ -4558,7 +6458,7 @@ impl SettingsHubState {
                 for (i, &dlbl) in dzs.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 90, 3, i, 30, 6)),
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 152, 3, i, 30, 6)),
                         dlbl,
                         "",
                         self.gamepad_deadzone_idx == i,
@@ -4569,7 +6469,7 @@ impl SettingsHubState {
                 }
                 Self::draw_toggle_pill(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 132, 2, 0, 34, 8)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 190, 2, 0, 34, 8)),
                     tr_hub(loc, HubStr::HapticRumble),
                     self.gamepad_rumble,
                     accent,
@@ -4578,13 +6478,30 @@ impl SettingsHubState {
                 );
                 Self::draw_toggle_pill(
                     scene,
-                    shift(Self::grid_cell_rect(cx, cw, y0 + 132, 2, 1, 34, 8)),
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 190, 2, 1, 34, 8)),
                     tr_hub(loc, HubStr::DesktopStickNav),
                     self.gamepad_desktop_navigation,
                     accent,
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );
+                if self.gamepad_count > 0 {
+                    let rlbl = if self.gamepad_rumble {
+                        tr_hub(loc, HubStr::GamepadTestRumble)
+                    } else {
+                        tr_hub(loc, HubStr::GamepadRumbleOffHint)
+                    };
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Rect::new(cx, y0 + 234, cw, 30)),
+                        rlbl,
+                        if self.gamepad_rumble { tr_hub(loc, HubStr::Active) } else { "" },
+                        self.gamepad_rumble,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                }
                 true
             }
             SettingsTab::PrintersScanners => {
@@ -4604,12 +6521,74 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
-                for (i, &pq) in PRINTER_QUEUES.iter().enumerate() {
+
+                let (b_title, b_sub, b_tint) = if self.print_has_network_device {
+                    (
+                        self.print_banner_title.as_str(),
+                        self.print_banner_sub.as_str(),
+                        accent,
+                    )
+                } else {
+                    (
+                        tr_hub(loc, HubStr::PrintNoLanDeviceTitle),
+                        if !self.print_banner_sub.is_empty() {
+                            self.print_banner_sub.as_str()
+                        } else {
+                            tr_hub(loc, HubStr::PrintNoLanDeviceSub)
+                        },
+                        secondary,
+                    )
+                };
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 40, cw, 48)),
+                    b_title,
+                    b_sub,
+                    b_tint,
+                );
+
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 0, 30, 6)),
+                    tr_hub(loc, HubStr::PrintDiscoverBtn),
+                    self.print_discover_badge.as_str(),
+                    self.print_mdns_discovery,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 1, 30, 6)),
+                    tr_hub(loc, HubStr::PrintTestPageBtn),
+                    self.print_job_badge.as_str(),
+                    self.print_queue_count > 0,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                let sim_lbl = if self.print_sim_attached {
+                    tr_hub(loc, HubStr::PrintDetachSimBtn)
+                } else {
+                    tr_hub(loc, HubStr::PrintAttachSimBtn)
+                };
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 96, 3, 2, 30, 6)),
+                    sim_lbl,
+                    "ipp-sim0",
+                    self.print_sim_attached,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                for i in 0..self.print_queue_count {
                     let sel = self.printer_default_idx == i;
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 46, i, 30, 6)),
-                        pq,
+                        shift(Self::list_row_rect(cx, cw, y0 + 134, i, 30, 5)),
+                        self.print_queue_row_cache[i].as_str(),
                         if sel { tr_hub(loc, HubStr::DefaultBadge) } else { tr_hub(loc, HubStr::IdleBadge) },
                         sel,
                         accent,
@@ -4617,15 +6596,26 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
+
                 let dpis = [
                     tr_hub(loc, HubStr::Scan150Dpi),
                     tr_hub(loc, HubStr::Scan300Dpi),
                     tr_hub(loc, HubStr::Scan600Dpi),
                 ];
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 278, 4, 3, 30, 6)),
+                    tr_hub(loc, HubStr::PrintScanNowBtn),
+                    self.scanner_status_badge.as_str(),
+                    self.print_scanner_available,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
                 for (i, &dlbl) in dpis.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0 + 162, 3, i, 30, 6)),
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 278, 4, i, 30, 6)),
                         dlbl,
                         "",
                         self.scanner_dpi_idx == i,

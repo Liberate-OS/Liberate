@@ -10,6 +10,7 @@ VIRTIO_INPUT_MODE="${VIRTIO_INPUT:-1}"
 VIRTIO_BLK_MODE="${VIRTIO_BLK:-1}"
 VIRTIO_GPU_MODE="${VIRTIO_GPU:-1}"
 VIRTIO_NET_MODE="${VIRTIO_NET:-1}"
+VIRTIO_SND_MODE="${VIRTIO_SND:-1}"
 EXTRA_QEMU_ARGS=()
 if [[ -n "${QEMU_EXTRA_ARGS:-}" ]]; then
   read -r -a EXTRA_QEMU_ARGS <<< "$QEMU_EXTRA_ARGS"
@@ -562,6 +563,22 @@ if [[ "$VIRTIO_NET_MODE" == "1" ]]; then
   X64_NET_ARGS=(-netdev user,id=lbnet0 -device virtio-net-pci,netdev=lbnet0,disable-legacy=on)
   MMIO_NET_ARGS=(-netdev user,id=lbnet0 -device virtio-net-device,netdev=lbnet0)
 fi
+X64_SND_ARGS=()
+MMIO_SND_ARGS=()
+if [[ "$VIRTIO_SND_MODE" == "1" ]]; then
+  SND_BACKEND="${QEMU_AUDIO_DRV:-}"
+  if [[ -z "$SND_BACKEND" ]]; then
+    if [[ "${HEADLESS:-0}" == "1" || "${DISPLAY_ARGS[*]:-}" == *"none"* || "${EXTRA_QEMU_ARGS[*]:-}" == *"-nographic"* || "${EXTRA_QEMU_ARGS[*]:-}" == *"display none"* ]]; then
+      SND_BACKEND="none"
+    elif [[ "$(uname -s)" == "Darwin" ]]; then
+      SND_BACKEND="coreaudio"
+    else
+      SND_BACKEND="none"
+    fi
+  fi
+  X64_SND_ARGS=(-audiodev "${SND_BACKEND},id=lbsnd0" -device virtio-sound-pci,audiodev=lbsnd0,streams=2,disable-legacy=on)
+  MMIO_SND_ARGS=(-audiodev "${SND_BACKEND},id=lbsnd0" -device virtio-sound-device,audiodev=lbsnd0,streams=2)
+fi
 X64_IOMMU_ARGS=()
 ARM_MACHINE="virt"
 if [[ "$IOMMU_MODE" == "1" ]]; then
@@ -572,7 +589,7 @@ fi
 if [[ "$ARCH" == "x86_64" && "$BIOS_MODE" == "1" ]]; then
   echo "==> [3/3] 啟動 QEMU ($ARCH - 傳統 16-bit Legacy SeaBIOS + VBE 模式)..."
   qemu-system-x86_64 \
-    -M q35 -m 512M -no-reboot -vga std ${X64_IOMMU_ARGS[@]+"${X64_IOMMU_ARGS[@]}"} ${X64_INPUT_ARGS[@]+"${X64_INPUT_ARGS[@]}"} ${X64_BLK_ARGS[@]+"${X64_BLK_ARGS[@]}"} ${X64_NET_ARGS[@]+"${X64_NET_ARGS[@]}"} ${X64_BIOS_GPU_ARGS[@]+"${X64_BIOS_GPU_ARGS[@]}"} \
+    -M q35 -m 512M -no-reboot -vga std ${X64_IOMMU_ARGS[@]+"${X64_IOMMU_ARGS[@]}"} ${X64_INPUT_ARGS[@]+"${X64_INPUT_ARGS[@]}"} ${X64_BLK_ARGS[@]+"${X64_BLK_ARGS[@]}"} ${X64_NET_ARGS[@]+"${X64_NET_ARGS[@]}"} ${X64_SND_ARGS[@]+"${X64_SND_ARGS[@]}"} ${X64_BIOS_GPU_ARGS[@]+"${X64_BIOS_GPU_ARGS[@]}"} \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
     ${EXTRA_QEMU_ARGS[@]+"${EXTRA_QEMU_ARGS[@]}"} \
     -drive format=raw,file="$ESP_IMG" \
@@ -580,7 +597,7 @@ if [[ "$ARCH" == "x86_64" && "$BIOS_MODE" == "1" ]]; then
 elif [[ "$ARCH" == "x86_64" ]]; then
   echo "==> [3/3] 啟動 QEMU ($ARCH - 64-bit UEFI OVMF + GOP 模式)..."
   qemu-system-x86_64 \
-    -M q35 -m 512M -no-reboot -vga std ${X64_IOMMU_ARGS[@]+"${X64_IOMMU_ARGS[@]}"} ${X64_INPUT_ARGS[@]+"${X64_INPUT_ARGS[@]}"} ${X64_BLK_ARGS[@]+"${X64_BLK_ARGS[@]}"} ${X64_NET_ARGS[@]+"${X64_NET_ARGS[@]}"} ${X64_GPU_ARGS[@]+"${X64_GPU_ARGS[@]}"} \
+    -M q35 -m 512M -no-reboot -vga std ${X64_IOMMU_ARGS[@]+"${X64_IOMMU_ARGS[@]}"} ${X64_INPUT_ARGS[@]+"${X64_INPUT_ARGS[@]}"} ${X64_BLK_ARGS[@]+"${X64_BLK_ARGS[@]}"} ${X64_NET_ARGS[@]+"${X64_NET_ARGS[@]}"} ${X64_SND_ARGS[@]+"${X64_SND_ARGS[@]}"} ${X64_GPU_ARGS[@]+"${X64_GPU_ARGS[@]}"} \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$QEMU_SHARE/edk2-x86_64-code.fd" \
     -drive format=raw,file="$ESP_IMG" \
@@ -596,7 +613,7 @@ elif [[ "$ARCH" == "aarch64" ]]; then
     HVF_FLAGS=(-accel hvf -cpu host)
   fi
   qemu-system-aarch64 \
-    -M "$ARM_MACHINE" "${HVF_FLAGS[@]}" -m 512M -no-reboot ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} ${MMIO_GPU_ARGS[@]+"${MMIO_GPU_ARGS[@]}"} \
+    -M "$ARM_MACHINE" "${HVF_FLAGS[@]}" -m 512M -no-reboot ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} ${MMIO_SND_ARGS[@]+"${MMIO_SND_ARGS[@]}"} ${MMIO_GPU_ARGS[@]+"${MMIO_GPU_ARGS[@]}"} \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$QEMU_SHARE/edk2-aarch64-code.fd" \
     -drive if=pflash,format=raw,unit=1,file="build/edk2-arm-vars.fd" \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} ${EXTRA_QEMU_ARGS[@]+"${EXTRA_QEMU_ARGS[@]}"} -serial stdio \
@@ -609,7 +626,7 @@ elif [[ "$ARCH" == "riscv64" ]]; then
   [[ ! -f "$RISCV_VARS" ]] && RISCV_VARS="$QEMU_SHARE/edk2-riscv64-vars.fd"
   cp -f "$RISCV_VARS" build/edk2-riscv-vars.fd
   qemu-system-riscv64 \
-    -M virt,acpi=off -m 512M -no-reboot ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} ${MMIO_GPU_ARGS[@]+"${MMIO_GPU_ARGS[@]}"} \
+    -M virt,acpi=off -m 512M -no-reboot ${MMIO_INPUT_ARGS[@]+"${MMIO_INPUT_ARGS[@]}"} ${MMIO_BLK_ARGS[@]+"${MMIO_BLK_ARGS[@]}"} ${MMIO_NET_ARGS[@]+"${MMIO_NET_ARGS[@]}"} ${MMIO_SND_ARGS[@]+"${MMIO_SND_ARGS[@]}"} ${MMIO_GPU_ARGS[@]+"${MMIO_GPU_ARGS[@]}"} \
     -drive if=pflash,format=raw,unit=0,readonly=on,file="$RISCV_FW" \
     -drive if=pflash,format=raw,unit=1,file="build/edk2-riscv-vars.fd" \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
@@ -633,6 +650,7 @@ elif [[ "$ARCH" == "loongarch64" ]]; then
     ${X64_INPUT_ARGS[@]+"${X64_INPUT_ARGS[@]}"} \
     ${X64_BLK_ARGS[@]+"${X64_BLK_ARGS[@]}"} \
     ${X64_NET_ARGS[@]+"${X64_NET_ARGS[@]}"} \
+    ${X64_SND_ARGS[@]+"${X64_SND_ARGS[@]}"} \
     ${LA64_GPU_ARGS[@]+"${LA64_GPU_ARGS[@]}"} \
     ${DISPLAY_ARGS[@]+"${DISPLAY_ARGS[@]}"} \
     ${EXTRA_QEMU_ARGS[@]+"${EXTRA_QEMU_ARGS[@]}"} \

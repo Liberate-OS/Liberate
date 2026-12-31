@@ -10,6 +10,8 @@ pub const VIRTIO_DEV_NET: u32 = 1;
 pub const VIRTIO_DEV_BLK: u32 = 2;
 pub const VIRTIO_DEV_GPU: u32 = 16;
 pub const VIRTIO_DEV_INPUT: u32 = 18;
+pub const VIRTIO_DEV_SND: u32 = 25;
+pub const VIRTIO_DEV_BT: u32 = 40;
 
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;

@@ -16,6 +16,55 @@ pub mod settings_hub;
 pub use settings_hub::{SettingsGroup, SettingsHubState, SettingsTab};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShellNetworkAction {
+    SetEnabled(bool),
+    SetAutoJoin(bool),
+    DhcpRenew,
+    AttachVirtual80211,
+    DetachVirtual80211,
+    Scan80211,
+    SelectBss(u8),
+    SetIpv6(bool),
+    SetHttpProxy(bool),
+    SetDnsProfile(u8),
+    VpnSetConnected(bool),
+    VpnSetKillSwitch(bool),
+    VpnSetSplitTunnel(bool),
+    VpnSelectProfile(u8),
+    VpnRekeyOrProbe,
+    VpnDropOrReset,
+    PrintSetDuplex(bool),
+    PrintSetGrayscale(bool),
+    PrintSetMdns(bool),
+    PrintSelectQueue(u8),
+    PrintDiscoverNow,
+    PrintTestPage,
+    PrintAttachSim,
+    PrintDetachSim,
+    ScannerSetDpi(u8),
+    ScannerTriggerEsclScan,
+    InetSetPushSync(bool),
+    InetSetSyncMail(bool),
+    InetSetSyncCalendar(bool),
+    InetSetSyncContacts(bool),
+    InetToggleAccount(u8),
+    InetSyncNow,
+    InetRotateKmsTokens,
+    InetAttachDavSim,
+    InetDetachDavSim,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShellBluetoothAction {
+    SetPower(bool),
+    SetDiscoverable(bool),
+    StartInquiry,
+    ToggleDevice(u8),
+    AttachVirtualHci,
+    DetachVirtualHci,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ShellLegacyLinkAction {
     DialPpp,
     HangupPpp,
@@ -1577,6 +1626,16 @@ pub struct LiberateDesktopShell {
     pending_removable_eject: Option<services_vfs_server::removable::RemovableSlot>,
     pending_legacy_link_action: Option<ShellLegacyLinkAction>,
     idle_lock_ms: u32,
+    dragging_volume_slider: bool,
+    pending_audio_test_tone: bool,
+    gamepad_prev_logical_btns: u16,
+    gamepad_prev_dpad: (i8, i8),
+    gamepad_subpx_x: i32,
+    gamepad_subpx_y: i32,
+    gamepad_wheel_accum_ms: u32,
+    pending_gamepad_rumble_ms: u16,
+    pending_bt_actions: Vec<ShellBluetoothAction>,
+    pending_net_ui_actions: Vec<ShellNetworkAction>,
     desktop_dir_path: alloc::string::String,
     desktop_vfs_entries: Vec<VfsEntrySnapshot>,
     selected_desktop_vfs_idx: Option<usize>,
@@ -1781,6 +1840,16 @@ impl LiberateDesktopShell {
             pending_removable_eject: None,
             pending_legacy_link_action: None,
             idle_lock_ms: 0,
+            dragging_volume_slider: false,
+            pending_audio_test_tone: false,
+            gamepad_prev_logical_btns: 0,
+            gamepad_prev_dpad: (0, 0),
+            gamepad_subpx_x: 0,
+            gamepad_subpx_y: 0,
+            gamepad_wheel_accum_ms: 0,
+            pending_gamepad_rumble_ms: 0,
+            pending_bt_actions: Vec::new(),
+            pending_net_ui_actions: Vec::new(),
             desktop_dir_path: alloc::string::String::new(),
             desktop_vfs_entries: Vec::new(),
             selected_desktop_vfs_idx: None,
@@ -3676,7 +3745,570 @@ impl LiberateDesktopShell {
                 self.pending_legacy_link_action = Some(ShellLegacyLinkAction::ScanIrda);
                 dirty.mark_full();
             }
+            SettingsMutation::SetAudioVolumePercent(pct) => {
+                self.settings_hub.set_sound_volume_pct(pct);
+                self.dragging_volume_slider = true;
+                dirty.mark_full();
+            }
+            SettingsMutation::PlayAudioTestTone => {
+                if !self.settings_hub.sound_muted && self.settings_hub.audio_output_count > 0 {
+                    self.pending_audio_test_tone = true;
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::TriggerGamepadRumble => {
+                if self.settings_hub.gamepad_rumble && self.settings_hub.gamepad_count > 0 {
+                    self.pending_gamepad_rumble_ms = 160;
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothSetPower(on) => {
+                self.pending_bt_actions.push(ShellBluetoothAction::SetPower(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothSetDiscoverable(disc) => {
+                self.pending_bt_actions.push(ShellBluetoothAction::SetDiscoverable(disc));
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothStartInquiry => {
+                self.pending_bt_actions.push(ShellBluetoothAction::StartInquiry);
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothToggleDevice(slot) => {
+                self.pending_bt_actions.push(ShellBluetoothAction::ToggleDevice(slot));
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothAttachVirtualHci => {
+                self.pending_bt_actions.push(ShellBluetoothAction::AttachVirtualHci);
+                dirty.mark_full();
+            }
+            SettingsMutation::BluetoothDetachVirtualHci => {
+                self.pending_bt_actions.push(ShellBluetoothAction::DetachVirtualHci);
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkSetEnabled(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SetEnabled(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkSetAutoJoin(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SetAutoJoin(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkDhcpRenew => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::DhcpRenew);
+                dirty.mark_full();
+            }
+            SettingsMutation::WifiAttachVirtual80211 => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::AttachVirtual80211);
+                dirty.mark_full();
+            }
+            SettingsMutation::WifiDetachVirtual80211 => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::DetachVirtual80211);
+                dirty.mark_full();
+            }
+            SettingsMutation::WifiScan80211 => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::Scan80211);
+                dirty.mark_full();
+            }
+            SettingsMutation::WifiSelectBss(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SelectBss(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkSetIpv6(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SetIpv6(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkSetHttpProxy(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SetHttpProxy(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::NetworkSetDnsProfile(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::SetDnsProfile(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnSetConnected(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnSetConnected(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnSetKillSwitch(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnSetKillSwitch(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnSetSplitTunnel(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnSetSplitTunnel(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnSelectProfile(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnSelectProfile(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnRekeyOrProbe => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnRekeyOrProbe);
+                dirty.mark_full();
+            }
+            SettingsMutation::VpnDropOrReset => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::VpnDropOrReset);
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintSetDuplex(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintSetDuplex(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintSetGrayscale(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintSetGrayscale(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintSetMdns(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintSetMdns(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintSelectQueue(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintSelectQueue(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintDiscoverNow => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintDiscoverNow);
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintTestPage => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintTestPage);
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintAttachSim => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintAttachSim);
+                dirty.mark_full();
+            }
+            SettingsMutation::PrintDetachSim => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::PrintDetachSim);
+                dirty.mark_full();
+            }
+            SettingsMutation::ScannerSetDpi(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::ScannerSetDpi(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::ScannerTriggerEsclScan => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::ScannerTriggerEsclScan);
+                dirty.mark_full();
+            }
+            SettingsMutation::InetSetPushSync(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetSetPushSync(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::InetSetSyncMail(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetSetSyncMail(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::InetSetSyncCalendar(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetSetSyncCalendar(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::InetSetSyncContacts(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetSetSyncContacts(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::InetToggleAccount(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetToggleAccount(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::InetSyncNow => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetSyncNow);
+                dirty.mark_full();
+            }
+            SettingsMutation::InetRotateKmsTokens => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetRotateKmsTokens);
+                dirty.mark_full();
+            }
+            SettingsMutation::InetAttachDavSim => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetAttachDavSim);
+                dirty.mark_full();
+            }
+            SettingsMutation::InetDetachDavSim => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::InetDetachDavSim);
+                dirty.mark_full();
+            }
         }
+    }
+
+    pub fn take_pending_network_ui_action(&mut self) -> Option<ShellNetworkAction> {
+        if self.pending_net_ui_actions.is_empty() {
+            None
+        } else {
+            Some(self.pending_net_ui_actions.remove(0))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_network_interface_state(
+        &mut self,
+        nic_present: bool,
+        link_up: bool,
+        wifi_enabled: bool,
+        auto_join: bool,
+        radio_80211_present: bool,
+        is_virtual_80211: bool,
+        banner_title: &str,
+        banner_sub: &str,
+        dhcp_badge: &str,
+        active_dns_badge: &str,
+        bss_items: &[settings_hub::WifiBssSnapshot],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub.set_network_interface_snapshot(
+            nic_present,
+            link_up,
+            wifi_enabled,
+            auto_join,
+            radio_80211_present,
+            is_virtual_80211,
+            banner_title,
+            banner_sub,
+            dhcp_badge,
+            active_dns_badge,
+            bss_items,
+        );
+        dirty.mark_dirty(self.top_menubar_rect());
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_inet_accounts_state(
+        &mut self,
+        push_sync: bool,
+        sync_mail: bool,
+        sync_calendar: bool,
+        sync_contacts: bool,
+        account_mask: u8,
+        dav_sim_attached: bool,
+        kms_vault_locked: bool,
+        kms_key_epoch: u32,
+        vfs_files_written: u32,
+        banner_title: &str,
+        banner_sub: &str,
+        sync_badge: &str,
+        kms_badge: &str,
+        accounts: &[settings_hub::InetAccountSnapshot],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub.set_inet_accounts_snapshot(
+            push_sync,
+            sync_mail,
+            sync_calendar,
+            sync_contacts,
+            account_mask,
+            dav_sim_attached,
+            kms_vault_locked,
+            kms_key_epoch,
+            vfs_files_written,
+            banner_title,
+            banner_sub,
+            sync_badge,
+            kms_badge,
+            accounts,
+        );
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_print_scan_state(
+        &mut self,
+        has_network_device: bool,
+        sim_attached: bool,
+        scanner_available: bool,
+        default_idx: usize,
+        duplex: bool,
+        grayscale: bool,
+        mdns_discovery: bool,
+        scanner_dpi_idx: usize,
+        banner_title: &str,
+        banner_sub: &str,
+        discover_badge: &str,
+        job_badge: &str,
+        scanner_badge: &str,
+        queues: &[settings_hub::PrintQueueSnapshot],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub.set_print_scan_snapshot(
+            has_network_device,
+            sim_attached,
+            scanner_available,
+            default_idx,
+            duplex,
+            grayscale,
+            mdns_discovery,
+            scanner_dpi_idx,
+            banner_title,
+            banner_sub,
+            discover_badge,
+            job_badge,
+            scanner_badge,
+            queues,
+        );
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_vpn_state(
+        &mut self,
+        connected: bool,
+        kill_switch: bool,
+        split_tunnel: bool,
+        profile_idx: usize,
+        banner_title: &str,
+        banner_sub: &str,
+        action0_badge: &str,
+        action1_badge: &str,
+        kill_switch_blocked: u64,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub.set_vpn_snapshot(
+            connected,
+            kill_switch,
+            split_tunnel,
+            profile_idx,
+            banner_title,
+            banner_sub,
+            action0_badge,
+            action1_badge,
+            kill_switch_blocked,
+        );
+        dirty.mark_dirty(self.top_menubar_rect());
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+            }
+        }
+    }
+
+    pub fn take_pending_bluetooth_action(&mut self) -> Option<ShellBluetoothAction> {
+        if self.pending_bt_actions.is_empty() {
+            None
+        } else {
+            Some(self.pending_bt_actions.remove(0))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_bluetooth_state(
+        &mut self,
+        adapter_present: bool,
+        is_virtual_hci: bool,
+        bt_enabled: bool,
+        discoverable: bool,
+        scanning: bool,
+        adapter_title: &str,
+        adapter_sub: &str,
+        devices: &[settings_hub::BtPeripheralSnapshot],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.settings_hub.set_bluetooth_snapshot(
+            adapter_present,
+            is_virtual_hci,
+            bt_enabled,
+            discoverable,
+            scanning,
+            adapter_title,
+            adapter_sub,
+            devices,
+        );
+        dirty.mark_dirty(self.top_menubar_rect());
+        for w in &self.windows {
+            if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+            }
+        }
+    }
+
+    pub fn take_gamepad_rumble_request(&mut self) -> Option<u16> {
+        if self.pending_gamepad_rumble_ms == 0 {
+            return None;
+        }
+        let ms = self.pending_gamepad_rumble_ms;
+        self.pending_gamepad_rumble_ms = 0;
+        Some(ms)
+    }
+
+    /// 同步核心探測到之真實手把狀態，並依目前佈局映射按鍵與觸發導航／桌面點擊
+    pub fn sync_gamepads(
+        &mut self,
+        pads: &[settings_hub::GamepadDeviceSnapshot],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        let changed = self.settings_hub.set_gamepads(pads);
+        if changed && self.settings_hub.active_tab == settings_hub::SettingsTab::GameControllers {
+            for w in &self.windows {
+                if w.open && !w.minimized && w.app == SystemAppId::Settings {
+                    dirty.mark_dirty(Self::window_visual_bounds(w.current_display_rect()));
+                }
+            }
+        }
+
+        let Some(gp) = self.settings_hub.active_gamepad().cloned() else {
+            self.gamepad_prev_logical_btns = 0;
+            self.gamepad_prev_dpad = (0, 0);
+            self.gamepad_subpx_x = 0;
+            self.gamepad_subpx_y = 0;
+            return;
+        };
+
+        let cur_btns = self.settings_hub.map_logical_gamepad_buttons(gp.raw_buttons);
+        let prev_btns = self.gamepad_prev_logical_btns;
+        self.gamepad_prev_logical_btns = cur_btns;
+        let just_pressed = cur_btns & !prev_btns;
+        let just_released = prev_btns & !cur_btns;
+
+        let prev_dpad = self.gamepad_prev_dpad;
+        self.gamepad_prev_dpad = (gp.hat_x, gp.hat_y);
+
+        if (just_pressed & settings_hub::LOG_GP_GUIDE) != 0 {
+            let _ = self.handle_input(
+                InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::ToggleAllApps },
+                dirty,
+            );
+        }
+
+        if gp.hat_y < 0 && prev_dpad.1 >= 0 {
+            let _ = self.handle_input(InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Up }, dirty);
+        } else if gp.hat_y > 0 && prev_dpad.1 <= 0 {
+            let _ = self.handle_input(InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Down }, dirty);
+        }
+        if gp.hat_x < 0 && prev_dpad.0 >= 0 {
+            let _ = self.handle_input(InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Left }, dirty);
+        } else if gp.hat_x > 0 && prev_dpad.0 <= 0 {
+            let _ = self.handle_input(InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Right }, dirty);
+        }
+
+        if self.settings_hub.gamepad_desktop_navigation {
+            let cx = self.cursor_x;
+            let cy = self.cursor_y;
+            if (just_pressed & settings_hub::LOG_GP_CONFIRM) != 0 {
+                if self.settings_hub.gamepad_rumble {
+                    self.pending_gamepad_rumble_ms = 35;
+                }
+                let _ = self.handle_input(
+                    InputEventMsg::PointerButton { button: 0, pressed: true, x: cx, y: cy },
+                    dirty,
+                );
+            }
+            if (just_released & settings_hub::LOG_GP_CONFIRM) != 0 {
+                let _ = self.handle_input(
+                    InputEventMsg::PointerButton { button: 0, pressed: false, x: cx, y: cy },
+                    dirty,
+                );
+            }
+            if (just_pressed & settings_hub::LOG_GP_BACK) != 0 {
+                let _ = self.handle_input(
+                    InputEventMsg::PointerButton { button: 1, pressed: true, x: cx, y: cy },
+                    dirty,
+                );
+            }
+            if (just_released & settings_hub::LOG_GP_BACK) != 0 {
+                let _ = self.handle_input(
+                    InputEventMsg::PointerButton { button: 1, pressed: false, x: cx, y: cy },
+                    dirty,
+                );
+            }
+        } else {
+            if (just_pressed & settings_hub::LOG_GP_CONFIRM) != 0 {
+                let _ = self.handle_input(
+                    InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Confirm },
+                    dirty,
+                );
+            }
+            if (just_pressed & settings_hub::LOG_GP_BACK) != 0 {
+                let _ = self.handle_input(
+                    InputEventMsg::SemanticNav { action: abi::ipc_proto::NavAction::Back },
+                    dirty,
+                );
+            }
+        }
+    }
+
+    fn step_gamepad_desktop_navigation(&mut self, dt_ms: u32, dirty: &mut DirtyRegionSet) -> bool {
+        if !self.settings_hub.gamepad_desktop_navigation || dt_ms == 0 {
+            return false;
+        }
+        let Some((lx, ly, rx, ry)) = self.settings_hub.filtered_active_gamepad_axes() else {
+            return false;
+        };
+        let mut moved = false;
+        if lx != 0 || ly != 0 {
+            // 滿偏轉約 520 px/s，次像素累加確保小角度微推依然平滑
+            self.gamepad_subpx_x += ((lx as i32) * (dt_ms as i32) * 520) / 1000;
+            self.gamepad_subpx_y += ((ly as i32) * (dt_ms as i32) * 520) / 1000;
+            let dx = self.gamepad_subpx_x / 1000;
+            let dy = self.gamepad_subpx_y / 1000;
+            self.gamepad_subpx_x -= dx * 1000;
+            self.gamepad_subpx_y -= dy * 1000;
+            if dx != 0 || dy != 0 {
+                let nx = (self.cursor_x + dx).clamp(0, self.surface.width.saturating_sub(1) as i32);
+                let ny = (self.cursor_y + dy).clamp(0, self.surface.height.saturating_sub(1) as i32);
+                let _ = self.handle_input(InputEventMsg::PointerMove { x: nx, y: ny }, dirty);
+                moved = true;
+            }
+        }
+        if rx != 0 || ry != 0 {
+            self.gamepad_wheel_accum_ms = self.gamepad_wheel_accum_ms.saturating_add(dt_ms);
+            if self.gamepad_wheel_accum_ms >= 90 {
+                self.gamepad_wheel_accum_ms %= 90;
+                let wx = if rx.abs() >= 200 { -(rx.signum() as i16) } else { 0 };
+                let wy = if ry.abs() >= 200 { -(ry.signum() as i16) } else { 0 };
+                if wx != 0 || wy != 0 {
+                    let cx = self.cursor_x;
+                    let cy = self.cursor_y;
+                    let _ = self.handle_input(
+                        InputEventMsg::PointerWheel { delta_x: wx, delta_y: wy, x: cx, y: cy },
+                        dirty,
+                    );
+                    moved = true;
+                }
+            }
+        } else {
+            self.gamepad_wheel_accum_ms = 0;
+        }
+        moved
+    }
+
+    pub fn set_audio_output_devices(&mut self, devices: &[settings_hub::AudioOutputDeviceInfo]) {
+        self.settings_hub.set_audio_output_devices(devices);
+    }
+
+    pub fn take_audio_test_tone_request(&mut self) -> Option<(u8, u8)> {
+        if !self.pending_audio_test_tone {
+            return None;
+        }
+        self.pending_audio_test_tone = false;
+        let vol = if self.settings_hub.sound_muted {
+            0
+        } else {
+            self.settings_hub.sound_volume_pct.min(100)
+        };
+        let kind_code = self
+            .settings_hub
+            .active_audio_output_device()
+            .map(|d| d.kind as u8)
+            .unwrap_or(0);
+        Some((vol, kind_code))
+    }
+
+    #[inline]
+    pub fn control_center_volume_slider_rect(&self) -> Rect {
+        let m = self.control_center_rect();
+        if m.is_empty() || m.h < 220 {
+            return Rect::EMPTY;
+        }
+        Rect::new(m.x + 14, m.bottom().saturating_sub(84), m.w.saturating_sub(28), 28)
     }
 
     pub fn export_persisted_settings_blob(&self) -> [u8; 16] {
@@ -8263,6 +8895,32 @@ impl LiberateDesktopShell {
                     dirty.mark_dirty(Rect::new(new_r.x.saturating_sub(4), new_r.y.saturating_sub(4), csz, csz));
                 }
 
+                if self.dragging_volume_slider {
+                    if self.control_center_open {
+                        let cc_s = self.control_center_volume_slider_rect();
+                        if !cc_s.is_empty() {
+                            let pct = settings_hub::SettingsHubState::volume_pct_from_slider_x(cc_s, self.cursor_x);
+                            self.settings_hub.set_sound_volume_pct(pct);
+                            dirty.mark_dirty(self.control_center_rect());
+                            dirty.mark_dirty(self.top_menubar_rect());
+                            return true;
+                        }
+                    }
+                    if let Some(swin_r) = self
+                        .windows
+                        .iter()
+                        .find(|w| w.open && !w.minimized && w.app == SystemAppId::Settings)
+                        .map(|w| w.rect)
+                    {
+                        let (cx_s, cw_s) = Self::settings_content_bounds_for(swin_r);
+                        let s_rect = settings_hub::SettingsHubState::sound_volume_slider_rect(cx_s, cw_s, swin_r.y);
+                        let pct = settings_hub::SettingsHubState::volume_pct_from_slider_x(s_rect, self.cursor_x);
+                        self.settings_hub.set_sound_volume_pct(pct);
+                        dirty.mark_dirty(swin_r);
+                        dirty.mark_dirty(self.top_menubar_rect());
+                    }
+                    return true;
+                }
                 if let Some(rz) = self.resizing_win {
                     if let Some(slot) = self
                         .windows
@@ -8558,6 +9216,13 @@ impl LiberateDesktopShell {
                 let old_r = Rect::new(self.cursor_x.max(0) as u32, self.cursor_y.max(0) as u32, 22, 22);
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
+                if self.dragging_volume_slider {
+                    self.dragging_volume_slider = false;
+                    if !self.settings_hub.sound_muted && self.settings_hub.audio_output_count > 0 {
+                        self.pending_audio_test_tone = true;
+                    }
+                    dirty.mark_dirty(self.top_menubar_rect());
+                }
                 self.dragging_win = None;
                 self.resizing_win = None;
                 if let Some(pwid) = self.sandbox_painting_wid.take() {
@@ -9920,7 +10585,8 @@ impl LiberateDesktopShell {
         dirty: &mut DirtyRegionSet,
     ) -> bool {
         self.ui_clock_ms = self.ui_clock_ms.saturating_add(dt_ms as u64);
-        let mut start_screen_moving = false;
+        let gamepad_moving = self.step_gamepad_desktop_navigation(dt_ms, dirty);
+        let mut start_screen_moving = gamepad_moving;
         let mut menubar_moving = false;
 
         if self.all_apps_open && self.enter_progress_q16 < Q16_ONE {
@@ -10256,7 +10922,7 @@ impl LiberateDesktopShell {
                 irda_line: self.settings_hub.irda_status_line1.as_str(),
                 removable_mounted_count: rem_count,
                 removable_primary_title: rem_title,
-                sound_muted: self.settings_hub.sound_muted || self.settings_hub.sound_volume_idx == 0,
+                sound_muted: self.settings_hub.sound_muted || self.settings_hub.sound_volume_pct == 0,
                 dnd_enabled: self.is_effective_dnd_active(),
             };
             self.lock_power.render_slide_curtain(
@@ -13907,6 +14573,15 @@ impl LiberateDesktopShell {
                         return true;
                     }
                 }
+                let cc_s = self.control_center_volume_slider_rect();
+                if !cc_s.is_empty() && cc_s.contains_point(x, y) {
+                    let pct = settings_hub::SettingsHubState::volume_pct_from_slider_x(cc_s, x);
+                    self.settings_hub.set_sound_volume_pct(pct);
+                    self.dragging_volume_slider = true;
+                    dirty.mark_dirty(m);
+                    dirty.mark_dirty(self.top_menubar_rect());
+                    return true;
+                }
                 if self.control_center_dnd_rect().contains_point(x, y) {
                     self.dnd_enabled = !self.dnd_enabled;
                     dirty.mark_dirty(m);
@@ -14071,6 +14746,29 @@ impl LiberateDesktopShell {
         };
 
         let y_shift = full_m.y.saturating_sub(anim_y);
+        let cc_s = self.control_center_volume_slider_rect();
+        if !cc_s.is_empty() && cc_s.bottom() <= m.bottom().saturating_sub(6) {
+            let sr = Rect::new(cc_s.x, cc_s.y.saturating_sub(y_shift), cc_s.w, cc_s.h);
+            scene.rounded_rect(sr, 8, RgbaColor::from_rgb(LiberatePalette::PRIMARY, self.surface_alpha(sa(195), 255)));
+            let track_x = sr.x + 10;
+            let track_w = sr.w.saturating_sub(20).max(16);
+            let track_y = sr.y + sr.h - 10;
+            scene.rounded_rect(Rect::new(track_x, track_y, track_w, 5), 2, RgbaColor::rgba(0x10, 0x0E, 0x24, 220));
+            let eff_pct = if self.settings_hub.sound_muted { 0u32 } else { self.settings_hub.sound_volume_pct.min(100) as u32 };
+            let fill_w = (track_w * eff_pct) / 100;
+            if fill_w > 0 {
+                scene.rounded_rect(Rect::new(track_x, track_y, fill_w, 5), 2, RgbaColor::from_rgb(LiberatePalette::SECONDARY, alpha_scale));
+            }
+            let knob_x = track_x + fill_w.saturating_sub(6).min(track_w.saturating_sub(12));
+            scene.rounded_rect(Rect::new(knob_x, track_y.saturating_sub(3), 12, 12), 6, RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, alpha_scale));
+            let vol_lbl = match loc {
+                LocaleId::ZhHk | LocaleId::ZhCn => "音量",
+                LocaleId::JaJp => "音量",
+                LocaleId::KoKr => "볼륨",
+                LocaleId::EnUs => "VOL",
+            };
+            scene.text_rgba(track_x, sr.y + 3, 1, vol_lbl, RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, alpha_scale));
+        }
         scene.text_rgba(
             m.x + 14,
             m.y + 12,
@@ -15030,7 +15728,7 @@ impl LiberateDesktopShell {
                 },
                 240,
             );
-            let vol_on = !self.settings_hub.sound_muted && self.settings_hub.sound_volume_idx > 0;
+            let vol_on = !self.settings_hub.sound_muted && self.settings_hub.sound_volume_pct > 0;
             let net_on = self.settings_hub.wifi_enabled || self.settings_hub.ppp_connected;
             let vol_col = if vol_on {
                 cc_ic_col
@@ -22290,5 +22988,511 @@ name.en-US=Arch Paint
         assert!(!sh2.settings_hub().mouse_natural_scroll);
         assert_eq!(sh2.settings_hub().mouse_speed_idx, 3);
         assert_eq!(sh2.settings_hub().lock_timeout_idx, 2);
+    }
+
+    #[test]
+    fn verify_x5a_volume_slider_and_dynamic_audio_devices() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert_eq!(sh.settings_hub().audio_output_count, 0);
+        assert!(sh.take_audio_test_tone_request().is_none());
+
+        let devs = [
+            settings_hub::AudioOutputDeviceInfo {
+                name: alloc::string::String::from("VirtIO Sound PCM0"),
+                kind: settings_hub::AudioDeviceKind::VirtioSoundPci,
+                connected: true,
+            },
+            settings_hub::AudioOutputDeviceInfo {
+                name: alloc::string::String::from("ICH9 HDA Line-Out"),
+                kind: settings_hub::AudioDeviceKind::IntelHda,
+                connected: true,
+            },
+        ];
+        sh.set_audio_output_devices(&devs);
+        assert_eq!(sh.settings_hub().audio_output_count, 2);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Sound, &mut dirty);
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let sr = settings_hub::SettingsHubState::sound_volume_slider_rect(cx, cw, swin.y);
+        let tx = (sr.x + 12 + ((sr.w - 24) * 60) / 100) as i32;
+        let ty = (sr.y + sr.h / 2) as i32;
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x: tx, y: ty }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerMove { x: tx + 30, y: ty }, &mut dirty);
+        sh.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x: tx + 30, y: ty }, &mut dirty);
+
+        assert!(sh.settings_hub().sound_volume_pct >= 60);
+        let tone = sh.take_audio_test_tone_request().expect("release must queue test tone");
+        assert!(tone.0 >= 60);
+        assert_eq!(tone.1, settings_hub::AudioDeviceKind::VirtioSoundPci as u8);
+    }
+
+    #[test]
+    fn verify_x6a_gamepad_deadzone_bayx_layout_and_desktop_stick_nav() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert_eq!(sh.settings_hub().gamepad_count, 0);
+        assert!(sh.settings_hub().filtered_active_gamepad_axes().is_none());
+
+        let mut pad = settings_hub::GamepadDeviceSnapshot {
+            name: alloc::string::String::from("VirtIO HID Gamepad"),
+            transport: settings_hub::GamepadTransportKind::VirtioHid,
+            vendor_id: 0x1AF4,
+            product_id: 0x1052,
+            lx_permille: 120,
+            ly_permille: -80,
+            ..Default::default()
+        };
+        sh.settings_hub.gamepad_deadzone_idx = 1; // 10%
+        sh.sync_gamepads(core::slice::from_ref(&pad), &mut dirty);
+        let (lx10, ly10, _, _) = sh.settings_hub().filtered_active_gamepad_axes().unwrap();
+        assert!(lx10 > 0);
+        assert_eq!(ly10, 0);
+
+        sh.settings_hub.gamepad_deadzone_idx = 2; // 18%
+        let (lx18, _, _, _) = sh.settings_hub().filtered_active_gamepad_axes().unwrap();
+        assert_eq!(lx18, 0);
+
+        sh.settings_hub.gamepad_layout_idx = 0;
+        assert_eq!(
+            sh.settings_hub().map_logical_gamepad_buttons(settings_hub::RAW_GP_BTN_SOUTH),
+            settings_hub::LOG_GP_CONFIRM
+        );
+        sh.settings_hub.gamepad_layout_idx = 2; // Nintendo BAYX
+        assert_eq!(
+            sh.settings_hub().map_logical_gamepad_buttons(settings_hub::RAW_GP_BTN_SOUTH),
+            settings_hub::LOG_GP_BACK
+        );
+        assert_eq!(
+            sh.settings_hub().map_logical_gamepad_buttons(settings_hub::RAW_GP_BTN_EAST),
+            settings_hub::LOG_GP_CONFIRM
+        );
+
+        sh.settings_hub.gamepad_desktop_navigation = true;
+        sh.settings_hub.gamepad_deadzone_idx = 0; // 5%
+        let start_btn = sh.start_button_rect();
+        sh.handle_input(
+            InputEventMsg::PointerMove {
+                x: (start_btn.x + 10) as i32 + 40,
+                y: (start_btn.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        let before_x = sh.cursor_pos().0;
+        pad.lx_permille = -1000;
+        sh.sync_gamepads(core::slice::from_ref(&pad), &mut dirty);
+        sh.step_animations(80, 220, 0, &mut dirty);
+        assert!(sh.cursor_pos().0 < before_x);
+
+        sh.handle_input(
+            InputEventMsg::PointerMove {
+                x: (start_btn.x + 10) as i32,
+                y: (start_btn.y + 10) as i32,
+            },
+            &mut dirty,
+        );
+        pad.lx_permille = 0;
+        pad.raw_buttons = settings_hub::RAW_GP_BTN_EAST;
+        assert!(!sh.is_all_apps_open());
+        sh.sync_gamepads(core::slice::from_ref(&pad), &mut dirty);
+        assert!(sh.is_all_apps_open());
+        assert!(sh.take_gamepad_rumble_request().is_some());
+    }
+
+    #[test]
+    fn verify_x6b_bluetooth_ui_honest_empty_vhci_attach_and_device_toggle_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 開機無藍牙硬體時誠實顯示未偵測，無假連線
+        assert!(!sh.settings_hub().bt_adapter_present);
+        assert_eq!(sh.settings_hub().bt_device_count, 0);
+        assert_eq!(sh.settings_hub().bt_connected_mask, 0);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Bluetooth, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        // 點擊「掛載虛擬 HCI 迴路控制器 (vhci0)」按鈕 (y0 + 104, h = 32)
+        let bx = (cx + cw / 2) as i32;
+        let by = (y0 + 116) as i32;
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: true, x: bx, y: by },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton { button: 0, pressed: false, x: bx, y: by },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_bluetooth_action(),
+            Some(ShellBluetoothAction::AttachVirtualHci)
+        );
+
+        // 2. 注入已探測到之 HCI 控制器與 2 台掃描裝置，點擊第一列觸發配對連線
+        let devs = [
+            settings_hub::BtPeripheralSnapshot {
+                name: alloc::string::String::from("Liberate Buds Pro"),
+                bd_addr_str: alloc::string::String::from("A4:C1:38:20:11:01"),
+                profile: settings_hub::BtProfileKind::AudioSinkA2dp,
+                rssi_dbm: -46,
+                paired: false,
+                connected: false,
+            },
+            settings_hub::BtPeripheralSnapshot {
+                name: alloc::string::String::from("DualSense Wireless Controller"),
+                bd_addr_str: alloc::string::String::from("E8:48:B8:64:22:09"),
+                profile: settings_hub::BtProfileKind::HidGamepad,
+                rssi_dbm: -52,
+                paired: false,
+                connected: false,
+            },
+        ];
+        sh.sync_bluetooth_state(
+            true,
+            true,
+            true,
+            false,
+            false,
+            "Virtual HCI 5.3 (vhci0)  |  52:54:00:B7:00:01",
+            "HCI CMD:5 EVT:9 ACL:0",
+            &devs,
+            &mut dirty,
+        );
+        assert!(sh.settings_hub().bt_adapter_present);
+        assert_eq!(sh.settings_hub().bt_device_count, 2);
+
+        let r0 = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 134, 0, 32, 6);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (r0.x + 24) as i32,
+                y: (r0.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (r0.x + 24) as i32,
+                y: (r0.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_bluetooth_action(),
+            Some(ShellBluetoothAction::ToggleDevice(0))
+        );
+    }
+
+    #[test]
+    fn verify_x7a_wifi_honest_no_nic_dhcp_sim80211_and_dns_ipv6_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert!(!sh.settings_hub().net_nic_present);
+        assert!(!sh.settings_hub().wifi_80211_present);
+        assert!(!sh.settings_hub().wifi_banner_sub.contains("10.0.2.15"));
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Wifi, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + 24) as i32,
+                y: (y0 + 116) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (cx + 24) as i32,
+                y: (y0 + 116) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_network_ui_action(),
+            Some(ShellNetworkAction::DhcpRenew)
+        );
+
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + cw - 24) as i32,
+                y: (y0 + 116) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (cx + cw - 24) as i32,
+                y: (y0 + 116) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_network_ui_action(),
+            Some(ShellNetworkAction::AttachVirtual80211)
+        );
+
+        sh.set_settings_tab(settings_hub::SettingsTab::AdvancedNetwork, &mut dirty);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (cx + 24) as i32,
+                y: (y0 + 14) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (cx + 24) as i32,
+                y: (y0 + 14) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_network_ui_action(),
+            Some(ShellNetworkAction::SetIpv6(false))
+        );
+
+        let dns1_r = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 92, 1, 28, 5);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (dns1_r.x + 24) as i32,
+                y: (dns1_r.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (dns1_r.x + 24) as i32,
+                y: (dns1_r.y + 12) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(
+            sh.take_pending_network_ui_action(),
+            Some(ShellNetworkAction::SetDnsProfile(1))
+        );
+    }
+
+    #[test]
+    fn verify_x7b_vpn_toggle_kill_switch_split_tunnel_rekey_and_drop_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert!(!sh.settings_hub().vpn_connected);
+        assert!(!sh.settings_hub().vpn_kill_switch);
+        assert_eq!(
+            sh.export_persisted_settings_blob(),
+            settings_hub::DEFAULT_PERSISTED_SETTINGS_BLOB
+        );
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Vpn, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, x: i32, y: i32| {
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 點擊 VPN Tunnel (col 0), Kill-Switch (col 1), Split Tunnel (col 2)
+        click(&mut sh, &mut dirty, (cx + cw / 6) as i32, (y0 + 16) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnSetConnected(true)));
+
+        click(&mut sh, &mut dirty, (cx + cw / 2) as i32, (y0 + 16) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnSetKillSwitch(true)));
+
+        click(&mut sh, &mut dirty, (cx + (cw * 5) / 6) as i32, (y0 + 16) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnSetSplitTunnel(true)));
+
+        // 2. 點擊 Rekey / Probe (col 0 @ y0+104) 與 Drop Test (col 1 @ y0+104)
+        click(&mut sh, &mut dirty, (cx + 24) as i32, (y0 + 116) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnRekeyOrProbe));
+
+        click(&mut sh, &mut dirty, (cx + cw - 24) as i32, (y0 + 116) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnDropOrReset));
+
+        // 3. 選擇節點 2 (OpenVPN - DevLab)
+        let r2 = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 142, 2, 32, 6);
+        click(&mut sh, &mut dirty, (r2.x + 24) as i32, (r2.y + 12) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::VpnSelectProfile(2)));
+    }
+
+    #[test]
+    fn verify_x8a_printers_scanners_honest_pdf_default_mdns_ipp_and_escl_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert!(!sh.settings_hub().print_has_network_device);
+        assert_eq!(sh.settings_hub().print_queue_count, 1);
+        assert_eq!(
+            sh.settings_hub().print_queues[0].proto,
+            settings_hub::PrintQueueProtoKind::BuiltInPdf
+        );
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::PrintersScanners, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, x: i32, y: i32| {
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 點擊 mDNS / IPP 探索、列印測試頁與掛載 ipp-sim0 (y0 + 96, 3 cols)
+        click(&mut sh, &mut dirty, (cx + cw / 6) as i32, (y0 + 110) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintDiscoverNow));
+
+        click(&mut sh, &mut dirty, (cx + cw / 2) as i32, (y0 + 110) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintTestPage));
+
+        click(&mut sh, &mut dirty, (cx + (cw * 5) / 6) as i32, (y0 + 110) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::PrintAttachSim));
+
+        // 2. 點擊 600 DPI (col 2 @ y0+278) 與 eSCL 立即掃描 (col 3 @ y0+278)
+        click(&mut sh, &mut dirty, (cx + (cw * 5) / 8) as i32, (y0 + 292) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::ScannerSetDpi(2)));
+
+        click(&mut sh, &mut dirty, (cx + (cw * 7) / 8) as i32, (y0 + 292) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::ScannerTriggerEsclScan));
+    }
+
+    #[test]
+    fn verify_x8b_internet_accounts_kms_dav_sync_and_vfs_ui_actions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        assert!(!sh.settings_hub().inet_dav_sim_attached);
+        assert_eq!(sh.settings_hub().inet_vfs_files_written, 0);
+
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..20 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::InternetAccounts, &mut dirty);
+        let swin = sh
+            .windows
+            .iter()
+            .find(|w| w.open && w.app == SystemAppId::Settings)
+            .unwrap()
+            .rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, x: i32, y: i32| {
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 點擊「立即同步」「輪換 KMS 憑證」「掛載虛擬 dav-sim0」(y0 + 140, 3 cols)
+        click(&mut sh, &mut dirty, (cx + cw / 6) as i32, (y0 + 154) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetSyncNow));
+
+        click(&mut sh, &mut dirty, (cx + cw / 2) as i32, (y0 + 154) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetRotateKmsTokens));
+
+        click(&mut sh, &mut dirty, (cx + (cw * 5) / 6) as i32, (y0 + 154) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetAttachDavSim));
+
+        // 2. 切換帳戶列 #1 (Enterprise IMAP / SMTP)
+        let row1 = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 178, 1, 30, 5);
+        click(&mut sh, &mut dirty, (row1.x + 24) as i32, (row1.y + 12) as i32);
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::InetToggleAccount(1)));
     }
 }
