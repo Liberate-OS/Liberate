@@ -1128,6 +1128,410 @@ impl LiveDesktopSession {
         res
     }
 
+    fn sync_vfs_widgets_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        use services_desktop_shell::widget_compat::is_supported_widget_filename;
+
+        let mut roots = alloc::vec![alloc::string::String::from("/sys/widgets")];
+        if let Some(acc) = self.identity_mgr.active_account() {
+            let home = acc.home_dir_str().trim_end_matches('/');
+            roots.push(alloc::format!("{}/Widgets", home));
+        }
+
+        let mut single_files: alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)> =
+            alloc::vec::Vec::new();
+        let mut bundle_dirs: alloc::vec::Vec<(
+            alloc::string::String,
+            alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>,
+        )> = alloc::vec::Vec::new();
+
+        {
+            let mut adapter = LbfsBlkAdapter(dev);
+            for root_dir in &roots {
+                let Ok(entries) = self.dual_list_dir_vec::<H, A, _>(
+                    alloc.as_deref_mut(),
+                    &mut adapter,
+                    root_dir.as_str(),
+                ) else {
+                    continue;
+                };
+
+                for ent in entries {
+                    let fname = ent.name_str();
+                    let full = alloc::format!("{}/{}", root_dir.trim_end_matches('/'), fname);
+
+                    if ent.kind != services_vfs_server::NodeKind::Dir {
+                        if is_supported_widget_filename(fname) {
+                            if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                                alloc.as_deref_mut(),
+                                &mut adapter,
+                                full.as_str(),
+                                64 * 1024,
+                            ) {
+                                single_files.push((full, bytes));
+                            }
+                        }
+                    } else {
+                        // 讀取跨平台目錄套件包（.win11widget / .gadget / .appwidget / .wdgt / .widgetkit）
+                        let Ok(sub_entries) = self.dual_list_dir_vec::<H, A, _>(
+                            alloc.as_deref_mut(),
+                            &mut adapter,
+                            full.as_str(),
+                        ) else {
+                            continue;
+                        };
+                        let mut bfiles: alloc::vec::Vec<(
+                            alloc::string::String,
+                            alloc::vec::Vec<u8>,
+                        )> = alloc::vec::Vec::new();
+
+                        for sub in sub_entries {
+                            if bfiles.len() >= 12 {
+                                break;
+                            }
+                            let sname = sub.name_str();
+                            let sfull = alloc::format!("{}/{}", full, sname);
+                            if sub.kind != services_vfs_server::NodeKind::Dir {
+                                if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                                    alloc.as_deref_mut(),
+                                    &mut adapter,
+                                    sfull.as_str(),
+                                    64 * 1024,
+                                ) {
+                                    bfiles.push((alloc::string::String::from(sname), bytes));
+                                }
+                            } else if sname.eq_ignore_ascii_case("res") {
+                                for rsub in ["xml", "layout", "values"] {
+                                    let rdir = alloc::format!("{}/{}", sfull, rsub);
+                                    if let Ok(rentries) = self.dual_list_dir_vec::<H, A, _>(
+                                        alloc.as_deref_mut(),
+                                        &mut adapter,
+                                        rdir.as_str(),
+                                    ) {
+                                        for rent in rentries {
+                                            if bfiles.len() >= 12
+                                                || rent.kind == services_vfs_server::NodeKind::Dir
+                                            {
+                                                continue;
+                                            }
+                                            let rname = rent.name_str();
+                                            let rfull = alloc::format!("{}/{}", rdir, rname);
+                                            if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                                                alloc.as_deref_mut(),
+                                                &mut adapter,
+                                                rfull.as_str(),
+                                                64 * 1024,
+                                            ) {
+                                                bfiles.push((
+                                                    alloc::format!("res/{}/{}", rsub, rname),
+                                                    bytes,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if sname.len() <= 8 {
+                                // 多語系或子資源目錄（如 zh-HK/gadget.xml、en-US/gadget.xml）
+                                if let Ok(lentries) = self.dual_list_dir_vec::<H, A, _>(
+                                    alloc.as_deref_mut(),
+                                    &mut adapter,
+                                    sfull.as_str(),
+                                ) {
+                                    for lent in lentries {
+                                        if bfiles.len() >= 12
+                                            || lent.kind == services_vfs_server::NodeKind::Dir
+                                        {
+                                            continue;
+                                        }
+                                        let lname = lent.name_str();
+                                        let lfull = alloc::format!("{}/{}", sfull, lname);
+                                        if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                                            alloc.as_deref_mut(),
+                                            &mut adapter,
+                                            lfull.as_str(),
+                                            64 * 1024,
+                                        ) {
+                                            bfiles.push((
+                                                alloc::format!("{}/{}", sname, lname),
+                                                bytes,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !bfiles.is_empty() {
+                            bundle_dirs.push((full, bfiles));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (path, bytes) in single_files {
+            let _ = self
+                .shell
+                .install_vfs_any_widget(path.as_str(), &bytes, &mut self.dirty);
+        }
+        for (bpath, bfiles) in bundle_dirs {
+            let refs: alloc::vec::Vec<(&str, &[u8])> = bfiles
+                .iter()
+                .map(|(n, b)| (n.as_str(), b.as_slice()))
+                .collect();
+            let _ = self
+                .shell
+                .install_vfs_widget_bundle(bpath.as_str(), &refs, &mut self.dirty);
+        }
+    }
+
+    fn drain_widget_vfs_actions_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        if self.shell.take_pending_widget_rescan() {
+            self.sync_vfs_widgets_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+        }
+    }
+
+    pub fn drain_widget_vfs_actions_for_test<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+    ) {
+        self.drain_widget_vfs_actions_inner::<H, A, D>(Some(alloc), dev);
+    }
+
+    fn sync_vfs_wallpapers_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        use services_desktop_shell::wallpaper_media::VfsMediaCatalogEntry;
+
+        let user_home = self
+            .identity_mgr
+            .active_account()
+            .map(|a| alloc::string::String::from(a.home_dir_str()));
+
+        let mut adapter = LbfsBlkAdapter(dev);
+        let mut discovered = alloc::vec::Vec::new();
+
+        let mut scan_dir = |dir_path: &str,
+                            sess: &mut Self,
+                            al: &mut Option<&mut A>,
+                            ad: &mut LbfsBlkAdapter<'_, D>| {
+            if let Ok(entries) = sess.dual_list_dir_vec::<H, A, _>(al.as_deref_mut(), ad, dir_path)
+            {
+                for ent in entries {
+                    if ent.kind == services_vfs_server::NodeKind::Dir {
+                        continue;
+                    }
+                    let fname = ent.name_str();
+                    if let Some(kind) = VfsMediaCatalogEntry::classify_filename(fname) {
+                        let full_path = if dir_path == "/" {
+                            alloc::format!("/{}", fname)
+                        } else {
+                            alloc::format!("{}/{}", dir_path.trim_end_matches('/'), fname)
+                        };
+                        discovered.push(VfsMediaCatalogEntry {
+                            name: alloc::string::String::from(fname),
+                            path: full_path,
+                            kind,
+                        });
+                    }
+                }
+            }
+        };
+
+        scan_dir("/sys/wallpapers", self, &mut alloc, &mut adapter);
+        if let Some(ref home) = user_home {
+            for sub in ["Pictures", "Videos", "Wallpapers"] {
+                let p = alloc::format!("{}/{}", home.trim_end_matches('/'), sub);
+                scan_dir(p.as_str(), self, &mut alloc, &mut adapter);
+            }
+        }
+        self.shell
+            .sync_discovered_vfs_wallpapers(&discovered, &mut self.dirty);
+    }
+
+    fn drain_wallpaper_vfs_actions_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        use services_desktop_shell::wallpaper_media::WallpaperTarget;
+
+        if self.shell.take_pending_wallpaper_rescan() {
+            self.sync_vfs_wallpapers_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+        }
+
+        let requests = [
+            (
+                WallpaperTarget::Desktop,
+                self.shell.take_pending_desktop_wallpaper_load(),
+            ),
+            (
+                WallpaperTarget::LockScreen,
+                self.shell.take_pending_lock_wallpaper_load(),
+            ),
+        ];
+        for (target, maybe_path) in requests {
+            let Some(path) = maybe_path else {
+                continue;
+            };
+            let mut adapter = LbfsBlkAdapter(dev);
+            if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                path.as_str(),
+                4 * 1024 * 1024,
+            ) {
+                let _ = self.shell.install_loaded_wallpaper_bytes(
+                    target,
+                    path.as_str(),
+                    &bytes,
+                    &mut self.dirty,
+                );
+            }
+        }
+    }
+
+    pub fn drain_wallpaper_vfs_actions_for_test<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+    ) {
+        self.drain_wallpaper_vfs_actions_inner::<H, A, D>(Some(alloc), dev);
+    }
+
+    fn sync_vfs_cursors_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        use services_desktop_shell::cursor_theme::VfsCursorCatalogEntry;
+
+        let user_cursor_dir = self
+            .identity_mgr
+            .active_account()
+            .map(|a| alloc::format!("{}/Cursors", a.home_dir_str()));
+
+        let mut adapter = LbfsBlkAdapter(dev);
+        let mut discovered = alloc::vec::Vec::new();
+
+        let mut scan_dir = |dir_path: &str,
+                            sess: &mut Self,
+                            al: &mut Option<&mut A>,
+                            ad: &mut LbfsBlkAdapter<'_, D>| {
+            if let Ok(entries) = sess.dual_list_dir_vec::<H, A, _>(al.as_deref_mut(), ad, dir_path)
+            {
+                for ent in entries {
+                    if ent.kind == services_vfs_server::NodeKind::Dir {
+                        continue;
+                    }
+                    let fname = ent.name_str();
+                    if let Some(fmt) = VfsCursorCatalogEntry::classify_filename(fname) {
+                        let full_path = if dir_path == "/" {
+                            alloc::format!("/{}", fname)
+                        } else {
+                            alloc::format!("{}/{}", dir_path.trim_end_matches('/'), fname)
+                        };
+                        discovered.push(VfsCursorCatalogEntry {
+                            name: alloc::format!("{} ({})", fname, fmt.badge()),
+                            path: full_path,
+                            format: fmt,
+                        });
+                    }
+                }
+            }
+        };
+
+        scan_dir("/sys/cursors", self, &mut alloc, &mut adapter);
+        if let Some(ref udir) = user_cursor_dir {
+            scan_dir(udir.as_str(), self, &mut alloc, &mut adapter);
+        }
+        self.shell
+            .sync_discovered_vfs_cursors(&discovered, &mut self.dirty);
+    }
+
+    fn drain_cursor_vfs_actions_inner<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        mut alloc: Option<&mut A>,
+        dev: &mut D,
+    ) {
+        if self.shell.take_pending_cursor_rescan() {
+            self.sync_vfs_cursors_inner::<H, A, D>(alloc.as_deref_mut(), dev);
+        }
+        if let Some(path) = self.shell.take_pending_cursor_load_path() {
+            let mut adapter = LbfsBlkAdapter(dev);
+            if let Ok(bytes) = self.dual_read_file_dynamic::<H, A, _>(
+                alloc.as_deref_mut(),
+                &mut adapter,
+                path.as_str(),
+                512 * 1024,
+            ) {
+                let fname = path.rsplit('/').next().unwrap_or(path.as_str());
+                let lower = fname.as_bytes();
+                let is_manifest = (lower.len() >= 7
+                    && lower[lower.len() - 7..].eq_ignore_ascii_case(b".cursor"))
+                    || (lower.len() >= 7
+                        && lower[lower.len() - 7..].eq_ignore_ascii_case(b".curpkg"));
+                if is_manifest {
+                    if let Ok(m_txt) = core::str::from_utf8(&bytes) {
+                        let parent_dir = match path.rfind('/') {
+                            Some(0) | None => "/",
+                            Some(idx) => &path[..idx],
+                        };
+                        if let Ok(pkg) =
+                            services_desktop_shell::cursor_theme::LoadedCursorPackage::from_png_manifest(
+                                fname,
+                                path.as_str(),
+                                m_txt,
+                                |rel_png| {
+                                    let p = if rel_png.starts_with('/') {
+                                        alloc::string::String::from(rel_png)
+                                    } else if parent_dir == "/" {
+                                        alloc::format!("/{}", rel_png)
+                                    } else {
+                                        alloc::format!("{}/{}", parent_dir, rel_png)
+                                    };
+                                    self.dual_read_file_dynamic::<H, A, _>(
+                                        alloc.as_deref_mut(),
+                                        &mut adapter,
+                                        p.as_str(),
+                                        512 * 1024,
+                                    )
+                                    .ok()
+                                },
+                            )
+                        {
+                            self.shell.install_loaded_cursor_package(pkg, &mut self.dirty);
+                        }
+                    }
+                } else {
+                    let _ = self.shell.install_loaded_cursor_bytes(
+                        fname,
+                        path.as_str(),
+                        &bytes,
+                        &mut self.dirty,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn drain_cursor_vfs_actions_for_test<H: ArchHal, A: FrameAllocator, D: BlockDeviceIo>(
+        &mut self,
+        alloc: &mut A,
+        dev: &mut D,
+    ) {
+        self.drain_cursor_vfs_actions_inner::<H, A, D>(Some(alloc), dev);
+    }
+
     fn sync_live_network_ui_state(&mut self) {
         crate::wlan_80211::sync_live_wlan_kms_key(self.active_volume_key);
         let wlan = crate::wlan_80211::export_live_wlan_snapshot();
@@ -11415,12 +11819,27 @@ impl LiveDesktopSession {
                     &mut live_dev,
                     "/",
                 );
+                self.sync_vfs_cursors_inner::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut live_dev);
+                self.sync_vfs_wallpapers_inner::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut live_dev);
+                self.sync_vfs_widgets_inner::<H, GlobalPmmFrameAlloc<H>, _>(None, &mut live_dev);
             }
         }
         if self.lbfs_mounted {
             let mut live_dev = LiveVirtioBlkIo::<H>::new();
             self.save_clean_boot_snapshot_anchor_if_needed::<H, _>(&mut live_dev);
             self.process_vfs_requests_with_hal::<H, _>(&mut live_dev);
+            self.drain_cursor_vfs_actions_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                &mut live_dev,
+            );
+            self.drain_wallpaper_vfs_actions_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                &mut live_dev,
+            );
+            self.drain_widget_vfs_actions_inner::<H, GlobalPmmFrameAlloc<H>, _>(
+                None,
+                &mut live_dev,
+            );
         }
         if self.persist_dirty {
             self.flush_persisted_if_dirty::<H>();

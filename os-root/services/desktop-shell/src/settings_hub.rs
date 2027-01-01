@@ -9,6 +9,9 @@ use services_compositor::{DisplayColorProfile, line_height_for_scale, measure_te
 use services_i18n::LocaleId;
 
 use crate::accessibility::{AccessibilityState, ColorFilterMode};
+use crate::cursor_theme::CursorThemeManager;
+use crate::wallpaper_media::{WallpaperMediaManager, MAX_VFS_MEDIA_CATALOG};
+use crate::widget_host::{WidgetHost, MAX_WIDGET_SETTINGS_ROWS};
 use crate::theme::{AccentPreset, PersonalizationTheme, ThemeMode, WallpaperFit};
 use crate::{SettingsCategory, SystemAppId};
 
@@ -2619,6 +2622,19 @@ pub enum SettingsMutation {
     FirewallSetInboundPolicy(u8),
     FirewallTogglePortRule(u8),
     FirewallResetStats,
+    SelectVectorCursor(u8),
+    SelectVfsCursor(u8),
+    RescanVfsCursors,
+    ApplyVfsMediaToDesktop(u8),
+    ApplyVfsMediaToLock(u8),
+    RescanVfsWallpapers,
+    WidgetToggleDesktop(u8),
+    WidgetToggleStartMenu(u8),
+    WidgetToggleLockScreen(u8),
+    WidgetMoveUp(u8),
+    LockWidgetSlotMoveUp(u8),
+    LockWidgetSlotRemove(u8),
+    RescanVfsWidgets,
     VpnSetConnected(bool),
     VpnSetKillSwitch(bool),
     VpnSetSplitTunnel(bool),
@@ -2653,6 +2669,9 @@ pub struct SettingsRenderCtx<'a> {
     pub theme: &'a PersonalizationTheme,
     pub vfx: VisualEffectsConfig,
     pub a11y: &'a AccessibilityState,
+    pub cursor_mgr: &'a CursorThemeManager,
+    pub wallpaper_mgr: &'a WallpaperMediaManager,
+    pub widget_host: &'a WidgetHost,
     pub taskbar_search_visible: bool,
     pub clock_24h: bool,
     pub clock_show_seconds: bool,
@@ -4124,6 +4143,66 @@ impl SettingsHubState {
         );
     }
 
+    pub fn widgets_rescan_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        Rect::new(cx + cw.saturating_sub(92), y0 + 127, 92, 34)
+    }
+
+    pub fn widget_hub_action_btn_rect(
+        cx: u32,
+        cw: u32,
+        win_y: u32,
+        row: usize,
+        btn_idx: usize,
+    ) -> Rect {
+        let y0 = win_y + 84;
+        let rr = Self::list_row_rect(cx, cw, y0 + 178, row, 32, 6);
+        match btn_idx {
+            0 => Rect::new(rr.right().saturating_sub(204), rr.y + 4, 50, 24),
+            1 => Rect::new(rr.right().saturating_sub(149), rr.y + 4, 50, 24),
+            2 => Rect::new(rr.right().saturating_sub(94), rr.y + 4, 50, 24),
+            _ => Rect::new(rr.right().saturating_sub(38), rr.y + 4, 32, 24),
+        }
+    }
+
+    pub fn lock_widget_slot_btn_rect(
+        cx: u32,
+        cw: u32,
+        win_y: u32,
+        slot_row: usize,
+        is_remove: bool,
+    ) -> Rect {
+        let y0 = win_y + 84;
+        let rr = Self::list_row_rect(cx, cw, y0 + 216, slot_row, 30, 5);
+        if is_remove {
+            Rect::new(rr.right().saturating_sub(58), rr.y + 3, 52, 24)
+        } else {
+            Rect::new(rr.right().saturating_sub(98), rr.y + 3, 34, 24)
+        }
+    }
+
+    pub fn wallpaper_rescan_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        Rect::new(cx + cw.saturating_sub(92), y0 + 271, 92, 34)
+    }
+
+    pub fn wallpaper_media_desktop_btn_rect(cx: u32, cw: u32, win_y: u32, row: usize) -> Rect {
+        let y0 = win_y + 84;
+        let rr = Self::list_row_rect(cx, cw, y0 + 320, row, 32, 6);
+        Rect::new(rr.right().saturating_sub(148), rr.y + 4, 68, 24)
+    }
+
+    pub fn wallpaper_media_lock_btn_rect(cx: u32, cw: u32, win_y: u32, row: usize) -> Rect {
+        let y0 = win_y + 84;
+        let rr = Self::list_row_rect(cx, cw, y0 + 320, row, 32, 6);
+        Rect::new(rr.right().saturating_sub(74), rr.y + 4, 68, 24)
+    }
+
+    pub fn mouse_rescan_cursors_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        Rect::new(cx + cw.saturating_sub(92), y0 + 250, 92, 34)
+    }
+
     pub fn adv_net_fw_reset_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
         let y0 = win_y + 84;
         Rect::new(cx + cw.saturating_sub(88), y0 + 197, 88, 34)
@@ -4304,16 +4383,19 @@ impl SettingsHubState {
             SettingsTab::Displays => 565,
             SettingsTab::Accessibility => 1015,
             SettingsTab::AdvancedNetwork => 615,
-            SettingsTab::Wallpaper | SettingsTab::ScreenTime | SettingsTab::GameControllers | SettingsTab::Bluetooth | SettingsTab::PrintersScanners | SettingsTab::InternetAccounts => 430,
-            SettingsTab::UiAppearance | SettingsTab::LockScreen | SettingsTab::Sound | SettingsTab::Wifi | SettingsTab::Vpn => 410,
+            SettingsTab::Wallpaper => 615,
+            SettingsTab::ScreenTime | SettingsTab::GameControllers | SettingsTab::Bluetooth | SettingsTab::PrintersScanners | SettingsTab::InternetAccounts => 430,
+            SettingsTab::LockScreen => 465,
+            SettingsTab::DesktopTaskbar => 710,
+            SettingsTab::UiAppearance | SettingsTab::Sound | SettingsTab::Wifi | SettingsTab::Vpn => 410,
             SettingsTab::AccountsIdentity => 400,
             SettingsTab::DateTime => 390,
             SettingsTab::Cellular
             | SettingsTab::Notifications
             | SettingsTab::LiberatePay
             | SettingsTab::LiberateCloud
-            | SettingsTab::Keyboard
-            | SettingsTab::MouseTrackpad => 380,
+            | SettingsTab::Keyboard => 380,
+            SettingsTab::MouseTrackpad => 535,
             SettingsTab::PrivacyPermissions => 550,
             SettingsTab::DeveloperMode => 460,
             SettingsTab::LanguageRegion => 320,
@@ -4656,6 +4738,23 @@ impl SettingsHubState {
                         return Some(SettingsMutation::SetWallpaperFit(fit));
                     }
                 }
+                if Self::wallpaper_rescan_btn_rect(cx, cw, win_r.y)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::RescanVfsWallpapers);
+                }
+                for row in 0..MAX_VFS_MEDIA_CATALOG {
+                    if Self::wallpaper_media_desktop_btn_rect(cx, cw, win_r.y, row)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::ApplyVfsMediaToDesktop(row as u8));
+                    }
+                    if Self::wallpaper_media_lock_btn_rect(cx, cw, win_r.y, row)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::ApplyVfsMediaToLock(row as u8));
+                    }
+                }
                 Some(SettingsMutation::None)
             }
             SettingsTab::DesktopTaskbar => {
@@ -4668,6 +4767,31 @@ impl SettingsHubState {
                             _ => self.taskbar_show_recents = !self.taskbar_show_recents,
                         }
                         return Some(SettingsMutation::None);
+                    }
+                }
+                if Self::widgets_rescan_btn_rect(cx, cw, win_r.y).contains_point(x, y_unscrolled) {
+                    return Some(SettingsMutation::RescanVfsWidgets);
+                }
+                for row in 0..MAX_WIDGET_SETTINGS_ROWS {
+                    if Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 0)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::WidgetToggleDesktop(row as u8));
+                    }
+                    if Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 1)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::WidgetToggleStartMenu(row as u8));
+                    }
+                    if Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 2)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::WidgetToggleLockScreen(row as u8));
+                    }
+                    if Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 3)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::WidgetMoveUp(row as u8));
                     }
                 }
                 Some(SettingsMutation::None)
@@ -4989,6 +5113,18 @@ impl SettingsHubState {
                 if Rect::new(cx, y0 + 144, cw, 34).contains_point(x, y_unscrolled) {
                     return Some(SettingsMutation::TriggerLockScreen);
                 }
+                for slot_row in 0..6usize {
+                    if Self::lock_widget_slot_btn_rect(cx, cw, win_r.y, slot_row, false)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::LockWidgetSlotMoveUp(slot_row as u8));
+                    }
+                    if Self::lock_widget_slot_btn_rect(cx, cw, win_r.y, slot_row, true)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::LockWidgetSlotRemove(slot_row as u8));
+                    }
+                }
                 Some(SettingsMutation::None)
             }
             SettingsTab::PasswordBiometrics => {
@@ -5078,6 +5214,27 @@ impl SettingsHubState {
                             _ => self.mouse_primary_right = !self.mouse_primary_right,
                         }
                         return Some(SettingsMutation::None);
+                    }
+                }
+                // 3 款高精度 SDF 向量預設游標風格
+                for vi in 0..3usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 206, 3, vi, 30, 6)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::SelectVectorCursor(vi as u8));
+                    }
+                }
+                if Self::mouse_rescan_cursors_btn_rect(cx, cw, win_r.y)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::RescanVfsCursors);
+                }
+                // VFS 開放第三方游標包列表 (.cur / .ani / PNG+熱點描述檔)
+                for ci in 0..crate::cursor_theme::MAX_VFS_CURSOR_ENTRIES {
+                    if Self::list_row_rect(cx, cw, y0 + 298, ci, 30, 5)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::SelectVfsCursor(ci as u8));
                     }
                 }
                 Some(SettingsMutation::None)
@@ -6695,9 +6852,168 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
+
+                // 批次 X12-B：純 Rust 解碼之 VFS 圖片與動態影片背景獨立選擇區
+                let is_hk = matches!(loc, LocaleId::ZhHk);
+                let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
+                let mhdr = shift(Rect::new(cx, y0 + 244, cw, 18));
+                if !mhdr.is_empty() {
+                    let hdr_txt = if is_hk {
+                        "VFS 圖片與動態影片背景（PNG / JPG / GIF / AVI / LBV · 桌面與鎖屏獨立套用）："
+                    } else if is_zh {
+                        "VFS 图片与动态视频背景（PNG / JPG / GIF / AVI / LBV · 桌面与锁屏独立应用）："
+                    } else {
+                        "VFS Image & Dynamic Video Wallpapers (Independent Desktop / Lock Screen):"
+                    };
+                    scene.text_rgba(
+                        mhdr.x,
+                        mhdr.y,
+                        1,
+                        clip_str_to_px(hdr_txt, cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 240),
+                    );
+                }
+                let card_w = cw.saturating_sub(100);
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 266, card_w, 44)),
+                    ctx.wallpaper_mgr.status_line1.as_str(),
+                    ctx.wallpaper_mgr.status_line2.as_str(),
+                    secondary,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::wallpaper_rescan_btn_rect(cx, cw, win_r.y)),
+                    if is_zh { "掃描 VFS" } else { "Scan VFS" },
+                    "",
+                    false,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let btn_desk_lbl = if is_zh { "設為桌面" } else { "Desktop" };
+                let btn_lock_lbl = if is_zh { "設為鎖屏" } else { "Lock" };
+                let lh = line_height_for_scale(1);
+                for (row, entry) in ctx.wallpaper_mgr.vfs_catalog.iter().enumerate() {
+                    let rr = shift(Self::list_row_rect(cx, cw, y0 + 320, row, 32, 6));
+                    if rr.is_empty() || rr.h < 22 {
+                        continue;
+                    }
+                    let is_desk = ctx
+                        .wallpaper_mgr
+                        .desktop_media
+                        .as_ref()
+                        .map(|m| m.path.as_str())
+                        == Some(entry.path.as_str());
+                    let is_lock = ctx
+                        .wallpaper_mgr
+                        .lock_media
+                        .as_ref()
+                        .map(|m| m.path.as_str())
+                        == Some(entry.path.as_str());
+
+                    scene.rounded_rect(
+                        rr,
+                        8,
+                        if is_desk || is_lock {
+                            RgbaColor::rgba(0x21, 0x1A, 0x42, 222)
+                        } else {
+                            RgbaColor::from_rgb(LiberatePalette::PRIMARY, 196)
+                        },
+                    );
+                    scene.rounded_border(
+                        rr,
+                        8,
+                        1,
+                        RgbaColor::from_rgb(
+                            if is_desk || is_lock {
+                                secondary
+                            } else {
+                                LiberatePalette::SURFACE_MIST
+                            },
+                            if is_desk || is_lock { 185 } else { 64 },
+                        ),
+                    );
+
+                    let badge = entry.kind.badge();
+                    let badge_r = Rect::new(rr.x + 8, rr.y + rr.h.saturating_sub(20) / 2, 42, 20);
+                    scene.rounded_rect(
+                        badge_r,
+                        5,
+                        if entry.kind.is_motion() {
+                            RgbaColor::from_rgb(accent, 230)
+                        } else {
+                            RgbaColor::rgba(0x2A, 0x24, 0x4A, 225)
+                        },
+                    );
+                    let bw = measure_text_width(badge, 1);
+                    scene.text_rgba(
+                        badge_r.x + badge_r.w.saturating_sub(bw) / 2,
+                        badge_r.y + badge_r.h.saturating_sub(lh) / 2,
+                        1,
+                        badge,
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                    );
+
+                    let db = shift(Self::wallpaper_media_desktop_btn_rect(cx, cw, win_r.y, row));
+                    let lb = shift(Self::wallpaper_media_lock_btn_rect(cx, cw, win_r.y, row));
+                    let name_max = db.x.saturating_sub(badge_r.right() + 14);
+                    scene.text_rgba(
+                        badge_r.right() + 8,
+                        rr.y + rr.h.saturating_sub(lh) / 2,
+                        1,
+                        clip_str_to_px(entry.name.as_str(), name_max),
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 245),
+                    );
+
+                    for &(br, lbl, active) in &[
+                        (db, btn_desk_lbl, is_desk),
+                        (lb, btn_lock_lbl, is_lock),
+                    ] {
+                        if br.h < 18 {
+                            continue;
+                        }
+                        let hov = br.contains_point(ctx.cursor_x, ctx.cursor_y);
+                        scene.rounded_rect(
+                            br,
+                            6,
+                            if active {
+                                RgbaColor::from_rgb(accent, 242)
+                            } else if hov {
+                                RgbaColor::rgba(0x32, 0x28, 0x5E, 230)
+                            } else {
+                                RgbaColor::rgba(0x16, 0x12, 0x2E, 220)
+                            },
+                        );
+                        scene.rounded_border(
+                            br,
+                            6,
+                            1,
+                            RgbaColor::from_rgb(
+                                if active || hov {
+                                    secondary
+                                } else {
+                                    LiberatePalette::SURFACE_MIST
+                                },
+                                if active { 225 } else { 80 },
+                            ),
+                        );
+                        let lw = measure_text_width(lbl, 1);
+                        scene.text_rgba(
+                            br.x + br.w.saturating_sub(lw) / 2,
+                            br.y + br.h.saturating_sub(lh) / 2,
+                            1,
+                            lbl,
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                        );
+                    }
+                }
                 true
             }
             SettingsTab::DesktopTaskbar => {
+                let is_hk = matches!(loc, LocaleId::ZhHk);
+                let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
                 let items = [
                     (tr_hub(loc, HubStr::TaskbarSearch), ctx.taskbar_search_visible),
                     (tr_hub(loc, HubStr::DesktopIcons), self.desktop_show_system_icons),
@@ -6714,6 +7030,142 @@ impl SettingsHubState {
                         ctx.cursor_x,
                         ctx.cursor_y,
                     );
+                }
+
+                // 階段 X13-A：統一 WidgetHost 與開放 .lbw 小工具跨表面掛載中心
+                let wh_hdr = shift(Rect::new(cx, y0 + 100, cw, 18));
+                if !wh_hdr.is_empty() {
+                    let hdr_txt = if is_hk {
+                        "統一小工具中心（.lbw + Win11 / Gadget / Android / wdgt / WidgetKit 跨平台掛載）："
+                    } else if is_zh {
+                        "统一小组件中心（.lbw + Win11 / Gadget / Android / wdgt / WidgetKit 跨平台挂载）："
+                    } else {
+                        "Unified WidgetHost (.lbw + Win11 / Gadget / Android / wdgt / WidgetKit):"
+                    };
+                    scene.text_rgba(
+                        wh_hdr.x,
+                        wh_hdr.y,
+                        1,
+                        clip_str_to_px(hdr_txt, cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 240),
+                    );
+                }
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 122, cw.saturating_sub(100), 44)),
+                    ctx.widget_host.status_line1.as_str(),
+                    ctx.widget_host.status_line2.as_str(),
+                    secondary,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::widgets_rescan_btn_rect(cx, cw, win_r.y)),
+                    if is_zh { "掃描 VFS" } else { "Scan VFS" },
+                    "",
+                    false,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let lbl_desk = if is_zh { "桌面" } else { "Desk" };
+                let lbl_start = if is_zh { "開始" } else { "Start" };
+                let lbl_lock = if is_zh { "鎖屏" } else { "Lock" };
+                let lh = line_height_for_scale(1);
+
+                for (row, entry) in ctx
+                    .widget_host
+                    .registry
+                    .iter()
+                    .take(MAX_WIDGET_SETTINGS_ROWS)
+                    .enumerate()
+                {
+                    let rr = shift(Self::list_row_rect(cx, cw, y0 + 178, row, 32, 6));
+                    if rr.is_empty() || rr.h < 22 {
+                        continue;
+                    }
+                    let on_desk = ctx.widget_host.is_package_pinned_on_desktop(row);
+                    let on_start = ctx.widget_host.is_package_on_start_menu(row);
+                    let on_lock = ctx.widget_host.is_package_on_lock_screen(row);
+
+                    scene.rounded_rect(rr, 8, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 198));
+                    scene.rounded_border(
+                        rr,
+                        8,
+                        1,
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 68),
+                    );
+
+                    let badge = entry.def.origin.badge();
+                    let bw = measure_text_width(badge, 1);
+                    let br_w = (bw + 12).max(46);
+                    let br = Rect::new(rr.x + 8, rr.y + rr.h.saturating_sub(20) / 2, br_w, 20);
+                    scene.rounded_rect(br, 5, RgbaColor::rgba(0x28, 0x20, 0x4A, 228));
+                    scene.text_rgba(
+                        br.x + br.w.saturating_sub(bw) / 2,
+                        br.y + br.h.saturating_sub(lh) / 2,
+                        1,
+                        badge,
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 248),
+                    );
+
+                    let b0 = shift(Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 0));
+                    let b1 = shift(Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 1));
+                    let b2 = shift(Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 2));
+                    let b3 = shift(Self::widget_hub_action_btn_rect(cx, cw, win_r.y, row, 3));
+
+                    let title_max = b0.x.saturating_sub(br.right() + 14);
+                    scene.text_rgba(
+                        br.right() + 8,
+                        rr.y + rr.h.saturating_sub(lh) / 2,
+                        1,
+                        clip_str_to_px(entry.eval.settings_row_label.as_str(), title_max),
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 246),
+                    );
+
+                    for &(btn_r, lbl, active) in &[
+                        (b0, lbl_desk, on_desk),
+                        (b1, lbl_start, on_start),
+                        (b2, lbl_lock, on_lock),
+                        (b3, "↑", false),
+                    ] {
+                        if btn_r.h < 18 {
+                            continue;
+                        }
+                        let hov = btn_r.contains_point(ctx.cursor_x, ctx.cursor_y);
+                        scene.rounded_rect(
+                            btn_r,
+                            6,
+                            if active {
+                                RgbaColor::from_rgb(accent, 240)
+                            } else if hov {
+                                RgbaColor::rgba(0x32, 0x28, 0x5E, 228)
+                            } else {
+                                RgbaColor::rgba(0x14, 0x11, 0x2A, 220)
+                            },
+                        );
+                        scene.rounded_border(
+                            btn_r,
+                            6,
+                            1,
+                            RgbaColor::from_rgb(
+                                if active || hov {
+                                    secondary
+                                } else {
+                                    LiberatePalette::SURFACE_MIST
+                                },
+                                if active { 225 } else { 78 },
+                            ),
+                        );
+                        let lw = measure_text_width(lbl, 1);
+                        scene.text_rgba(
+                            btn_r.x + btn_r.w.saturating_sub(lw) / 2,
+                            btn_r.y + btn_r.h.saturating_sub(lh) / 2,
+                            1,
+                            lbl,
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                        );
+                    }
                 }
                 true
             }
@@ -7802,6 +8254,66 @@ impl SettingsHubState {
                     ctx.cursor_x,
                     ctx.cursor_y,
                 );
+                let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
+                let lhdr = shift(Rect::new(cx, y0 + 192, cw, 18));
+                if !lhdr.is_empty() {
+                    let htxt = if is_zh {
+                        "鎖定畫面已掛載小工具順序（由 WidgetHost 驅動）："
+                    } else {
+                        "Mounted Lock Screen Widgets (Driven by Unified WidgetHost):"
+                    };
+                    scene.text_rgba(
+                        lhdr.x,
+                        lhdr.y,
+                        1,
+                        clip_str_to_px(htxt, cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 238),
+                    );
+                }
+                let lh = line_height_for_scale(1);
+                let rm_lbl = if is_zh { "移除" } else { "Hide" };
+                for (srow, &pkg_u16) in ctx.widget_host.lock_screen_slots.iter().take(6).enumerate()
+                {
+                    let Some(entry) = ctx.widget_host.registry.get(pkg_u16 as usize) else {
+                        continue;
+                    };
+                    let rr = shift(Self::list_row_rect(cx, cw, y0 + 216, srow, 30, 5));
+                    if rr.is_empty() || rr.h < 20 {
+                        continue;
+                    }
+                    scene.rounded_rect(rr, 7, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 196));
+                    scene.rounded_border(
+                        rr,
+                        7,
+                        1,
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 64),
+                    );
+                    let up_r = shift(Self::lock_widget_slot_btn_rect(cx, cw, win_r.y, srow, false));
+                    let rm_r = shift(Self::lock_widget_slot_btn_rect(cx, cw, win_r.y, srow, true));
+                    let tmax = up_r.x.saturating_sub(rr.x + 18);
+                    scene.text_rgba(
+                        rr.x + 10,
+                        rr.y + rr.h.saturating_sub(lh) / 2,
+                        1,
+                        clip_str_to_px(entry.eval.title.as_str(), tmax),
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 245),
+                    );
+                    for &(br, lbl) in &[(up_r, "↑"), (rm_r, rm_lbl)] {
+                        if br.h < 16 {
+                            continue;
+                        }
+                        scene.rounded_rect(br, 5, RgbaColor::rgba(0x1E, 0x18, 0x3C, 224));
+                        scene.rounded_border(br, 5, 1, RgbaColor::from_rgb(secondary, 120));
+                        let lw = measure_text_width(lbl, 1);
+                        scene.text_rgba(
+                            br.x + br.w.saturating_sub(lw) / 2,
+                            br.y + br.h.saturating_sub(lh) / 2,
+                            1,
+                            lbl,
+                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 246),
+                        );
+                    }
+                }
                 true
             }
             SettingsTab::PasswordBiometrics => {
@@ -7961,6 +8473,8 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::MouseTrackpad => {
+                let is_hk = matches!(loc, LocaleId::ZhHk);
+                let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
                 let speeds = [
                     tr_hub(loc, HubStr::Speed075),
                     tr_hub(loc, HubStr::Speed100),
@@ -7992,6 +8506,81 @@ impl SettingsHubState {
                         shift(Self::grid_cell_rect(cx, cw, y0 + 44, 2, i, 34, 8)),
                         lbl,
                         on,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                }
+
+                // 高精度 SDF 向量游標與開放第三方游標包區塊
+                let chdr = shift(Rect::new(cx, y0 + 184, cw, 18));
+                if !chdr.is_empty() {
+                    let hdr_txt = if is_hk {
+                        "游標外觀：高精度 SDF 抗鋸齒向量游標與 VFS 第三方游標包 (.cur / .ani / PNG)"
+                    } else if is_zh {
+                        "光标外观：高精度 SDF 抗锯齿矢量光标与 VFS 第三方光标包 (.cur / .ani / PNG)"
+                    } else {
+                        "Cursor Theme: SDF Vector Presets & VFS Cursor Packages (.cur / .ani / PNG)"
+                    };
+                    scene.text_rgba(
+                        chdr.x,
+                        chdr.y,
+                        1,
+                        clip_str_to_px(hdr_txt, cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 240),
+                    );
+                }
+
+                let vec_labels = if is_hk {
+                    ["深邃向量 (預設)", "純白高對比", "極光紫向量"]
+                } else if is_zh {
+                    ["深邃矢量 (默认)", "纯白高对比", "极光紫矢量"]
+                } else {
+                    ["Liberate Dark SDF", "Pure Light SDF", "Aurora Violet SDF"]
+                };
+                let using_vector = ctx.cursor_mgr.active_custom.is_none();
+                let active_vec_idx = ctx.cursor_mgr.vector_style as usize;
+                for (vi, &vlbl) in vec_labels.iter().enumerate() {
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 206, 3, vi, 30, 6)),
+                        vlbl,
+                        "",
+                        using_vector && active_vec_idx == vi,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                }
+
+                let card_w = cw.saturating_sub(100);
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 245, card_w, 44)),
+                    ctx.cursor_mgr.status_line1.as_str(),
+                    ctx.cursor_mgr.status_line2.as_str(),
+                    secondary,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::mouse_rescan_cursors_btn_rect(cx, cw, win_r.y)),
+                    if is_zh { "掃描 VFS" } else { "Scan VFS" },
+                    "",
+                    false,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                for (ci, entry) in ctx.cursor_mgr.vfs_catalog.iter().enumerate() {
+                    let sel = ctx.cursor_mgr.selected_vfs_idx == Some(ci)
+                        && ctx.cursor_mgr.active_custom.is_some();
+                    Self::draw_choice_row(
+                        scene,
+                        shift(Self::list_row_rect(cx, cw, y0 + 298, ci, 30, 5)),
+                        entry.name.as_str(),
+                        entry.format.badge(),
+                        sel,
                         accent,
                         ctx.cursor_x,
                         ctx.cursor_y,
@@ -8299,6 +8888,9 @@ mod tests {
                 theme: &theme,
                 vfx,
                 a11y: &a11y,
+                cursor_mgr: &CursorThemeManager::default(),
+                wallpaper_mgr: &WallpaperMediaManager::default(),
+                widget_host: &WidgetHost::default(),
                 taskbar_search_visible: true,
                 clock_24h: true,
                 clock_show_seconds: false,

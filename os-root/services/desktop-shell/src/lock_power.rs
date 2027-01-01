@@ -8,6 +8,8 @@ use services_compositor::{
 use services_i18n::LocaleId;
 
 use crate::theme::{PersonalizationTheme, ThemeMode};
+use crate::wallpaper_media::LoadedWallpaperMedia;
+use crate::widget_host::WidgetHost;
 
 pub const KEY_POWER_EVDEV: u16 = 116;
 pub const KEY_SPACE_EVDEV: u16 = 57;
@@ -27,6 +29,8 @@ pub enum LockCurtainStage {
 pub struct LockScreenRenderCtx<'a> {
     pub loc: LocaleId,
     pub theme: &'a PersonalizationTheme,
+    pub lock_media: Option<&'a LoadedWallpaperMedia>,
+    pub widget_host: &'a WidgetHost,
     pub clock_str: &'a str,
     pub has_touch: bool,
     pub show_clock: bool,
@@ -104,6 +108,7 @@ pub fn split_lock_clock_parts(clock_str: &str) -> (&str, &str) {
     (clock_str, "")
 }
 
+#[allow(dead_code)]
 fn clip_to_px(s: &str, max_w: u32, scale: u8) -> &str {
     if measure_text_width(s, scale) <= max_w {
         return s;
@@ -121,6 +126,7 @@ fn clip_to_px(s: &str, max_w: u32, scale: u8) -> &str {
     ""
 }
 
+#[allow(dead_code)]
 fn lock_widget_titles(loc: LocaleId) -> [&'static str; 4] {
     match loc {
         LocaleId::ZhHk => ["系統核心", "安全與輸入", "網絡與連線", "可移除媒體"],
@@ -131,6 +137,7 @@ fn lock_widget_titles(loc: LocaleId) -> [&'static str; 4] {
     }
 }
 
+#[allow(dead_code)]
 fn lock_removable_empty_str(loc: LocaleId) -> &'static str {
     match loc {
         LocaleId::ZhHk => "未插入可移除媒體",
@@ -141,6 +148,7 @@ fn lock_removable_empty_str(loc: LocaleId) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn lock_net_fallback_str(loc: LocaleId, wifi_on: bool) -> &'static str {
     match (loc, wifi_on) {
         (LocaleId::ZhHk, true) => "Wi-Fi 就緒 · 紅外線待命",
@@ -391,13 +399,28 @@ impl LockPowerState {
     fn draw_lock_wallpaper<'a>(
         scene: &mut SceneBuilder<'a>,
         theme: &PersonalizationTheme,
+        lock_media: Option<&'a LoadedWallpaperMedia>,
         curtain: Rect,
     ) {
         let accent = theme.accent.primary_color();
         let secondary = theme.accent.secondary_color();
         let wp = theme.lock_wallpaper_path.as_str();
 
-        if wp.contains("aurora") || wp.contains("horizon") {
+        let rendered_media = lock_media
+            .map(|m| {
+                m.render_to_scene(
+                    scene,
+                    curtain,
+                    theme.wallpaper_fit,
+                    theme.canvas_backdrop_color(),
+                    if theme.mode == ThemeMode::Light { 18 } else { 36 },
+                )
+            })
+            .unwrap_or(false);
+
+        if rendered_media {
+            // 已繪製純 Rust 解碼之 VFS 圖片／動態影片幀鎖屏背景，保留下方高對比時鐘護眼層
+        } else if wp.contains("aurora") || wp.contains("horizon") {
             scene.aurora_backdrop(curtain, if theme.mode == ThemeMode::Light { 12 } else { 42 });
             // 疊加微妙的強調色天際光帶，拉開 Windows 8 景深層次
             let band_h = (curtain.h / 3).max(48);
@@ -473,7 +496,7 @@ impl LockPowerState {
         let secondary = ctx.theme.accent.secondary_color();
         let saved_clip = scene.intersect_clip_rect(curtain);
 
-        Self::draw_lock_wallpaper(scene, ctx.theme, curtain);
+        Self::draw_lock_wallpaper(scene, ctx.theme, ctx.lock_media, curtain);
 
         // 幕簾底緣發光線
         scene.alpha_rect(
@@ -617,90 +640,19 @@ impl LockPowerState {
             }
         }
 
-        // 3) 以 Liberate 即時小工具列取代 Windows 8 原有 App 狀態圖示列
+        // 3) 統一由開放標準 WidgetHost 渲染鎖定畫面已掛載小工具列（去 Hardcode，支援第三方 .lbw 與自訂順序）
         if show_widget_bar {
             if let Some(wy) = shift_y(widgets_top_unshifted) {
                 if wy + 52 < curtain.bottom() {
-                    let titles = lock_widget_titles(ctx.loc);
                     let avail_w = rect.w.saturating_sub(margin_x * 2);
-                    let cols: usize = if avail_w >= 820 { 4 } else if avail_w >= 580 { 3 } else { 2 };
-                    let gap: u32 = 12;
-                    let card_w = (avail_w.saturating_sub(gap * ((cols as u32).saturating_sub(1)))) / (cols as u32);
-                    let card_h: u32 = 86;
-
-                    let net_sub = if ctx.ppp_connected {
-                        ctx.ppp_line
-                    } else if ctx.irda_peer_found {
-                        ctx.irda_line
-                    } else {
-                        lock_net_fallback_str(ctx.loc, ctx.wifi_enabled)
-                    };
-                    let rem_sub = if ctx.removable_mounted_count > 0 && !ctx.removable_primary_title.is_empty() {
-                        ctx.removable_primary_title
-                    } else {
-                        lock_removable_empty_str(ctx.loc)
-                    };
-
-                    let specs: [(UiIconKind, RgbColor, &str, &str, &str); 4] = [
-                        (UiIconKind::HardDrive, accent, titles[0], ctx.arch_name, ctx.firmware_name),
-                        (UiIconKind::ShieldLock, LiberatePalette::STATUS_FOREST, titles[1], ctx.iommu_mode, ctx.ime_name),
-                        (UiIconKind::WifiSignal, secondary, titles[2], net_sub, ctx.backend_label),
-                        (UiIconKind::FolderGlyph, LiberatePalette::ACCENT_VIOLET, titles[3], rem_sub, "/Volumes"),
-                    ];
-
-                    for i in 0..cols {
-                        let (icon, stripe, title, line1, line2) = specs[i];
-                        let card = Rect::new(
-                            margin_x + (i as u32) * (card_w + gap),
-                            wy,
-                            card_w,
-                            card_h,
-                        );
-                        // 輕薄毛玻璃磁貼（Windows 8 Metro 靈感 × Amethyst Glass）
-                        scene.rounded_rect(card, 10, RgbaColor::rgba(0x16, 0x13, 0x30, 178));
-                        scene.rounded_border(
-                            card,
-                            10,
-                            1,
-                            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 82),
-                        );
-                        // 左側強調色細條
-                        scene.rounded_rect(
-                            Rect::new(card.x + 2, card.y + 10, 3, card.h.saturating_sub(20)),
-                            2,
-                            RgbaColor::from_rgb(stripe, 230),
-                        );
-                        scene.icon(
-                            card.x + 12,
-                            card.y + 11,
-                            16,
-                            icon,
-                            RgbaColor::from_rgb(secondary, 240),
-                        );
-                        let max_title_w = card.w.saturating_sub(42);
-                        scene.text_rgba(
-                            card.x + 34,
-                            card.y + 11,
-                            1,
-                            clip_to_px(title, max_title_w, 1),
-                            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 248),
-                        );
-                        let max_line_w = card.w.saturating_sub(24);
-                        scene.text_rgba(
-                            card.x + 14,
-                            card.y + 38,
-                            1,
-                            clip_to_px(line1, max_line_w, 1),
-                            RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 230),
-                        );
-                        scene.text_rgba(
-                            card.x + 14,
-                            card.y + 60,
-                            1,
-                            clip_to_px(line2, max_line_w, 1),
-                            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 185),
-                        );
-                    }
+                    ctx.widget_host.render_lock_screen_row(
+                        scene,
+                        margin_x,
+                        wy,
+                        avail_w,
+                        accent,
+                        secondary,
+                    );
                 }
             }
         }

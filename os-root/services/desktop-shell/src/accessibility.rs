@@ -704,7 +704,7 @@ impl AccessibilityState {
         }
     }
 
-    /// 繪製可縮放之高對比度白邊黑芯箭嘴游標（`cursor_scale_permille` > 1000 時啟用）
+    /// 繪製可縮放之高精度 SDF 抗鋸齒向量游標
     pub fn render_scaled_cursor<'a>(
         &'a self,
         scene: &mut SceneBuilder<'a>,
@@ -718,36 +718,13 @@ impl AccessibilityState {
         let scale = (self.cursor_scale_permille.clamp(1000, 2500)) as u32;
         let cx = cursor_x.clamp(bounds.x as i32, bounds.right().saturating_sub(1) as i32) as u32;
         let cy = cursor_y.clamp(bounds.y as i32, bounds.bottom().saturating_sub(1) as i32) as u32;
-        let border = (scale / 1000).max(1);
-
-        const CURSOR_SPANS: [(u32, u32); 15] = [
-            (0, 1), (0, 2), (0, 3), (0, 4), (0, 5),
-            (0, 6), (0, 7), (0, 8), (0, 9), (0, 10),
-            (0, 6), (0, 3), (3, 3), (4, 3), (5, 2),
-        ];
-
-        let white = RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255);
-        let black = RgbaColor::rgba(0x0A, 0x09, 0x12, 255);
-
-        // 先畫白色外輪廓
-        for (row_i, &(ox, ow)) in CURSOR_SPANS.iter().enumerate() {
-            let y0 = cy + ((row_i as u32) * scale) / 1000;
-            let y1 = cy + (((row_i as u32) + 1) * scale) / 1000;
-            let h = y1.saturating_sub(y0).max(1);
-            let x0 = cx + (ox * scale) / 1000;
-            let w = ((ow * scale + 999) / 1000).max(1);
-            let rx = x0.saturating_sub(border);
-            let ry = y0.saturating_sub(border);
-            scene.alpha_rect(Rect::new(rx, ry, w + border * 2, h + border * 2), white);
-        }
-        // 再畫深色實心箭身，確保外框連續乾淨
-        for (row_i, &(ox, ow)) in CURSOR_SPANS.iter().enumerate() {
-            let y0 = cy + ((row_i as u32) * scale) / 1000;
-            let y1 = cy + (((row_i as u32) + 1) * scale) / 1000;
-            let h = y1.saturating_sub(y0).max(1);
-            let x0 = cx + (ox * scale) / 1000;
-            let w = ((ow * scale + 999) / 1000).max(1);
-            scene.alpha_rect(Rect::new(x0, y0, w, h), black);
-        }
+        let sz = ((22u32 * scale + 500) / 1000).clamp(22, 64) as u16;
+        scene.icon(
+            cx,
+            cy,
+            sz,
+            services_compositor::UiIconKind::PointerCursor,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
     }
 }

@@ -2594,6 +2594,59 @@ fn rasterize_drop_shadow_strip(
     }
 }
 
+/// 1024x1024 規範空間下 7 頂點現代斜箭嘴游標之 4x 有向距離場 (Signed Distance * 4)
+/// 負值代表位於箭身內部，0 代表精確多邊形邊界，正值代表外部距離（整數歐幾里得 SDF，零浮點）
+#[inline]
+fn pointer_cursor_sdf_4x(ux: i32, uy: i32) -> i32 {
+    const VERTS: [(i32, i32); 7] = [
+        (24, 24),   // V0: 箭尖熱點
+        (24, 784),  // V1: 左翼底端（垂直左緣）
+        (216, 608), // V2: 左翼內摺角
+        (356, 908), // V3: 箭柄左下尾端
+        (468, 854), // V4: 箭柄右下尾端（垂直封口）
+        (328, 558), // V5: 右翼內凹角
+        (576, 564), // V6: 右翼外端
+    ];
+
+    let mut inside = false;
+    let mut min_d2: i64 = i64::MAX;
+    let mut j = VERTS.len() - 1;
+    let px = ux as i64;
+    let py = uy as i64;
+
+    for i in 0..VERTS.len() {
+        let (x0, y0) = (VERTS[j].0 as i64, VERTS[j].1 as i64);
+        let (x1, y1) = (VERTS[i].0 as i64, VERTS[i].1 as i64);
+        let ex = x1 - x0;
+        let ey = y1 - y0;
+        let wx = px - x0;
+        let wy = py - y0;
+
+        let elen2 = ex * ex + ey * ey;
+        let proj = (wx * ex + wy * ey).clamp(0, elen2);
+        let cx = x0 + (ex * proj) / elen2.max(1);
+        let cy = y0 + (ey * proj) / elen2.max(1);
+        let dx = px - cx;
+        let dy = py - cy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+
+        if (y0 > py) != (y1 > py) {
+            let x_cross = x0 + ((x1 - x0) * (py - y0)) / (y1 - y0);
+            if px < x_cross {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+
+    let clamped_d2 = (min_d2.min((u32::MAX as i64) / 16) as u32) * 16;
+    let dist_4x = isqrt_u32(clamped_d2) as i32;
+    if inside { -dist_4x } else { dist_4x }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_icon_on_strip(
     ix: u32,
@@ -2613,32 +2666,71 @@ fn rasterize_icon_on_strip(
         return;
     }
 
+    if kind == UiIconKind::PointerCursor {
+        // 高精度 1024-unit 多邊形 SDF 抗鋸齒向量游標（隨邏輯 DPI 與輔助指標倍率無損平滑縮放）
+        // 配色編碼：
+        // - PURE_WHITE (0xFF,0xFF,0xFF) -> 預設深藍黑內核 + 純白抗鋸齒外框
+        // - (0xFE,0xFE,0xFE)            -> 純白高對比內核 + 深曜石外框
+        // - 其他自訂 RGB                -> 主題色內核 + 高對比白邊外框
+        let (core_rgb, outline_rgb) = if color.r == 0xFF && color.g == 0xFF && color.b == 0xFF {
+            (RgbColor::rgb(0x0D, 0x0B, 0x1A), LiberatePalette::PURE_WHITE)
+        } else if color.r == 0xFE && color.g == 0xFE && color.b == 0xFE {
+            (LiberatePalette::PURE_WHITE, RgbColor::rgb(0x0E, 0x0C, 0x1C))
+        } else {
+            (RgbColor::rgb(color.r, color.g, color.b), LiberatePalette::PURE_WHITE)
+        };
+
+        let uy = ((((y - iy) * 2 + 1) * 512) / sz) as i32;
+        if uy <= 1016 {
+            let aa_4x = ((4096 / sz).max(4)) as i32;
+            let border_4x = (46 * 4).max((aa_4x * 23) / 20);
+            let outer_edge_4x = border_4x + aa_4x / 2;
+            let shadow_outer_4x = border_4x + aa_4x * 2;
+            let base_a = color.a as u32;
+
+            for px in ox0..ox1 {
+                let ux = ((((px - ix) * 2 + 1) * 512) / sz) as i32;
+                if ux > 696 {
+                    continue;
+                }
+                let idx = (px - sx) as usize;
+                let sd_4x = pointer_cursor_sdf_4x(ux, uy);
+
+                // 1) 柔和偏移投影（讓白色外框於淺色視窗背景上依然清晰立體）
+                if sd_4x >= border_4x - aa_4x {
+                    let sh_sd = pointer_cursor_sdf_4x(ux - 26, uy - 34);
+                    if sh_sd < shadow_outer_4x {
+                        let sh_cov = (((shadow_outer_4x - sh_sd) * 72) / (aa_4x * 3).max(1))
+                            .clamp(0, 72) as u32;
+                        let sh_a = ((sh_cov * base_a + 127) / 255) as u8;
+                        if sh_a > 0 {
+                            strip[idx] = RgbaColor::rgba(0x05, 0x04, 0x0E, sh_a).blend_over(strip[idx]);
+                        }
+                    }
+                }
+
+                // 2) 外框與箭身內核之次像素 SDF 抗鋸齒合成
+                if sd_4x < outer_edge_4x {
+                    let shape_cov = (((outer_edge_4x - sd_4x) * 255) / aa_4x).clamp(0, 255) as u32;
+                    let core_t = (((aa_4x / 2 - sd_4x) * 255) / aa_4x).clamp(0, 255) as u8;
+                    let rgb = outline_rgb.lerp(core_rgb, core_t);
+                    let eff_a = ((shape_cov * base_a + 127) / 255) as u8;
+                    if eff_a == 255 {
+                        strip[idx] = rgb;
+                    } else if eff_a > 0 {
+                        strip[idx] = RgbaColor::from_rgb(rgb, eff_a).blend_over(strip[idx]);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // 正規化至 16x16 虛擬向量網格，支援任意圖示尺寸縮放
     let ny = (((y - iy) * 16) / sz) as i32;
     for px in ox0..ox1 {
         let nx = (((px - ix) * 16) / sz) as i32;
         let idx = (px - sx) as usize;
-
-        if kind == UiIconKind::PointerCursor {
-            // 現代 macOS / Win11 風格斜箭咀游標：白邊外框 + 深藍紫實心內核
-            if nx <= 11 && ny >= nx && ny <= 14 {
-                let in_head = ny <= 10 && nx <= (ny * 3) / 4 + 1;
-                let in_stem = ny > 10 && ny <= 14 && (nx >= (ny - 7) / 2 && nx <= (ny - 7) / 2 + 2);
-                if in_head || in_stem {
-                    let is_border = nx == 0
-                        || ny == nx
-                        || (ny == 10 && nx > 4)
-                        || (in_head && nx == (ny * 3) / 4 + 1)
-                        || (in_stem && (nx == (ny - 7) / 2 || nx == (ny - 7) / 2 + 2 || ny == 14));
-                    if is_border {
-                        strip[idx] = LiberatePalette::PURE_WHITE;
-                    } else {
-                        strip[idx] = LiberatePalette::DEEP_CANVAS;
-                    }
-                }
-            }
-            continue;
-        }
 
         let cov: u8 = match kind {
             UiIconKind::LiberateTiles => {
@@ -3065,7 +3157,7 @@ fn rasterize_cmd_on_strip(
             let rad = (radius as u32).min(rect.w / 2).min(rect.h / 2);
 
             // 1:1 無縮放無圓角快速掃描線路徑（常態桌面外部視窗渲染零除法）
-            if rad == 0 && rect.w == (src_w as u32) && opacity == 255 {
+            if rad == 0 && rect.w == (src_w as u32) && rect.h == (src_h as u32) && opacity == 255 {
                 let start_dx = (ox0 - rect.x) as usize;
                 let count = (ox1 - ox0) as usize;
                 let src_slice = &pixels[row_base + start_dx..row_base + start_dx + count];
@@ -3093,6 +3185,20 @@ fn rasterize_cmd_on_strip(
             };
             let r_sq = rad * rad;
 
+            let use_bilinear = (rect.w != (src_w as u32) || rect.h != (src_h as u32))
+                && src_w >= 2
+                && src_h >= 2;
+            let max_sy_q8 = ((src_h as i64) - 1) << 8;
+            let gy_q8 = ((((dy as i64) * 2 + 1) * (src_h as i64) * 128) / (rect.h as i64))
+                .saturating_sub(128)
+                .clamp(0, max_sy_q8);
+            let by0 = (gy_q8 >> 8) as usize;
+            let by1 = (by0 + 1).min((src_h as usize) - 1);
+            let wy = (gy_q8 & 0xFF) as u32;
+            let row0_base = by0 * (src_w as usize);
+            let row1_base = by1 * (src_w as usize);
+            let max_sx_q8 = ((src_w as i64) - 1) << 8;
+
             for x in ox0..ox1 {
                 let dx = x - rect.x;
                 if let Some(cdy) = corner_dy {
@@ -3109,17 +3215,96 @@ fn rasterize_cmd_on_strip(
                         }
                     }
                 }
-                let src_x = (((dx as u64) * (src_w as u64)) / (rect.w as u64))
-                    .min((src_w as u64).saturating_sub(1)) as usize;
-                let argb = pixels[row_base + src_x];
-                let a = ((argb >> 24) & 0xFF) as u32;
+
+                let (a, r, g, b) = if use_bilinear {
+                    let gx_q8 = ((((dx as i64) * 2 + 1) * (src_w as i64) * 128) / (rect.w as i64))
+                        .saturating_sub(128)
+                        .clamp(0, max_sx_q8);
+                    let bx0 = (gx_q8 >> 8) as usize;
+                    let bx1 = (bx0 + 1).min((src_w as usize) - 1);
+                    let wx = (gx_q8 & 0xFF) as u32;
+
+                    let p00 = pixels[row0_base + bx0];
+                    let p10 = pixels[row0_base + bx1];
+                    let p01 = pixels[row1_base + bx0];
+                    let p11 = pixels[row1_base + bx1];
+
+                    let a00 = (p00 >> 24) & 0xFF;
+                    let a10 = (p10 >> 24) & 0xFF;
+                    let a01 = (p01 >> 24) & 0xFF;
+                    let a11 = (p11 >> 24) & 0xFF;
+                    if (a00 | a10 | a01 | a11) == 0 {
+                        continue;
+                    }
+
+                    let ixw = 256 - wx;
+                    let iyw = 256 - wy;
+                    let w00 = ixw * iyw;
+                    let w10 = wx * iyw;
+                    let w01 = ixw * wy;
+                    let w11 = wx * wy;
+
+                    if (a00 & a10 & a01 & a11) == 0xFF {
+                        let rr = (((p00 >> 16) & 0xFF) * w00
+                            + ((p10 >> 16) & 0xFF) * w10
+                            + ((p01 >> 16) & 0xFF) * w01
+                            + ((p11 >> 16) & 0xFF) * w11
+                            + 32768)
+                            >> 16;
+                        let gg = (((p00 >> 8) & 0xFF) * w00
+                            + ((p10 >> 8) & 0xFF) * w10
+                            + ((p01 >> 8) & 0xFF) * w01
+                            + ((p11 >> 8) & 0xFF) * w11
+                            + 32768)
+                            >> 16;
+                        let bb = ((p00 & 0xFF) * w00
+                            + (p10 & 0xFF) * w10
+                            + (p01 & 0xFF) * w01
+                            + (p11 & 0xFF) * w11
+                            + 32768)
+                            >> 16;
+                        (255u32, rr as u8, gg as u8, bb as u8)
+                    } else {
+                        // 預乘 Alpha 雙線性插值，杜絕游標透明邊緣黑邊
+                        let aa_q16 = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+                        let out_a = (aa_q16 + 32768) >> 16;
+                        if out_a == 0 {
+                            continue;
+                        }
+                        let pr = ((p00 >> 16) & 0xFF) * a00 * (w00 >> 4)
+                            + ((p10 >> 16) & 0xFF) * a10 * (w10 >> 4)
+                            + ((p01 >> 16) & 0xFF) * a01 * (w01 >> 4)
+                            + ((p11 >> 16) & 0xFF) * a11 * (w11 >> 4);
+                        let pg = ((p00 >> 8) & 0xFF) * a00 * (w00 >> 4)
+                            + ((p10 >> 8) & 0xFF) * a10 * (w10 >> 4)
+                            + ((p01 >> 8) & 0xFF) * a01 * (w01 >> 4)
+                            + ((p11 >> 8) & 0xFF) * a11 * (w11 >> 4);
+                        let pb = (p00 & 0xFF) * a00 * (w00 >> 4)
+                            + (p10 & 0xFF) * a10 * (w10 >> 4)
+                            + (p01 & 0xFF) * a01 * (w01 >> 4)
+                            + (p11 & 0xFF) * a11 * (w11 >> 4);
+                        let denom = (aa_q16 >> 4).max(1);
+                        let rr = ((pr + denom / 2) / denom).min(255) as u8;
+                        let gg = ((pg + denom / 2) / denom).min(255) as u8;
+                        let bb = ((pb + denom / 2) / denom).min(255) as u8;
+                        (out_a, rr, gg, bb)
+                    }
+                } else {
+                    let src_x = (((dx as u64) * (src_w as u64)) / (rect.w as u64))
+                        .min((src_w as u64).saturating_sub(1)) as usize;
+                    let argb = pixels[row_base + src_x];
+                    (
+                        (argb >> 24) & 0xFF,
+                        ((argb >> 16) & 0xFF) as u8,
+                        ((argb >> 8) & 0xFF) as u8,
+                        (argb & 0xFF) as u8,
+                    )
+                };
+
                 let eff_a = ((a * (opacity as u32) + 127) / 255) as u8;
                 if eff_a == 0 {
                     continue;
                 }
-                let r = ((argb >> 16) & 0xFF) as u8;
-                let g = ((argb >> 8) & 0xFF) as u8;
-                let b = (argb & 0xFF) as u8;
                 let slot = &mut strip[(x - sx) as usize];
                 if eff_a == 255 {
                     *slot = RgbColor::rgb(r, g, b);
@@ -3757,5 +3942,71 @@ mod tests {
         assert!(!dim_fx.is_color_identity());
         let out = apply_display_color_fx(RgbColor::rgb(200, 100, 50), &dim_fx);
         assert_eq!(out, RgbColor::rgb(100, 50, 25));
+    }
+
+    #[test]
+    fn verify_x12a_high_precision_sdf_vector_cursor_and_bilinear_rgba_surface() {
+        struct MemSink { w: usize, buf: Vec<RgbColor> }
+        impl ScanlineSink for MemSink {
+            fn write_rgb_strip(&mut self, x: u32, y: u32, pixels: &[RgbColor]) -> Result<(), &'static str> {
+                let start = (y as usize) * self.w + (x as usize);
+                self.buf[start..start + pixels.len()].copy_from_slice(pixels);
+                Ok(())
+            }
+            fn flush(&mut self) {}
+        }
+
+        // 1. 驗證 7 頂點多邊形 SDF：箭身中心點為負值（內部），遠離點為正值（外部）
+        assert!(pointer_cursor_sdf_4x(120, 260) < -120);
+        assert!(pointer_cursor_sdf_4x(820, 200) > 400);
+
+        // 2. 在 64x64 畫布上以 48px 大倍率繪製 SDF 向量游標，確認存在平滑中間色階抗鋸齒過渡像素
+        let bg = RgbColor::rgb(0x40, 0x58, 0x78);
+        let mut scene = SceneBuilder::new(bg);
+        scene.icon(
+            4,
+            4,
+            48,
+            UiIconKind::PointerCursor,
+            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
+        );
+        let mut dirty = DirtyRegionSet::new(64, 64);
+        dirty.mark_full();
+        let mut sink = MemSink { w: 64, buf: vec![bg; 64 * 64] };
+        scene.present_dirty(&dirty, &mut sink).unwrap();
+
+        let mut core_hits = 0usize;
+        let mut border_hits = 0usize;
+        let mut aa_smooth_hits = 0usize;
+        for &c in &sink.buf {
+            if c == bg {
+                continue;
+            }
+            if c.r < 24 && c.g < 20 && c.b < 36 {
+                core_hits += 1;
+            } else if c.r > 245 && c.g > 245 && c.b > 245 {
+                border_hits += 1;
+            } else {
+                aa_smooth_hits += 1;
+            }
+        }
+        assert!(core_hits > 80, "expected solid dark arrow core, got {core_hits}");
+        assert!(border_hits > 40, "expected crisp white border, got {border_hits}");
+        assert!(
+            aa_smooth_hits > 30,
+            "expected smooth sub-pixel anti-aliased edge & shadow transitions, got {aa_smooth_hits}"
+        );
+
+        // 3. 驗證 RgbaSurface 放大時啟用預乘雙線性插值（2x2 紅藍漸變放大至 8x8 產生中間紫紅過渡色）
+        let tex = [0xFFFF_0000u32, 0xFF00_00FF, 0xFFFF_0000, 0xFF00_00FF];
+        let black = RgbColor::rgb(0, 0, 0);
+        let mut s2 = SceneBuilder::new(black);
+        s2.rgba_surface(Rect::new(0, 0, 8, 8), 2, 2, &tex, 0, 255);
+        let mut d2 = DirtyRegionSet::new(8, 8);
+        d2.mark_full();
+        let mut sink2 = MemSink { w: 8, buf: vec![black; 8 * 8] };
+        s2.present_dirty(&d2, &mut sink2).unwrap();
+        let mid_px = sink2.buf[3 * 8 + 3];
+        assert!(mid_px.r > 40 && mid_px.r < 215 && mid_px.b > 40 && mid_px.b < 215);
     }
 }

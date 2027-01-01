@@ -11,6 +11,12 @@ pub mod terminal;
 pub mod security_ui;
 pub mod theme;
 pub mod lock_power;
+pub mod image_codec;
+pub mod cursor_theme;
+pub mod wallpaper_media;
+pub mod widget_host;
+pub mod widget_compat;
+pub use widget_host::{DesktopWidgetKind, PinnedDesktopWidget};
 pub mod accessibility;
 pub mod settings_hub;
 pub use settings_hub::{SettingsGroup, SettingsHubState, SettingsTab};
@@ -776,18 +782,7 @@ pub struct SearchResultItem {
     pub icon: UiIconKind,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DesktopWidgetKind {
-    SystemTelemetry,
-    SecurityIme,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PinnedDesktopWidget {
-    pub id: u32,
-    pub kind: DesktopWidgetKind,
-    pub rect: Rect,
-}
+// DesktopWidgetKind 與 PinnedDesktopWidget 已統一由 widget_host 定義並於 crate 根層重匯出
 
 #[derive(Copy, Clone, Debug)]
 struct WidgetDragState {
@@ -1619,8 +1614,7 @@ pub struct LiberateDesktopShell {
     search_popup_spring: Spring1D,
     search_results_cache: Vec<SearchResultItem>,
     search_display_cache: alloc::string::String,
-    pinned_widgets: Vec<PinnedDesktopWidget>,
-    next_widget_id: u32,
+    widget_host: widget_host::WidgetHost,
     dragging_widget: Option<WidgetDragState>,
     selected_widget_id: Option<u32>,
     workspace_count: u8,
@@ -1638,6 +1632,8 @@ pub struct LiberateDesktopShell {
     idle_lock_ms: u32,
     dragging_volume_slider: bool,
     dragging_brightness_slider: bool,
+    cursor_mgr: cursor_theme::CursorThemeManager,
+    wallpaper_mgr: wallpaper_media::WallpaperMediaManager,
     pending_audio_test_tone: bool,
     gamepad_prev_logical_btns: u16,
     gamepad_prev_dpad: (i8, i8),
@@ -1839,8 +1835,7 @@ impl LiberateDesktopShell {
             search_popup_spring: Spring1D::new_custom(0, 820, 54),
             search_results_cache: Vec::new(),
             search_display_cache: alloc::string::String::new(),
-            pinned_widgets: Vec::new(),
-            next_widget_id: 1,
+            widget_host: widget_host::WidgetHost::new(),
             dragging_widget: None,
             selected_widget_id: None,
             workspace_count: 1,
@@ -1863,6 +1858,8 @@ impl LiberateDesktopShell {
             idle_lock_ms: 0,
             dragging_volume_slider: false,
             dragging_brightness_slider: false,
+            cursor_mgr: cursor_theme::CursorThemeManager::default(),
+            wallpaper_mgr: wallpaper_media::WallpaperMediaManager::default(),
             pending_audio_test_tone: false,
             gamepad_prev_logical_btns: 0,
             gamepad_prev_dpad: (0, 0),
@@ -1989,6 +1986,7 @@ impl LiberateDesktopShell {
             t.apply_quota_budget(q_budget);
         }
         sh.seed_default_vfs_snapshot();
+        sh.refresh_widget_host_bindings();
         sh
     }
 
@@ -3112,6 +3110,12 @@ impl LiberateDesktopShell {
                 .any(|w| w.open && !w.minimized && w.is_animating())
             || self.ghosts.iter().any(|g| g.active)
             || self.files_motions.iter().any(|m| m.has_active_animations())
+            || self.cursor_mgr.is_animated()
+            || if self.security_ui.is_login_overlay_active() {
+                self.wallpaper_mgr.is_lock_animated()
+            } else {
+                self.wallpaper_mgr.is_desktop_animated()
+            }
             || (self.vfx.hover_jelly && self.jelly.has_active())
     }
 
@@ -3692,10 +3696,14 @@ impl LiberateDesktopShell {
             }
             SettingsMutation::SetDesktopWallpaper(path) => {
                 self.personalization_theme.set_desktop_wallpaper(path);
+                self.wallpaper_mgr
+                    .on_preset_selected(wallpaper_media::WallpaperTarget::Desktop, path);
                 dirty.mark_full();
             }
             SettingsMutation::SetLockWallpaper(path) => {
                 self.personalization_theme.set_lock_wallpaper(path);
+                self.wallpaper_mgr
+                    .on_preset_selected(wallpaper_media::WallpaperTarget::LockScreen, path);
                 dirty.mark_full();
             }
             SettingsMutation::SetWallpaperFit(fit) => {
@@ -3879,6 +3887,85 @@ impl LiberateDesktopShell {
                 self.pending_net_ui_actions.push(ShellNetworkAction::FirewallResetStats);
                 dirty.mark_full();
             }
+            SettingsMutation::SelectVectorCursor(style_idx) => {
+                let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
+                self.cursor_mgr.select_vector_style(
+                    cursor_theme::VectorCursorStyle::from_u8(style_idx),
+                );
+                dirty.mark_dirty(old_r);
+                dirty.mark_full();
+            }
+            SettingsMutation::SelectVfsCursor(idx) => {
+                let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
+                self.cursor_mgr.select_catalog_entry(idx as usize);
+                dirty.mark_dirty(old_r);
+                dirty.mark_full();
+            }
+            SettingsMutation::RescanVfsCursors => {
+                self.cursor_mgr.pending_vfs_rescan = true;
+                dirty.mark_full();
+            }
+            SettingsMutation::ApplyVfsMediaToDesktop(idx) => {
+                if let Some(p) = self.wallpaper_mgr.select_catalog_entry(
+                    wallpaper_media::WallpaperTarget::Desktop,
+                    idx as usize,
+                ) {
+                    self.personalization_theme.set_desktop_wallpaper(p.as_str());
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::ApplyVfsMediaToLock(idx) => {
+                if let Some(p) = self.wallpaper_mgr.select_catalog_entry(
+                    wallpaper_media::WallpaperTarget::LockScreen,
+                    idx as usize,
+                ) {
+                    self.personalization_theme.set_lock_wallpaper(p.as_str());
+                }
+                dirty.mark_full();
+            }
+            SettingsMutation::RescanVfsWallpapers => {
+                self.wallpaper_mgr.pending_vfs_rescan = true;
+                dirty.mark_full();
+            }
+            SettingsMutation::WidgetToggleDesktop(row) => {
+                let pkg_idx = row as usize;
+                if self.widget_host.is_package_pinned_on_desktop(pkg_idx) {
+                    let _ = self.widget_host.remove_desktop_by_package(pkg_idx, self.locale());
+                    dirty.mark_full();
+                } else if let Some(ent) = self.widget_host.registry.get(pkg_idx) {
+                    let (dw, dh) = ent.def.default_size.desktop_default_dims();
+                    let count = self.widget_host.pinned_desktop().len() as u32;
+                    let (ux, uy, uw, _) = self.surface.usable_rect();
+                    let px = (ux + uw).saturating_sub(dw + 24 + (count % 3) * 26);
+                    let py = uy + self.menubar_height() + 20 + (count % 4) * 34;
+                    let kind = DesktopWidgetKind::from_package_idx(pkg_idx);
+                    let _ = self.pin_desktop_widget_at(kind, Rect::new(px, py, dw, dh), dirty);
+                }
+            }
+            SettingsMutation::WidgetToggleStartMenu(row) => {
+                self.widget_host.toggle_start_menu_mount(row as usize, self.locale());
+                dirty.mark_full();
+            }
+            SettingsMutation::WidgetToggleLockScreen(row) => {
+                self.widget_host.toggle_lock_screen_mount(row as usize, self.locale());
+                dirty.mark_full();
+            }
+            SettingsMutation::WidgetMoveUp(row) => {
+                self.widget_host.move_package_up_in_surfaces(row as usize);
+                dirty.mark_full();
+            }
+            SettingsMutation::LockWidgetSlotMoveUp(srow) => {
+                self.widget_host.move_lock_slot_up(srow as usize);
+                dirty.mark_full();
+            }
+            SettingsMutation::LockWidgetSlotRemove(srow) => {
+                self.widget_host.remove_lock_slot_at(srow as usize, self.locale());
+                dirty.mark_full();
+            }
+            SettingsMutation::RescanVfsWidgets => {
+                self.widget_host.pending_vfs_rescan = true;
+                dirty.mark_full();
+            }
             SettingsMutation::VpnSetConnected(on) => {
                 self.pending_net_ui_actions.push(ShellNetworkAction::VpnSetConnected(on));
                 dirty.mark_full();
@@ -3995,6 +4082,153 @@ impl LiberateDesktopShell {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn wallpaper_media_manager(&self) -> &wallpaper_media::WallpaperMediaManager {
+        &self.wallpaper_mgr
+    }
+
+    pub fn take_pending_wallpaper_rescan(&mut self) -> bool {
+        let r = self.wallpaper_mgr.pending_vfs_rescan;
+        self.wallpaper_mgr.pending_vfs_rescan = false;
+        r
+    }
+
+    pub fn take_pending_desktop_wallpaper_load(&mut self) -> Option<alloc::string::String> {
+        self.wallpaper_mgr.pending_desktop_load_path.take()
+    }
+
+    pub fn take_pending_lock_wallpaper_load(&mut self) -> Option<alloc::string::String> {
+        self.wallpaper_mgr.pending_lock_load_path.take()
+    }
+
+    pub fn sync_discovered_vfs_wallpapers(
+        &mut self,
+        discovered: &[wallpaper_media::VfsMediaCatalogEntry],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.wallpaper_mgr.sync_discovered_vfs_media(discovered);
+        dirty.mark_full();
+    }
+
+    pub fn install_loaded_wallpaper_bytes(
+        &mut self,
+        target: wallpaper_media::WallpaperTarget,
+        path: &str,
+        data: &[u8],
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<(), image_codec::ImageDecodeError> {
+        self.wallpaper_mgr.install_bytes(target, path, data)?;
+        match target {
+            wallpaper_media::WallpaperTarget::Desktop => {
+                self.personalization_theme.set_desktop_wallpaper(path);
+            }
+            wallpaper_media::WallpaperTarget::LockScreen => {
+                self.personalization_theme.set_lock_wallpaper(path);
+            }
+        }
+        dirty.mark_full();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn cursor_theme_manager(&self) -> &cursor_theme::CursorThemeManager {
+        &self.cursor_mgr
+    }
+
+    #[inline]
+    pub fn cursor_dirty_bounds(&self, cx: i32, cy: i32) -> Rect {
+        let scale = (self.a11y.cursor_scale_permille.clamp(1000, 2500)) as u32;
+        if let Some(fr) = self.cursor_mgr.current_custom_frame() {
+            let dw = ((fr.width as u32 * scale + 500) / 1000).clamp(8, 160);
+            let dh = ((fr.height as u32 * scale + 500) / 1000).clamp(8, 160);
+            let hx = ((fr.hotspot_x as u32 * scale + 500) / 1000).min(dw);
+            let hy = ((fr.hotspot_y as u32 * scale + 500) / 1000).min(dh);
+            let x0 = (cx - hx as i32 - 4).max(0) as u32;
+            let y0 = (cy - hy as i32 - 4).max(0) as u32;
+            Rect::new(x0, y0, dw + 10, dh + 10)
+        } else {
+            let sz = ((22u32 * scale + 500) / 1000).clamp(18, 64);
+            Rect::new(
+                cx.saturating_sub(4).max(0) as u32,
+                cy.saturating_sub(4).max(0) as u32,
+                sz + 10,
+                sz + 10,
+            )
+        }
+    }
+
+    pub fn take_pending_cursor_rescan(&mut self) -> bool {
+        let r = self.cursor_mgr.pending_vfs_rescan;
+        self.cursor_mgr.pending_vfs_rescan = false;
+        r
+    }
+
+    pub fn take_pending_cursor_load_path(&mut self) -> Option<alloc::string::String> {
+        self.cursor_mgr.pending_vfs_load_path.take()
+    }
+
+    pub fn sync_discovered_vfs_cursors(
+        &mut self,
+        discovered: &[cursor_theme::VfsCursorCatalogEntry],
+        dirty: &mut DirtyRegionSet,
+    ) {
+        self.cursor_mgr.sync_discovered_vfs_paths(discovered);
+        dirty.mark_full();
+    }
+
+    pub fn install_loaded_cursor_package(
+        &mut self,
+        pkg: cursor_theme::LoadedCursorPackage,
+        dirty: &mut DirtyRegionSet,
+    ) {
+        let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
+        self.cursor_mgr.activate_package(pkg);
+        dirty.mark_dirty(old_r);
+        dirty.mark_dirty(self.cursor_dirty_bounds(self.cursor_x, self.cursor_y));
+        dirty.mark_full();
+    }
+
+    pub fn install_loaded_cursor_bytes(
+        &mut self,
+        name: &str,
+        source_path: &str,
+        data: &[u8],
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<(), cursor_theme::CursorLoadError> {
+        let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
+        let pkg = cursor_theme::LoadedCursorPackage::from_auto_bytes(name, source_path, data)?;
+        self.cursor_mgr.activate_package(pkg);
+        dirty.mark_dirty(old_r);
+        dirty.mark_dirty(self.cursor_dirty_bounds(self.cursor_x, self.cursor_y));
+        dirty.mark_full();
+        Ok(())
+    }
+
+    pub fn install_loaded_cursor_manifest<F>(
+        &mut self,
+        name: &str,
+        manifest_path: &str,
+        manifest_text: &str,
+        load_png: F,
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<(), cursor_theme::CursorLoadError>
+    where
+        F: FnMut(&str) -> Option<Vec<u8>>,
+    {
+        let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
+        let pkg = cursor_theme::LoadedCursorPackage::from_png_manifest(
+            name,
+            manifest_path,
+            manifest_text,
+            load_png,
+        )?;
+        self.cursor_mgr.activate_package(pkg);
+        dirty.mark_dirty(old_r);
+        dirty.mark_dirty(self.cursor_dirty_bounds(self.cursor_x, self.cursor_y));
+        dirty.mark_full();
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sync_firewall_state(
         &mut self,
@@ -9064,18 +9298,14 @@ impl LiberateDesktopShell {
 
         match ev {
             InputEventMsg::PointerMove { x, y } => {
-                let old_r = Rect::new(self.cursor_x.max(0) as u32, self.cursor_y.max(0) as u32, 22, 22);
+                let old_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
                 self.cursor_x = x.clamp(0, self.surface.width.saturating_sub(1) as i32);
                 self.cursor_y = y.clamp(0, self.surface.height.saturating_sub(1) as i32);
-                let new_r = Rect::new(self.cursor_x as u32, self.cursor_y as u32, 22, 22);
+                let new_r = self.cursor_dirty_bounds(self.cursor_x, self.cursor_y);
                 dirty.mark_dirty(old_r);
                 dirty.mark_dirty(new_r);
                 if self.a11y.zoom_permille > 1000 {
                     dirty.mark_full();
-                } else if self.a11y.cursor_scale_permille > 1000 {
-                    let csz = ((18u32 * (self.a11y.cursor_scale_permille as u32)) / 1000) + 10;
-                    dirty.mark_dirty(Rect::new(old_r.x.saturating_sub(4), old_r.y.saturating_sub(4), csz, csz));
-                    dirty.mark_dirty(Rect::new(new_r.x.saturating_sub(4), new_r.y.saturating_sub(4), csz, csz));
                 }
 
                 if self.dragging_brightness_slider {
@@ -9292,7 +9522,7 @@ impl LiberateDesktopShell {
                         );
                         if !wdrag.from_start_menu {
                             if let Some(wid) = wdrag.widget_id {
-                                if let Some(pw) = self.pinned_widgets.iter_mut().find(|p| p.id == wid) {
+                                if let Some(pw) = self.widget_host.pinned_desktop_mut().iter_mut().find(|p| p.id == wid) {
                                     pw.rect = next_r;
                                 }
                             }
@@ -9483,7 +9713,7 @@ impl LiberateDesktopShell {
                         if wdrag.from_start_menu {
                             let _ = self.pin_desktop_widget_at(wdrag.kind, drop_r, dirty);
                         } else if let Some(wid) = wdrag.widget_id {
-                            if let Some(pw) = self.pinned_widgets.iter_mut().find(|p| p.id == wid) {
+                            if let Some(pw) = self.widget_host.pinned_desktop_mut().iter_mut().find(|p| p.id == wid) {
                                 pw.rect = drop_r;
                             }
                             dirty.mark_full();
@@ -9601,7 +9831,7 @@ impl LiberateDesktopShell {
                     self.open_global_ctx_menu(target, x, y, dirty);
                     return true;
                 }
-                for pw in self.pinned_widgets.iter().rev() {
+                for pw in self.widget_host.pinned_desktop().iter().rev() {
                     if pw.rect.contains_point(x, y) {
                         self.selected_widget_id = Some(pw.id);
                         self.selected_desktop_icon = None;
@@ -9844,10 +10074,28 @@ impl LiberateDesktopShell {
                             return true;
                         }
                     } else {
-                        for kind in [DesktopWidgetKind::SystemTelemetry, DesktopWidgetKind::SecurityIme] {
-                            let cr = self.start_menu_widget_card_rect(kind);
+                        let slot_count = self.widget_host.start_menu_slots.len();
+                        for slot_pos in 0..slot_count {
+                            let pkg_idx = self.widget_host.start_menu_slots[slot_pos] as usize;
+                            let cr = self.start_menu_widget_slot_rect(slot_pos);
                             if !cr.is_empty() && cr.contains_point(x, y) {
-                                let w_w = cr.w.clamp(220, 290);
+                                let kind = DesktopWidgetKind::from_package_idx(pkg_idx);
+                                if widget_host::WidgetHost::start_card_pin_btn_rect(cr).contains_point(x, y) {
+                                    let (dw, dh) = self
+                                        .widget_host
+                                        .registry
+                                        .get(pkg_idx)
+                                        .map(|e| e.def.default_size.desktop_default_dims())
+                                        .unwrap_or((260, 148));
+                                    let cnt = self.widget_host.pinned_desktop().len() as u32;
+                                    let (ux, uy, uw, _) = self.surface.usable_rect();
+                                    let px = (ux + uw).saturating_sub(dw + 24 + (cnt % 3) * 28);
+                                    let py = uy + self.menubar_height() + 22 + (cnt % 4) * 34;
+                                    self.set_all_apps_open(false, dirty);
+                                    let _ = self.pin_desktop_widget_at(kind, Rect::new(px, py, dw, dh), dirty);
+                                    return true;
+                                }
+                                let w_w = cr.w.clamp(220, 310);
                                 let w_h = 148u32;
                                 let gdx = (x - cr.x as i32).clamp(16, (w_w.saturating_sub(16)) as i32);
                                 let gdy = (y - cr.y as i32).clamp(14, (w_h.saturating_sub(14)) as i32);
@@ -10270,16 +10518,16 @@ impl LiberateDesktopShell {
                 }
 
                                 // 5b. 桌面常駐小工具互動（點擊右上角刪除鈕移除，其餘區域按住自由拖曳重排）
-                for idx in (0..self.pinned_widgets.len()).rev() {
-                    let pw = self.pinned_widgets[idx];
+                for idx in (0..self.widget_host.pinned_desktop().len()).rev() {
+                    let pw = self.widget_host.pinned_desktop()[idx];
                     if pw.rect.contains_point(x, y) {
                         if Self::desktop_widget_close_rect(pw.rect).contains_point(x, y) {
                             let _ = self.remove_pinned_desktop_widget(pw.id, dirty);
                             return true;
                         }
-                        if idx + 1 < self.pinned_widgets.len() {
-                            let item = self.pinned_widgets.remove(idx);
-                            self.pinned_widgets.push(item);
+                        if idx + 1 < self.widget_host.pinned_desktop().len() {
+                            let item = self.widget_host.pinned_desktop_mut().remove(idx);
+                            self.widget_host.pinned_desktop_mut().push(item);
                         }
                         self.selected_widget_id = Some(pw.id);
                         self.selected_desktop_icon = None;
@@ -10836,6 +11084,18 @@ impl LiberateDesktopShell {
         dirty: &mut DirtyRegionSet,
     ) -> bool {
         self.ui_clock_ms = self.ui_clock_ms.saturating_add(dt_ms as u64);
+        self.refresh_widget_host_bindings();
+        if self.cursor_mgr.step_ms(dt_ms) {
+            dirty.mark_dirty(self.cursor_dirty_bounds(self.cursor_x, self.cursor_y));
+        }
+        let wp_frame_changed = if self.security_ui.is_login_overlay_active() {
+            self.wallpaper_mgr.step_lock_ms(dt_ms)
+        } else {
+            self.wallpaper_mgr.step_desktop_ms(dt_ms)
+        };
+        if wp_frame_changed {
+            dirty.mark_full();
+        }
         let gamepad_moving = self.step_gamepad_desktop_navigation(dt_ms, dirty);
         let mut start_screen_moving = gamepad_moving;
         let mut menubar_moving = false;
@@ -11141,7 +11401,22 @@ impl LiberateDesktopShell {
         }
 
         if self.security_ui.is_login_overlay_active() {
-            self.security_ui.render_login_overlay(
+            let full_lock_r = Rect::new(ux, uy, uw, uh);
+            let drew_lock_media = self
+                .wallpaper_mgr
+                .lock_media
+                .as_ref()
+                .map(|m| {
+                    m.render_to_scene(
+                        scene,
+                        full_lock_r,
+                        self.personalization_theme.wallpaper_fit,
+                        self.personalization_theme.canvas_backdrop_color(),
+                        126,
+                    )
+                })
+                .unwrap_or(false);
+            self.security_ui.render_login_overlay_ex(
                 scene,
                 self.locale(),
                 self.clock_display_str(),
@@ -11149,6 +11424,7 @@ impl LiberateDesktopShell {
                 uy,
                 uw,
                 uh,
+                drew_lock_media,
             );
             let has_touch = self.modalities.contains(InputModalityMask::TOUCH);
             let mut rem_count = 0u8;
@@ -11164,6 +11440,8 @@ impl LiberateDesktopShell {
             let lock_ctx = lock_power::LockScreenRenderCtx {
                 loc: self.locale(),
                 theme: &self.personalization_theme,
+                lock_media: self.wallpaper_mgr.lock_media.as_ref(),
+                widget_host: &self.widget_host,
                 clock_str: self.clock_display_str(),
                 has_touch,
                 show_clock: self.settings_hub.lock_show_clock,
@@ -11247,14 +11525,6 @@ impl LiberateDesktopShell {
                 self.bottom_taskbar_rect(),
                 vo_target,
             );
-            if self.a11y.cursor_scale_permille > 1000 {
-                self.a11y.render_scaled_cursor(
-                    scene,
-                    self.cursor_x,
-                    self.cursor_y,
-                    Rect::new(0, 0, self.surface.width, self.surface.height),
-                );
-            }
             if self.lock_power.power_curtain_open {
                 self.lock_power.render_power_curtain(
                     scene,
@@ -11298,13 +11568,32 @@ impl LiberateDesktopShell {
                     );
                 }
             }
-            scene.icon(
-                cx,
-                cy,
-                18,
-                UiIconKind::PointerCursor,
-                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 255),
-            );
+            let c_scale = (self.a11y.cursor_scale_permille.clamp(1000, 2500)) as u32;
+            if let Some(fr) = self.cursor_mgr.current_custom_frame() {
+                let dst_w = ((fr.width as u32 * c_scale + 500) / 1000).clamp(8, 160);
+                let dst_h = ((fr.height as u32 * c_scale + 500) / 1000).clamp(8, 160);
+                let hx = ((fr.hotspot_x as u32 * c_scale + 500) / 1000).min(dst_w.saturating_sub(1));
+                let hy = ((fr.hotspot_y as u32 * c_scale + 500) / 1000).min(dst_h.saturating_sub(1));
+                let raw_x = (self.cursor_x - hx as i32).max(0) as u32;
+                let raw_y = (self.cursor_y - hy as i32).max(0) as u32;
+                scene.rgba_surface(
+                    Rect::new(raw_x, raw_y, dst_w, dst_h),
+                    fr.width,
+                    fr.height,
+                    &fr.pixels,
+                    0,
+                    255,
+                );
+            } else {
+                let vec_sz = ((22u32 * c_scale + 500) / 1000).clamp(18, 64) as u16;
+                scene.icon(
+                    cx,
+                    cy,
+                    vec_sz,
+                    UiIconKind::PointerCursor,
+                    self.cursor_mgr.vector_style.icon_color_encoding(),
+                );
+            }
         }
     }
 
@@ -11724,7 +12013,7 @@ impl LiberateDesktopShell {
         self.unread_notifications = 0;
         self.notif_scroll_idx = 0;
         self.dnd_enabled = false;
-        self.pinned_widgets.clear();
+        self.widget_host.clear_desktop_pins();
         self.dragging_widget = None;
         self.selected_widget_id = None;
         self.workspace_count = 1;
@@ -11959,6 +12248,12 @@ impl LiberateDesktopShell {
         let matte = self.personalization_theme.canvas_backdrop_color();
         let fit = self.personalization_theme.wallpaper_fit;
 
+        if let Some(ref desk_media) = self.wallpaper_mgr.desktop_media {
+            if desk_media.render_to_scene(scene, rect, fit, matte, dim) {
+                return;
+            }
+        }
+
         let canvas = match fit {
             theme::WallpaperFit::Fill | theme::WallpaperFit::Stretch => rect,
             theme::WallpaperFit::Fit => {
@@ -12043,6 +12338,7 @@ impl LiberateDesktopShell {
         self.security_ui.close_account_modal();
         self.security_ui.activate_login_overlay(preselect_username);
         self.lock_power.on_lock_activated();
+        self.refresh_widget_host_bindings();
         dirty.mark_full();
     }
 
@@ -12531,9 +12827,9 @@ impl LiberateDesktopShell {
                         }
                     }
                     (GlobalCtxTarget::DesktopWidget(wid), 0) => {
-                        if let Some(pos) = self.pinned_widgets.iter().position(|w| w.id == wid) {
-                            let item = self.pinned_widgets.remove(pos);
-                            self.pinned_widgets.push(item);
+                        if let Some(pos) = self.widget_host.pinned_desktop().iter().position(|w| w.id == wid) {
+                            let item = self.widget_host.pinned_desktop_mut().remove(pos);
+                            self.widget_host.pinned_desktop_mut().push(item);
                             dirty.mark_dirty(item.rect);
                         }
                     }
@@ -13287,9 +13583,141 @@ impl LiberateDesktopShell {
     // 階段 X2-D 批 D3 (#14)：Start Menu 小工具拖曳釘選至桌面與獨立管理
     // =========================================================================
 
+    pub fn refresh_widget_host_bindings(&mut self) {
+        let loc = self.locale();
+        let net_primary = if self.settings_hub.ppp_connected {
+            self.settings_hub.ppp_status_line1.as_str()
+        } else if self.settings_hub.irda_peer_found {
+            self.settings_hub.irda_status_line1.as_str()
+        } else if !self.settings_hub.wifi_dhcp_badge_cache.is_empty() {
+            self.settings_hub.wifi_dhcp_badge_cache.as_str()
+        } else if self.settings_hub.wifi_enabled {
+            match loc {
+                LocaleId::ZhHk | LocaleId::ZhCn => "Wi-Fi 連線就緒",
+                _ => "Wi-Fi Ready",
+            }
+        } else {
+            match loc {
+                LocaleId::ZhHk | LocaleId::ZhCn => "離線 / 本機模式",
+                _ => "Offline / Local",
+            }
+        };
+
+        let mut rem_cnt = 0u8;
+        let mut rem_primary: &str = "";
+        for rv in &self.removable_views {
+            if rv.mounted {
+                if rem_cnt == 0 {
+                    rem_primary = rv.display_title_str();
+                }
+                rem_cnt = rem_cnt.saturating_add(1);
+            }
+        }
+        let rem_summary = if rem_cnt > 0 && !rem_primary.is_empty() {
+            rem_primary
+        } else {
+            match loc {
+                LocaleId::ZhHk => "未插入可卸載媒體",
+                LocaleId::ZhCn => "未插入可卸载媒体",
+                LocaleId::JaJp => "メディア未挿入",
+                LocaleId::KoKr => "이동식 미디어 없음",
+                LocaleId::EnUs => "No removable media",
+            }
+        };
+
+        let dns_lbl = if !self.settings_hub.net_active_dns_badge.is_empty() {
+            self.settings_hub.net_active_dns_badge.as_str()
+        } else {
+            settings_hub::DNS_PROFILES
+                .get(self.settings_hub.net_dns_idx)
+                .copied()
+                .unwrap_or("1.1.1.1")
+        };
+
+        let clock_buf_copy = self.clock_buf;
+        let clock_len = self.clock_len as usize;
+        let clock_s = if clock_len > 0 {
+            core::str::from_utf8(&clock_buf_copy[..clock_len])
+                .unwrap_or(tr(loc, TextKey::ClockSample))
+        } else {
+            tr(loc, TextKey::ClockSample)
+        };
+
+        let live_ctx = widget_host::WidgetLiveContext {
+            loc,
+            clock_full: clock_s,
+            arch_name: self.telemetry.arch_name,
+            firmware_name: self.telemetry.firmware_name,
+            render_backend: self.telemetry.backend_tier.label(),
+            dialect_name: self.dialect().display_name(),
+            iommu_mode: self.telemetry.iommu_mode_name,
+            ime_name: self.input_method.display_name(),
+            firewall_enabled: self.settings_hub.fw_enabled,
+            wifi_enabled: self.settings_hub.wifi_enabled,
+            net_primary_status: net_primary,
+            dns_profile: dns_lbl,
+            removable_mounted_count: rem_cnt,
+            removable_summary: rem_summary,
+            volume_pct: self.settings_hub.sound_volume_pct,
+            sound_muted: self.settings_hub.sound_muted,
+        };
+        self.widget_host.refresh_bindings(&live_ctx);
+    }
+
+    #[inline]
+    pub fn widget_host(&self) -> &widget_host::WidgetHost {
+        &self.widget_host
+    }
+
+    pub fn take_pending_widget_rescan(&mut self) -> bool {
+        let r = self.widget_host.pending_vfs_rescan;
+        self.widget_host.pending_vfs_rescan = false;
+        r
+    }
+
+    pub fn install_vfs_lbw_package(
+        &mut self,
+        source_path: &str,
+        lbw_text: &str,
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<usize, widget_host::WidgetParseError> {
+        let idx = self.widget_host.install_lbw_text(source_path, lbw_text, true)?;
+        self.refresh_widget_host_bindings();
+        dirty.mark_full();
+        Ok(idx)
+    }
+
+    pub fn install_vfs_widget_bundle(
+        &mut self,
+        bundle_path: &str,
+        files: &[(&str, &[u8])],
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<usize, widget_compat::WidgetCompatError> {
+        let idx = self
+            .widget_host
+            .install_compat_bundle(bundle_path, files, true)?;
+        self.refresh_widget_host_bindings();
+        dirty.mark_full();
+        Ok(idx)
+    }
+
+    pub fn install_vfs_any_widget(
+        &mut self,
+        source_path: &str,
+        raw_bytes: &[u8],
+        dirty: &mut DirtyRegionSet,
+    ) -> Result<usize, widget_compat::WidgetCompatError> {
+        let idx = self
+            .widget_host
+            .install_any_single_file(source_path, raw_bytes, true)?;
+        self.refresh_widget_host_bindings();
+        dirty.mark_full();
+        Ok(idx)
+    }
+
     #[inline]
     pub fn pinned_desktop_widgets(&self) -> &[PinnedDesktopWidget] {
-        &self.pinned_widgets
+        self.widget_host.pinned_desktop()
     }
 
     #[inline]
@@ -13299,7 +13727,23 @@ impl LiberateDesktopShell {
 
     #[inline]
     pub fn desktop_widget_close_rect(r: Rect) -> Rect {
-        Rect::new(r.right().saturating_sub(24), r.y + 8, 16, 16)
+        widget_host::WidgetHost::desktop_close_rect(r)
+    }
+
+    pub fn start_menu_widget_slot_rect(&self, slot_pos: usize) -> Rect {
+        if !self.all_apps_open || !self.widgets_tab_active {
+            return Rect::EMPTY;
+        }
+        let (x0, y0, w, _) = self.surface.usable_rect();
+        let bot = self.bottom_taskbar_rect();
+        let h = bot.y.saturating_sub(y0);
+        let pad_x = (w / 24).max(24);
+        let hdr_y = y0 + (h / 20).max(22);
+        let h_lh = line_height_for_scale(2);
+        let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
+        let grid_top = hdr_y + h_lh + 26;
+        self.widget_host
+            .start_menu_slot_rect(slot_pos, x0, y0, w, h, pad_x, grid_top, gap, 0)
     }
 
     pub fn start_menu_widget_card_rect(&self, kind: DesktopWidgetKind) -> Rect {
@@ -13314,26 +13758,8 @@ impl LiberateDesktopShell {
         let h_lh = line_height_for_scale(2);
         let gap = (self.card_gap_spring.position_px().clamp(10, 28)) as u32;
         let grid_top = hdr_y + h_lh + 26;
-        let card1_w = ((w.saturating_sub(pad_x * 2 + gap)) / 2).clamp(240, 440);
-        let c1_x = x0 + pad_x;
-        match kind {
-            DesktopWidgetKind::SystemTelemetry => {
-                if c1_x + card1_w <= x0 + w {
-                    Rect::new(c1_x, grid_top, card1_w, 162)
-                } else {
-                    Rect::EMPTY
-                }
-            }
-            DesktopWidgetKind::SecurityIme => {
-                let c2_x = c1_x + card1_w + gap;
-                let card2_w = card1_w.min(340);
-                if c2_x + card2_w <= x0 + w {
-                    Rect::new(c2_x, grid_top, card2_w, 162)
-                } else {
-                    Rect::EMPTY
-                }
-            }
-        }
+        self.widget_host
+            .start_menu_rect_for_kind(kind, x0, y0, w, h, pad_x, grid_top, gap)
     }
 
     pub fn pin_desktop_widget_at(
@@ -13342,29 +13768,27 @@ impl LiberateDesktopShell {
         raw_rect: Rect,
         dirty: &mut DirtyRegionSet,
     ) -> u32 {
-        if self.pinned_widgets.len() >= 8 {
-            self.pinned_widgets.remove(0);
-        }
         let (ux, uy, uw, _) = self.surface.usable_rect();
         let w = raw_rect.w.clamp(220, uw.saturating_sub(16).max(220));
-        let h = raw_rect.h.clamp(128, 180);
+        let h = raw_rect.h.clamp(128, 220);
         let min_x = ux + 8;
         let max_x = (ux + uw).saturating_sub(w + 8).max(min_x);
         let min_y = uy + self.menubar_height() + 8;
         let max_y = self.bottom_taskbar_rect().y.saturating_sub(h + 8).max(min_y);
-        let rect = Rect::new(raw_rect.x.clamp(min_x, max_x), raw_rect.y.clamp(min_y, max_y), w, h);
-
-        let id = self.next_widget_id;
-        self.next_widget_id = self.next_widget_id.wrapping_add(1).max(1);
-        self.pinned_widgets.push(PinnedDesktopWidget { id, kind, rect });
+        let rect = Rect::new(
+            raw_rect.x.clamp(min_x, max_x),
+            raw_rect.y.clamp(min_y, max_y),
+            w,
+            h,
+        );
+        let id = self.widget_host.pin_desktop_at(kind, rect, self.locale());
         self.selected_widget_id = Some(id);
         dirty.mark_full();
         id
     }
 
     pub fn remove_pinned_desktop_widget(&mut self, id: u32, dirty: &mut DirtyRegionSet) -> bool {
-        if let Some(pos) = self.pinned_widgets.iter().position(|w| w.id == id) {
-            let removed = self.pinned_widgets.remove(pos);
+        if let Some(removed) = self.widget_host.remove_desktop_by_id(id, self.locale()) {
             if self.selected_widget_id == Some(id) {
                 self.selected_widget_id = None;
             }
@@ -13390,133 +13814,25 @@ impl LiberateDesktopShell {
         selected: bool,
         show_close: bool,
     ) {
-        let loc = self.locale();
         let sa = |a: u8| -> u8 { (((a as u32) * (layer_alpha as u32) + 127) / 255) as u8 };
-        if self.vfx.ambient_shadows && layer_alpha >= 96 {
-            scene.drop_shadow(
-                r,
-                14,
-                14,
-                5,
-                RgbaColor::rgba(0x07, 0x06, 0x13, sa(125)),
-            );
-        }
-        let base_col = match kind {
-            DesktopWidgetKind::SystemTelemetry => LiberatePalette::PRIMARY,
-            DesktopWidgetKind::SecurityIme => LiberatePalette::STATUS_FOREST,
-        };
-        scene.rounded_rect(
+        let fill_alpha = self.surface_alpha(sa(198), 255);
+        let accent = self.personalization_theme.accent.primary_color();
+        let secondary = self.personalization_theme.accent.secondary_color();
+        self.widget_host.render_widget_card(
+            scene,
+            kind.to_package_idx(),
             r,
-            14,
-            RgbaColor::from_rgb(base_col, self.surface_alpha(sa(198), 255)),
+            layer_alpha,
+            fill_alpha,
+            self.vfx.ambient_shadows,
+            accent,
+            secondary,
+            selected,
+            show_close,
+            false,
+            self.cursor_x,
+            self.cursor_y,
         );
-        let hov = r.contains_point(self.cursor_x, self.cursor_y);
-        scene.rounded_border(
-            r,
-            14,
-            if selected { 2 } else { 1 },
-            RgbaColor::from_rgb(
-                if selected || hov {
-                    LiberatePalette::SECONDARY
-                } else {
-                    LiberatePalette::SURFACE_MIST
-                },
-                sa(if selected { 225 } else if hov { 155 } else { 78 }),
-            ),
-        );
-
-        let max_tw = r.w.saturating_sub(36);
-        match kind {
-            DesktopWidgetKind::SystemTelemetry => {
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 14,
-                    1,
-                    Self::truncate_desktop_label(tr(loc, TextKey::WidgetsEmptyHint), max_tw.saturating_sub(18)),
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 44,
-                    1,
-                    self.telemetry.arch_name,
-                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 92,
-                    r.y + 44,
-                    1,
-                    Self::truncate_desktop_label(self.telemetry.firmware_name, r.w.saturating_sub(106)),
-                    RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 74,
-                    1,
-                    Self::truncate_desktop_label(self.telemetry.backend_tier.label(), max_tw),
-                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 104,
-                    1,
-                    Self::truncate_desktop_label(self.dialect().display_name(), max_tw),
-                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-                );
-            }
-            DesktopWidgetKind::SecurityIme => {
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 14,
-                    1,
-                    Self::truncate_desktop_label(tr(loc, TextKey::SecurityIommuHeader), max_tw.saturating_sub(18)),
-                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 44,
-                    1,
-                    Self::truncate_desktop_label(self.telemetry.iommu_mode_name, max_tw),
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 74,
-                    1,
-                    Self::truncate_desktop_label(tr(loc, TextKey::SettingsImeLabel), max_tw),
-                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
-                );
-                scene.text_rgba(
-                    r.x + 14,
-                    r.y + 104,
-                    1,
-                    Self::truncate_desktop_label(self.input_method.display_name(), max_tw),
-                    RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
-                );
-            }
-        }
-
-        if show_close {
-            let xr = Self::desktop_widget_close_rect(r);
-            let xhov = xr.contains_point(self.cursor_x, self.cursor_y);
-            if xhov || selected {
-                scene.rounded_rect(
-                    xr,
-                    4,
-                    RgbaColor::from_rgb(
-                        if xhov { LiberatePalette::ALERT_CRIMSON } else { LiberatePalette::ACCENT_VIOLET },
-                        sa(if xhov { 220 } else { 135 }),
-                    ),
-                );
-                scene.text_rgba(
-                    xr.x + 4,
-                    xr.y,
-                    1,
-                    "x",
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-                );
-            }
-        }
     }
 
     fn build_pinned_desktop_widgets<'a>(
@@ -13532,7 +13848,7 @@ impl LiberateDesktopShell {
             .dragging_widget
             .filter(|d| d.moved && !d.from_start_menu)
             .and_then(|d| d.widget_id);
-        for pw in &self.pinned_widgets {
+        for pw in self.widget_host.pinned_desktop() {
             if dragging_existing_id == Some(pw.id) {
                 continue;
             }
@@ -16806,6 +17122,9 @@ impl LiberateDesktopShell {
                             theme: &self.personalization_theme,
                             vfx: self.vfx,
                             a11y: &self.a11y,
+                                cursor_mgr: &self.cursor_mgr,
+                                wallpaper_mgr: &self.wallpaper_mgr,
+                                widget_host: &self.widget_host,
                             taskbar_search_visible: self.taskbar_search_visible,
                             clock_24h: self.clock_use_24h(),
                             clock_show_seconds: self.clock_show_seconds(),
@@ -19071,127 +19390,33 @@ impl LiberateDesktopShell {
         dx: i32,
         layer_alpha: u8,
     ) {
-        let loc = self.locale();
-        let scale_a = |a: u8| -> u8 { (((a as u32) * (layer_alpha as u32) + 127) / 255) as u8 };
-        let card1_w = ((w.saturating_sub(pad_x * 2 + gap)) / 2).clamp(240, 440);
-        let c1_x = ((x0 + pad_x) as i32 + dx).max(x0 as i32) as u32;
-        if c1_x + card1_w <= x0 + w {
-            let wcard = Rect::new(c1_x, grid_top, card1_w, 162);
-            if self.vfx.ambient_shadows && layer_alpha >= 96 {
-                scene.drop_shadow(
-                    wcard,
-                    12,
-                    12,
-                    4,
-                    RgbaColor::rgba(0x08, 0x07, 0x13, scale_a(100)),
-                );
-            }
-            scene.rounded_rect(
-                wcard,
-                12,
-                RgbaColor::from_rgb(
-                    LiberatePalette::PRIMARY,
-                    self.surface_alpha(188, layer_alpha),
-                ),
-            );
-            scene.rounded_border(
-                wcard,
-                12,
-                1,
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, scale_a(72)),
-            );
-            scene.text_rgba(
-                wcard.x + 18,
-                wcard.y + 16,
-                1,
-                tr(loc, TextKey::WidgetsEmptyHint),
-                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-            );
-            scene.text_rgba(
-                wcard.x + 18,
-                wcard.y + 50,
-                1,
-                self.telemetry.arch_name,
-                RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-            );
-            scene.text_rgba(
-                wcard.x + 104,
-                wcard.y + 50,
-                1,
-                self.telemetry.firmware_name,
-                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
-            );
-            scene.text_rgba(
-                wcard.x + 18,
-                wcard.y + 82,
-                1,
-                self.telemetry.backend_tier.label(),
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
-            );
-            scene.text_rgba(
-                wcard.x + 18,
-                wcard.y + 114,
-                1,
-                self.dialect().display_name(),
-                RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-            );
-        }
+        let (_, y0, _, _) = self.surface.usable_rect();
+        let h = self.bottom_taskbar_rect().y.saturating_sub(y0);
+        let accent = self.personalization_theme.accent.primary_color();
+        let secondary = self.personalization_theme.accent.secondary_color();
+        let fill_alpha = self.surface_alpha(186, layer_alpha);
 
-        // 第二張即時安全與輸入法狀態小工具卡（具微交錯視差 dx * 5 / 4）
-        let c2_x = ((c1_x + card1_w + gap) as i32 + (dx / 4)).max(x0 as i32) as u32;
-        let card2_w = card1_w.min(340);
-        if c2_x + card2_w <= x0 + w {
-            let scard = Rect::new(c2_x, grid_top, card2_w, 162);
-            if self.vfx.ambient_shadows && layer_alpha >= 96 {
-                scene.drop_shadow(
-                    scard,
-                    12,
-                    12,
-                    4,
-                    RgbaColor::rgba(0x08, 0x07, 0x13, scale_a(100)),
-                );
+        for (slot_pos, &pkg_u16) in self.widget_host.start_menu_slots.iter().enumerate() {
+            let card_r = self.widget_host.start_menu_slot_rect(
+                slot_pos, x0, y0, w, h, pad_x, grid_top, gap, dx,
+            );
+            if card_r.is_empty() {
+                continue;
             }
-            scene.rounded_rect(
-                scard,
-                12,
-                RgbaColor::from_rgb(
-                    LiberatePalette::STATUS_FOREST,
-                    self.surface_alpha(178, layer_alpha),
-                ),
-            );
-            scene.rounded_border(
-                scard,
-                12,
-                1,
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, scale_a(72)),
-            );
-            scene.text_rgba(
-                scard.x + 18,
-                scard.y + 16,
-                1,
-                tr(loc, TextKey::SecurityIommuHeader),
-                RgbaColor::from_rgb(LiberatePalette::SECONDARY, layer_alpha),
-            );
-            scene.text_rgba(
-                scard.x + 18,
-                scard.y + 50,
-                1,
-                self.telemetry.iommu_mode_name,
-                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, layer_alpha),
-            );
-            scene.text_rgba(
-                scard.x + 18,
-                scard.y + 84,
-                1,
-                tr(loc, TextKey::SettingsImeLabel),
-                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, layer_alpha),
-            );
-            scene.text_rgba(
-                scard.x + 18,
-                scard.y + 114,
-                1,
-                self.input_method.display_name(),
-                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, layer_alpha),
+            self.widget_host.render_widget_card(
+                scene,
+                pkg_u16 as usize,
+                card_r,
+                layer_alpha,
+                fill_alpha,
+                self.vfx.ambient_shadows,
+                accent,
+                secondary,
+                false,
+                false,
+                true,
+                self.cursor_x,
+                self.cursor_y,
             );
         }
     }
@@ -24254,5 +24479,689 @@ name.en-US=Arch Paint
         );
         scroll_and_click(&mut sh, &mut dirty, sk_500);
         assert_eq!(sh.accessibility().slow_keys_delay_ms, 500);
+    }
+
+    #[test]
+    fn verify_x12a_sdf_vector_cursor_and_cur_ani_png_manifest_loader() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..16 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::MouseTrackpad, &mut dirty);
+
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let scroll_and_click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let mid_y = (r.y + r.h / 2) as i32;
+            for _ in 0..32 {
+                let sc = shell.settings_scroll_y() as i32;
+                let screen_y = mid_y - sc;
+                if screen_y >= (swin.y as i32 + 88) && screen_y <= (swin.bottom() as i32 - 16) {
+                    break;
+                }
+                let prev = shell.settings_scroll_y();
+                let dy = if screen_y > (swin.bottom() as i32 - 16) { -2 } else { 2 };
+                shell.handle_input(
+                    InputEventMsg::PointerWheel {
+                        delta_x: 0,
+                        delta_y: dy,
+                        x: (cx + 40) as i32,
+                        y: (swin.y + 160) as i32,
+                    },
+                    d,
+                );
+                if shell.settings_scroll_y() == prev {
+                    break;
+                }
+            }
+            let sc = shell.settings_scroll_y() as i32;
+            let x = (r.x + r.w / 2) as i32;
+            let y = mid_y - sc;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 切換內建高精度 SDF 向量預設游標風格 -> PureLight
+        let vec_light_btn = settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 206, 3, 1, 30, 6);
+        scroll_and_click(&mut sh, &mut dirty, vec_light_btn);
+        assert_eq!(
+            sh.cursor_theme_manager().vector_style,
+            cursor_theme::VectorCursorStyle::PureLight
+        );
+        assert!(sh.cursor_theme_manager().active_custom.is_none());
+
+        // 2. 點擊選擇第 1 款第三方靜態 .cur 游標（熱點 12,12，32-bpp DIB 解碼）
+        let cur_row = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 298, 0, 30, 5);
+        scroll_and_click(&mut sh, &mut dirty, cur_row);
+        let fr0 = sh.cursor_theme_manager().current_custom_frame().unwrap();
+        assert_eq!((fr0.width, fr0.height, fr0.hotspot_x, fr0.hotspot_y), (24, 24, 12, 12));
+        assert_eq!(
+            sh.take_pending_cursor_load_path().as_deref(),
+            Some("/sys/cursors/precision_cross.cur")
+        );
+
+        // 3. 點擊選擇第 2 款第三方動態 .ani (RIFF ACON) 游標，推進時間驗證多幀序列自動輪播
+        let ani_row = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 298, 1, 30, 5);
+        scroll_and_click(&mut sh, &mut dirty, ani_row);
+        assert!(sh.cursor_theme_manager().is_animated());
+        assert!(sh.has_active_animations());
+        assert_eq!(sh.cursor_theme_manager().active_step_idx, 0);
+        sh.step_animations(95, 220, 0, &mut dirty);
+        assert_eq!(sh.cursor_theme_manager().active_step_idx, 1);
+
+        // 4. 點擊選擇第 3 款開放標準 PNG + 熱點描述檔 (.cursor) 雙幀游標包並完成完整場景建構
+        let png_row = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 298, 2, 30, 5);
+        scroll_and_click(&mut sh, &mut dirty, png_row);
+        let pkg = sh.cursor_theme_manager().active_custom.as_ref().unwrap();
+        assert_eq!(pkg.format, cursor_theme::CursorFormatKind::PngManifest);
+        assert_eq!(pkg.frames.len(), 2);
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+    }
+
+    #[test]
+    fn verify_x12b_pure_rust_image_video_decoders_and_independent_wallpapers() {
+        use image_codec::{decode_media_auto, pack_argb, MediaStreamKind};
+        use wallpaper_media::WallpaperTarget;
+
+        // 1. 建構真實最小 8x8 灰階 Baseline JPEG (SOF0) 位元流並驗證純 Rust IDCT 解碼
+        fn build_minimal_8x8_gray_jpeg() -> Vec<u8> {
+            let mut j = Vec::new();
+            j.extend_from_slice(&[0xFF, 0xD8]); // SOI
+            // DQT (table 0, all 1s)
+            j.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+            j.extend_from_slice(&[1u8; 64]);
+            // SOF0: 8-bit, 8x8, 1 component (id=1, 1x1, qt=0)
+            j.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+            // DHT DC table 0: 1 symbol of length 1 => symbol 0x00 (DC diff = 0)
+            j.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00]);
+            j.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+            // DHT AC table 0: 1 symbol of length 1 => symbol 0x00 (EOB)
+            j.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10]);
+            j.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]);
+            // SOS: 1 comp (id=1, dc=0, ac=0), Ss=0, Se=63, AhAl=0
+            j.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+            // Entropy data: bit '0' (DC=0), bit '0' (AC=EOB), padded with 1s => 0b0011_1111 = 0x3F
+            j.push(0x3F);
+            j.extend_from_slice(&[0xFF, 0xD9]); // EOI
+            j
+        }
+
+        let jpg_bytes = build_minimal_8x8_gray_jpeg();
+        let jpg_stream = decode_media_auto(&jpg_bytes, 512, 256, 256, 8).unwrap();
+        assert_eq!(jpg_stream.kind, MediaStreamKind::StaticJpeg);
+        assert_eq!(jpg_stream.frames.len(), 1);
+        assert_eq!((jpg_stream.frames[0].width, jpg_stream.frames[0].height), (8, 8));
+        // DC=0 + 128 level shift => mid-gray ~128
+        let mid_r = ((jpg_stream.frames[0].pixels[0] >> 16) & 0xFF) as i32;
+        assert!((mid_r - 128).abs() <= 2, "expected ~128 gray, got {mid_r}");
+
+        // 2. 建構真實 Motion-JPEG AVI (RIFF AVI + avih + LIST movi 雙幀 00dc) 並驗證影片幀解碼
+        fn build_mjpeg_avi_two_frames(jpg: &[u8]) -> Vec<u8> {
+            let mut hdrl = Vec::from(&b"hdrl"[..]);
+            hdrl.extend_from_slice(b"avih");
+            hdrl.extend_from_slice(&56u32.to_le_bytes());
+            let mut avih = [0u8; 56];
+            avih[0..4].copy_from_slice(&50_000u32.to_le_bytes()); // 50ms = 20fps
+            hdrl.extend_from_slice(&avih);
+
+            let mut movi = Vec::from(&b"movi"[..]);
+            for _ in 0..2 {
+                movi.extend_from_slice(b"00dc");
+                movi.extend_from_slice(&(jpg.len() as u32).to_le_bytes());
+                movi.extend_from_slice(jpg);
+                if jpg.len() & 1 == 1 {
+                    movi.push(0);
+                }
+            }
+
+            let mut body = Vec::new();
+            body.extend_from_slice(b"LIST");
+            body.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+            body.extend_from_slice(&hdrl);
+            body.extend_from_slice(b"LIST");
+            body.extend_from_slice(&(movi.len() as u32).to_le_bytes());
+            body.extend_from_slice(&movi);
+
+            let mut avi = Vec::new();
+            avi.extend_from_slice(b"RIFF");
+            avi.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+            avi.extend_from_slice(b"AVI ");
+            avi.extend_from_slice(&body);
+            avi
+        }
+
+        let avi_bytes = build_mjpeg_avi_two_frames(&jpg_bytes);
+        let avi_stream = decode_media_auto(&avi_bytes, 512, 256, 256, 8).unwrap();
+        assert_eq!(avi_stream.kind, MediaStreamKind::VideoMjpegAvi);
+        assert_eq!(avi_stream.frames.len(), 2);
+        assert_eq!(avi_stream.frames[0].duration_ms, 50);
+
+        // 3. 建構真實 2x2 動態 GIF89a（雙幀 LZW 壓縮，紅 -> 藍）並驗證解碼
+        let gif_bytes: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a',
+            2, 0, 2, 0, 0x80, 0, 0, // 2x2, GCT 2 entries
+            255, 0, 0, 0, 0, 255, // Color 0: Red, Color 1: Blue
+            // Frame 1: GCE (60ms) + Image Descriptor + LZW (min_code=2, clear=4, 0,0,0,0, eoi=5)
+            0x21, 0xF9, 0x04, 0x00, 6, 0, 0, 0x00,
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00,
+            2, 3, 0x04, 0x00, 0x50, 0x00,
+            // Frame 2: GCE (90ms) + Image Descriptor + LZW (clear=4, 1,1,1,1, eoi=5)
+            0x21, 0xF9, 0x04, 0x00, 9, 0, 0, 0x00,
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00,
+            2, 3, 0x4C, 0x12, 0x51, 0x00,
+            0x3B,
+        ];
+        let gif_stream = decode_media_auto(gif_bytes, 512, 256, 256, 8).unwrap();
+        assert_eq!(gif_stream.kind, MediaStreamKind::AnimatedGif);
+        assert_eq!(gif_stream.frames.len(), 2);
+        assert_eq!(gif_stream.frames[0].pixels[0], pack_argb(255, 255, 0, 0));
+        assert_eq!(gif_stream.frames[1].pixels[0], pack_argb(255, 0, 0, 255));
+        assert_eq!(gif_stream.frames[0].duration_ms, 60);
+        assert_eq!(gif_stream.frames[1].duration_ms, 90);
+
+        // 4. 在 DesktopShell 設定分頁獨立套用：桌面用動態影片 (.lbv)，鎖定畫面用圖片 (.png)
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..16 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Wallpaper, &mut dirty);
+
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+
+        let scroll_and_click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let mid_y = (r.y + r.h / 2) as i32;
+            for _ in 0..32 {
+                let sc = shell.settings_scroll_y() as i32;
+                let screen_y = mid_y - sc;
+                if screen_y >= (swin.y as i32 + 88) && screen_y <= (swin.bottom() as i32 - 16) {
+                    break;
+                }
+                let prev = shell.settings_scroll_y();
+                let dy = if screen_y > (swin.bottom() as i32 - 16) { -2 } else { 2 };
+                shell.handle_input(
+                    InputEventMsg::PointerWheel {
+                        delta_x: 0,
+                        delta_y: dy,
+                        x: (cx + 40) as i32,
+                        y: (swin.y + 160) as i32,
+                    },
+                    d,
+                );
+                if shell.settings_scroll_y() == prev {
+                    break;
+                }
+            }
+            let sc = shell.settings_scroll_y() as i32;
+            let x = (r.x + r.w / 2) as i32;
+            let y = mid_y - sc;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 第 0 列為 Aurora Flow 動態影片 (.lbv) -> 點擊「設為桌面」
+        let r0_desk = settings_hub::SettingsHubState::wallpaper_media_desktop_btn_rect(cx, cw, swin.y, 0);
+        scroll_and_click(&mut sh, &mut dirty, r0_desk);
+        assert!(sh.wallpaper_media_manager().is_desktop_animated());
+        assert!(!sh.wallpaper_media_manager().is_lock_animated());
+        assert_eq!(
+            sh.personalization_theme().desktop_wallpaper_path,
+            "/sys/wallpapers/aurora_flow.lbv"
+        );
+
+        // 第 1 列為 Cyber Horizon 圖片 (.png) -> 點擊「設為鎖屏」
+        let r1_lock = settings_hub::SettingsHubState::wallpaper_media_lock_btn_rect(cx, cw, swin.y, 1);
+        scroll_and_click(&mut sh, &mut dirty, r1_lock);
+        assert_eq!(
+            sh.personalization_theme().lock_wallpaper_path,
+            "/sys/wallpapers/cyber_horizon.png"
+        );
+        assert!(sh.wallpaper_media_manager().lock_media.is_some());
+
+        // 驗證桌面動態影片實時幀推進與場景建構
+        assert_eq!(
+            sh.wallpaper_media_manager().desktop_media.as_ref().unwrap().active_frame_idx,
+            0
+        );
+        sh.step_animations(90, 220, 0, &mut dirty);
+        assert_eq!(
+            sh.wallpaper_media_manager().desktop_media.as_ref().unwrap().active_frame_idx,
+            1
+        );
+
+        let mut desk_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut desk_scene);
+
+        // 驗證獨立直接載入 MJPEG AVI 至鎖定畫面並於鎖屏狀態推進幀
+        sh.install_loaded_wallpaper_bytes(
+            WallpaperTarget::LockScreen,
+            "/Users/admin/Videos/clip.avi",
+            &avi_bytes,
+            &mut dirty,
+        )
+        .unwrap();
+        sh.activate_session_login_overlay(None, &mut dirty);
+        assert!(sh.has_active_animations());
+        assert_eq!(
+            sh.wallpaper_media_manager().lock_media.as_ref().unwrap().active_frame_idx,
+            0
+        );
+        sh.step_animations(60, 220, 0, &mut dirty);
+        assert_eq!(
+            sh.wallpaper_media_manager().lock_media.as_ref().unwrap().active_frame_idx,
+            1
+        );
+        let mut lock_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut lock_scene);
+    }
+
+    #[test]
+    fn verify_x13a_open_lbw_widget_protocol_and_unified_widget_host() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+
+        // 1. 驗證系統預設與內建展示小工具均由 .lbw 解析註冊至統一 WidgetHost（共 5 款初始套件）
+        assert_eq!(sh.widget_host().registry.len(), 5);
+        assert_eq!(sh.widget_host().lock_screen_slots.len(), 4);
+
+        // 2. 動態安裝第三方開放標準 `.lbw` 小工具套件（含自訂 #16243E 色票、多語系標題、${...} 變數綁定與進度條）
+        let third_party_lbw = r##"
+format = "lbw/1"
+id = "com.community.edge_monitor"
+version = "2.1.0"
+author = "Liberate Dev Community"
+surfaces = "desktop,start,lock"
+default_size = "medium"
+icon = "terminal"
+tint = "#16243E"
+title = "Edge Kernel Monitor"
+title.zh_hk = "第三方核心監控 (.lbw)"
+lock_line1 = "Arch: ${sys.arch}"
+lock_line2 = "Guard: ${sec.trust_pct}%"
+node = "column_pair | ${sys.arch} | ${sec.iommu_mode}"
+node = "fact_row | 輸入法 | ${sec.ime_name}"
+node = "progress_bar | 安全信任度 | ${sec.trust_pct}"
+node = "status_pill | ${sys.render_backend}"
+"##;
+        let pkg_idx = sh
+            .install_vfs_lbw_package(
+                "/Users/kenny/Widgets/edge_monitor.lbw",
+                third_party_lbw,
+                &mut dirty,
+            )
+            .unwrap();
+        assert_eq!(pkg_idx, 5);
+        let entry = &sh.widget_host().registry[pkg_idx];
+        assert_eq!(entry.eval.title, "第三方核心監控 (.lbw)");
+        assert!(entry.eval.lock_line1.contains(sh.telemetry.arch_name));
+
+        // 3. 開啟 Start Menu 切往「小工具」分頁，從 Start Menu 直接點擊第三方 `.lbw` 卡片右上角 `[+]` 一鍵釘選至桌面
+        sh.set_all_apps_open(true, &mut dirty);
+        sh.set_widgets_tab_active(true, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(20, 150, 150, &mut dirty);
+        }
+        let custom_kind = DesktopWidgetKind::CustomPackage(pkg_idx as u16);
+        let sm_card = sh.start_menu_widget_card_rect(custom_kind);
+        assert!(!sm_card.is_empty(), "expected 3rd-party .lbw card visible in Start Menu");
+        let pin_btn = widget_host::WidgetHost::start_card_pin_btn_rect(sm_card);
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: true,
+                x: (pin_btn.x + pin_btn.w / 2) as i32,
+                y: (pin_btn.y + pin_btn.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        sh.handle_input(
+            InputEventMsg::PointerButton {
+                button: 0,
+                pressed: false,
+                x: (pin_btn.x + pin_btn.w / 2) as i32,
+                y: (pin_btn.y + pin_btn.h / 2) as i32,
+            },
+            &mut dirty,
+        );
+        assert_eq!(sh.pinned_desktop_widgets().len(), 1);
+        assert_eq!(sh.pinned_desktop_widgets()[0].kind, custom_kind);
+
+        // 4. 在「設定 -> 桌面與工作列」將該第三方 `.lbw` 套件同時掛載上鎖定畫面並上移順序
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..12 {
+            sh.step_animations(16, 200, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::DesktopTaskbar, &mut dirty);
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+
+        let scroll_and_click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let mid_y = (r.y + r.h / 2) as i32;
+            for _ in 0..32 {
+                let sc = shell.settings_scroll_y() as i32;
+                let screen_y = mid_y - sc;
+                if screen_y >= (swin.y as i32 + 88) && screen_y <= (swin.bottom() as i32 - 16) {
+                    break;
+                }
+                let prev = shell.settings_scroll_y();
+                let dy = if screen_y > (swin.bottom() as i32 - 16) { -2 } else { 2 };
+                shell.handle_input(
+                    InputEventMsg::PointerWheel {
+                        delta_x: 0,
+                        delta_y: dy,
+                        x: (cx + 40) as i32,
+                        y: (swin.y + 160) as i32,
+                    },
+                    d,
+                );
+                if shell.settings_scroll_y() == prev {
+                    break;
+                }
+            }
+            let sc = shell.settings_scroll_y() as i32;
+            let x = (r.x + r.w / 2) as i32;
+            let y = mid_y - sc;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        let lock_toggle_btn =
+            settings_hub::SettingsHubState::widget_hub_action_btn_rect(cx, cw, swin.y, pkg_idx, 2);
+        scroll_and_click(&mut sh, &mut dirty, lock_toggle_btn);
+        assert!(sh.widget_host().is_package_on_lock_screen(pkg_idx));
+
+        let move_up_btn =
+            settings_hub::SettingsHubState::widget_hub_action_btn_rect(cx, cw, swin.y, pkg_idx, 3);
+        for _ in 0..4 {
+            scroll_and_click(&mut sh, &mut dirty, move_up_btn);
+        }
+        assert_eq!(sh.widget_host().lock_screen_slots[0], pkg_idx as u16);
+
+        // 5. 分別建構桌面場景與鎖定畫面場景，確認三表面統一渲染完整無 panic
+        let mut desk_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut desk_scene);
+        assert!(desk_scene.command_count() > 0);
+
+        sh.activate_session_login_overlay(None, &mut dirty);
+        let mut lock_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut lock_scene);
+        assert!(lock_scene.command_count() > 0);
+    }
+
+    #[test]
+    fn verify_x13b_five_platform_widget_compat_adapters_win11_gadget_android_wdgt_widgetkit() {
+        use widget_host::{
+            EvaluatedWidgetNode, WidgetOrigin, WidgetSizeClass, SURFACE_ALL, SURFACE_LOCK_SCREEN,
+        };
+
+        let surface = DisplaySurfaceInfo::desktop_default(1280, 800, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1280, 800);
+
+        // 1. Windows 11 Widget (AppxManifest com.microsoft.windows.widgets + Adaptive Card JSON + $data)
+        let win11_manifest = br##"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Identity Name="Contoso.Win11SysPulse" Publisher="CN=Contoso" Version="2.3.0.0" />
+  <Applications><Application Id="App"><Extensions>
+    <uap3:AppExtension Name="com.microsoft.windows.widgets" DisplayName="Win11 Widgets" Id="Sys">
+      <uap3:Properties><WidgetProvider><Definitions>
+        <Definition Id="Win11_Adaptive_Pulse" DisplayName="Win11 Adaptive Pulse">
+          <Capabilities><Capability><Size Name="medium"/></Capability></Capabilities>
+        </Definition>
+      </Definitions></WidgetProvider></uap3:Properties>
+    </uap3:AppExtension>
+  </Extensions></Application></Applications>
+</Package>"##;
+        let win11_card = br##"{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "body": [
+    {
+      "type": "ColumnSet",
+      "columns": [
+        { "type": "Column", "items": [{ "type": "TextBlock", "text": "${cpuPrefix}: ${sys.arch}" }] },
+        { "type": "Column", "items": [{ "type": "TextBlock", "text": "{{TIME(2027-01-01T12:00:00Z)}}" }] }
+      ]
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "DNS", "value": "${dnsBinding}" }
+      ]
+    },
+    {
+      "type": "ProgressBar",
+      "title": "Firewall Trust",
+      "value": "${sec.trust_pct}"
+    }
+  ]
+}"##;
+        let win11_data = br##"{ "cpuPrefix": "Core", "dnsBinding": "${net.dns_profile}" }"##;
+        let w11_idx = sh
+            .install_vfs_widget_bundle(
+                "/Users/kenny/Widgets/SysPulse.win11widget",
+                &[
+                    ("AppxManifest.xml", win11_manifest),
+                    ("template.json", win11_card),
+                    ("data.json", win11_data),
+                ],
+                &mut dirty,
+            )
+            .unwrap();
+        let w11_ent = &sh.widget_host().registry[w11_idx];
+        assert_eq!(w11_ent.def.origin, WidgetOrigin::Win11Widget);
+        assert_eq!(w11_ent.def.origin.badge(), "WIN11");
+        assert_eq!(w11_ent.eval.title, "Win11 Adaptive Pulse");
+        assert!(w11_ent.eval.lock_line1.contains(sh.telemetry.arch_name));
+
+        // 2. Windows Vista / 7 Sidebar .gadget (gadget.xml + zh-HK/gadget.xml + HTML + System.*)
+        let gadget_en = br##"<?xml version="1.0" encoding="utf-8"?>
+<gadget>
+  <name>Sidebar Hardware Meter</name>
+  <namespace>microsoft.sidebar</namespace>
+  <version>1.1.0</version>
+  <author name="Sidebar SDK" />
+  <hosts><host name="sidebar"><base type="HTML" src="meter.html" /></host></hosts>
+</gadget>"##;
+        let gadget_hk = r##"<?xml version="1.0" encoding="utf-8"?>
+<gadget><name>Win7 硬件側邊欄小工具</name></gadget>"##
+            .as_bytes();
+        let gadget_html = br##"<html><body style="width:260px;height:148px">
+  <div class="pair"><span>Arch</span><span>System.Machine.CPU</span></div>
+  <meter value="System.Sound.volume" max="100">Master Audio</meter>
+  <span class="pill">System.Network.Wireless.ssid</span>
+</body></html>"##;
+        let gad_idx = sh
+            .install_vfs_widget_bundle(
+                "/Users/kenny/Widgets/HardwareMeter.gadget",
+                &[
+                    ("gadget.xml", gadget_en),
+                    ("zh-HK/gadget.xml", gadget_hk),
+                    ("meter.html", gadget_html),
+                ],
+                &mut dirty,
+            )
+            .unwrap();
+        let gad_ent = &sh.widget_host().registry[gad_idx];
+        assert_eq!(gad_ent.def.origin, WidgetOrigin::WinGadget);
+        assert_eq!(gad_ent.eval.title, "Win7 硬件側邊欄小工具");
+        assert_eq!(gad_ent.eval.nodes.len(), 3);
+
+        // 3. Android AppWidget XML (provider.xml + strings.xml + RemoteViews nested LinearLayout)
+        let droid_provider = br##"<?xml version="1.0" encoding="utf-8"?>
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="250dp"
+    android:minHeight="120dp"
+    android:initialLayout="@layout/widget_droid"
+    android:label="@string/droid_title"
+    android:widgetCategory="home_screen|keyguard" />"##;
+        let droid_strings = r##"<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="droid_title">Android RemoteViews 狀態卡</string>
+    <string name="guard_lbl">IOMMU Guard</string>
+</resources>"##
+            .as_bytes();
+        let droid_layout = br##"<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:orientation="vertical">
+    <TextClock android:format24Hour="HH:mm" />
+    <LinearLayout android:orientation="horizontal">
+        <TextView android:text="@string/guard_lbl" />
+        <TextView android:text="${sec.iommu_mode}" />
+    </LinearLayout>
+    <ProgressBar android:contentDescription="Quota" android:progress="90" android:max="120" />
+</LinearLayout>"##;
+        let and_idx = sh
+            .install_vfs_widget_bundle(
+                "/Users/kenny/Widgets/DroidStatus.appwidget",
+                &[
+                    ("res/xml/provider.xml", droid_provider),
+                    ("res/values/strings.xml", droid_strings),
+                    ("res/layout/widget_droid.xml", droid_layout),
+                ],
+                &mut dirty,
+            )
+            .unwrap();
+        let and_ent = &sh.widget_host().registry[and_idx];
+        assert_eq!(and_ent.def.origin, WidgetOrigin::AndroidAppWidget);
+        assert_eq!(and_ent.def.surfaces, SURFACE_ALL);
+        assert_eq!(and_ent.def.default_size, WidgetSizeClass::Wide);
+        assert_eq!(and_ent.eval.title, "Android RemoteViews 狀態卡");
+        match &and_ent.eval.nodes[2] {
+            EvaluatedWidgetNode::ProgressBar { pct_val, .. } => assert_eq!(*pct_val, 75),
+            other => panic!("expected normalized 75% ProgressBar, got {:?}", other),
+        }
+
+        // 驗證 Android keyguard-only 小工具嚴格映射至 SURFACE_LOCK_SCREEN（不自動塞入 Start Menu）
+        let keyguard_only = br##"<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+            android:label="Keyguard Lock Card" android:widgetCategory="keyguard" />"##;
+        let kg_idx = sh
+            .install_vfs_any_widget(
+                "/Users/kenny/Widgets/lock_only.appwidget.xml",
+                keyguard_only,
+                &mut dirty,
+            )
+            .unwrap();
+        assert_eq!(sh.widget_host().registry[kg_idx].def.surfaces, SURFACE_LOCK_SCREEN);
+        assert!(!sh.widget_host().is_package_on_start_menu(kg_idx));
+
+        // 4. macOS Dashboard .wdgt (Info.plist + MainHTML)
+        let wdgt_plist = r##"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.apple.dashboard.vfsstat</string>
+    <key>CFBundleDisplayName</key><string>macOS Dashboard 儲存監測</string>
+    <key>CFBundleShortVersionString</key><string>2.4</string>
+    <key>MainHTML</key><string>Main.html</string>
+    <key>Width</key><integer>280</integer>
+    <key>Height</key><integer>150</integer>
+</dict></plist>"##
+            .as_bytes();
+        let wdgt_html = br##"<html><body>
+  <div class="row"><span>Media</span><span>${vfs.removable_summary}</span></div>
+  <progress value="100" max="100">CoW Snapshot</progress>
+</body></html>"##;
+        let wdgt_idx = sh
+            .install_vfs_widget_bundle(
+                "/Users/kenny/Widgets/VfsStat.wdgt",
+                &[("Info.plist", wdgt_plist), ("Main.html", wdgt_html)],
+                &mut dirty,
+            )
+            .unwrap();
+        let wdgt_ent = &sh.widget_host().registry[wdgt_idx];
+        assert_eq!(wdgt_ent.def.origin, WidgetOrigin::MacDashboard);
+        assert_eq!(wdgt_ent.eval.title, "macOS Dashboard 儲存監測");
+        assert_eq!(wdgt_ent.def.version, "2.4");
+
+        // 5. macOS / iPadOS / iOS WidgetKit (Info.plist + SwiftUI WidgetConfiguration + accessoryRectangular)
+        let wkit_plist = br##"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.apple.widgetkit.guard</string>
+    <key>NSExtension</key><dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+    </dict>
+</dict></plist>"##;
+        let wkit_swift = r##"
+struct GuardWidget: Widget {
+    let kind: String = "com.apple.widgetkit.guard"
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind) { entry in
+            VStack {
+                HStack {
+                    Text("${sys.arch}")
+                    Text("${sys.firmware}")
+                }
+                LabeledContent("IME", value: "${sec.ime_name}")
+                Gauge(value: 0.96) {
+                    Text("Kernel Guard")
+                }
+            }
+        }
+        .configurationDisplayName("Apple WidgetKit 保安組件")
+        .supportedFamilies([.systemMedium, .accessoryRectangular])
+    }
+}
+"##
+        .as_bytes();
+        let wk_idx = sh
+            .install_vfs_widget_bundle(
+                "/Users/kenny/Widgets/Guard.widgetkit",
+                &[("Info.plist", wkit_plist), ("Guard.widgetkit", wkit_swift)],
+                &mut dirty,
+            )
+            .unwrap();
+        let wk_ent = &sh.widget_host().registry[wk_idx];
+        assert_eq!(wk_ent.def.origin, WidgetOrigin::AppleWidgetKit);
+        assert_eq!(wk_ent.def.surfaces, SURFACE_ALL);
+        assert_eq!(wk_ent.eval.title, "Apple WidgetKit 保安組件");
+        match &wk_ent.eval.nodes[2] {
+            EvaluatedWidgetNode::ProgressBar { pct_val, .. } => assert_eq!(*pct_val, 96),
+            other => panic!("expected 96% WidgetKit Gauge, got {:?}", other),
+        }
+
+        // 6. 將五大跨平台小工具同時釘選上桌面與掛載至鎖定畫面，驗證跨表面統一合成零錯誤
+        for (i, &pidx) in [w11_idx, gad_idx, and_idx, wdgt_idx, wk_idx].iter().enumerate() {
+            let _ = sh.pin_desktop_widget_at(
+                DesktopWidgetKind::from_package_idx(pidx),
+                Rect::new(40 + (i as u32 % 3) * 300, 60 + (i as u32 / 3) * 180, 276, 152),
+                &mut dirty,
+            );
+        }
+        sh.set_all_apps_open(true, &mut dirty);
+        sh.set_widgets_tab_active(true, &mut dirty);
+        let mut start_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut start_scene);
+        assert!(start_scene.command_count() > 0);
+
+        sh.set_all_apps_open(false, &mut dirty);
+        let mut desk_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut desk_scene);
+        assert!(desk_scene.command_count() > 0);
+
+        sh.activate_session_login_overlay(None, &mut dirty);
+        let mut lock_scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut lock_scene);
+        assert!(lock_scene.command_count() > 0);
     }
 }

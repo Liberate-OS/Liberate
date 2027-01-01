@@ -1758,9 +1758,26 @@ impl SecurityAndIdentityUi {
         uw: u32,
         uh: u32,
     ) {
+        self.render_login_overlay_ex(scene, loc, clock_text, ux, uy, uw, uh, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_login_overlay_ex<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        loc: LocaleId,
+        clock_text: &'a str,
+        ux: u32,
+        uy: u32,
+        uw: u32,
+        uh: u32,
+        skip_backdrop: bool,
+    ) {
         let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
         let full = Rect::new(ux, uy, uw, uh);
-        scene.aurora_backdrop(full, 132);
+        if !skip_backdrop {
+            scene.aurora_backdrop(full, 132);
+        }
 
         let bar_h = 28u32;
         let top_bar = Rect::new(ux, uy, uw, bar_h);
