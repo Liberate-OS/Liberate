@@ -88,6 +88,64 @@ impl CapHandle {
     }
 }
 
+/// macOS TCC 風格之細粒度私隱與系統服務能力遮罩（綁定於每個進程及全域閘門之 `CSpace`）
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PrivacyPermMask(u16);
+
+#[allow(dead_code)]
+impl PrivacyPermMask {
+    pub const NONE: Self = Self(0);
+    /// 定位服務 (Location Services)
+    pub const LOCATION: Self = Self(1 << 0);
+    /// 相機視訊擷取 (Camera)
+    pub const CAMERA: Self = Self(1 << 1);
+    /// 咪高風音訊輸入 (Microphone)
+    pub const MICROPHONE: Self = Self(1 << 2);
+    /// 螢幕錄影與系統音訊擷取 (Screen Recording)
+    pub const SCREEN_CAPTURE: Self = Self(1 << 3);
+    /// 藍牙周邊裝置存取 (Bluetooth)
+    pub const BLUETOOTH: Self = Self(1 << 4);
+    /// 輔助使用輸入控制 (Accessibility Control)
+    pub const ACCESSIBILITY_CTRL: Self = Self(1 << 5);
+    /// 本機區域網絡探索 (Local Network)
+    pub const LOCAL_NETWORK: Self = Self(1 << 6);
+    /// 檔案與個人資料夾存取 (Files & Folders / VFS Gate)
+    pub const FULL_DISK: Self = Self(1 << 7);
+
+    /// 出廠預設全域上限：開啟藍牙、本機網絡與受控個人資料夾，其餘敏感感測器預設封鎖
+    pub const DEFAULT_SYSTEM_GATE: Self =
+        Self(Self::BLUETOOTH.0 | Self::LOCAL_NETWORK.0 | Self::FULL_DISK.0);
+    pub const ALL: Self = Self(0x00FF);
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub const fn without(self, mask: Self) -> Self {
+        Self(self.0 & !mask.0)
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        !required.is_empty() && (self.0 & required.0) == required.0
+    }
+}
+
 /// 網路能力協定權限遮罩（配合 `CapObject::NetAccess` 實施微核心 Default-Deny 網路隔離）
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct NetProtoMask(u16);
@@ -289,6 +347,9 @@ pub enum CapObject {
     VfsDirScope {
         scope_id: u16,
         prefix_len: u16,
+    },
+    PrivacyGate {
+        perm_mask: PrivacyPermMask,
     },
 }
 
@@ -1043,6 +1104,88 @@ impl CSpace {
     }
 
     /// 一次撤銷此 `CSpace` 內所有有效 `NetAccess` 網路能力，回傳總撤銷槽位數
+    /// 建立預載出廠私隱能力上限之全域私隱閘門 `CSpace`
+    pub fn new_with_default_privacy_gate(cspace_id: u16) -> Self {
+        let mut sp = Self::new(cspace_id);
+        let _ = sp.mint_privacy_gate(
+            PrivacyPermMask::DEFAULT_SYSTEM_GATE,
+            CapRights::READ.union(CapRights::DERIVE).union(CapRights::REVOKE),
+        );
+        sp
+    }
+
+    /// 鑄造私隱與系統服務能力控制碼
+    pub fn mint_privacy_gate(
+        &mut self,
+        perms: PrivacyPermMask,
+        rights: CapRights,
+    ) -> Result<CapHandle, CapError> {
+        let clean = PrivacyPermMask::from_bits(perms.bits());
+        if clean.is_empty() {
+            return Err(CapError::PermissionDenied);
+        }
+        self.mint(CapObject::PrivacyGate { perm_mask: clean }, rights)
+    }
+
+    /// 彙總此 `CSpace` 目前持有且具備 `READ` 權限之所有有效私隱能力位元
+    pub fn effective_privacy_mask(&self) -> PrivacyPermMask {
+        let mut acc = PrivacyPermMask::NONE;
+        for e in &self.entries {
+            if e.active && e.rights.contains(CapRights::READ) {
+                if let CapObject::PrivacyGate { perm_mask } = e.object {
+                    acc = acc.union(perm_mask);
+                }
+            }
+        }
+        acc
+    }
+
+    /// 驗證此 `CSpace` 是否具備指定之私隱能力控制碼
+    pub fn check_privacy_perm(&self, required: PrivacyPermMask) -> bool {
+        self.effective_privacy_mask().contains(required)
+    }
+
+    /// 撤銷此 `CSpace` 內所有 `PrivacyGate` 控制碼
+    pub fn revoke_all_privacy_gates(&mut self) -> usize {
+        let mut targets = [CapHandle::NULL; MAX_CAPS_PER_CSPACE];
+        let mut count = 0usize;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.active && matches!(e.object, CapObject::PrivacyGate { .. }) && count < MAX_CAPS_PER_CSPACE {
+                targets[count] = CapHandle::pack(self.cspace_id, idx as u16, e.generation);
+                count += 1;
+            }
+        }
+        let mut revoked = 0usize;
+        for &h in &targets[..count] {
+            if let Ok(n) = self.revoke(h) {
+                revoked += n;
+            }
+        }
+        revoked
+    }
+
+    /// 原子更新此 `CSpace` 之私隱能力集合（先撤銷舊 `PrivacyGate` 控制碼再按新位元重鑄，防止殘留控制碼越權）
+    pub fn set_privacy_perm(
+        &mut self,
+        delta: PrivacyPermMask,
+        grant: bool,
+    ) -> Result<PrivacyPermMask, CapError> {
+        let cur = self.effective_privacy_mask();
+        let next = if grant {
+            cur.union(PrivacyPermMask::from_bits(delta.bits()))
+        } else {
+            cur.without(delta)
+        };
+        let _ = self.revoke_all_privacy_gates();
+        if !next.is_empty() {
+            let _ = self.mint_privacy_gate(
+                next,
+                CapRights::READ.union(CapRights::DERIVE).union(CapRights::REVOKE),
+            )?;
+        }
+        Ok(next)
+    }
+
     pub fn revoke_all_net_caps(&mut self) -> usize {
         let mut total_revoked = 0usize;
         let max_iters = self.entries.len();
@@ -1284,5 +1427,21 @@ mod tests {
 
         assert_eq!(cs.revoke_vfs_dir_scope(long_dir), 2);
         assert!(!cs.check_vfs_dir_access(&allowed_file, CapRights::READ));
+    }
+
+    #[test]
+    fn verify_x11a_cspace_privacy_gate_capabilities_and_size_invariant() {
+        assert!(core::mem::size_of::<CapObject>() <= 24);
+        let mut sp = CSpace::new_with_default_privacy_gate(0x77);
+        assert!(sp.check_privacy_perm(PrivacyPermMask::BLUETOOTH));
+        assert!(sp.check_privacy_perm(PrivacyPermMask::LOCAL_NETWORK));
+        assert!(sp.check_privacy_perm(PrivacyPermMask::FULL_DISK));
+        assert!(!sp.check_privacy_perm(PrivacyPermMask::CAMERA));
+        assert!(!sp.check_privacy_perm(PrivacyPermMask::MICROPHONE));
+
+        sp.set_privacy_perm(PrivacyPermMask::CAMERA, true).unwrap();
+        assert!(sp.check_privacy_perm(PrivacyPermMask::CAMERA));
+        sp.set_privacy_perm(PrivacyPermMask::CAMERA, false).unwrap();
+        assert!(!sp.check_privacy_perm(PrivacyPermMask::CAMERA));
     }
 }

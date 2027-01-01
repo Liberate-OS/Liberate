@@ -27,6 +27,11 @@ pub enum ShellNetworkAction {
     SetIpv6(bool),
     SetHttpProxy(bool),
     SetDnsProfile(u8),
+    FirewallSetEnabled(bool),
+    FirewallSetStealth(bool),
+    FirewallSetInboundPolicy(u8),
+    FirewallTogglePortRule(u8),
+    FirewallResetStats,
     VpnSetConnected(bool),
     VpnSetKillSwitch(bool),
     VpnSetSplitTunnel(bool),
@@ -3854,6 +3859,26 @@ impl LiberateDesktopShell {
                 self.pending_net_ui_actions.push(ShellNetworkAction::SetDnsProfile(idx));
                 dirty.mark_full();
             }
+            SettingsMutation::FirewallSetEnabled(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::FirewallSetEnabled(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::FirewallSetStealth(on) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::FirewallSetStealth(on));
+                dirty.mark_full();
+            }
+            SettingsMutation::FirewallSetInboundPolicy(pol) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::FirewallSetInboundPolicy(pol));
+                dirty.mark_full();
+            }
+            SettingsMutation::FirewallTogglePortRule(idx) => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::FirewallTogglePortRule(idx));
+                dirty.mark_full();
+            }
+            SettingsMutation::FirewallResetStats => {
+                self.pending_net_ui_actions.push(ShellNetworkAction::FirewallResetStats);
+                dirty.mark_full();
+            }
             SettingsMutation::VpnSetConnected(on) => {
                 self.pending_net_ui_actions.push(ShellNetworkAction::VpnSetConnected(on));
                 dirty.mark_full();
@@ -3970,6 +3995,30 @@ impl LiberateDesktopShell {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_firewall_state(
+        &mut self,
+        enabled: bool,
+        stealth_mode: bool,
+        inbound_policy: u8,
+        port_rule_mask: u8,
+        active_flows: u16,
+        allowed_pkts: u64,
+        blocked_pkts: u64,
+        stealth_drops: u64,
+    ) {
+        self.settings_hub.set_firewall_snapshot(
+            enabled,
+            stealth_mode,
+            inbound_policy,
+            port_rule_mask,
+            active_flows,
+            allowed_pkts,
+            blocked_pkts,
+            stealth_drops,
+        );
+    }
+
     pub fn sync_network_interface_state(
         &mut self,
         nic_present: bool,
@@ -5919,7 +5968,7 @@ impl LiberateDesktopShell {
             SettingsCategory::AppearanceVfx => 260,
             SettingsCategory::SystemStorage => 260,
             SettingsCategory::AccountsIdentity => 400,
-            SettingsCategory::PrivacyPermissions => 360,
+            SettingsCategory::PrivacyPermissions => 550,
             SettingsCategory::DeveloperMode => 460,
         }
     }
@@ -6213,11 +6262,11 @@ impl LiberateDesktopShell {
             (LocaleId::JaJp, SettingsCategory::AccountsIdentity) => "アカウント",
             (LocaleId::KoKr, SettingsCategory::AccountsIdentity) => "계정 및 ID",
             (LocaleId::EnUs, SettingsCategory::AccountsIdentity) => "Accounts & ID",
-            (LocaleId::ZhHk, SettingsCategory::PrivacyPermissions) => "隱私與權限",
-            (LocaleId::ZhCn, SettingsCategory::PrivacyPermissions) => "隐私与权限",
-            (LocaleId::JaJp, SettingsCategory::PrivacyPermissions) => "プライバシー",
-            (LocaleId::KoKr, SettingsCategory::PrivacyPermissions) => "개인정보 및 권한",
-            (LocaleId::EnUs, SettingsCategory::PrivacyPermissions) => "Privacy & Apps",
+            (LocaleId::ZhHk, SettingsCategory::PrivacyPermissions) => "私隱與保安",
+            (LocaleId::ZhCn, SettingsCategory::PrivacyPermissions) => "隐私与安全性",
+            (LocaleId::JaJp, SettingsCategory::PrivacyPermissions) => "プライバシーとセキュリティ",
+            (LocaleId::KoKr, SettingsCategory::PrivacyPermissions) => "개인정보 보호 및 보안",
+            (LocaleId::EnUs, SettingsCategory::PrivacyPermissions) => "Privacy & Security",
             (LocaleId::ZhHk, SettingsCategory::DeveloperMode) => "開發人員模式",
             (LocaleId::ZhCn, SettingsCategory::DeveloperMode) => "开发人员模式",
             (LocaleId::JaJp, SettingsCategory::DeveloperMode) => "開発者モード",
@@ -10138,9 +10187,8 @@ impl LiberateDesktopShell {
                                 }
                                 SettingsCategory::PrivacyPermissions => {
                                     let (cx, cw) = Self::settings_content_bounds_for(vis_r);
-                                    let sec_sc = eff_scroll.min(vis_r.y);
-                                    let _ = self.security_ui.handle_settings_privacy_click(
-                                        cx, cw, vis_r.y - sec_sc, x, orig_y,
+                                    let _ = self.security_ui.handle_settings_privacy_click_scrolled(
+                                        cx, cw, vis_r.y, eff_scroll, x, orig_y,
                                     );
                                 }
                                 SettingsCategory::DeveloperMode => {
@@ -11054,8 +11102,9 @@ impl LiberateDesktopShell {
         set_global_cjk_region(cjk_reg);
         scene.clear(LiberatePalette::DEEP_CANVAS);
         scene.set_ui_scale_permille(self.ui_scale_permille);
+        scene.set_text_scale_permille(self.a11y.text_scale_permille);
         let z_active = self.a11y.zoom_permille > 1000;
-        let scaled_active = self.ui_scale_permille > 1000;
+        let scaled_active = self.ui_scale_permille > 1000 || self.a11y.text_scale_permille != 1000;
         let post_fx = DisplayPostFx {
             color_filter: match self.a11y.color_filter {
                 accessibility::ColorFilterMode::None => DisplayColorFilter::None,
@@ -17456,11 +17505,11 @@ impl LiberateDesktopShell {
                             }
                             SettingsCategory::PrivacyPermissions => {
                                 let (cx, cw) = Self::settings_content_bounds_for(r);
-                                let sec_sc = eff_scroll.min(r.y);
-                                let sr = Rect::new(r.x, r.y - sec_sc, r.w, r.h.saturating_add(sec_sc));
-                                self.security_ui.render_settings_privacy_pane(
-                                    scene, loc, sr, cx, cw, pane_a,
+                                let saved_clip = scene.intersect_clip_rect(Self::settings_pane_clip_rect_for(r));
+                                self.security_ui.render_settings_privacy_pane_scrolled(
+                                    scene, loc, r, eff_scroll, cx, cw, pane_a,
                                 );
+                                scene.restore_clip(saved_clip);
                             }
                             SettingsCategory::DeveloperMode => {
                                 let (cx, cw) = Self::settings_content_bounds_for(r);
@@ -22903,14 +22952,14 @@ name.en-US=Arch Paint
         );
         assert_eq!(sh.personalization_theme().mode, theme::ThemeMode::Light);
 
-        // 6. 切換至「輔助使用」分頁，點擊 VoiceOver -> 即時同步 X3-B AccessibilityState
+        // 6. 切換至「輔助使用」分頁，點擊「視覺輔助」組首列 VoiceOver 卡片 -> 即時同步 AccessibilityState
         sh.set_settings_tab(settings_hub::SettingsTab::Accessibility, &mut dirty);
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
                 x: (cx + 16) as i32,
-                y: (win.rect.y + 96) as i32,
+                y: (win.rect.y + 124) as i32,
             },
             &mut dirty,
         );
@@ -23024,11 +23073,11 @@ name.en-US=Arch Paint
         }
         let win = *sh.focused_window().unwrap();
         let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(win.rect);
-        // 捲動至底部以點擊 Dial ISP 與 IrDA Scan 按鈕
+        // 捲動至底部（越過新增之 L3/L4 狀態防火牆區塊）以點擊 Dial ISP 與 IrDA Scan 按鈕
         sh.handle_input(
             InputEventMsg::PointerWheel {
                 delta_x: 0,
-                delta_y: -8,
+                delta_y: -28,
                 x: (win.rect.x + 280) as i32,
                 y: (win.rect.y + 200) as i32,
             },
@@ -23606,12 +23655,33 @@ name.en-US=Arch Paint
         );
 
         sh.set_settings_tab(settings_hub::SettingsTab::AdvancedNetwork, &mut dirty);
+        // 向下捲動越過頂部 L3/L4 狀態防火牆區塊，確保 IPv6 與 DNS 列表落入設定視窗可視區
+        for _ in 0..16 {
+            if sh.settings_scroll_y() >= 200 {
+                break;
+            }
+            let prev_sc = sh.settings_scroll_y();
+            sh.handle_input(
+                InputEventMsg::PointerWheel {
+                    delta_x: 0,
+                    delta_y: -2,
+                    x: (cx + 40) as i32,
+                    y: (y0 + 60) as i32,
+                },
+                &mut dirty,
+            );
+            if sh.settings_scroll_y() == prev_sc {
+                break;
+            }
+        }
+        let sc_adv = sh.settings_scroll_y();
+        let ipv6_r = settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 268, 2, 0, 34, 8);
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
-                x: (cx + 24) as i32,
-                y: (y0 + 14) as i32,
+                x: (ipv6_r.x + 24) as i32,
+                y: (ipv6_r.y + 14 - sc_adv) as i32,
             },
             &mut dirty,
         );
@@ -23619,8 +23689,8 @@ name.en-US=Arch Paint
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: false,
-                x: (cx + 24) as i32,
-                y: (y0 + 14) as i32,
+                x: (ipv6_r.x + 24) as i32,
+                y: (ipv6_r.y + 14 - sc_adv) as i32,
             },
             &mut dirty,
         );
@@ -23629,13 +23699,13 @@ name.en-US=Arch Paint
             Some(ShellNetworkAction::SetIpv6(false))
         );
 
-        let dns1_r = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 92, 1, 28, 5);
+        let dns1_r = settings_hub::SettingsHubState::list_row_rect(cx, cw, y0 + 360, 1, 28, 5);
         sh.handle_input(
             InputEventMsg::PointerButton {
                 button: 0,
                 pressed: true,
                 x: (dns1_r.x + 24) as i32,
-                y: (dns1_r.y + 12) as i32,
+                y: (dns1_r.y + 12 - sc_adv) as i32,
             },
             &mut dirty,
         );
@@ -23644,7 +23714,7 @@ name.en-US=Arch Paint
                 button: 0,
                 pressed: false,
                 x: (dns1_r.x + 24) as i32,
-                y: (dns1_r.y + 12) as i32,
+                y: (dns1_r.y + 12 - sc_adv) as i32,
             },
             &mut dirty,
         );
@@ -24001,5 +24071,188 @@ name.en-US=Arch Paint
         sh.build_scene(&mut scene);
         assert_eq!(scene.ui_scale_permille(), 1500);
         assert_eq!(scene.display_post_fx().zoom_permille, 1000);
+    }
+
+    #[test]
+    fn verify_x11a_advanced_network_firewall_and_macos_privacy_matrix() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..16 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+
+        let click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let x = (r.x + r.w / 2) as i32;
+            let y = (r.y + r.h / 2) as i32;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 進階網絡：驗證 L3/L4 狀態防火牆入站策略與埠號規則直發 ShellNetworkAction
+        sh.set_settings_tab(settings_hub::SettingsTab::AdvancedNetwork, &mut dirty);
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        assert!(sh.settings_hub().fw_enabled);
+        assert!(sh.settings_hub().fw_stealth_mode);
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 118, 2, 0, 30, 6));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::FirewallTogglePortRule(0)));
+
+        click(&mut sh, &mut dirty, settings_hub::SettingsHubState::grid_cell_rect(cx, cw, y0 + 62, 3, 1, 30, 6));
+        assert_eq!(sh.take_pending_network_ui_action(), Some(ShellNetworkAction::FirewallSetInboundPolicy(1)));
+
+        // 2. 私隱與保安：驗證 macOS 風格 8 項私隱服務矩陣發送 SetGlobalPrivacyPerm
+        sh.set_settings_tab(settings_hub::SettingsTab::PrivacyPermissions, &mut dirty);
+        let cam_cell = security_ui::SecurityAndIdentityUi::settings_privacy_matrix_cell_rect(cx, cw, swin.y, 1);
+        click(&mut sh, &mut dirty, cam_cell);
+        assert_eq!(
+            sh.pop_security_action(),
+            Some(security_ui::ShellSecurityAction::SetGlobalPrivacyPerm {
+                perm_bit: security_ui::PRIV_PERM_CAMERA,
+                grant: true,
+            })
+        );
+    }
+
+    #[test]
+    fn verify_x11b_macos_accessibility_groups_multisegment_menus_and_descriptions() {
+        let surface = DisplaySurfaceInfo::desktop_default(1024, 768, 32);
+        let mut sh = LiberateDesktopShell::new(
+            surface,
+            InputModalityMask::POINTER | InputModalityMask::HW_KEYBOARD,
+        );
+        let mut dirty = DirtyRegionSet::new(1024, 768);
+        let _ = sh.launch_or_focus_app(SystemAppId::Settings, &mut dirty);
+        for _ in 0..16 {
+            sh.step_animations(16, 220, 0, &mut dirty);
+        }
+        sh.set_settings_tab(settings_hub::SettingsTab::Accessibility, &mut dirty);
+
+        let swin = sh.windows.iter().find(|w| w.open && w.app == SystemAppId::Settings).unwrap().rect;
+        let (cx, cw) = LiberateDesktopShell::settings_content_bounds_for(swin);
+        let y0 = swin.y + 84;
+
+        let scroll_and_click = |shell: &mut LiberateDesktopShell, d: &mut DirtyRegionSet, r: Rect| {
+            let mid_y = (r.y + r.h / 2) as i32;
+            for _ in 0..40 {
+                let sc = shell.settings_scroll_y() as i32;
+                let screen_y = mid_y - sc;
+                if screen_y >= (swin.y as i32 + 88) && screen_y <= (swin.bottom() as i32 - 16) {
+                    break;
+                }
+                let prev = shell.settings_scroll_y();
+                let dy = if screen_y > (swin.bottom() as i32 - 16) { -2 } else { 2 };
+                shell.handle_input(
+                    InputEventMsg::PointerWheel {
+                        delta_x: 0,
+                        delta_y: dy,
+                        x: (cx + 40) as i32,
+                        y: (swin.y + 160) as i32,
+                    },
+                    d,
+                );
+                if shell.settings_scroll_y() == prev {
+                    break;
+                }
+            }
+            let sc = shell.settings_scroll_y() as i32;
+            let x = (r.x + r.w / 2) as i32;
+            let y = mid_y - sc;
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: true, x, y }, d);
+            shell.handle_input(InputEventMsg::PointerButton { button: 0, pressed: false, x, y }, d);
+        };
+
+        // 1. 視覺組：一鍵直選「螢幕縮放 200%」（第 3 段 index=2，無需盲目循環點擊）
+        let zoom_200 = settings_hub::SettingsHubState::a11y_segment_option_rect(
+            cx,
+            cw,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_VISION_ZOOM,
+            42,
+            4,
+            2,
+        );
+        scroll_and_click(&mut sh, &mut dirty, zoom_200);
+        assert_eq!(sh.accessibility().zoom_permille, 2000);
+
+        // 2. 視覺組：一鍵直選「動態文字比例 130%」並驗證 SceneBuilder OpenType 文字比例獨立生效
+        let text_130 = settings_hub::SettingsHubState::a11y_segment_option_rect(
+            cx,
+            cw,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_VISION_TEXT_SCALE,
+            42,
+            4,
+            2,
+        );
+        scroll_and_click(&mut sh, &mut dirty, text_130);
+        assert_eq!(sh.accessibility().text_scale_permille, 1300);
+        assert_eq!(sh.ui_scale_permille(), 1000);
+
+        // 3. 視覺組：一鍵直選「色彩濾鏡 -> 綠色弱 (Deuteranopia)」(第 4 段 index=3)
+        let cf_deutan = settings_hub::SettingsHubState::a11y_segment_option_rect(
+            cx,
+            cw,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_VISION_COLOR_FILTER,
+            42,
+            5,
+            3,
+        );
+        scroll_and_click(&mut sh, &mut dirty, cf_deutan);
+        assert_eq!(
+            sh.accessibility().color_filter,
+            accessibility::ColorFilterMode::Deuteranopia
+        );
+
+        let mut scene = SceneBuilder::new(LiberatePalette::DEEP_CANVAS);
+        sh.build_scene(&mut scene);
+        assert_eq!(scene.text_scale_permille(), 1300);
+
+        // 4. 聽覺組：點擊「單聲道音訊合併」同步更新 sound_mono_audio
+        let mono_card = settings_hub::SettingsHubState::a11y_toggle_card_rect(
+            cx,
+            cw,
+            y0,
+            settings_hub::SettingsHubState::A11Y_Y_HEARING_MONO,
+        );
+        scroll_and_click(&mut sh, &mut dirty, mono_card);
+        assert!(sh.settings_hub().sound_mono_audio);
+
+        // 5. 動作與互動組：一鍵直選「指標大小 -> 2.5x 最大」(index=3)
+        let cur_25x = settings_hub::SettingsHubState::a11y_segment_option_rect(
+            cx,
+            cw,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_MOTOR_CURSOR,
+            42,
+            4,
+            3,
+        );
+        scroll_and_click(&mut sh, &mut dirty, cur_25x);
+        assert_eq!(sh.accessibility().cursor_scale_permille, 2500);
+
+        // 6. 動作與互動組：開啟「慢速鍵」並一鍵直選「500 ms 長」(index=2)
+        let sk_hdr = Rect::new(
+            cx,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_MOTOR_SLOW_KEYS,
+            cw,
+            36,
+        );
+        scroll_and_click(&mut sh, &mut dirty, sk_hdr);
+        assert!(sh.accessibility().slow_keys_enabled);
+
+        let sk_500 = settings_hub::SettingsHubState::a11y_segment_option_rect(
+            cx,
+            cw,
+            y0 + settings_hub::SettingsHubState::A11Y_Y_MOTOR_SLOW_KEYS,
+            46,
+            4,
+            2,
+        );
+        scroll_and_click(&mut sh, &mut dirty, sk_500);
+        assert_eq!(sh.accessibility().slow_keys_delay_ms, 500);
     }
 }

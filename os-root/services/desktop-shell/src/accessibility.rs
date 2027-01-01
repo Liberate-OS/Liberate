@@ -79,6 +79,7 @@ pub struct AccessibilityState {
     pub screen_flash_on_alert: bool,
     pub flash_remaining_ms: u32,
     pub zoom_permille: u16,         // 1000 = 100%, 最高 3000 = 300%
+    pub text_scale_permille: u16,   // 1000 = 100%, 最高 1500 = 150% (動態 OpenType 字級)
     pub cursor_scale_permille: u16, // 1000 = 1.0x, 最高 2500 = 2.5x
 
     // VoiceOver 焦點框與語音字幕列
@@ -121,6 +122,7 @@ impl Default for AccessibilityState {
             screen_flash_on_alert: false,
             flash_remaining_ms: 0,
             zoom_permille: 1000,
+            text_scale_permille: 1000,
             cursor_scale_permille: 1000,
             voiceover_enabled: false,
             voiceover_caption: String::new(),
@@ -191,8 +193,20 @@ impl AccessibilityState {
         };
     }
 
+    pub fn set_text_scale_permille(&mut self, s: u16) {
+        self.text_scale_permille = s.clamp(900, 1500);
+    }
+
     pub fn set_cursor_scale_permille(&mut self, s: u16) {
         self.cursor_scale_permille = s.clamp(1000, 2500);
+    }
+
+    pub fn set_color_filter(&mut self, mode: ColorFilterMode) {
+        self.color_filter = mode;
+    }
+
+    pub fn set_slow_keys_delay_ms(&mut self, delay_ms: u32) {
+        self.slow_keys_delay_ms = delay_ms.clamp(100, 1500);
     }
 
     pub fn reset_sticky_mods(&mut self) {

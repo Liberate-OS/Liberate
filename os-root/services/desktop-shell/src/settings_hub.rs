@@ -293,7 +293,7 @@ impl SettingsTab {
             (LocaleId::ZhHk, Self::InternetAccounts) => "互聯網帳戶",
             (LocaleId::ZhHk, Self::LiberatePay) => "Liberate Pay",
             (LocaleId::ZhHk, Self::LiberateCloud) => "Liberate Cloud",
-            (LocaleId::ZhHk, Self::PrivacyPermissions) => "隱私與權限",
+            (LocaleId::ZhHk, Self::PrivacyPermissions) => "私隱與保安",
             (LocaleId::ZhHk, Self::SystemStorage) => "系統與儲存",
             (LocaleId::ZhHk, Self::Keyboard) => "鍵盤",
             (LocaleId::ZhHk, Self::LanguageRegion) => "語言與地區",
@@ -326,7 +326,7 @@ impl SettingsTab {
             (LocaleId::ZhCn, Self::InternetAccounts) => "互联网帐户",
             (LocaleId::ZhCn, Self::LiberatePay) => "Liberate Pay",
             (LocaleId::ZhCn, Self::LiberateCloud) => "Liberate Cloud",
-            (LocaleId::ZhCn, Self::PrivacyPermissions) => "隐私与权限",
+            (LocaleId::ZhCn, Self::PrivacyPermissions) => "隐私与安全性",
             (LocaleId::ZhCn, Self::SystemStorage) => "系统与存储",
             (LocaleId::ZhCn, Self::Keyboard) => "键盘",
             (LocaleId::ZhCn, Self::LanguageRegion) => "语言与地区",
@@ -359,7 +359,7 @@ impl SettingsTab {
             (LocaleId::JaJp, Self::InternetAccounts) => "インターネット口座",
             (LocaleId::JaJp, Self::LiberatePay) => "Liberate Pay",
             (LocaleId::JaJp, Self::LiberateCloud) => "Liberate Cloud",
-            (LocaleId::JaJp, Self::PrivacyPermissions) => "プライバシー",
+            (LocaleId::JaJp, Self::PrivacyPermissions) => "プライバシーとセキュリティ",
             (LocaleId::JaJp, Self::SystemStorage) => "システムとストレージ",
             (LocaleId::JaJp, Self::Keyboard) => "キーボード",
             (LocaleId::JaJp, Self::LanguageRegion) => "言語と地域",
@@ -392,7 +392,7 @@ impl SettingsTab {
             (LocaleId::KoKr, Self::InternetAccounts) => "인터넷 계정",
             (LocaleId::KoKr, Self::LiberatePay) => "Liberate Pay",
             (LocaleId::KoKr, Self::LiberateCloud) => "Liberate Cloud",
-            (LocaleId::KoKr, Self::PrivacyPermissions) => "개인정보 및 권한",
+            (LocaleId::KoKr, Self::PrivacyPermissions) => "개인정보 보호 및 보안",
             (LocaleId::KoKr, Self::SystemStorage) => "시스템 및 저장공간",
             (LocaleId::KoKr, Self::Keyboard) => "키보드",
             (LocaleId::KoKr, Self::LanguageRegion) => "언어 및 지역",
@@ -425,7 +425,7 @@ impl SettingsTab {
             (LocaleId::EnUs, Self::InternetAccounts) => "Internet Accounts",
             (LocaleId::EnUs, Self::LiberatePay) => "Liberate Pay",
             (LocaleId::EnUs, Self::LiberateCloud) => "Liberate Cloud",
-            (LocaleId::EnUs, Self::PrivacyPermissions) => "Privacy & Permissions",
+            (LocaleId::EnUs, Self::PrivacyPermissions) => "Privacy & Security",
             (LocaleId::EnUs, Self::SystemStorage) => "System & Storage",
             (LocaleId::EnUs, Self::Keyboard) => "Keyboard",
             (LocaleId::EnUs, Self::LanguageRegion) => "Language & Region",
@@ -441,7 +441,7 @@ impl SettingsTab {
             Self::Wifi => "wifi wlan ssid wireless wpa3 無線網絡 无线网络",
             Self::Bluetooth => "bluetooth bt headset airpods trackpad 藍牙 蓝牙 ペアリング",
             Self::Cellular => "cellular mobile esim 5g lte hotspot roaming 流動數據 移动数据 熱點",
-            Self::AdvancedNetwork => "network ethernet dns proxy ipv6 ppp dialup modem irda infrared 進階網絡 撥號 紅外線",
+            Self::AdvancedNetwork => "firewall stealth conntrack port ipv6 proxy dns ppp irda 防火牆 隱身 埠 進階網絡",
             Self::Vpn => "vpn wireguard ikev2 openvpn tunnel killswitch 虛擬私人網絡",
             Self::UiAppearance => "appearance theme dark light accent color glass jelly vfx 外觀 主題 顏色 深色 淺色 毛玻璃",
             Self::Wallpaper => "wallpaper background picture fit fill 桌布 背景圖片 壁紙 배경화면",
@@ -462,7 +462,7 @@ impl SettingsTab {
             Self::InternetAccounts => "internet mail caldav carddav imap oauth 互聯網帳戶 電郵 行事曆",
             Self::LiberatePay => "liberate pay wallet card nfc kms payment 付款 錢包 支付",
             Self::LiberateCloud => "liberate cloud sync backup drive keychain 雲端 同步 備份",
-            Self::PrivacyPermissions => "privacy permission sandbox capability 隱私 權限 沙盒",
+            Self::PrivacyPermissions => "privacy security permission tcc camera mic location sandbox capability 私隱 保安 隱私 權限 沙盒",
             Self::SystemStorage => "system storage disk floppy sd cdrom iso about 系統 儲存 磁碟 軟碟 光碟",
             Self::Keyboard => "keyboard shortcut repeat ime input 鍵盤 快捷鍵 輸入法",
             Self::LanguageRegion => "language region locale dialect jyutping 語言 地區 方言 粵語",
@@ -526,11 +526,17 @@ pub enum A11yPatch {
     CycleColorFilter,
     CycleZoom,
     CycleCursorScale,
+    SetColorFilter(ColorFilterMode),
+    SetZoomPermille(u16),
+    SetTextScalePermille(u16),
+    SetCursorScalePermille(u16),
+    SetSlowKeysDelayMs(u32),
     ToggleStickyKeys,
     ToggleSlowKeys,
     ToggleMouseKeys,
 }
 
+#[allow(dead_code)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum HubStr {
     NotEnabledNotice,
@@ -543,6 +549,19 @@ enum HubStr {
     Discoverable,
     Paired,
     Ipv6DualStack,
+    FwSectionHdr,
+    FwMasterToggle,
+    FwStealthToggle,
+    FwPolEstablished,
+    FwPolStrictBlock,
+    FwPolAllowAll,
+    FwRulesHdr,
+    FwRuleSsh22,
+    FwRuleMdns5353,
+    FwRuleIpp631,
+    FwRuleSync8443,
+    FwResetStats,
+    FwStackSectionHdr,
     HttpProxy,
     DialupPppModem,
     IrdaObexExchange,
@@ -837,6 +856,71 @@ const fn tr_hub(loc: LocaleId, k: HubStr) -> &'static str {
         (JaJp, Ipv6DualStack) => "IPv6 デュアルスタック",
         (KoKr, Ipv6DualStack) => "IPv6 듀얼 스택",
         (EnUs, Ipv6DualStack) => "IPv6 Dual-Stack",
+        (ZhHk, FwSectionHdr) => "L3/L4 狀態防火牆（Stateful ConnTrack · 直連 net_sup 訊框閘門）：",
+        (ZhCn, FwSectionHdr) => "L3/L4 状态防火墙（Stateful ConnTrack · 直连 net_sup 帧闸门）：",
+        (JaJp, FwSectionHdr) => "L3/L4 ステートフルファイアウォール（ConnTrack 直結）：",
+        (KoKr, FwSectionHdr) => "L3/L4 상태 기반 방화벽 (Stateful ConnTrack):",
+        (EnUs, FwSectionHdr) => "L3/L4 Stateful Firewall (ConnTrack SPI · Direct net_sup Gate):",
+        (ZhHk, FwMasterToggle) => "L3/L4 狀態防火牆",
+        (ZhCn, FwMasterToggle) => "L3/L4 状态防火墙",
+        (JaJp, FwMasterToggle) => "状態ファイアウォール",
+        (KoKr, FwMasterToggle) => "상태 기반 방화벽",
+        (EnUs, FwMasterToggle) => "Stateful Firewall",
+        (ZhHk, FwStealthToggle) => "Stealth 隱身模式",
+        (ZhCn, FwStealthToggle) => "Stealth 隐身模式",
+        (JaJp, FwStealthToggle) => "ステルスモード",
+        (KoKr, FwStealthToggle) => "스텔스 모드",
+        (EnUs, FwStealthToggle) => "Stealth Mode",
+        (ZhHk, FwPolEstablished) => "僅允許已建立連線",
+        (ZhCn, FwPolEstablished) => "仅允许已建立连接",
+        (JaJp, FwPolEstablished) => "確立済み通信のみ許可",
+        (KoKr, FwPolEstablished) => "수립된 연결만 허용",
+        (EnUs, FwPolEstablished) => "Allow Established",
+        (ZhHk, FwPolStrictBlock) => "嚴格封鎖所有入站",
+        (ZhCn, FwPolStrictBlock) => "严格封锁所有入站",
+        (JaJp, FwPolStrictBlock) => "全受信を厳格遮断",
+        (KoKr, FwPolStrictBlock) => "모든 인바운드 차단",
+        (EnUs, FwPolStrictBlock) => "Block All Inbound",
+        (ZhHk, FwPolAllowAll) => "允許全部入站",
+        (ZhCn, FwPolAllowAll) => "允许全部入站",
+        (JaJp, FwPolAllowAll) => "全受信を許可",
+        (KoKr, FwPolAllowAll) => "모든 인바운드 허용",
+        (EnUs, FwPolAllowAll) => "Allow All Inbound",
+        (ZhHk, FwRulesHdr) => "入站埠號與系統服務規則（點擊切換放行／封鎖）：",
+        (ZhCn, FwRulesHdr) => "入站端口与系统服务规则（点击切换放行／封锁）：",
+        (JaJp, FwRulesHdr) => "受信ポート・サービス規則（クリックで許可／遮断）：",
+        (KoKr, FwRulesHdr) => "인바운드 포트 및 서비스 규칙 (클릭하여 전환):",
+        (EnUs, FwRulesHdr) => "Inbound Port & Service Rules (Click to Allow / Block):",
+        (ZhHk, FwRuleSsh22) => "SSH 遠端管理 (TCP 22)",
+        (ZhCn, FwRuleSsh22) => "SSH 远程管理 (TCP 22)",
+        (JaJp, FwRuleSsh22) => "SSH 遠隔管理 (TCP 22)",
+        (KoKr, FwRuleSsh22) => "SSH 원격 관리 (TCP 22)",
+        (EnUs, FwRuleSsh22) => "SSH Admin (TCP 22)",
+        (ZhHk, FwRuleMdns5353) => "mDNS 區域探索 (UDP 5353)",
+        (ZhCn, FwRuleMdns5353) => "mDNS 局域发现 (UDP 5353)",
+        (JaJp, FwRuleMdns5353) => "mDNS 探索 (UDP 5353)",
+        (KoKr, FwRuleMdns5353) => "mDNS 탐색 (UDP 5353)",
+        (EnUs, FwRuleMdns5353) => "mDNS Discovery (UDP 5353)",
+        (ZhHk, FwRuleIpp631) => "IPP 列印服務 (TCP 631)",
+        (ZhCn, FwRuleIpp631) => "IPP 打印服务 (TCP 631)",
+        (JaJp, FwRuleIpp631) => "IPP 印刷 (TCP 631)",
+        (KoKr, FwRuleIpp631) => "IPP 인쇄 (TCP 631)",
+        (EnUs, FwRuleIpp631) => "IPP Printing (TCP 631)",
+        (ZhHk, FwRuleSync8443) => "本機開發同步 (TCP 8443)",
+        (ZhCn, FwRuleSync8443) => "本地开发同步 (TCP 8443)",
+        (JaJp, FwRuleSync8443) => "開発同期 (TCP 8443)",
+        (KoKr, FwRuleSync8443) => "로컬 동기화 (TCP 8443)",
+        (EnUs, FwRuleSync8443) => "Local Sync (TCP 8443)",
+        (ZhHk, FwResetStats) => "重設統計",
+        (ZhCn, FwResetStats) => "重置统计",
+        (JaJp, FwResetStats) => "統計リセット",
+        (KoKr, FwResetStats) => "통계 초기화",
+        (EnUs, FwResetStats) => "Reset Stats",
+        (ZhHk, FwStackSectionHdr) => "TCP/IPv6 雙堆疊、代理、DNS 與傳統連線介面：",
+        (ZhCn, FwStackSectionHdr) => "TCP/IPv6 双栈、代理、DNS 与传统连接接口：",
+        (JaJp, FwStackSectionHdr) => "TCP/IPv6 デュアルスタック・プロキシ・DNS・レガシー接続：",
+        (KoKr, FwStackSectionHdr) => "TCP/IPv6 듀얼 스택 · 프록시 · DNS · 레거시 연결:",
+        (EnUs, FwStackSectionHdr) => "TCP/IPv6 Dual-Stack, Proxy, DNS & Legacy Interfaces:",
 
         (ZhHk, HttpProxy) => "HTTP 代理伺服器",
         (ZhCn, HttpProxy) => "HTTP 代理服务器",
@@ -2530,6 +2614,11 @@ pub enum SettingsMutation {
     NetworkSetIpv6(bool),
     NetworkSetHttpProxy(bool),
     NetworkSetDnsProfile(u8),
+    FirewallSetEnabled(bool),
+    FirewallSetStealth(bool),
+    FirewallSetInboundPolicy(u8),
+    FirewallTogglePortRule(u8),
+    FirewallResetStats,
     VpnSetConnected(bool),
     VpnSetKillSwitch(bool),
     VpnSetSplitTunnel(bool),
@@ -2617,6 +2706,16 @@ pub struct SettingsHubState {
     pub net_ipv6_enabled: bool,
     pub net_http_proxy: bool,
     pub net_dns_idx: usize,
+    pub fw_enabled: bool,
+    pub fw_stealth_mode: bool,
+    pub fw_inbound_policy: u8,
+    pub fw_port_rule_mask: u8,
+    pub fw_active_flows: u16,
+    pub fw_allowed_pkts: u64,
+    pub fw_blocked_pkts: u64,
+    pub fw_stealth_drops: u64,
+    pub fw_status_line1: String,
+    pub fw_status_line2: String,
     pub ppp_dialup_ready: bool,
     pub ppp_connected: bool,
     pub ppp_status_line1: String,
@@ -2842,6 +2941,16 @@ impl Default for SettingsHubState {
             net_ipv6_enabled: true,
             net_http_proxy: false,
             net_dns_idx: 0,
+            fw_enabled: true,
+            fw_stealth_mode: true,
+            fw_inbound_policy: 0,
+            fw_port_rule_mask: 0b0010,
+            fw_active_flows: 0,
+            fw_allowed_pkts: 0,
+            fw_blocked_pkts: 0,
+            fw_stealth_drops: 0,
+            fw_status_line1: String::from("L3/L4 狀態閘門運作中 · 入站：僅允許已建立連線 · Stealth 開啟"),
+            fw_status_line2: String::from("追蹤連線: 0  |  放行封包: 0  |  封鎖入站: 0  |  隱身丟棄: 0"),
             ppp_dialup_ready: true,
             ppp_connected: false,
             ppp_status_line1: String::from("PPP Modem: Ready (56K V.90 · LCP/CHAP/IPCP)"),
@@ -3968,14 +4077,66 @@ impl SettingsHubState {
         self.irda_status_line2 = line2;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_firewall_snapshot(
+        &mut self,
+        enabled: bool,
+        stealth_mode: bool,
+        inbound_policy: u8,
+        port_rule_mask: u8,
+        active_flows: u16,
+        allowed_pkts: u64,
+        blocked_pkts: u64,
+        stealth_drops: u64,
+    ) {
+        self.fw_enabled = enabled;
+        self.fw_stealth_mode = stealth_mode;
+        self.fw_inbound_policy = inbound_policy.min(2);
+        self.fw_port_rule_mask = port_rule_mask & 0x0F;
+        self.fw_active_flows = active_flows;
+        self.fw_allowed_pkts = allowed_pkts;
+        self.fw_blocked_pkts = blocked_pkts;
+        self.fw_stealth_drops = stealth_drops;
+        self.rebuild_firewall_status_lines();
+    }
+
+    pub fn rebuild_firewall_status_lines(&mut self) {
+        let pol_str = match self.fw_inbound_policy {
+            1 => "嚴格封鎖入站",
+            2 => "允許全部入站",
+            _ => "僅允許已建立連線",
+        };
+        if self.fw_enabled {
+            self.fw_status_line1 = alloc::format!(
+                "狀態防火牆運作中 · 策略：{} · Stealth {}",
+                pol_str,
+                if self.fw_stealth_mode { "開啟" } else { "關閉" }
+            );
+        } else {
+            self.fw_status_line1 = String::from("警告：L3/L4 狀態防火牆已停用（所有入站訊框直接放行）");
+        }
+        self.fw_status_line2 = alloc::format!(
+            "ConnTrack: {}  |  放行: {}  |  攔截: {}  |  Stealth 丟棄: {}",
+            self.fw_active_flows,
+            self.fw_allowed_pkts,
+            self.fw_blocked_pkts,
+            self.fw_stealth_drops
+        );
+    }
+
+    pub fn adv_net_fw_reset_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        let y0 = win_y + 84;
+        Rect::new(cx + cw.saturating_sub(88), y0 + 197, 88, 34)
+    }
+
     pub fn adv_net_ppp_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
         let y0 = win_y + 84;
-        Rect::new(cx + cw.saturating_sub(88), y0 + 235, 88, 34)
+        Rect::new(cx + cw.saturating_sub(88), y0 + 503, 88, 34)
     }
 
     pub fn adv_net_irda_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
         let y0 = win_y + 84;
-        Rect::new(cx + cw.saturating_sub(88), y0 + 287, 88, 34)
+        Rect::new(cx + cw.saturating_sub(88), y0 + 555, 88, 34)
     }
 
     pub fn record_screen_time_ms(&mut self, app: SystemAppId, dt_ms: u32) {
@@ -4141,8 +4302,8 @@ impl SettingsHubState {
     pub fn content_height_for(tab: SettingsTab) -> u32 {
         match tab {
             SettingsTab::Displays => 565,
-            SettingsTab::Accessibility => 560,
-            SettingsTab::AdvancedNetwork => 475,
+            SettingsTab::Accessibility => 1015,
+            SettingsTab::AdvancedNetwork => 615,
             SettingsTab::Wallpaper | SettingsTab::ScreenTime | SettingsTab::GameControllers | SettingsTab::Bluetooth | SettingsTab::PrintersScanners | SettingsTab::InternetAccounts => 430,
             SettingsTab::UiAppearance | SettingsTab::LockScreen | SettingsTab::Sound | SettingsTab::Wifi | SettingsTab::Vpn => 410,
             SettingsTab::AccountsIdentity => 400,
@@ -4153,7 +4314,7 @@ impl SettingsHubState {
             | SettingsTab::LiberateCloud
             | SettingsTab::Keyboard
             | SettingsTab::MouseTrackpad => 380,
-            SettingsTab::PrivacyPermissions => 360,
+            SettingsTab::PrivacyPermissions => 550,
             SettingsTab::DeveloperMode => 460,
             SettingsTab::LanguageRegion => 320,
             SettingsTab::SystemStorage => 490,
@@ -4346,8 +4507,47 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::AdvancedNetwork => {
+                if Self::grid_cell_rect(cx, cw, y0 + 22, 2, 0, 34, 8).contains_point(x, y_unscrolled) {
+                    self.fw_enabled = !self.fw_enabled;
+                    self.rebuild_firewall_status_lines();
+                    return Some(SettingsMutation::FirewallSetEnabled(self.fw_enabled));
+                }
+                if Self::grid_cell_rect(cx, cw, y0 + 22, 2, 1, 34, 8).contains_point(x, y_unscrolled) {
+                    if self.fw_enabled {
+                        self.fw_stealth_mode = !self.fw_stealth_mode;
+                        self.rebuild_firewall_status_lines();
+                        return Some(SettingsMutation::FirewallSetStealth(self.fw_stealth_mode));
+                    }
+                    return Some(SettingsMutation::None);
+                }
+                for pi in 0..3usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 62, 3, pi, 30, 6).contains_point(x, y_unscrolled) {
+                        if self.fw_enabled {
+                            self.fw_inbound_policy = pi as u8;
+                            self.rebuild_firewall_status_lines();
+                            return Some(SettingsMutation::FirewallSetInboundPolicy(pi as u8));
+                        }
+                        return Some(SettingsMutation::None);
+                    }
+                }
+                for ri in 0..4usize {
+                    if Self::grid_cell_rect(cx, cw, y0 + 118, 2, ri, 30, 6).contains_point(x, y_unscrolled) {
+                        if self.fw_enabled && self.fw_inbound_policy != 1 {
+                            self.fw_port_rule_mask ^= 1u8 << ri;
+                            return Some(SettingsMutation::FirewallTogglePortRule(ri as u8));
+                        }
+                        return Some(SettingsMutation::None);
+                    }
+                }
+                if Self::adv_net_fw_reset_btn_rect(cx, cw, win_r.y).contains_point(x, y_unscrolled) {
+                    self.fw_allowed_pkts = 0;
+                    self.fw_blocked_pkts = 0;
+                    self.fw_stealth_drops = 0;
+                    self.rebuild_firewall_status_lines();
+                    return Some(SettingsMutation::FirewallResetStats);
+                }
                 for i in 0..4usize {
-                    if Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8).contains_point(x, y_unscrolled) {
+                    if Self::grid_cell_rect(cx, cw, y0 + 268, 2, i, 34, 8).contains_point(x, y_unscrolled) {
                         match i {
                             0 => {
                                 self.net_ipv6_enabled = !self.net_ipv6_enabled;
@@ -4369,7 +4569,7 @@ impl SettingsHubState {
                     }
                 }
                 for i in 0..DNS_PROFILES.len() {
-                    if Self::list_row_rect(cx, cw, y0 + 92, i, 28, 5).contains_point(x, y_unscrolled) {
+                    if Self::list_row_rect(cx, cw, y0 + 360, i, 28, 5).contains_point(x, y_unscrolled) {
                         self.net_dns_idx = i;
                         return Some(SettingsMutation::NetworkSetDnsProfile(i as u8));
                     }
@@ -4562,25 +4762,96 @@ impl SettingsHubState {
                 Some(SettingsMutation::None)
             }
             SettingsTab::Accessibility => {
-                let patches = [
-                    A11yPatch::ToggleVoiceOver,
-                    A11yPatch::ToggleAssistiveTouch,
-                    A11yPatch::ToggleHighContrast,
-                    A11yPatch::ToggleInvertColors,
-                    A11yPatch::ToggleReduceMotion,
-                    A11yPatch::ToggleReduceTransparency,
-                    A11yPatch::ToggleScreenFlash,
-                    A11yPatch::CycleColorFilter,
-                    A11yPatch::CycleZoom,
-                    A11yPatch::CycleCursorScale,
-                    A11yPatch::ToggleStickyKeys,
-                    A11yPatch::ToggleSlowKeys,
-                    A11yPatch::ToggleMouseKeys,
-                ];
-                for (i, &p) in patches.iter().enumerate() {
-                    if Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8).contains_point(x, y_unscrolled) {
-                        return Some(SettingsMutation::PatchA11y(p));
+                // 1. 視覺輔助 (Vision)
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_VOICEOVER)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleVoiceOver));
+                }
+                let zoom_opts = [1000u16, 1500, 2000, 3000];
+                for (i, &zp) in zoom_opts.iter().enumerate() {
+                    if Self::a11y_segment_option_rect(cx, cw, y0 + Self::A11Y_Y_VISION_ZOOM, 42, 4, i)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::PatchA11y(A11yPatch::SetZoomPermille(zp)));
                     }
+                }
+                let text_scales = [1000u16, 1150, 1300, 1500];
+                for (i, &tp) in text_scales.iter().enumerate() {
+                    if Self::a11y_segment_option_rect(cx, cw, y0 + Self::A11Y_Y_VISION_TEXT_SCALE, 42, 4, i)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::PatchA11y(A11yPatch::SetTextScalePermille(tp)));
+                    }
+                }
+                for (i, &cf) in ColorFilterMode::ALL.iter().enumerate() {
+                    if Self::a11y_segment_option_rect(cx, cw, y0 + Self::A11Y_Y_VISION_COLOR_FILTER, 42, 5, i)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::PatchA11y(A11yPatch::SetColorFilter(cf)));
+                    }
+                }
+                let vision_toggles = [
+                    (Self::A11Y_Y_VISION_HIGH_CONTRAST, A11yPatch::ToggleHighContrast),
+                    (Self::A11Y_Y_VISION_INVERT, A11yPatch::ToggleInvertColors),
+                    (Self::A11Y_Y_VISION_REDUCE_MOTION, A11yPatch::ToggleReduceMotion),
+                    (Self::A11Y_Y_VISION_REDUCE_TRANSP, A11yPatch::ToggleReduceTransparency),
+                ];
+                for &(ry, patch) in &vision_toggles {
+                    if Self::a11y_toggle_card_rect(cx, cw, y0, ry).contains_point(x, y_unscrolled) {
+                        return Some(SettingsMutation::PatchA11y(patch));
+                    }
+                }
+
+                // 2. 聽覺輔助 (Hearing)
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_HEARING_FLASH)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleScreenFlash));
+                }
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_HEARING_MONO)
+                    .contains_point(x, y_unscrolled)
+                {
+                    self.sound_mono_audio = !self.sound_mono_audio;
+                    return Some(SettingsMutation::None);
+                }
+
+                // 3. 動作與互動 (Motor & Interaction)
+                let cursor_scales = [1000u16, 1500, 2000, 2500];
+                for (i, &cp) in cursor_scales.iter().enumerate() {
+                    if Self::a11y_segment_option_rect(cx, cw, y0 + Self::A11Y_Y_MOTOR_CURSOR, 42, 4, i)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::PatchA11y(A11yPatch::SetCursorScalePermille(cp)));
+                    }
+                }
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_ASSISTIVE)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleAssistiveTouch));
+                }
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_STICKY)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleStickyKeys));
+                }
+                let slow_delays = [150u32, 300, 500, 800];
+                for (i, &ms) in slow_delays.iter().enumerate() {
+                    if Self::a11y_segment_option_rect(cx, cw, y0 + Self::A11Y_Y_MOTOR_SLOW_KEYS, 46, 4, i)
+                        .contains_point(x, y_unscrolled)
+                    {
+                        return Some(SettingsMutation::PatchA11y(A11yPatch::SetSlowKeysDelayMs(ms)));
+                    }
+                }
+                if Rect::new(cx, y0 + Self::A11Y_Y_MOTOR_SLOW_KEYS, cw, 42)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleSlowKeys));
+                }
+                if Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_MOUSE_KEYS)
+                    .contains_point(x, y_unscrolled)
+                {
+                    return Some(SettingsMutation::PatchA11y(A11yPatch::ToggleMouseKeys));
                 }
                 Some(SettingsMutation::None)
             }
@@ -4932,9 +5203,340 @@ impl SettingsHubState {
                     _ => 1000,
                 };
             }
+            A11yPatch::SetColorFilter(mode) => a11y.set_color_filter(mode),
+            A11yPatch::SetZoomPermille(zp) => a11y.set_zoom_permille(zp),
+            A11yPatch::SetTextScalePermille(tp) => a11y.set_text_scale_permille(tp),
+            A11yPatch::SetCursorScalePermille(cp) => a11y.set_cursor_scale_permille(cp),
+            A11yPatch::SetSlowKeysDelayMs(ms) => a11y.set_slow_keys_delay_ms(ms),
             A11yPatch::ToggleStickyKeys => a11y.sticky_keys_enabled = !a11y.sticky_keys_enabled,
             A11yPatch::ToggleSlowKeys => a11y.slow_keys_enabled = !a11y.slow_keys_enabled,
             A11yPatch::ToggleMouseKeys => a11y.mouse_keys_enabled = !a11y.mouse_keys_enabled,
+        }
+    }
+
+    pub(crate) const A11Y_Y_VISION_VOICEOVER: u32 = 24;
+    pub(crate) const A11Y_Y_VISION_ZOOM: u32 = 76;
+    pub(crate) const A11Y_Y_VISION_TEXT_SCALE: u32 = 154;
+    pub(crate) const A11Y_Y_VISION_COLOR_FILTER: u32 = 232;
+    pub(crate) const A11Y_Y_VISION_HIGH_CONTRAST: u32 = 310;
+    pub(crate) const A11Y_Y_VISION_INVERT: u32 = 362;
+    pub(crate) const A11Y_Y_VISION_REDUCE_MOTION: u32 = 414;
+    pub(crate) const A11Y_Y_VISION_REDUCE_TRANSP: u32 = 466;
+
+    pub(crate) const A11Y_Y_HEARING_FLASH: u32 = 546;
+    pub(crate) const A11Y_Y_HEARING_MONO: u32 = 598;
+
+    pub(crate) const A11Y_Y_MOTOR_CURSOR: u32 = 678;
+    pub(crate) const A11Y_Y_MOTOR_ASSISTIVE: u32 = 756;
+    pub(crate) const A11Y_Y_MOTOR_STICKY: u32 = 808;
+    pub(crate) const A11Y_Y_MOTOR_SLOW_KEYS: u32 = 860;
+    pub(crate) const A11Y_Y_MOTOR_MOUSE_KEYS: u32 = 944;
+
+    #[inline]
+    pub(crate) fn a11y_toggle_card_rect(cx: u32, cw: u32, y0: u32, rel_y: u32) -> Rect {
+        Rect::new(cx, y0 + rel_y, cw, 46)
+    }
+
+    #[inline]
+    pub(crate) fn a11y_segment_option_rect(
+        cx: u32,
+        cw: u32,
+        card_y: u32,
+        seg_offset_y: u32,
+        cols: usize,
+        idx: usize,
+    ) -> Rect {
+        if cols == 0 || idx >= cols {
+            return Rect::EMPTY;
+        }
+        let track_x = cx + 10;
+        let track_w = cw.saturating_sub(20);
+        let gap = 4u32;
+        let total_gap = gap * (cols.saturating_sub(1) as u32);
+        let seg_w = track_w.saturating_sub(total_gap + 4) / (cols as u32);
+        Rect::new(
+            track_x + 2 + (idx as u32) * (seg_w + gap),
+            card_y + seg_offset_y,
+            seg_w,
+            24,
+        )
+    }
+
+    fn draw_a11y_section_header<'a, F: Fn(Rect) -> Rect>(
+        scene: &mut SceneBuilder<'a>,
+        shift: &F,
+        cx: u32,
+        cw: u32,
+        raw_y: u32,
+        title: &'a str,
+        secondary: abi::branding::RgbColor,
+    ) {
+        let hr = shift(Rect::new(cx, raw_y, cw, 18));
+        if hr.h >= 14 {
+            let bar = Rect::new(hr.x, hr.y + 2, 3, 14);
+            scene.rounded_rect(bar, 1, RgbaColor::from_rgb(secondary, 235));
+            scene.text_rgba(
+                hr.x + 9,
+                hr.y,
+                1,
+                clip_str_to_px(title, cw.saturating_sub(12)),
+                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 242),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_a11y_explained_toggle<'a, F: Fn(Rect) -> Rect>(
+        scene: &mut SceneBuilder<'a>,
+        shift: &F,
+        raw_r: Rect,
+        title: &'a str,
+        desc: &'a str,
+        on: bool,
+        loc: LocaleId,
+        accent: abi::branding::RgbColor,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) {
+        let bg = shift(raw_r);
+        if bg.is_empty() || bg.h < 10 {
+            return;
+        }
+        let hov = bg.contains_point(cursor_x, cursor_y);
+        scene.rounded_rect(
+            bg,
+            9,
+            if on {
+                RgbaColor::rgba(0x21, 0x1A, 0x42, 224)
+            } else {
+                RgbaColor::from_rgb(LiberatePalette::PRIMARY, 198)
+            },
+        );
+        scene.rounded_border(
+            bg,
+            9,
+            1,
+            RgbaColor::from_rgb(
+                if on || hov {
+                    LiberatePalette::SECONDARY
+                } else {
+                    LiberatePalette::SURFACE_MIST
+                },
+                if on {
+                    195
+                } else if hov {
+                    155
+                } else {
+                    68
+                },
+            ),
+        );
+
+        let pill_w = 54u32;
+        let raw_pill = Rect::new(
+            raw_r.right().saturating_sub(pill_w + 10),
+            raw_r.y + 11,
+            pill_w,
+            24,
+        );
+        let pill = shift(raw_pill);
+        if pill.h >= 18 {
+            scene.rounded_rect(
+                pill,
+                12,
+                if on {
+                    RgbaColor::from_rgb(accent, 238)
+                } else {
+                    RgbaColor::rgba(0x13, 0x10, 0x26, 218)
+                },
+            );
+            let sw_lbl = match (loc, on) {
+                (LocaleId::ZhHk | LocaleId::ZhCn, true) => "開啟",
+                (LocaleId::ZhHk | LocaleId::ZhCn, false) => "關閉",
+                (LocaleId::JaJp, true) => "オン",
+                (LocaleId::JaJp, false) => "オフ",
+                (LocaleId::KoKr, true) => "켜짐",
+                (LocaleId::KoKr, false) => "꺼짐",
+                (LocaleId::EnUs, true) => "ON",
+                (LocaleId::EnUs, false) => "OFF",
+            };
+            let lw = measure_text_width(sw_lbl, 1);
+            let ty = pill.y + pill.h.saturating_sub(line_height_for_scale(1)) / 2;
+            scene.text_rgba(
+                pill.x + pill.w.saturating_sub(lw) / 2,
+                ty,
+                1,
+                sw_lbl,
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+            );
+        }
+
+        let max_tw = raw_r.w.saturating_sub(pill_w + 30);
+        let tr = shift(Rect::new(raw_r.x + 12, raw_r.y + 5, max_tw, 18));
+        if tr.h >= 14 {
+            scene.text_rgba(
+                tr.x,
+                tr.y,
+                1,
+                clip_str_to_px(title, max_tw),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 248),
+            );
+        }
+        let dr = shift(Rect::new(raw_r.x + 12, raw_r.y + 24, max_tw, 17));
+        if dr.h >= 13 {
+            scene.text_rgba(
+                dr.x,
+                dr.y,
+                1,
+                clip_str_to_px(desc, max_tw),
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 198),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_a11y_segmented_card<'a, F: Fn(Rect) -> Rect>(
+        scene: &mut SceneBuilder<'a>,
+        shift: &F,
+        cx: u32,
+        cw: u32,
+        raw_y: u32,
+        card_h: u32,
+        seg_offset_y: u32,
+        title: &'a str,
+        desc: &'a str,
+        header_toggle: Option<(bool, LocaleId)>,
+        options: &[&'a str],
+        selected_idx: usize,
+        accent: abi::branding::RgbColor,
+        secondary: abi::branding::RgbColor,
+        cursor_x: i32,
+        cursor_y: i32,
+    ) {
+        let raw_card = Rect::new(cx, raw_y, cw, card_h);
+        let bg = shift(raw_card);
+        if bg.is_empty() || bg.h < 12 {
+            return;
+        }
+        scene.rounded_rect(bg, 10, RgbaColor::from_rgb(LiberatePalette::PRIMARY, 204));
+        scene.rounded_border(
+            bg,
+            10,
+            1,
+            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 74),
+        );
+
+        let pill_reserve = if header_toggle.is_some() { 68u32 } else { 0u32 };
+        if let Some((ton, loc)) = header_toggle {
+            let pill = shift(Rect::new(raw_card.right().saturating_sub(64), raw_y + 9, 54, 24));
+            if pill.h >= 18 {
+                scene.rounded_rect(
+                    pill,
+                    12,
+                    if ton {
+                        RgbaColor::from_rgb(accent, 238)
+                    } else {
+                        RgbaColor::rgba(0x13, 0x10, 0x26, 218)
+                    },
+                );
+                let sw_lbl = match (loc, ton) {
+                    (LocaleId::ZhHk | LocaleId::ZhCn, true) => "開啟",
+                    (LocaleId::ZhHk | LocaleId::ZhCn, false) => "關閉",
+                    (LocaleId::JaJp, true) => "オン",
+                    (LocaleId::JaJp, false) => "オフ",
+                    (LocaleId::KoKr, true) => "켜짐",
+                    (LocaleId::KoKr, false) => "꺼짐",
+                    (LocaleId::EnUs, true) => "ON",
+                    (LocaleId::EnUs, false) => "OFF",
+                };
+                let lw = measure_text_width(sw_lbl, 1);
+                let ty = pill.y + pill.h.saturating_sub(line_height_for_scale(1)) / 2;
+                scene.text_rgba(
+                    pill.x + pill.w.saturating_sub(lw) / 2,
+                    ty,
+                    1,
+                    sw_lbl,
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 250),
+                );
+            }
+        }
+
+        let max_tw = cw.saturating_sub(24 + pill_reserve);
+        let tr = shift(Rect::new(cx + 12, raw_y + 5, max_tw, 18));
+        if tr.h >= 14 {
+            scene.text_rgba(
+                tr.x,
+                tr.y,
+                1,
+                clip_str_to_px(title, max_tw),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, 248),
+            );
+        }
+        let dr = shift(Rect::new(cx + 12, raw_y + 23, max_tw, 17));
+        if dr.h >= 13 {
+            scene.text_rgba(
+                dr.x,
+                dr.y,
+                1,
+                clip_str_to_px(desc, max_tw),
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 198),
+            );
+        }
+
+        let track_r = shift(Rect::new(
+            cx + 10,
+            raw_y + seg_offset_y.saturating_sub(2),
+            cw.saturating_sub(20),
+            28,
+        ));
+        if track_r.h >= 20 {
+            scene.rounded_rect(track_r, 8, RgbaColor::rgba(0x10, 0x0D, 0x22, 228));
+            scene.rounded_border(
+                track_r,
+                8,
+                1,
+                RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 52),
+            );
+        }
+
+        let cols = options.len();
+        for (i, &opt_lbl) in options.iter().enumerate() {
+            let sr = shift(Self::a11y_segment_option_rect(
+                cx,
+                cw,
+                raw_y,
+                seg_offset_y,
+                cols,
+                i,
+            ));
+            if sr.h < 18 {
+                continue;
+            }
+            let sel = i == selected_idx;
+            let hov = sr.contains_point(cursor_x, cursor_y);
+            if sel {
+                scene.rounded_rect(sr, 6, RgbaColor::from_rgb(accent, 238));
+                scene.rounded_border(sr, 6, 1, RgbaColor::from_rgb(secondary, 225));
+            } else if hov {
+                scene.rounded_rect(sr, 6, RgbaColor::rgba(0x28, 0x21, 0x4A, 210));
+            }
+            let fitted = clip_str_to_px(opt_lbl, sr.w.saturating_sub(6));
+            let lw = measure_text_width(fitted, 1);
+            let ty = sr.y + sr.h.saturating_sub(line_height_for_scale(1)) / 2;
+            scene.text_rgba(
+                sr.x + sr.w.saturating_sub(lw) / 2,
+                ty,
+                1,
+                fitted,
+                RgbaColor::from_rgb(
+                    if sel {
+                        LiberatePalette::PURE_WHITE
+                    } else {
+                        LiberatePalette::SOFT_CREAM
+                    },
+                    if sel { 255 } else { 220 },
+                ),
+            );
         }
     }
 
@@ -5635,6 +6237,131 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::AdvancedNetwork => {
+                let fwh_r = shift(Rect::new(cx, y0, cw, 18));
+                if !fwh_r.is_empty() {
+                    scene.text_rgba(
+                        fwh_r.x,
+                        fwh_r.y,
+                        1,
+                        clip_str_to_px(tr_hub(loc, HubStr::FwSectionHdr), cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 238),
+                    );
+                }
+                Self::draw_toggle_pill(
+                    scene,
+                    shift(Self::grid_cell_rect(cx, cw, y0 + 22, 2, 0, 34, 8)),
+                    tr_hub(loc, HubStr::FwMasterToggle),
+                    self.fw_enabled,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                let stealth_r = shift(Self::grid_cell_rect(cx, cw, y0 + 22, 2, 1, 34, 8));
+                if self.fw_enabled {
+                    Self::draw_toggle_pill(
+                        scene,
+                        stealth_r,
+                        tr_hub(loc, HubStr::FwStealthToggle),
+                        self.fw_stealth_mode,
+                        accent,
+                        ctx.cursor_x,
+                        ctx.cursor_y,
+                    );
+                } else {
+                    Self::draw_disabled_pill(
+                        scene,
+                        stealth_r,
+                        tr_hub(loc, HubStr::FwStealthToggle),
+                        "--",
+                    );
+                }
+
+                let pol_labels = [
+                    tr_hub(loc, HubStr::FwPolEstablished),
+                    tr_hub(loc, HubStr::FwPolStrictBlock),
+                    tr_hub(loc, HubStr::FwPolAllowAll),
+                ];
+                for (pi, &plbl) in pol_labels.iter().enumerate() {
+                    let pr = shift(Self::grid_cell_rect(cx, cw, y0 + 62, 3, pi, 30, 6));
+                    if self.fw_enabled {
+                        Self::draw_choice_row(
+                            scene,
+                            pr,
+                            plbl,
+                            "",
+                            self.fw_inbound_policy == (pi as u8),
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    } else {
+                        Self::draw_disabled_pill(scene, pr, plbl, "--");
+                    }
+                }
+
+                let r_hdr = shift(Rect::new(cx, y0 + 98, cw, 18));
+                if !r_hdr.is_empty() {
+                    scene.text_rgba(
+                        r_hdr.x,
+                        r_hdr.y,
+                        1,
+                        clip_str_to_px(tr_hub(loc, HubStr::FwRulesHdr), cw),
+                        RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, 225),
+                    );
+                }
+                let rule_labels = [
+                    tr_hub(loc, HubStr::FwRuleSsh22),
+                    tr_hub(loc, HubStr::FwRuleMdns5353),
+                    tr_hub(loc, HubStr::FwRuleIpp631),
+                    tr_hub(loc, HubStr::FwRuleSync8443),
+                ];
+                for (ri, &rlbl) in rule_labels.iter().enumerate() {
+                    let rr = shift(Self::grid_cell_rect(cx, cw, y0 + 118, 2, ri, 30, 6));
+                    if !self.fw_enabled || self.fw_inbound_policy == 1 {
+                        Self::draw_disabled_pill(scene, rr, rlbl, "--");
+                    } else {
+                        let allowed = (self.fw_port_rule_mask & (1u8 << ri)) != 0;
+                        Self::draw_toggle_pill(
+                            scene,
+                            rr,
+                            rlbl,
+                            allowed,
+                            accent,
+                            ctx.cursor_x,
+                            ctx.cursor_y,
+                        );
+                    }
+                }
+
+                let card_w = cw.saturating_sub(96);
+                Self::draw_info_banner(
+                    scene,
+                    shift(Rect::new(cx, y0 + 192, card_w, 44)),
+                    self.fw_status_line1.as_str(),
+                    self.fw_status_line2.as_str(),
+                    secondary,
+                );
+                Self::draw_choice_row(
+                    scene,
+                    shift(Self::adv_net_fw_reset_btn_rect(cx, cw, win_r.y)),
+                    tr_hub(loc, HubStr::FwResetStats),
+                    "",
+                    false,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let st_hdr = shift(Rect::new(cx, y0 + 246, cw, 18));
+                if !st_hdr.is_empty() {
+                    scene.text_rgba(
+                        st_hdr.x,
+                        st_hdr.y,
+                        1,
+                        clip_str_to_px(tr_hub(loc, HubStr::FwStackSectionHdr), cw),
+                        RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, 232),
+                    );
+                }
                 let items = [
                     (tr_hub(loc, HubStr::Ipv6DualStack), self.net_ipv6_enabled),
                     (tr_hub(loc, HubStr::HttpProxy), self.net_http_proxy),
@@ -5644,7 +6371,7 @@ impl SettingsHubState {
                 for (i, &(lbl, on)) in items.iter().enumerate() {
                     Self::draw_toggle_pill(
                         scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8)),
+                        shift(Self::grid_cell_rect(cx, cw, y0 + 268, 2, i, 34, 8)),
                         lbl,
                         on,
                         accent,
@@ -5655,7 +6382,7 @@ impl SettingsHubState {
                 for (i, &dns) in DNS_PROFILES.iter().enumerate() {
                     Self::draw_choice_row(
                         scene,
-                        shift(Self::list_row_rect(cx, cw, y0 + 92, i, 28, 5)),
+                        shift(Self::list_row_rect(cx, cw, y0 + 360, i, 28, 5)),
                         dns,
                         if self.net_dns_idx == i {
                             if !self.net_active_dns_badge.is_empty() {
@@ -5672,7 +6399,6 @@ impl SettingsHubState {
                         ctx.cursor_y,
                     );
                 }
-                let card_w = cw.saturating_sub(96);
                 let (p1, p2) = if self.ppp_connected {
                     (self.ppp_status_line1.as_str(), self.ppp_status_line2.as_str())
                 } else {
@@ -5687,7 +6413,7 @@ impl SettingsHubState {
                 };
                 Self::draw_info_banner(
                     scene,
-                    shift(Rect::new(cx, y0 + 230, card_w, 44)),
+                    shift(Rect::new(cx, y0 + 498, card_w, 44)),
                     p1,
                     p2,
                     secondary,
@@ -5720,7 +6446,7 @@ impl SettingsHubState {
                 };
                 Self::draw_info_banner(
                     scene,
-                    shift(Rect::new(cx, y0 + 282, card_w, 44)),
+                    shift(Rect::new(cx, y0 + 550, card_w, 44)),
                     i1,
                     i2,
                     secondary,
@@ -6296,51 +7022,435 @@ impl SettingsHubState {
                 true
             }
             SettingsTab::Accessibility => {
-                let cf_badge = match ctx.a11y.color_filter {
-                    ColorFilterMode::None => tr_hub(loc, HubStr::FilterOff),
-                    ColorFilterMode::Grayscale => tr_hub(loc, HubStr::FilterGray),
-                    ColorFilterMode::Protanopia => tr_hub(loc, HubStr::FilterProtan),
-                    ColorFilterMode::Deuteranopia => tr_hub(loc, HubStr::FilterDeutan),
-                    ColorFilterMode::Tritanopia => tr_hub(loc, HubStr::FilterTritan),
+                let is_hk = matches!(loc, LocaleId::ZhHk);
+                let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
+
+                // =============================================================
+                // 分組一：視覺輔助 (Vision)
+                // =============================================================
+                let hdr_vision = match loc {
+                    LocaleId::ZhHk => "視覺輔助 · 螢幕朗讀、縮放、文字比例、色彩與對比",
+                    LocaleId::ZhCn => "视觉辅助 · 屏幕朗读、缩放、文字比例、色彩与对比",
+                    LocaleId::JaJp => "視覚サポート · 画面読み上げ・ズーム・文字サイズ・色彩",
+                    LocaleId::KoKr => "시각 지원 · 화면 읽기 · 확대/축소 · 텍스트 크기 · 색상",
+                    LocaleId::EnUs => "Vision · Screen Reader, Zoom, Text Size, Color & Contrast",
                 };
-                let z_badge = match ctx.a11y.zoom_permille {
-                    0..=1124 => tr_hub(loc, HubStr::Zoom100),
-                    1125..=1749 => tr_hub(loc, HubStr::Zoom150),
-                    1750..=2499 => tr_hub(loc, HubStr::Zoom200),
-                    _ => tr_hub(loc, HubStr::Zoom300),
+                Self::draw_a11y_section_header(scene, &shift, cx, cw, y0, hdr_vision, secondary);
+
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_VOICEOVER),
+                    tr_hub(loc, HubStr::VoiceOver),
+                    if is_hk {
+                        "為焦點視窗與控制項顯示即時語音字幕列及高可見度焦點框"
+                    } else if is_zh {
+                        "为焦点窗口与控件显示即时语音字幕栏及高可见度焦点框"
+                    } else {
+                        "Show live spoken caption bar and focus highlight for active controls"
+                    },
+                    ctx.a11y.voiceover_enabled,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let zoom_idx = match ctx.a11y.zoom_permille {
+                    0..=1249 => 0,
+                    1250..=1749 => 1,
+                    1750..=2499 => 2,
+                    _ => 3,
                 };
-                let c_badge = match ctx.a11y.cursor_scale_permille {
-                    0..=1124 => tr_hub(loc, HubStr::Cursor10),
-                    1125..=1749 => tr_hub(loc, HubStr::Cursor15),
-                    1750..=2249 => tr_hub(loc, HubStr::Cursor20),
-                    _ => tr_hub(loc, HubStr::Cursor25),
+                let zoom_segs: [&str; 4] = if is_zh {
+                    ["100% 關閉", "150%", "200%", "300%"]
+                } else {
+                    ["100% Off", "150%", "200%", "300%"]
                 };
-                let items: [(&str, bool); 13] = [
-                    (tr_hub(loc, HubStr::VoiceOver), ctx.a11y.voiceover_enabled),
-                    (tr_hub(loc, HubStr::AssistiveTouch), ctx.a11y.assistive_touch_enabled),
-                    (tr_hub(loc, HubStr::HighContrast), ctx.a11y.high_contrast),
-                    (tr_hub(loc, HubStr::InvertColors), ctx.a11y.invert_colors),
-                    (tr_hub(loc, HubStr::ReduceMotion), ctx.a11y.reduce_motion),
-                    (tr_hub(loc, HubStr::ReduceTransparency), ctx.a11y.reduce_transparency),
-                    (tr_hub(loc, HubStr::FlashOnAlert), ctx.a11y.screen_flash_on_alert),
-                    (cf_badge, ctx.a11y.color_filter != ColorFilterMode::None),
-                    (z_badge, ctx.a11y.zoom_permille > 1000),
-                    (c_badge, ctx.a11y.cursor_scale_permille > 1000),
-                    (tr_hub(loc, HubStr::StickyKeys), ctx.a11y.sticky_keys_enabled),
-                    (tr_hub(loc, HubStr::SlowKeys), ctx.a11y.slow_keys_enabled),
-                    (tr_hub(loc, HubStr::MouseKeys), ctx.a11y.mouse_keys_enabled),
-                ];
-                for (i, &(lbl, on)) in items.iter().enumerate() {
-                    Self::draw_toggle_pill(
-                        scene,
-                        shift(Self::grid_cell_rect(cx, cw, y0, 2, i, 34, 8)),
-                        lbl,
-                        on,
-                        accent,
-                        ctx.cursor_x,
-                        ctx.cursor_y,
-                    );
-                }
+                Self::draw_a11y_segmented_card(
+                    scene,
+                    &shift,
+                    cx,
+                    cw,
+                    y0 + Self::A11Y_Y_VISION_ZOOM,
+                    72,
+                    42,
+                    if is_hk {
+                        "螢幕縮放倍率（焦點放大鏡）"
+                    } else if is_zh {
+                        "屏幕缩放倍率（焦点放大镜）"
+                    } else {
+                        "Screen Zoom (Pointer Magnifier)"
+                    },
+                    if is_hk {
+                        "以滑鼠指標為中心即時放大畫面細節，獨立於顯示器邏輯 DPI 縮放"
+                    } else if is_zh {
+                        "以鼠标指针为中心即时放大画面细节，独立于显示器逻辑 DPI 缩放"
+                    } else {
+                        "Magnify screen details around pointer (independent of display DPI)"
+                    },
+                    None,
+                    &zoom_segs,
+                    zoom_idx,
+                    accent,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let ts_idx = match ctx.a11y.text_scale_permille {
+                    0..=1074 => 0,
+                    1075..=1224 => 1,
+                    1225..=1399 => 2,
+                    _ => 3,
+                };
+                let ts_segs: [&str; 4] = if is_zh {
+                    ["100% 標準", "115% 適中", "130% 偏大", "150% 特大"]
+                } else {
+                    ["100% Default", "115%", "130% Large", "150% Max"]
+                };
+                Self::draw_a11y_segmented_card(
+                    scene,
+                    &shift,
+                    cx,
+                    cw,
+                    y0 + Self::A11Y_Y_VISION_TEXT_SCALE,
+                    72,
+                    42,
+                    if is_hk {
+                        "動態文字比例"
+                    } else if is_zh {
+                        "动态文字比例"
+                    } else {
+                        "Dynamic Text Size"
+                    },
+                    if is_hk {
+                        "原生放大系統介面 OpenType 字級，同時保留完整桌面視窗排版空間"
+                    } else if is_zh {
+                        "原生放大系统界面 OpenType 字号，同时保留完整桌面窗口排版空间"
+                    } else {
+                        "Scale system OpenType font size without shrinking window workspace"
+                    },
+                    None,
+                    &ts_segs,
+                    ts_idx,
+                    accent,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let cf_idx = ctx.a11y.color_filter as usize;
+                let cf_segs: [&str; 5] = match loc {
+                    LocaleId::ZhHk | LocaleId::ZhCn => ["關閉", "灰階", "紅色弱", "綠色弱", "藍黃弱"],
+                    LocaleId::JaJp => ["オフ", "白黒", "1型色覚", "2型色覚", "3型色覚"],
+                    LocaleId::KoKr => ["끔", "흑백", "적색약", "녹색약", "청황색약"],
+                    LocaleId::EnUs => ["Off", "Gray", "Protan", "Deutan", "Tritan"],
+                };
+                Self::draw_a11y_segmented_card(
+                    scene,
+                    &shift,
+                    cx,
+                    cw,
+                    y0 + Self::A11Y_Y_VISION_COLOR_FILTER,
+                    72,
+                    42,
+                    if is_hk {
+                        "色彩濾鏡"
+                    } else if is_zh {
+                        "色彩滤镜"
+                    } else {
+                        "Color Filters"
+                    },
+                    if is_hk {
+                        "套用全螢幕色彩補償矩陣，協助色覺辨識差異或低干擾灰階閱讀"
+                    } else if is_zh {
+                        "应用全屏幕色彩补偿矩阵，协助色觉辨识差异或低干扰灰阶阅读"
+                    } else {
+                        "Apply full-screen color compensation matrix for color vision needs"
+                    },
+                    None,
+                    &cf_segs,
+                    cf_idx.min(4),
+                    accent,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_HIGH_CONTRAST),
+                    tr_hub(loc, HubStr::HighContrast),
+                    if is_hk {
+                        "強化視窗邊框、分隔線與文字明暗對比，提升低視力環境辨識度"
+                    } else if is_zh {
+                        "强化窗口边框、分隔线与文字明暗对比，提升低视力环境辨识度"
+                    } else {
+                        "Increase contrast between text, borders, and surface backgrounds"
+                    },
+                    ctx.a11y.high_contrast,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_INVERT),
+                    tr_hub(loc, HubStr::InvertColors),
+                    if is_hk {
+                        "反轉螢幕明暗與 RGB 色版，減輕白底強光眩光並輔助畏光閱讀"
+                    } else if is_zh {
+                        "反转屏幕明暗与 RGB 通道，减轻白底强光眩光并辅助畏光阅读"
+                    } else {
+                        "Invert display luminance and RGB channels to reduce bright glare"
+                    },
+                    ctx.a11y.invert_colors,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_REDUCE_MOTION),
+                    tr_hub(loc, HubStr::ReduceMotion),
+                    if is_hk {
+                        "停用視窗彈簧過渡與果凍懸浮形變動畫，減少視覺晃動與暈眩感"
+                    } else if is_zh {
+                        "停用窗口弹簧过渡与果冻悬浮形变动画，减少视觉晃动与晕眩感"
+                    } else {
+                        "Disable spring window transitions and jelly hover motion effects"
+                    },
+                    ctx.a11y.reduce_motion,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_VISION_REDUCE_TRANSP),
+                    tr_hub(loc, HubStr::ReduceTransparency),
+                    if is_hk {
+                        "將半透明毛玻璃面板改為實色背景，讓文字筆畫邊緣更清晰銳利"
+                    } else if is_zh {
+                        "将半透明毛玻璃面板改为实色背景，让文字笔画边缘更清晰锐利"
+                    } else {
+                        "Replace translucent acrylic surfaces with solid high-clarity fills"
+                    },
+                    ctx.a11y.reduce_transparency,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                // =============================================================
+                // 分組二：聽覺輔助 (Hearing)
+                // =============================================================
+                let hdr_hearing = match loc {
+                    LocaleId::ZhHk => "聽覺輔助 · 視覺閃爍警示與單聲道音訊合併",
+                    LocaleId::ZhCn => "听觉辅助 · 视觉闪烁警示与单声道音频合并",
+                    LocaleId::JaJp => "聴覚サポート · 画面点滅通知・モノラルオーディオ",
+                    LocaleId::KoKr => "청각 지원 · 알림 시 화면 깜빡임 · 모노 오디오",
+                    LocaleId::EnUs => "Hearing · Visual Alert Flash & Stereo-to-Mono Audio",
+                };
+                Self::draw_a11y_section_header(scene, &shift, cx, cw, y0 + 522, hdr_hearing, secondary);
+
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_HEARING_FLASH),
+                    tr_hub(loc, HubStr::FlashOnAlert),
+                    if is_hk {
+                        "當系統發出警示或通知音效時同步柔和閃爍畫面，避免遺漏重要提示"
+                    } else if is_zh {
+                        "当系统发出警示或通知音效时同步柔和闪烁画面，避免遗漏重要提示"
+                    } else {
+                        "Flash the display gently whenever an alert notification sound plays"
+                    },
+                    ctx.a11y.screen_flash_on_alert,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_HEARING_MONO),
+                    if is_hk {
+                        "單聲道音訊合併"
+                    } else if is_zh {
+                        "单声道音频合并"
+                    } else {
+                        "Mono Audio"
+                    },
+                    if is_hk {
+                        "將左右立體聲道混合後等量輸出至雙耳，確保單耳聆聽不遺漏聲道細節"
+                    } else if is_zh {
+                        "将左右立体声道混合后等量输出至双耳，确保单耳聆听不遗漏声道细节"
+                    } else {
+                        "Combine left and right stereo channels equally into both speakers"
+                    },
+                    self.sound_mono_audio,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                // =============================================================
+                // 分組三：動作與互動 (Motor & Interaction)
+                // =============================================================
+                let hdr_motor = match loc {
+                    LocaleId::ZhHk => "動作與互動 · 指標尺寸、輔助觸控與鍵盤輸入防誤觸",
+                    LocaleId::ZhCn => "动作与交互 · 指针尺寸、辅助触控与键盘输入防误触",
+                    LocaleId::JaJp => "身体機能と操作 · ポインタサイズ・AssistiveTouch・キー補助",
+                    LocaleId::KoKr => "운동 및 상호작용 · 포인터 크기 · 보조 터치 · 키보드 보조",
+                    LocaleId::EnUs => "Motor & Interaction · Pointer Size, AssistiveTouch & Keys",
+                };
+                Self::draw_a11y_section_header(scene, &shift, cx, cw, y0 + 654, hdr_motor, secondary);
+
+                let cur_idx = match ctx.a11y.cursor_scale_permille {
+                    0..=1249 => 0,
+                    1250..=1749 => 1,
+                    1750..=2249 => 2,
+                    _ => 3,
+                };
+                let cur_segs: [&str; 4] = if is_zh {
+                    ["1.0x 標準", "1.5x 偏大", "2.0x 特大", "2.5x 最大"]
+                } else {
+                    ["1.0x Normal", "1.5x Large", "2.0x XL", "2.5x Max"]
+                };
+                Self::draw_a11y_segmented_card(
+                    scene,
+                    &shift,
+                    cx,
+                    cw,
+                    y0 + Self::A11Y_Y_MOTOR_CURSOR,
+                    72,
+                    42,
+                    if is_hk {
+                        "指標大小"
+                    } else if is_zh {
+                        "指针大小"
+                    } else {
+                        "Pointer Size"
+                    },
+                    if is_hk {
+                        "放大滑鼠游標尺寸與高對比描邊，於高解像度或多視窗畫面更易追蹤"
+                    } else if is_zh {
+                        "放大鼠标光标尺寸与高对比描边，于高分辨率或多窗口画面更易追踪"
+                    } else {
+                        "Enlarge cursor size and outline for effortless tracking on screen"
+                    },
+                    None,
+                    &cur_segs,
+                    cur_idx,
+                    accent,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_ASSISTIVE),
+                    tr_hub(loc, HubStr::AssistiveTouch),
+                    if is_hk {
+                        "於畫面顯示可拖曳懸浮輔助球，單手一鍵呼叫開始選單、控制中心與鎖屏"
+                    } else if is_zh {
+                        "于画面显示可拖拽悬浮辅助球，单手一键呼叫开始菜单、控制中心与锁屏"
+                    } else {
+                        "Show draggable floating orb for single-tap system and lock actions"
+                    },
+                    ctx.a11y.assistive_touch_enabled,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_STICKY),
+                    tr_hub(loc, HubStr::StickyKeys),
+                    if is_hk {
+                        "允許依序單指按下 Shift / Ctrl / Alt 組合快捷鍵，無需同時按住多鍵"
+                    } else if is_zh {
+                        "允许依序单指按下 Shift / Ctrl / Alt 组合快捷键，无需同时按住多键"
+                    } else {
+                        "Press Shift, Ctrl, or Alt sequentially instead of holding chords"
+                    },
+                    ctx.a11y.sticky_keys_enabled,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                let sk_idx = match ctx.a11y.slow_keys_delay_ms {
+                    0..=224 => 0,
+                    225..=399 => 1,
+                    400..=649 => 2,
+                    _ => 3,
+                };
+                let sk_segs: [&str; 4] = if is_zh {
+                    ["150 ms 短", "300 ms 中", "500 ms 長", "800 ms 特長"]
+                } else {
+                    ["150 ms Short", "300 ms Med", "500 ms Long", "800 ms Max"]
+                };
+                Self::draw_a11y_segmented_card(
+                    scene,
+                    &shift,
+                    cx,
+                    cw,
+                    y0 + Self::A11Y_Y_MOTOR_SLOW_KEYS,
+                    78,
+                    46,
+                    tr_hub(loc, HubStr::SlowKeys),
+                    if is_hk {
+                        "設定按鍵需持續按住多久才觸發輸入，有效過濾手部震顫或短暫誤觸"
+                    } else if is_zh {
+                        "设置按键需持续按住多久才触发输入，有效过滤手部震颤或短暂误触"
+                    } else {
+                        "Require keys to be held for the selected delay to filter tremors"
+                    },
+                    Some((ctx.a11y.slow_keys_enabled, loc)),
+                    &sk_segs,
+                    sk_idx,
+                    accent,
+                    secondary,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
+
+                Self::draw_a11y_explained_toggle(
+                    scene,
+                    &shift,
+                    Self::a11y_toggle_card_rect(cx, cw, y0, Self::A11Y_Y_MOTOR_MOUSE_KEYS),
+                    tr_hub(loc, HubStr::MouseKeys),
+                    if is_hk {
+                        "使用數字鍵盤 (1-9) 八方向精準移動游標，並以數字 5 鍵模擬滑鼠左鍵點擊"
+                    } else if is_zh {
+                        "使用数字键盘 (1-9) 八方向精准移动光标，并以数字 5 键模拟鼠标左键点击"
+                    } else {
+                        "Move pointer in 8 directions with Numpad 1-9 and click with Numpad 5"
+                    },
+                    ctx.a11y.mouse_keys_enabled,
+                    loc,
+                    accent,
+                    ctx.cursor_x,
+                    ctx.cursor_y,
+                );
                 true
             }
             SettingsTab::Search => {

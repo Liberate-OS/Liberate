@@ -322,6 +322,535 @@ impl HeadlessShmLayout {
     }
 }
 
+
+/// L3/L4 狀態防火牆入站預設策略
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FirewallInboundPolicy {
+    /// 預設：允許已建立／關聯之回程流量及明確開放之入站埠規則，封鎖其餘陌生入站連線
+    AllowEstablished = 0,
+    /// 嚴格封鎖：封鎖一切外部主動發起之入站連線（忽略入站開放埠規則，僅放行本機發起之回程封包）
+    StrictBlockAllInbound = 1,
+    /// 寬鬆診斷：除明確封鎖外放行入站流量
+    AllowAll = 2,
+}
+
+impl FirewallInboundPolicy {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::StrictBlockAllInbound,
+            2 => Self::AllowAll,
+            _ => Self::AllowEstablished,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FirewallVerdict {
+    Allow,
+    Drop,
+}
+
+/// L4 入站埠號／系統服務規則項目
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallPortRule {
+    pub proto: u8, // 6 = TCP, 17 = UDP
+    pub port: u16,
+    pub allow_inbound: bool,
+    pub label: &'static str,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ConnTrackEntry {
+    active: bool,
+    proto: u8,
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    last_seq: u64,
+}
+
+impl ConnTrackEntry {
+    const EMPTY: Self = Self {
+        active: false,
+        proto: 0,
+        local_port: 0,
+        remote_ip: [0; 4],
+        remote_port: 0,
+        last_seq: 0,
+    };
+}
+
+/// 供桌面設定「進階網絡」即時顯示之狀態防火牆遙測快照
+#[allow(dead_code)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FirewallTelemetrySnapshot {
+    pub enabled: bool,
+    pub stealth_mode: bool,
+    pub inbound_policy: u8,
+    pub port_rule_mask: u8,
+    pub active_flows: u16,
+    pub rx_allowed_packets: u64,
+    pub tx_allowed_packets: u64,
+    pub rx_dropped_packets: u64,
+    pub tx_dropped_packets: u64,
+    pub stealth_probes_dropped: u64,
+    pub stateful_hits: u64,
+    pub rule_hits: u64,
+}
+
+pub const FIREWALL_CONNTRACK_CAPACITY: usize = 32;
+pub const FIREWALL_PORT_RULE_COUNT: usize = 4;
+
+/// 微核心網路監督器內建之 L3/L4 狀態封包檢測（SPI）防火牆
+pub struct L3L4StatefulFirewall {
+    pub enabled: bool,
+    pub stealth_mode: bool,
+    pub inbound_policy: FirewallInboundPolicy,
+    pub port_rules: [FirewallPortRule; FIREWALL_PORT_RULE_COUNT],
+    conntrack: [ConnTrackEntry; FIREWALL_CONNTRACK_CAPACITY],
+    seq_clock: u64,
+    pub rx_allowed_packets: u64,
+    pub tx_allowed_packets: u64,
+    pub rx_dropped_packets: u64,
+    pub tx_dropped_packets: u64,
+    pub stealth_probes_dropped: u64,
+    pub stateful_hits: u64,
+    pub rule_hits: u64,
+}
+
+#[allow(dead_code)]
+impl L3L4StatefulFirewall {
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            stealth_mode: true,
+            inbound_policy: FirewallInboundPolicy::AllowEstablished,
+            port_rules: [
+                FirewallPortRule {
+                    proto: 6,
+                    port: 22,
+                    allow_inbound: false,
+                    label: "SSH Remote Admin (TCP 22)",
+                },
+                FirewallPortRule {
+                    proto: 17,
+                    port: 5353,
+                    allow_inbound: true,
+                    label: "mDNS / Bonjour Discovery (UDP 5353)",
+                },
+                FirewallPortRule {
+                    proto: 6,
+                    port: 631,
+                    allow_inbound: false,
+                    label: "IPP Print Spooler (TCP 631)",
+                },
+                FirewallPortRule {
+                    proto: 6,
+                    port: 8443,
+                    allow_inbound: false,
+                    label: "Liberate Local Sync (TCP 8443)",
+                },
+            ],
+            conntrack: [ConnTrackEntry::EMPTY; FIREWALL_CONNTRACK_CAPACITY],
+            seq_clock: 1,
+            rx_allowed_packets: 0,
+            tx_allowed_packets: 0,
+            rx_dropped_packets: 0,
+            tx_dropped_packets: 0,
+            stealth_probes_dropped: 0,
+            stateful_hits: 0,
+            rule_hits: 0,
+        }
+    }
+
+    pub fn port_rule_mask(&self) -> u8 {
+        let mut m = 0u8;
+        for (i, r) in self.port_rules.iter().enumerate() {
+            if r.allow_inbound {
+                m |= 1u8 << i;
+            }
+        }
+        m
+    }
+
+    pub fn toggle_port_rule(&mut self, idx: usize) {
+        if idx < FIREWALL_PORT_RULE_COUNT {
+            self.port_rules[idx].allow_inbound = !self.port_rules[idx].allow_inbound;
+        }
+    }
+
+    pub fn set_port_rule(&mut self, idx: usize, allow: bool) {
+        if idx < FIREWALL_PORT_RULE_COUNT {
+            self.port_rules[idx].allow_inbound = allow;
+        }
+    }
+
+    pub fn active_flow_count(&self) -> u16 {
+        let mut n = 0u16;
+        for e in &self.conntrack {
+            if e.active {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn reset_counters(&mut self) {
+        self.rx_allowed_packets = 0;
+        self.tx_allowed_packets = 0;
+        self.rx_dropped_packets = 0;
+        self.tx_dropped_packets = 0;
+        self.stealth_probes_dropped = 0;
+        self.stateful_hits = 0;
+        self.rule_hits = 0;
+    }
+
+    pub fn clear_conntrack(&mut self) {
+        self.conntrack = [ConnTrackEntry::EMPTY; FIREWALL_CONNTRACK_CAPACITY];
+    }
+
+    pub fn snapshot(&self) -> FirewallTelemetrySnapshot {
+        FirewallTelemetrySnapshot {
+            enabled: self.enabled,
+            stealth_mode: self.stealth_mode,
+            inbound_policy: self.inbound_policy as u8,
+            port_rule_mask: self.port_rule_mask(),
+            active_flows: self.active_flow_count(),
+            rx_allowed_packets: self.rx_allowed_packets,
+            tx_allowed_packets: self.tx_allowed_packets,
+            rx_dropped_packets: self.rx_dropped_packets,
+            tx_dropped_packets: self.tx_dropped_packets,
+            stealth_probes_dropped: self.stealth_probes_dropped,
+            stateful_hits: self.stateful_hits,
+            rule_hits: self.rule_hits,
+        }
+    }
+
+    fn record_outbound_flow(&mut self, proto: u8, local_port: u16, remote_ip: [u8; 4], remote_port: u16) {
+        self.seq_clock = self.seq_clock.wrapping_add(1);
+        let seq = self.seq_clock;
+
+        for e in &mut self.conntrack {
+            if e.active
+                && e.proto == proto
+                && e.local_port == local_port
+                && e.remote_ip == remote_ip
+                && e.remote_port == remote_port
+            {
+                e.last_seq = seq;
+                return;
+            }
+        }
+
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, e) in self.conntrack.iter().enumerate() {
+            if !e.active {
+                victim = i;
+                break;
+            }
+            if e.last_seq < oldest {
+                oldest = e.last_seq;
+                victim = i;
+            }
+        }
+        self.conntrack[victim] = ConnTrackEntry {
+            active: true,
+            proto,
+            local_port,
+            remote_ip,
+            remote_port,
+            last_seq: seq,
+        };
+    }
+
+    fn match_inbound_flow(&mut self, proto: u8, dst_port: u16, src_ip: [u8; 4], src_port: u16) -> bool {
+        self.seq_clock = self.seq_clock.wrapping_add(1);
+        let seq = self.seq_clock;
+        for e in &mut self.conntrack {
+            if !e.active || e.proto != proto {
+                continue;
+            }
+            let ip_ok = e.remote_ip == src_ip
+                || e.remote_ip == [255, 255, 255, 255]
+                || (e.remote_ip[0] >= 224 && e.remote_ip[0] <= 239);
+            if !ip_ok {
+                continue;
+            }
+            if proto == 1 {
+                if e.local_port == dst_port || dst_port == 0 || e.local_port == 0 {
+                    e.last_seq = seq;
+                    return true;
+                }
+            } else if e.local_port == dst_port && (e.remote_port == src_port || e.remote_port == 0) {
+                e.last_seq = seq;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_any_flow_with_peer(&self, peer_ip: [u8; 4]) -> bool {
+        self.conntrack
+            .iter()
+            .any(|e| e.active && e.remote_ip == peer_ip)
+    }
+
+    /// 檢查並記錄出站 Ethernet 訊框（自動建立／續期狀態連線追蹤表項目）
+    pub fn on_outbound_ethernet_frame(&mut self, frame: &[u8]) -> FirewallVerdict {
+        if frame.len() < 14 {
+            self.tx_dropped_packets = self.tx_dropped_packets.saturating_add(1);
+            return FirewallVerdict::Drop;
+        }
+        if !self.enabled {
+            self.tx_allowed_packets = self.tx_allowed_packets.saturating_add(1);
+            return FirewallVerdict::Allow;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        if ethertype == 0x0800 && frame.len() >= 34 {
+            let ip = &frame[14..];
+            let ver = ip[0] >> 4;
+            let ihl = ((ip[0] & 0x0F) as usize) * 4;
+            if ver == 4 && ihl >= 20 && ip.len() >= ihl {
+                let proto = ip[9];
+                let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+                let l4 = &ip[ihl..];
+                match proto {
+                    1 if l4.len() >= 8 && l4[0] == 8 => {
+                        let icmp_id = u16::from_be_bytes([l4[4], l4[5]]);
+                        self.record_outbound_flow(1, icmp_id, dst_ip, 0);
+                    }
+                    6 | 17 if l4.len() >= 4 => {
+                        let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+                        self.record_outbound_flow(proto, src_port, dst_ip, dst_port);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.tx_allowed_packets = self.tx_allowed_packets.saturating_add(1);
+        FirewallVerdict::Allow
+    }
+
+    /// 檢查入站 Ethernet 訊框：執行 L3/L4 狀態檢測、Stealth 隱身丟棄與埠號規則過濾
+    pub fn inspect_inbound_ethernet_frame(&mut self, frame: &[u8]) -> FirewallVerdict {
+        if frame.len() < 14 {
+            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+            return FirewallVerdict::Drop;
+        }
+        if !self.enabled {
+            self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+            return FirewallVerdict::Allow;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        match ethertype {
+            0x0806 => {
+                self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                FirewallVerdict::Allow
+            }
+            0x0800 => {
+                let ip = &frame[14..];
+                if ip.len() < 20 {
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                    return FirewallVerdict::Drop;
+                }
+                let ver = ip[0] >> 4;
+                let ihl = ((ip[0] & 0x0F) as usize) * 4;
+                if ver != 4 || ihl < 20 || ip.len() < ihl {
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                    return FirewallVerdict::Drop;
+                }
+                let proto = ip[9];
+                let src_ip = [ip[12], ip[13], ip[14], ip[15]];
+                let frag_off = u16::from_be_bytes([ip[6], ip[7]]) & 0x1FFF;
+                if frag_off != 0 {
+                    return if self.has_any_flow_with_peer(src_ip)
+                        || self.inbound_policy == FirewallInboundPolicy::AllowAll
+                    {
+                        self.stateful_hits = self.stateful_hits.saturating_add(1);
+                        self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                        FirewallVerdict::Allow
+                    } else {
+                        self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                        FirewallVerdict::Drop
+                    };
+                }
+
+                let l4 = &ip[ihl..];
+                match proto {
+                    1 => {
+                        if l4.len() < 4 {
+                            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                            return FirewallVerdict::Drop;
+                        }
+                        let icmp_type = l4[0];
+                        let icmp_id = if l4.len() >= 8 {
+                            u16::from_be_bytes([l4[4], l4[5]])
+                        } else {
+                            0
+                        };
+                        match icmp_type {
+                            0 => {
+                                if self.match_inbound_flow(1, icmp_id, src_ip, 0)
+                                    || self.inbound_policy == FirewallInboundPolicy::AllowAll
+                                {
+                                    self.stateful_hits = self.stateful_hits.saturating_add(1);
+                                    self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                                    FirewallVerdict::Allow
+                                } else {
+                                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                                    FirewallVerdict::Drop
+                                }
+                            }
+                            8 => {
+                                if self.stealth_mode {
+                                    self.stealth_probes_dropped =
+                                        self.stealth_probes_dropped.saturating_add(1);
+                                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                                    FirewallVerdict::Drop
+                                } else if self.inbound_policy
+                                    == FirewallInboundPolicy::StrictBlockAllInbound
+                                {
+                                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                                    FirewallVerdict::Drop
+                                } else {
+                                    self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                                    FirewallVerdict::Allow
+                                }
+                            }
+                            3 | 11 if self.has_any_flow_with_peer(src_ip) => {
+                                self.stateful_hits = self.stateful_hits.saturating_add(1);
+                                self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                                FirewallVerdict::Allow
+                            }
+                            _ if self.inbound_policy == FirewallInboundPolicy::AllowAll => {
+                                self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                                FirewallVerdict::Allow
+                            }
+                            _ => {
+                                self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                                FirewallVerdict::Drop
+                            }
+                        }
+                    }
+                    6 | 17 => {
+                        if l4.len() < 4 {
+                            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                            return FirewallVerdict::Drop;
+                        }
+                        let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
+
+                        if proto == 17 && src_port == 67 && dst_port == 68 {
+                            self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                            return FirewallVerdict::Allow;
+                        }
+
+                        let is_unsolicited_tcp_syn =
+                            proto == 6 && l4.len() >= 14 && (l4[13] & 0x12) == 0x02;
+
+                        if !is_unsolicited_tcp_syn
+                            && self.match_inbound_flow(proto, dst_port, src_ip, src_port)
+                        {
+                            self.stateful_hits = self.stateful_hits.saturating_add(1);
+                            self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                            return FirewallVerdict::Allow;
+                        }
+
+                        if self.inbound_policy == FirewallInboundPolicy::StrictBlockAllInbound {
+                            if self.stealth_mode {
+                                self.stealth_probes_dropped =
+                                    self.stealth_probes_dropped.saturating_add(1);
+                            }
+                            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                            return FirewallVerdict::Drop;
+                        }
+
+                        for r in &self.port_rules {
+                            if r.proto == proto && r.port == dst_port {
+                                self.rule_hits = self.rule_hits.saturating_add(1);
+                                if r.allow_inbound {
+                                    self.rx_allowed_packets =
+                                        self.rx_allowed_packets.saturating_add(1);
+                                    return FirewallVerdict::Allow;
+                                } else {
+                                    if self.stealth_mode {
+                                        self.stealth_probes_dropped =
+                                            self.stealth_probes_dropped.saturating_add(1);
+                                    }
+                                    self.rx_dropped_packets =
+                                        self.rx_dropped_packets.saturating_add(1);
+                                    return FirewallVerdict::Drop;
+                                }
+                            }
+                        }
+
+                        if self.inbound_policy == FirewallInboundPolicy::AllowAll {
+                            self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                            FirewallVerdict::Allow
+                        } else {
+                            if self.stealth_mode {
+                                self.stealth_probes_dropped =
+                                    self.stealth_probes_dropped.saturating_add(1);
+                            }
+                            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                            FirewallVerdict::Drop
+                        }
+                    }
+                    _ => {
+                        if self.inbound_policy == FirewallInboundPolicy::AllowAll {
+                            self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                            FirewallVerdict::Allow
+                        } else {
+                            self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                            FirewallVerdict::Drop
+                        }
+                    }
+                }
+            }
+            0x86DD => {
+                let ip6 = &frame[14..];
+                if ip6.len() < 40 || (ip6[0] >> 4) != 6 {
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                    return FirewallVerdict::Drop;
+                }
+                let next_hdr = ip6[6];
+                let l4 = &ip6[40..];
+                if next_hdr == 58 && !l4.is_empty() {
+                    let icmp6_type = l4[0];
+                    if (133..=136).contains(&icmp6_type) || icmp6_type == 129 {
+                        self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                        return FirewallVerdict::Allow;
+                    }
+                    if icmp6_type == 128 && self.stealth_mode {
+                        self.stealth_probes_dropped =
+                            self.stealth_probes_dropped.saturating_add(1);
+                        self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                        return FirewallVerdict::Drop;
+                    }
+                }
+                if self.inbound_policy == FirewallInboundPolicy::AllowAll {
+                    self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                    FirewallVerdict::Allow
+                } else {
+                    if self.stealth_mode {
+                        self.stealth_probes_dropped =
+                            self.stealth_probes_dropped.saturating_add(1);
+                    }
+                    self.rx_dropped_packets = self.rx_dropped_packets.saturating_add(1);
+                    FirewallVerdict::Drop
+                }
+            }
+            _ => {
+                self.rx_allowed_packets = self.rx_allowed_packets.saturating_add(1);
+                FirewallVerdict::Allow
+            }
+        }
+    }
+}
+
 /// User-Space `netd` 系統服務監督器與高階網路 RPC 代理
 pub struct NetServiceSupervisor {
     proc: Option<ServiceProcessInstance>,
@@ -345,6 +874,7 @@ pub struct NetServiceSupervisor {
     dns_override: Option<[u8; 4]>,
     live_initial_probed: bool,
     pub vpn_wg: crate::vpn_wg::VpnWgSubsystem,
+    pub firewall: L3L4StatefulFirewall,
 }
 
 impl Default for NetServiceSupervisor {
@@ -389,6 +919,7 @@ impl NetServiceSupervisor {
             dns_override: None,
             live_initial_probed: false,
             vpn_wg: crate::vpn_wg::VpnWgSubsystem::new(),
+            firewall: L3L4StatefulFirewall::new(),
         }
     }
 
@@ -808,6 +1339,12 @@ impl NetServiceSupervisor {
                 ) {
                     hdr.status = NET_RPC_ERR_PERM_DENIED;
                     NET_RPC_ERR_PERM_DENIED
+                } else if matches!(
+                    self.firewall.on_outbound_ethernet_frame(&frame_buf[..flen]),
+                    FirewallVerdict::Drop
+                ) {
+                    hdr.status = NET_RPC_ERR_PERM_DENIED;
+                    NET_RPC_ERR_PERM_DENIED
                 } else {
                     match backend.tx_frame(&frame_buf[..flen]) {
                         Ok(()) => {
@@ -841,7 +1378,29 @@ impl NetServiceSupervisor {
                 hdr.has_more = false;
                 NET_RPC_OK
             }
-            NetNicOp::RxPollFrame => match backend.rx_poll_frame(&mut frame_buf) {
+            NetNicOp::RxPollFrame => {
+                let mut filtered_rx = Err(NET_RPC_ERR_TX_FAILED);
+                for _ in 0..8 {
+                    match backend.rx_poll_frame(&mut frame_buf) {
+                        Ok(Some(n)) => {
+                            if n <= USER_NET_NIC_MAX_FRAME
+                                && matches!(
+                                    self.firewall.inspect_inbound_ethernet_frame(&frame_buf[..n]),
+                                    FirewallVerdict::Drop
+                                )
+                            {
+                                continue;
+                            }
+                            filtered_rx = Ok(Some(n));
+                            break;
+                        }
+                        other => {
+                            filtered_rx = other;
+                            break;
+                        }
+                    }
+                }
+                match filtered_rx {
                 Ok(Some(n)) => {
                     let write_ok = n <= USER_NET_NIC_MAX_FRAME
                         && write_shm_bytes::<H>(
@@ -887,7 +1446,8 @@ impl NetServiceSupervisor {
                     hdr.frame_len = 0;
                     code
                 }
-            },
+                }
+            }
         };
 
         let _ = hdr.write_to_shm(&mut hdr_buf);
@@ -4812,5 +5372,86 @@ mod tests {
 
         sup.shutdown_and_free_all::<MockHal, _>(&mut alloc);
         assert_eq!(alloc.live_frames(), 0);
+    }
+
+    #[test]
+    fn verify_x11a_l3_l4_stateful_firewall_conntrack_stealth_and_port_rules() {
+        fn build_ipv4_tcp_frame(
+            src_ip: [u8; 4],
+            dst_ip: [u8; 4],
+            src_port: u16,
+            dst_port: u16,
+            tcp_flags: u8,
+        ) -> [u8; 54] {
+            let mut f = [0u8; 54];
+            f[12] = 0x08;
+            f[13] = 0x00;
+            f[14] = 0x45;
+            f[16..18].copy_from_slice(&40u16.to_be_bytes());
+            f[22] = 64;
+            f[23] = 6;
+            f[26..30].copy_from_slice(&src_ip);
+            f[30..34].copy_from_slice(&dst_ip);
+            f[34..36].copy_from_slice(&src_port.to_be_bytes());
+            f[36..38].copy_from_slice(&dst_port.to_be_bytes());
+            f[46] = 0x50;
+            f[47] = tcp_flags;
+            f
+        }
+
+        fn build_ipv4_icmp_frame(
+            src_ip: [u8; 4],
+            dst_ip: [u8; 4],
+            icmp_type: u8,
+            icmp_id: u16,
+        ) -> [u8; 42] {
+            let mut f = [0u8; 42];
+            f[12] = 0x08;
+            f[13] = 0x00;
+            f[14] = 0x45;
+            f[16..18].copy_from_slice(&28u16.to_be_bytes());
+            f[22] = 64;
+            f[23] = 1;
+            f[26..30].copy_from_slice(&src_ip);
+            f[30..34].copy_from_slice(&dst_ip);
+            f[34] = icmp_type;
+            f[38..40].copy_from_slice(&icmp_id.to_be_bytes());
+            f
+        }
+
+        let mut fw = L3L4StatefulFirewall::new();
+        let local_ip = [10, 0, 2, 15];
+        let peer_ip = [93, 184, 216, 34];
+
+        let syn_22 = build_ipv4_tcp_frame(peer_ip, local_ip, 51234, 22, 0x02);
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&syn_22), FirewallVerdict::Drop);
+        assert_eq!(fw.rx_dropped_packets, 1);
+        assert_eq!(fw.stealth_probes_dropped, 1);
+
+        fw.toggle_port_rule(0);
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&syn_22), FirewallVerdict::Allow);
+        assert_eq!(fw.rule_hits, 2);
+
+        fw.inbound_policy = FirewallInboundPolicy::StrictBlockAllInbound;
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&syn_22), FirewallVerdict::Drop);
+
+        let out_syn = build_ipv4_tcp_frame(local_ip, peer_ip, 49152, 443, 0x02);
+        assert_eq!(fw.on_outbound_ethernet_frame(&out_syn), FirewallVerdict::Allow);
+        assert_eq!(fw.active_flow_count(), 1);
+        let in_syn_ack = build_ipv4_tcp_frame(peer_ip, local_ip, 443, 49152, 0x12);
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&in_syn_ack), FirewallVerdict::Allow);
+        assert_eq!(fw.stateful_hits, 1);
+
+        fw.inbound_policy = FirewallInboundPolicy::AllowEstablished;
+        let ext_ping = build_ipv4_icmp_frame(peer_ip, local_ip, 8, 0x1234);
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&ext_ping), FirewallVerdict::Drop);
+
+        let out_ping = build_ipv4_icmp_frame(local_ip, peer_ip, 8, 0xBEEF);
+        assert_eq!(fw.on_outbound_ethernet_frame(&out_ping), FirewallVerdict::Allow);
+        let in_pong = build_ipv4_icmp_frame(peer_ip, local_ip, 0, 0xBEEF);
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&in_pong), FirewallVerdict::Allow);
+
+        fw.stealth_mode = false;
+        assert_eq!(fw.inspect_inbound_ethernet_frame(&ext_ping), FirewallVerdict::Allow);
     }
 }

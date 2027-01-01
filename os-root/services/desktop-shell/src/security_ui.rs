@@ -427,12 +427,36 @@ impl DaemonCardTelemetry {
     }
 }
 
+/// 與 `kernel/core/src/cspace.rs::PrivacyPermMask` 對齊之 8 項系統私隱服務位元常數
+pub const PRIV_PERM_LOCATION: u16 = 1 << 0;
+pub const PRIV_PERM_CAMERA: u16 = 1 << 1;
+pub const PRIV_PERM_MICROPHONE: u16 = 1 << 2;
+pub const PRIV_PERM_SCREEN_CAPTURE: u16 = 1 << 3;
+pub const PRIV_PERM_BLUETOOTH: u16 = 1 << 4;
+pub const PRIV_PERM_ACCESSIBILITY: u16 = 1 << 5;
+pub const PRIV_PERM_LOCAL_NETWORK: u16 = 1 << 6;
+pub const PRIV_PERM_FILES_FOLDERS: u16 = 1 << 7;
+pub const PRIV_PERM_DEFAULT_MASK: u16 =
+    PRIV_PERM_BLUETOOTH | PRIV_PERM_LOCAL_NETWORK | PRIV_PERM_FILES_FOLDERS;
+
+pub const PRIVACY_MATRIX_BITS: [u16; 8] = [
+    PRIV_PERM_LOCATION,
+    PRIV_PERM_CAMERA,
+    PRIV_PERM_MICROPHONE,
+    PRIV_PERM_FILES_FOLDERS,
+    PRIV_PERM_SCREEN_CAPTURE,
+    PRIV_PERM_BLUETOOTH,
+    PRIV_PERM_ACCESSIBILITY,
+    PRIV_PERM_LOCAL_NETWORK,
+];
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SandboxAppPermEntry {
     pub window_id: u32,
     pub pid: u32,
     pub has_net_cap: bool,
     pub has_home_vfs_cap: bool,
+    pub privacy_mask: u16,
     pub label: UiLabel<56>,
 }
 
@@ -445,8 +469,14 @@ impl SandboxAppPermEntry {
             pid,
             has_net_cap,
             has_home_vfs_cap,
+            privacy_mask: 0,
             label,
         }
+    }
+
+    pub const fn with_privacy_mask(mut self, mask: u16) -> Self {
+        self.privacy_mask = mask;
+        self
     }
 }
 
@@ -507,6 +537,18 @@ pub enum ShellSecurityAction {
         window_id: u32,
         grant: bool,
     },
+    SetGlobalPrivacyPerm {
+        perm_bit: u16,
+        grant: bool,
+    },
+    ToggleSandboxPrivacyCap {
+        window_id: u32,
+        perm_bits: u16,
+        grant: bool,
+    },
+    SetInstallGatekeeperMode(u8),
+    SetUsbLockdownOnSleep(bool),
+    SetDiagnosticTelemetry(bool),
     QuickLaunchSandboxDemo {
         net_pulse: bool,
     },
@@ -643,6 +685,13 @@ pub struct SecurityAndIdentityUi {
     personal_vault_unlocked: bool,
     sandbox_perms: Vec<SandboxAppPermEntry>,
     privacy_perm_page: usize,
+    global_privacy_mask: u16,
+    cspace_privacy_slots: u16,
+    install_gatekeeper_mode: u8,
+    usb_lockdown_when_locked: bool,
+    share_crash_diagnostics: bool,
+    privacy_cspace_sub_zh: UiLabel<96>,
+    privacy_cspace_sub_en: UiLabel<96>,
     privacy_feedback: UiLabel<80>,
     dev_feedback: UiLabel<80>,
 
@@ -720,6 +769,21 @@ impl SecurityAndIdentityUi {
             personal_vault_unlocked: true,
             sandbox_perms: Vec::new(),
             privacy_perm_page: 0,
+            global_privacy_mask: PRIV_PERM_DEFAULT_MASK,
+            cspace_privacy_slots: 1,
+            install_gatekeeper_mode: 0,
+            usb_lockdown_when_locked: true,
+            share_crash_diagnostics: false,
+            privacy_cspace_sub_zh: {
+                let mut l = UiLabel::empty();
+                l.set_str("已授權 3/8 項系統私隱服務 · 核心 CSpace 控制碼硬體級強制隔離中");
+                l
+            },
+            privacy_cspace_sub_en: {
+                let mut l = UiLabel::empty();
+                l.set_str("3/8 system privacy services enabled · Kernel CSpace gate active");
+                l
+            },
             privacy_feedback: UiLabel::empty(),
             dev_feedback: UiLabel::empty(),
             pending_actions: [None; MAX_PENDING_ACTIONS],
@@ -1008,6 +1072,46 @@ impl SecurityAndIdentityUi {
     pub fn set_security_feedback(&mut self, msg: &str) {
         self.privacy_feedback.set_str(msg);
         self.dev_feedback.set_str(msg);
+    }
+
+    pub const fn global_privacy_mask(&self) -> u16 {
+        self.global_privacy_mask
+    }
+
+    pub const fn install_gatekeeper_mode(&self) -> u8 {
+        self.install_gatekeeper_mode
+    }
+
+    pub const fn usb_lockdown_when_locked(&self) -> bool {
+        self.usb_lockdown_when_locked
+    }
+
+    pub const fn share_crash_diagnostics(&self) -> bool {
+        self.share_crash_diagnostics
+    }
+
+    pub fn sync_privacy_cspace_state(&mut self, mask: u16, active_cspace_slots: u16) {
+        self.global_privacy_mask = mask & 0x00FF;
+        self.cspace_privacy_slots = active_cspace_slots;
+        self.rebuild_privacy_cspace_banner();
+    }
+
+    fn rebuild_privacy_cspace_banner(&mut self) {
+        let granted = (self.global_privacy_mask & 0x00FF).count_ones();
+        self.privacy_cspace_sub_zh.clear();
+        self.privacy_cspace_sub_en.clear();
+        let _ = write!(
+            self.privacy_cspace_sub_zh,
+            "已授權 {}/8 項系統私隱能力 · CSpace 槽位 #{} · 預設拒絕越權呼叫",
+            granted,
+            self.cspace_privacy_slots.max(1)
+        );
+        let _ = write!(
+            self.privacy_cspace_sub_en,
+            "{}/8 privacy gates open · CSpace slots={} · Default-Deny TCC active",
+            granted,
+            self.cspace_privacy_slots.max(1)
+        );
     }
 
     pub fn sync_accounts_snapshot(
@@ -2300,33 +2404,67 @@ impl SecurityAndIdentityUi {
     }
 
     // =========================================================================
-    // 3. 「系統設定 -> 隱私與權限」分頁（個別程式網絡連線與個人資料夾權限）
+    // 3. 「系統設定 -> 私隱與保安」分頁（macOS TCC 分項授權矩陣 + CSpace 沙盒控制碼 + Gatekeeper）
     // =========================================================================
 
-    pub fn settings_privacy_app_net_rect(cx: u32, cw: u32, win_y: u32, row: usize) -> Rect {
-        let right = cx + cw;
+    pub fn settings_privacy_matrix_cell_rect(cx: u32, cw: u32, win_y: u32, idx: usize) -> Rect {
+        if idx >= 8 {
+            return Rect::EMPTY;
+        }
+        let gap_x = 8u32;
+        let col_w = cw.saturating_sub(gap_x) / 2;
+        let col = (idx % 2) as u32;
+        let row = (idx / 2) as u32;
         Rect::new(
-            right.saturating_sub(176),
-            win_y + 150 + (row as u32) * 36,
-            82,
-            24,
+            cx + col * (col_w + gap_x),
+            win_y + 160 + row * 40,
+            col_w,
+            34,
         )
+    }
+
+    pub fn settings_privacy_app_cap_rect(
+        cx: u32,
+        cw: u32,
+        win_y: u32,
+        row: usize,
+        cap_col: usize,
+    ) -> Rect {
+        if cap_col >= 4 {
+            return Rect::EMPTY;
+        }
+        let right = cx + cw;
+        let btn_w = 52u32;
+        let gap = 4u32;
+        let total_right = 4 * btn_w + 3 * gap + 6;
+        let bx = right
+            .saturating_sub(total_right)
+            .saturating_add((cap_col as u32) * (btn_w + gap));
+        Rect::new(bx, win_y + 349 + (row as u32) * 38, btn_w, 24)
+    }
+
+    pub fn settings_privacy_app_net_rect(cx: u32, cw: u32, win_y: u32, row: usize) -> Rect {
+        Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 0)
     }
 
     pub fn settings_privacy_app_vfs_rect(cx: u32, cw: u32, win_y: u32, row: usize) -> Rect {
-        let right = cx + cw;
-        Rect::new(
-            right.saturating_sub(88),
-            win_y + 150 + (row as u32) * 36,
-            84,
-            24,
-        )
+        Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 1)
     }
 
-    pub fn settings_privacy_launch_btn_rect(cx: u32, cw: u32, win_y: u32, idx: usize) -> Rect {
-        let gap = 10u32;
+    pub fn settings_privacy_page_btn_rect(cx: u32, cw: u32, win_y: u32) -> Rect {
+        Rect::new(cx + cw.saturating_sub(68), win_y + 322, 68, 20)
+    }
+
+    pub fn settings_privacy_gatekeeper_rect(cx: u32, cw: u32, win_y: u32, idx: usize) -> Rect {
+        let gap = 8u32;
         let bw = cw.saturating_sub(gap) / 2;
-        Rect::new(cx + (idx as u32) * (bw + gap), win_y + 272, bw, 28)
+        Rect::new(cx + (idx as u32) * (bw + gap), win_y + 448, bw, 30)
+    }
+
+    pub fn settings_privacy_sec_toggle_rect(cx: u32, cw: u32, win_y: u32, idx: usize) -> Rect {
+        let gap = 8u32;
+        let bw = cw.saturating_sub(gap) / 2;
+        Rect::new(cx + (idx as u32) * (bw + gap), win_y + 486, bw, 32)
     }
 
     pub fn handle_settings_privacy_click(
@@ -2337,29 +2475,106 @@ impl SecurityAndIdentityUi {
         x: i32,
         y: i32,
     ) -> bool {
-        let start = self.privacy_perm_page * PRIVACY_APPS_PER_PAGE;
-        let vis = self
-            .sandbox_perms
-            .len()
-            .saturating_sub(start)
-            .min(PRIVACY_APPS_PER_PAGE);
+        self.handle_settings_privacy_click_scrolled(cx, cw, win_y, 0, x, y)
+    }
+
+    pub fn handle_settings_privacy_click_scrolled(
+        &mut self,
+        cx: u32,
+        cw: u32,
+        win_y: u32,
+        scroll_y: u32,
+        x: i32,
+        y_screen: i32,
+    ) -> bool {
+        let y = y_screen + (scroll_y as i32);
+
+        for (idx, &bit) in PRIVACY_MATRIX_BITS.iter().enumerate() {
+            if Self::settings_privacy_matrix_cell_rect(cx, cw, win_y, idx).contains_point(x, y) {
+                let next_grant = (self.global_privacy_mask & bit) == 0;
+                if next_grant {
+                    self.global_privacy_mask |= bit;
+                } else {
+                    self.global_privacy_mask &= !bit;
+                }
+                self.rebuild_privacy_cspace_banner();
+                self.push_action(ShellSecurityAction::SetGlobalPrivacyPerm {
+                    perm_bit: bit,
+                    grant: next_grant,
+                });
+                return true;
+            }
+        }
+
+        let per_page = 2usize;
+        if self.sandbox_perms.len() > per_page
+            && Self::settings_privacy_page_btn_rect(cx, cw, win_y).contains_point(x, y)
+        {
+            let pages = (self.sandbox_perms.len() + per_page - 1) / per_page;
+            self.privacy_perm_page = (self.privacy_perm_page + 1) % pages.max(1);
+            return true;
+        }
+        let start = (self.privacy_perm_page * per_page).min(self.sandbox_perms.len());
+        let vis = self.sandbox_perms.len().saturating_sub(start).min(per_page);
         for row in 0..vis {
             let entry = self.sandbox_perms[start + row];
-            if Self::settings_privacy_app_net_rect(cx, cw, win_y, row).contains_point(x, y) {
+            if Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 0).contains_point(x, y) {
                 self.push_action(ShellSecurityAction::ToggleSandboxNetCap {
                     window_id: entry.window_id,
                     grant: !entry.has_net_cap,
                 });
                 return true;
             }
-            if Self::settings_privacy_app_vfs_rect(cx, cw, win_y, row).contains_point(x, y) {
+            if Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 1).contains_point(x, y) {
                 self.push_action(ShellSecurityAction::ToggleSandboxHomeCap {
                     window_id: entry.window_id,
                     grant: !entry.has_home_vfs_cap,
                 });
                 return true;
             }
+            if Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 2).contains_point(x, y) {
+                let av_bits = PRIV_PERM_CAMERA | PRIV_PERM_MICROPHONE;
+                let has_av = (entry.privacy_mask & av_bits) != 0;
+                self.push_action(ShellSecurityAction::ToggleSandboxPrivacyCap {
+                    window_id: entry.window_id,
+                    perm_bits: av_bits,
+                    grant: !has_av,
+                });
+                return true;
+            }
+            if Self::settings_privacy_app_cap_rect(cx, cw, win_y, row, 3).contains_point(x, y) {
+                let has_scr = (entry.privacy_mask & PRIV_PERM_SCREEN_CAPTURE) != 0;
+                self.push_action(ShellSecurityAction::ToggleSandboxPrivacyCap {
+                    window_id: entry.window_id,
+                    perm_bits: PRIV_PERM_SCREEN_CAPTURE,
+                    grant: !has_scr,
+                });
+                return true;
+            }
         }
+
+        for gi in 0..2usize {
+            if Self::settings_privacy_gatekeeper_rect(cx, cw, win_y, gi).contains_point(x, y) {
+                self.install_gatekeeper_mode = gi as u8;
+                self.push_action(ShellSecurityAction::SetInstallGatekeeperMode(gi as u8));
+                return true;
+            }
+        }
+        if Self::settings_privacy_sec_toggle_rect(cx, cw, win_y, 0).contains_point(x, y) {
+            self.usb_lockdown_when_locked = !self.usb_lockdown_when_locked;
+            self.push_action(ShellSecurityAction::SetUsbLockdownOnSleep(
+                self.usb_lockdown_when_locked,
+            ));
+            return true;
+        }
+        if Self::settings_privacy_sec_toggle_rect(cx, cw, win_y, 1).contains_point(x, y) {
+            self.share_crash_diagnostics = !self.share_crash_diagnostics;
+            self.push_action(ShellSecurityAction::SetDiagnosticTelemetry(
+                self.share_crash_diagnostics,
+            ));
+            return true;
+        }
+
         false
     }
 
@@ -2372,176 +2587,508 @@ impl SecurityAndIdentityUi {
         cw: u32,
         body_a: u8,
     ) {
+        self.render_settings_privacy_pane_scrolled(scene, loc, win_rect, 0, cx, cw, body_a);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_settings_privacy_pane_scrolled<'a>(
+        &'a self,
+        scene: &mut SceneBuilder<'a>,
+        loc: LocaleId,
+        win_rect: Rect,
+        scroll_y: u32,
+        cx: u32,
+        cw: u32,
+        body_a: u8,
+    ) {
         let is_zh = matches!(loc, LocaleId::ZhHk | LocaleId::ZhCn);
+        let is_hk = matches!(loc, LocaleId::ZhHk);
         let lh = line_height_for_scale(1);
+        let pane_top = win_rect.y + 76;
+        let pane_bot = win_rect.bottom().saturating_sub(6);
 
-        let info_card = Rect::new(cx, win_rect.y + 82, cw, 56);
-        scene.rounded_rect(
-            info_card,
-            10,
-            RgbaColor::rgba(0x1B, 0x16, 0x34, body_a.min(220)),
-        );
-        scene.rounded_border(
-            info_card,
-            10,
-            1,
-            RgbaColor::rgba(0x10, 0xB9, 0x81, body_a.min(140)),
-        );
-        draw_protection_badge(
-            scene,
-            Rect::new(info_card.x + 12, info_card.y + 15, 26, 26),
-            true,
-            false,
-            body_a,
-        );
-        let tx = info_card.x + 48;
-        let tw = info_card.w.saturating_sub(58);
-        scene.text_rgba(
-            tx,
-            info_card.y + 9,
-            1,
-            fit_str_to_width(
-                if is_zh {
-                    "應用程式防火牆已啟用（預設封鎖未授權存取）"
-                } else {
-                    "App Firewall Active (Default-Deny Protection)"
-                },
-                tw,
-            ),
-            RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-        );
-        scene.text_rgba(
-            tx,
-            info_card.y + 30,
-            1,
-            fit_str_to_width(
-                if is_zh {
-                    "你可於下方個別開放程式的網絡連線與個人資料夾權限"
-                } else {
-                    "Allow or block network & folder access per running app"
-                },
-                tw,
-            ),
-            RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
-        );
+        let shift_rect = |rc: Rect| -> Rect {
+            if rc.is_empty() {
+                return Rect::EMPTY;
+            }
+            let ny = (rc.y as i32) - (scroll_y as i32);
+            let nb = ny + (rc.h as i32);
+            if nb <= (pane_top as i32) || ny >= (pane_bot as i32) || ny < 0 {
+                return Rect::EMPTY;
+            }
+            Rect::new(rc.x, ny as u32, rc.w, rc.h)
+        };
 
-        let start = self.privacy_perm_page * PRIVACY_APPS_PER_PAGE;
-        let vis = self
-            .sandbox_perms
-            .len()
-            .saturating_sub(start)
-            .min(PRIVACY_APPS_PER_PAGE);
-
-        if vis == 0 {
-            let empty_box = Rect::new(cx, win_rect.y + 148, cw, 112);
+        let info_card = shift_rect(Rect::new(cx, win_rect.y + 82, cw, 50));
+        if !info_card.is_empty() {
             scene.rounded_rect(
-                empty_box,
+                info_card,
                 10,
-                RgbaColor::rgba(0x16, 0x12, 0x2A, body_a.min(195)),
+                RgbaColor::rgba(0x1B, 0x16, 0x34, body_a.min(220)),
             );
-            draw_centered_text(
-                scene,
-                Rect::new(
-                    empty_box.x + 12,
-                    empty_box.y + 26,
-                    empty_box.w.saturating_sub(24),
-                    22,
-                ),
+            scene.rounded_border(
+                info_card,
+                10,
                 1,
-                if is_zh {
-                    "目前沒有執行中的外部應用程式"
-                } else {
-                    "No external apps currently running"
-                },
+                RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a.min(155)),
+            );
+            draw_protection_badge(
+                scene,
+                Rect::new(info_card.x + 12, info_card.y + 12, 26, 26),
+                true,
+                false,
+                body_a,
+            );
+            let tx = info_card.x + 48;
+            let tw = info_card.w.saturating_sub(58);
+            scene.text_rgba(
+                tx,
+                info_card.y + 7,
+                1,
+                fit_str_to_width(
+                    if is_hk {
+                        "微核心 CSpace 私隱與保安閘門（預設拒絕未授權存取）"
+                    } else if is_zh {
+                        "微内核 CSpace 隐私与安全闸门（默认拒绝未授权访问）"
+                    } else {
+                        "Microkernel CSpace Privacy & Security Gate (Default-Deny)"
+                    },
+                    tw,
+                ),
                 RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
             );
-            draw_centered_text(
-                scene,
-                Rect::new(
-                    empty_box.x + 12,
-                    empty_box.y + 54,
-                    empty_box.w.saturating_sub(24),
-                    20,
-                ),
+            scene.text_rgba(
+                tx,
+                info_card.y + 27,
                 1,
-                if is_zh {
-                    "當有外部應用程式執行時，可在此個別開關其網絡與資料夾權限"
-                } else {
-                    "Running external apps will appear here for permission control"
-                },
+                fit_str_to_width(
+                    if is_zh {
+                        self.privacy_cspace_sub_zh.as_str()
+                    } else {
+                        self.privacy_cspace_sub_en.as_str()
+                    },
+                    tw,
+                ),
                 RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
             );
-        } else {
-            for row in 0..vis {
-                let entry = &self.sandbox_perms[start + row];
-                let ry = win_rect.y + 146 + (row as u32) * 36;
-                let rr = Rect::new(cx, ry, cw, 32);
-                scene.rounded_rect(rr, 8, RgbaColor::rgba(0x18, 0x14, 0x2E, body_a.min(205)));
+        }
 
-                let nb = Self::settings_privacy_app_net_rect(cx, cw, win_rect.y, row);
-                let vb = Self::settings_privacy_app_vfs_rect(cx, cw, win_rect.y, row);
-                scene.text_rgba(
-                    rr.x + 10,
-                    rr.y + 32u32.saturating_sub(lh) / 2,
-                    1,
-                    fit_str_to_width(entry.label.as_str(), nb.x.saturating_sub(rr.x + 16)),
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-                );
-
-                scene.rounded_rect(
-                    nb,
-                    6,
-                    if entry.has_net_cap {
-                        RgbaColor::rgba(0x10, 0xB9, 0x81, body_a.min(225))
+        let m_hdr = shift_rect(Rect::new(cx, win_rect.y + 138, cw, 18));
+        if !m_hdr.is_empty() {
+            scene.text_rgba(
+                m_hdr.x,
+                m_hdr.y,
+                1,
+                fit_str_to_width(
+                    if is_hk {
+                        "私隱權限矩陣（點擊切換核心 CSpace 全域能力上限）："
+                    } else if is_zh {
+                        "隐私权限矩阵（点击切换内核 CSpace 全局能力上限）："
                     } else {
-                        RgbaColor::rgba(0x36, 0x2A, 0x4C, body_a.min(210))
+                        "Privacy Permissions Matrix (Kernel CSpace Capability Ceiling):"
                     },
-                );
+                    cw,
+                ),
+                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
+            );
+        }
+
+        let matrix_labels: [&str; 8] = match loc {
+            LocaleId::ZhHk => [
+                "定位服務",
+                "相機",
+                "咪高風",
+                "檔案與資料夾",
+                "螢幕錄影",
+                "藍牙周邊",
+                "輔助使用控制",
+                "本機區域網絡",
+            ],
+            LocaleId::ZhCn => [
+                "定位服务",
+                "相机",
+                "麦克风",
+                "文件与文件夹",
+                "屏幕录制",
+                "蓝牙外设",
+                "辅助功能控制",
+                "本地局域网络",
+            ],
+            LocaleId::JaJp => [
+                "位置情報サービス",
+                "カメラ",
+                "マイク",
+                "ファイルとフォルダ",
+                "画面収録",
+                "Bluetooth",
+                "アクセシビリティ",
+                "ローカルネットワーク",
+            ],
+            LocaleId::KoKr => [
+                "위치 서비스",
+                "카메라",
+                "마이크",
+                "파일 및 폴더",
+                "화면 기록",
+                "Bluetooth",
+                "손쉬운 사용 제어",
+                "로컬 네트워크",
+            ],
+            LocaleId::EnUs => [
+                "Location Services",
+                "Camera",
+                "Microphone",
+                "Files & Folders",
+                "Screen Recording",
+                "Bluetooth",
+                "Accessibility",
+                "Local Network",
+            ],
+        };
+
+        let badge_on = match loc {
+            LocaleId::ZhHk | LocaleId::ZhCn => "允許",
+            LocaleId::JaJp => "許可",
+            LocaleId::KoKr => "허용",
+            LocaleId::EnUs => "Allow",
+        };
+        let badge_off = match loc {
+            LocaleId::ZhHk => "封鎖",
+            LocaleId::ZhCn => "禁止",
+            LocaleId::JaJp => "拒否",
+            LocaleId::KoKr => "차단",
+            LocaleId::EnUs => "Deny",
+        };
+
+        for (idx, &bit) in PRIVACY_MATRIX_BITS.iter().enumerate() {
+            let cr = shift_rect(Self::settings_privacy_matrix_cell_rect(
+                cx, cw, win_rect.y, idx,
+            ));
+            if cr.is_empty() {
+                continue;
+            }
+            let granted = (self.global_privacy_mask & bit) != 0;
+            scene.rounded_rect(
+                cr,
+                8,
+                if granted {
+                    RgbaColor::rgba(0x1D, 0x28, 0x3A, body_a.min(220))
+                } else {
+                    RgbaColor::rgba(0x17, 0x13, 0x2C, body_a.min(205))
+                },
+            );
+            scene.rounded_border(
+                cr,
+                8,
+                1,
+                if granted {
+                    RgbaColor::rgba(0x10, 0xB9, 0x81, body_a.min(185))
+                } else {
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a.min(72))
+                },
+            );
+
+            let pill = Rect::new(cr.right().saturating_sub(54), cr.y + 5, 46, 24);
+            scene.rounded_rect(
+                pill,
+                6,
+                if granted {
+                    RgbaColor::rgba(0x10, 0xB9, 0x81, body_a.min(230))
+                } else {
+                    RgbaColor::rgba(0x36, 0x2A, 0x4C, body_a.min(210))
+                },
+            );
+            draw_centered_text(
+                scene,
+                pill,
+                1,
+                if granted { badge_on } else { badge_off },
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+            );
+
+            let max_lw = pill.x.saturating_sub(cr.x + 14);
+            scene.text_rgba(
+                cr.x + 10,
+                cr.y + cr.h.saturating_sub(lh) / 2,
+                1,
+                fit_str_to_width(matrix_labels[idx], max_lw),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+            );
+        }
+
+        let app_hdr = shift_rect(Rect::new(cx, win_rect.y + 324, cw, 18));
+        if !app_hdr.is_empty() {
+            scene.text_rgba(
+                app_hdr.x,
+                app_hdr.y,
+                1,
+                fit_str_to_width(
+                    if is_hk {
+                        "執行中應用程式個別授權（網絡 / 檔案 / 影音 / 螢幕）："
+                    } else if is_zh {
+                        "运行中应用程序个别授权（网络 / 文件 / 影音 / 屏幕）："
+                    } else {
+                        "Per-App CSpace Capabilities (Net / Files / Cam-Mic / Screen):"
+                    },
+                    cw.saturating_sub(74),
+                ),
+                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
+            );
+        }
+
+        let per_page = 2usize;
+        if self.sandbox_perms.len() > per_page {
+            let pb = shift_rect(Self::settings_privacy_page_btn_rect(cx, cw, win_rect.y));
+            if !pb.is_empty() {
+                scene.rounded_rect(pb, 6, RgbaColor::rgba(0x26, 0x1F, 0x46, body_a.min(205)));
                 draw_centered_text(
                     scene,
-                    nb,
+                    pb,
                     1,
-                    match (is_zh, entry.has_net_cap) {
-                        (true, true) => "網絡: 開",
-                        (true, false) => "網絡: 關",
-                        (false, true) => "Net: ON",
-                        (false, false) => "Net: OFF",
-                    },
-                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
-                );
-
-                scene.rounded_rect(
-                    vb,
-                    6,
-                    if entry.has_home_vfs_cap {
-                        RgbaColor::rgba(0x0E, 0xA5, 0xE9, body_a.min(225))
-                    } else {
-                        RgbaColor::rgba(0x36, 0x2A, 0x4C, body_a.min(210))
-                    },
-                );
-                draw_centered_text(
-                    scene,
-                    vb,
-                    1,
-                    match (is_zh, entry.has_home_vfs_cap) {
-                        (true, true) => "檔案: 開",
-                        (true, false) => "檔案: 關",
-                        (false, true) => "Files: ON",
-                        (false, false) => "Files: OFF",
-                    },
+                    if is_zh { "下一頁 >" } else { "Next >" },
                     RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
                 );
             }
         }
 
-        if !self.privacy_feedback.is_empty() && win_rect.y + 292 < win_rect.bottom() {
+        let start = (self.privacy_perm_page * per_page).min(self.sandbox_perms.len());
+        let vis = self.sandbox_perms.len().saturating_sub(start).min(per_page);
+        if vis == 0 {
+            let empty_box = shift_rect(Rect::new(cx, win_rect.y + 346, cw, 72));
+            if !empty_box.is_empty() {
+                scene.rounded_rect(
+                    empty_box,
+                    10,
+                    RgbaColor::rgba(0x16, 0x12, 0x2A, body_a.min(195)),
+                );
+                draw_centered_text(
+                    scene,
+                    Rect::new(
+                        empty_box.x + 12,
+                        empty_box.y + 14,
+                        empty_box.w.saturating_sub(24),
+                        20,
+                    ),
+                    1,
+                    if is_zh {
+                        "目前沒有執行中的外部沙盒應用程式"
+                    } else {
+                        "No external sandboxed apps currently running"
+                    },
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                );
+                draw_centered_text(
+                    scene,
+                    Rect::new(
+                        empty_box.x + 12,
+                        empty_box.y + 39,
+                        empty_box.w.saturating_sub(24),
+                        18,
+                    ),
+                    1,
+                    if is_hk {
+                        "啟動外部 .lba / Linux 沙盒應用後，可在此即時授予或撤銷其 CSpace 控制碼"
+                    } else if is_zh {
+                        "启动外部 .lba / Linux 沙盒应用后，可在此即时授予或撤销其 CSpace 句柄"
+                    } else {
+                        "Launch an external sandbox app to grant or revoke per-process CSpace caps"
+                    },
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a),
+                );
+            }
+        } else {
+            let cap_short: [[&str; 2]; 4] = if is_zh {
+                [
+                    ["網絡:關", "網絡:開"],
+                    ["檔案:關", "檔案:開"],
+                    ["影音:關", "影音:開"],
+                    ["螢幕:關", "螢幕:開"],
+                ]
+            } else {
+                [
+                    ["Net:OFF", "Net:ON"],
+                    ["File:OFF", "File:ON"],
+                    ["A/V:OFF", "A/V:ON"],
+                    ["Scr:OFF", "Scr:ON"],
+                ]
+            };
+            for row in 0..vis {
+                let entry = &self.sandbox_perms[start + row];
+                let rr = shift_rect(Rect::new(
+                    cx,
+                    win_rect.y + 344 + (row as u32) * 38,
+                    cw,
+                    34,
+                ));
+                if rr.is_empty() {
+                    continue;
+                }
+                scene.rounded_rect(rr, 8, RgbaColor::rgba(0x18, 0x14, 0x2E, body_a.min(205)));
+                let first_btn = shift_rect(Self::settings_privacy_app_cap_rect(
+                    cx, cw, win_rect.y, row, 0,
+                ));
+                let name_max = first_btn.x.saturating_sub(rr.x + 14);
+                scene.text_rgba(
+                    rr.x + 10,
+                    rr.y + 34u32.saturating_sub(lh) / 2,
+                    1,
+                    fit_str_to_width(entry.label.as_str(), name_max),
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                );
+
+                let states = [
+                    entry.has_net_cap,
+                    entry.has_home_vfs_cap,
+                    (entry.privacy_mask & (PRIV_PERM_CAMERA | PRIV_PERM_MICROPHONE)) != 0,
+                    (entry.privacy_mask & PRIV_PERM_SCREEN_CAPTURE) != 0,
+                ];
+                for col in 0..4usize {
+                    let br = shift_rect(Self::settings_privacy_app_cap_rect(
+                        cx, cw, win_rect.y, row, col,
+                    ));
+                    if br.is_empty() {
+                        continue;
+                    }
+                    let on = states[col];
+                    scene.rounded_rect(
+                        br,
+                        6,
+                        if on {
+                            RgbaColor::rgba(0x10, 0xB9, 0x81, body_a.min(225))
+                        } else {
+                            RgbaColor::rgba(0x36, 0x2A, 0x4C, body_a.min(210))
+                        },
+                    );
+                    draw_centered_text(
+                        scene,
+                        br,
+                        1,
+                        cap_short[col][on as usize],
+                        RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+                    );
+                }
+            }
+        }
+
+        let sec_hdr = shift_rect(Rect::new(cx, win_rect.y + 426, cw, 18));
+        if !sec_hdr.is_empty() {
             scene.text_rgba(
-                cx,
-                win_rect.y + 272,
+                sec_hdr.x,
+                sec_hdr.y,
                 1,
-                fit_str_to_width(self.privacy_feedback.as_str(), cw),
-                RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
+                fit_str_to_width(
+                    if is_hk {
+                        "保安政策：允許執行之應用程式來源與硬件防護"
+                    } else if is_zh {
+                        "安全策略：允许运行的应用程序来源与硬件防护"
+                    } else {
+                        "Security Policy: Allowed App Sources & Hardware Lockdown"
+                    },
+                    cw,
+                ),
+                RgbaColor::from_rgb(LiberatePalette::SOFT_CREAM, body_a),
             );
+        }
+
+        let gk_labels = if is_hk {
+            ["僅限官方簽章套件 (.lbp)", "已簽章及已驗證開發者"]
+        } else if is_zh {
+            ["仅限官方签名套件 (.lbp)", "已签名及已验证开发者"]
+        } else {
+            ["Signed LBP Packages Only", "Signed & Verified Developers"]
+        };
+        for (gi, &glbl) in gk_labels.iter().enumerate() {
+            let gr = shift_rect(Self::settings_privacy_gatekeeper_rect(
+                cx, cw, win_rect.y, gi,
+            ));
+            if gr.is_empty() {
+                continue;
+            }
+            let sel = self.install_gatekeeper_mode == (gi as u8);
+            scene.rounded_rect(
+                gr,
+                7,
+                if sel {
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a.min(235))
+                } else {
+                    RgbaColor::rgba(0x22, 0x1C, 0x3F, body_a.min(205))
+                },
+            );
+            draw_centered_text(
+                scene,
+                gr,
+                1,
+                fit_str_to_width(glbl, gr.w.saturating_sub(12)),
+                if sel {
+                    RgbaColor::from_rgb(LiberatePalette::DEEP_CANVAS, body_a)
+                } else {
+                    RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a)
+                },
+            );
+        }
+
+        let sec_toggles = if is_hk {
+            [
+                ("鎖機時封鎖新外接配件", self.usb_lockdown_when_locked),
+                ("分享崩潰診斷分析記錄", self.share_crash_diagnostics),
+            ]
+        } else if is_zh {
+            [
+                ("锁屏时封锁新外接配件", self.usb_lockdown_when_locked),
+                ("分享崩溃诊断分析记录", self.share_crash_diagnostics),
+            ]
+        } else {
+            [
+                ("Block New Accessories When Locked", self.usb_lockdown_when_locked),
+                ("Share Crash Diagnostics", self.share_crash_diagnostics),
+            ]
+        };
+        for (ti, &(tlbl, ton)) in sec_toggles.iter().enumerate() {
+            let tr = shift_rect(Self::settings_privacy_sec_toggle_rect(
+                cx, cw, win_rect.y, ti,
+            ));
+            if tr.is_empty() {
+                continue;
+            }
+            scene.rounded_rect(
+                tr,
+                8,
+                if ton {
+                    RgbaColor::from_rgb(LiberatePalette::ACCENT_VIOLET, body_a.min(225))
+                } else {
+                    RgbaColor::rgba(0x1B, 0x16, 0x34, body_a.min(205))
+                },
+            );
+            scene.rounded_border(
+                tr,
+                8,
+                1,
+                if ton {
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a.min(200))
+                } else {
+                    RgbaColor::from_rgb(LiberatePalette::SURFACE_MIST, body_a.min(72))
+                },
+            );
+            draw_centered_text(
+                scene,
+                tr,
+                1,
+                fit_str_to_width(tlbl, tr.w.saturating_sub(14)),
+                RgbaColor::from_rgb(LiberatePalette::PURE_WHITE, body_a),
+            );
+        }
+
+        if !self.privacy_feedback.is_empty() {
+            let fr = shift_rect(Rect::new(cx, win_rect.y + 524, cw, 20));
+            if !fr.is_empty() {
+                scene.text_rgba(
+                    fr.x,
+                    fr.y,
+                    1,
+                    fit_str_to_width(self.privacy_feedback.as_str(), cw),
+                    RgbaColor::from_rgb(LiberatePalette::SECONDARY, body_a),
+                );
+            }
         }
     }
 

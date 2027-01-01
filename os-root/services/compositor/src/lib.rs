@@ -1389,6 +1389,7 @@ pub struct SceneBuilder<'a> {
     active_clip: ClipSpan,
     post_fx: DisplayPostFx,
     ui_scale_permille: u16,
+    text_scale_permille: u16,
     cmds: Vec<SceneCmdEntry<'a>>,
     clip_pool: Vec<Rect>,
 }
@@ -1401,6 +1402,7 @@ impl<'a> SceneBuilder<'a> {
             active_clip: ClipSpan::UNCLIPPED,
             post_fx: DisplayPostFx::IDENTITY,
             ui_scale_permille: 1000,
+            text_scale_permille: 1000,
             cmds: Vec::new(),
             clip_pool: Vec::new(),
         }
@@ -1413,6 +1415,7 @@ impl<'a> SceneBuilder<'a> {
             active_clip: ClipSpan::UNCLIPPED,
             post_fx: DisplayPostFx::IDENTITY,
             ui_scale_permille: 1000,
+            text_scale_permille: 1000,
             cmds: Vec::with_capacity(cmd_capacity),
             clip_pool: Vec::new(),
         }
@@ -1422,6 +1425,7 @@ impl<'a> SceneBuilder<'a> {
         self.bg_color = bg_color;
         self.active_clip = ClipSpan::UNCLIPPED;
         self.ui_scale_permille = 1000;
+        self.text_scale_permille = 1000;
         self.cmds.clear();
         self.clip_pool.clear();
     }
@@ -1436,6 +1440,18 @@ impl<'a> SceneBuilder<'a> {
     #[inline]
     pub const fn ui_scale_permille(&self) -> u16 {
         self.ui_scale_permille
+    }
+
+    /// 設定輔助使用「動態文字比例」千分比 (1000 = 100%, 1150 = 115%, 1300 = 130%, 1500 = 150%)
+    /// 僅原生放大 OpenType 文字字級而不壓縮桌面視窗幾何排版空間
+    #[inline]
+    pub fn set_text_scale_permille(&mut self, permille: u16) {
+        self.text_scale_permille = permille.clamp(900, 1600);
+    }
+
+    #[inline]
+    pub const fn text_scale_permille(&self) -> u16 {
+        self.text_scale_permille
     }
 
     #[inline]
@@ -1499,8 +1515,22 @@ impl<'a> SceneBuilder<'a> {
 
     fn scale_cmd(&self, cmd: DrawCmd<'a>) -> DrawCmd<'a> {
         let s = self.ui_scale_permille;
-        if s == 1000 {
+        let ts = self.text_scale_permille;
+        if s == 1000 && ts == 1000 {
             return cmd;
+        }
+        let eff_ts = (((s as u32) * (ts as u32) + 500) / 1000).clamp(900, 3200) as u16;
+        if s == 1000 {
+            return match cmd {
+                DrawCmd::Text { x, y, style, text, fg } => DrawCmd::Text {
+                    x,
+                    y,
+                    style: Self::scale_text_style(style, eff_ts),
+                    text,
+                    fg,
+                },
+                other => other,
+            };
         }
         match cmd {
             DrawCmd::AuroraBackdrop { rect, dim_alpha } => DrawCmd::AuroraBackdrop {
@@ -1581,7 +1611,7 @@ impl<'a> SceneBuilder<'a> {
             DrawCmd::Text { x, y, style, text, fg } => DrawCmd::Text {
                 x: Self::scale_u32(x, s),
                 y: Self::scale_u32(y, s),
-                style: Self::scale_text_style(style, s),
+                style: Self::scale_text_style(style, eff_ts),
                 text,
                 fg,
             },

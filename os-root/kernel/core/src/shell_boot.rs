@@ -343,6 +343,10 @@ pub struct LiveDesktopSession {
     session_signed_out: bool,
     user_profiles_cache: alloc::vec::Vec<([u8; 16], PersistedSystemRecord)>,
     pub session_mgr: crate::session_mgr::SessionManager,
+    privacy_gate_cspace: crate::cspace::CSpace,
+    privacy_gatekeeper_mode: u8,
+    privacy_usb_lockdown: bool,
+    privacy_diag_telemetry: bool,
     parked_desktop_workspaces:
         alloc::vec::Vec<([u8; 16], services_desktop_shell::ParkedDesktopWorkspace)>,
     recovery_wizard:
@@ -1214,6 +1218,18 @@ impl LiveDesktopSession {
             alloc::string::String::from("Offline")
         };
 
+        let fw_snap = self.net_sup.firewall.snapshot();
+        self.shell.sync_firewall_state(
+            fw_snap.enabled,
+            fw_snap.stealth_mode,
+            fw_snap.inbound_policy,
+            fw_snap.port_rule_mask,
+            fw_snap.active_flows,
+            fw_snap.rx_allowed_packets.saturating_add(fw_snap.tx_allowed_packets),
+            fw_snap.rx_dropped_packets.saturating_add(fw_snap.tx_dropped_packets),
+            fw_snap.stealth_probes_dropped,
+        );
+
         self.shell.sync_network_interface_state(
             nic_present,
             eff_link,
@@ -1362,6 +1378,22 @@ impl LiveDesktopSession {
                 }
                 ShellNetworkAction::SetHttpProxy(on) => {
                     self.net_sup.set_http_proxy_enabled(on);
+                }
+                ShellNetworkAction::FirewallSetEnabled(on) => {
+                    self.net_sup.firewall.enabled = on;
+                }
+                ShellNetworkAction::FirewallSetStealth(on) => {
+                    self.net_sup.firewall.stealth_mode = on;
+                }
+                ShellNetworkAction::FirewallSetInboundPolicy(pol) => {
+                    self.net_sup.firewall.inbound_policy =
+                        crate::net_sup::FirewallInboundPolicy::from_u8(pol);
+                }
+                ShellNetworkAction::FirewallTogglePortRule(idx) => {
+                    self.net_sup.firewall.toggle_port_rule(idx as usize);
+                }
+                ShellNetworkAction::FirewallResetStats => {
+                    self.net_sup.firewall.reset_counters();
                 }
                 ShellNetworkAction::SetDnsProfile(idx) => {
                     let mut rt_alloc = SvcRuntimeAlloc::<H, A> {
@@ -2607,13 +2639,17 @@ impl LiveDesktopSession {
             let has_net = p.cspace.list_net_caps(&mut net_buf) > 0;
             let mut vfs_buf = [VfsCapSnapshot::empty(); MAX_CAPS_PER_CSPACE];
             let has_vfs = p.cspace.list_vfs_dir_scopes(&mut vfs_buf) > 0;
-            app_perms.push(SandboxAppPermEntry::new(
-                p.window_id,
-                p.pid,
-                p.guest_arch.label(),
-                has_net,
-                has_vfs,
-            ));
+            let p_mask = p.cspace.effective_privacy_mask().bits();
+            app_perms.push(
+                SandboxAppPermEntry::new(
+                    p.window_id,
+                    p.pid,
+                    p.guest_arch.label(),
+                    has_net,
+                    has_vfs,
+                )
+                .with_privacy_mask(p_mask),
+            );
         }
 
         let personal_unlocked = if self.kms_sup.is_online() {
@@ -2634,6 +2670,10 @@ impl LiveDesktopSession {
             personal_unlocked,
             kms_st.lock_zeroize_count,
             &app_perms,
+        );
+        self.shell.security_ui_mut().sync_privacy_cspace_state(
+            self.privacy_gate_cspace.effective_privacy_mask().bits(),
+            self.privacy_gate_cspace.active_count() as u16,
         );
     }
 
@@ -3142,18 +3182,27 @@ impl LiveDesktopSession {
                 }
                 ShellSecurityAction::ToggleSandboxNetCap { window_id, grant } => {
                     if grant {
-                        let pol = parse_net_cap_spec("0.0.0.0/0").unwrap_or_else(|_| {
-                            NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 65535)
-                                .unwrap()
-                        });
-                        let rights = CapRights::SEND
-                            .union(CapRights::RECV)
-                            .union(CapRights::DERIVE)
-                            .union(CapRights::REVOKE);
-                        let _ = self.grant_sandbox_net_access(window_id, pol, rights);
-                        self.shell
-                            .security_ui_mut()
-                            .set_security_feedback("Granted NetAccess capability to sandbox window");
+                        if !self
+                            .privacy_gate_cspace
+                            .check_privacy_perm(crate::cspace::PrivacyPermMask::LOCAL_NETWORK)
+                        {
+                            self.shell.security_ui_mut().set_security_feedback(
+                                "CSpace 拒絕授權：全域「本機區域網絡」私隱閘門目前已封鎖",
+                            );
+                        } else {
+                            let pol = parse_net_cap_spec("0.0.0.0/0").unwrap_or_else(|_| {
+                                NetCapPolicy::new(NetProtoMask::TCP_CONNECT, [0, 0, 0, 0], 0, 1, 65535)
+                                    .unwrap()
+                            });
+                            let rights = CapRights::SEND
+                                .union(CapRights::RECV)
+                                .union(CapRights::DERIVE)
+                                .union(CapRights::REVOKE);
+                            let _ = self.grant_sandbox_net_access(window_id, pol, rights);
+                            self.shell
+                                .security_ui_mut()
+                                .set_security_feedback("Granted NetAccess capability to sandbox window");
+                        }
                     } else {
                         let _ = self.sandbox_mgr.revoke_all_window_net_access(window_id);
                         self.shell
@@ -3162,7 +3211,15 @@ impl LiveDesktopSession {
                     }
                 }
                 ShellSecurityAction::ToggleSandboxHomeCap { window_id, grant } => {
-                    if let Some(p) = self.sandbox_mgr.find_by_window_mut(window_id) {
+                    if grant
+                        && !self
+                            .privacy_gate_cspace
+                            .check_privacy_perm(crate::cspace::PrivacyPermMask::FULL_DISK)
+                    {
+                        self.shell.security_ui_mut().set_security_feedback(
+                            "CSpace 拒絕授權：全域「檔案與資料夾」私隱閘門目前已封鎖",
+                        );
+                    } else if let Some(p) = self.sandbox_mgr.find_by_window_mut(window_id) {
                         if grant {
                             let _ = p.cspace.revoke_vfs_dir_scope("/home");
                             let rights = CapRights::READ
@@ -3179,6 +3236,75 @@ impl LiveDesktopSession {
                                 .set_security_feedback("Revoked VFS directory capabilities from sandbox window");
                         }
                     }
+                }
+                ShellSecurityAction::SetGlobalPrivacyPerm { perm_bit, grant } => {
+                    let mask = crate::cspace::PrivacyPermMask::from_bits(perm_bit);
+                    let _ = self.privacy_gate_cspace.set_privacy_perm(mask, grant);
+                    if !grant {
+                        let mut win_ids = alloc::vec::Vec::new();
+                        for p in self.sandbox_mgr.iter_active() {
+                            win_ids.push(p.window_id);
+                        }
+                        for wid in win_ids {
+                            if mask.contains(crate::cspace::PrivacyPermMask::LOCAL_NETWORK) {
+                                let _ = self.sandbox_mgr.revoke_all_window_net_access(wid);
+                            }
+                            if let Some(p) = self.sandbox_mgr.find_by_window_mut(wid) {
+                                let _ = p.cspace.set_privacy_perm(mask, false);
+                                if mask.contains(crate::cspace::PrivacyPermMask::FULL_DISK) {
+                                    let _ = p.cspace.revoke_all_vfs_dir_scopes();
+                                }
+                            }
+                        }
+                    }
+                    self.shell.security_ui_mut().set_security_feedback(if grant {
+                        "已於核心 CSpace 鑄造並啟用該項系統私隱能力閘門"
+                    } else {
+                        "已自核心 CSpace 撤銷該項私隱能力並同步收回沙盒控制碼"
+                    });
+                }
+                ShellSecurityAction::ToggleSandboxPrivacyCap {
+                    window_id,
+                    perm_bits,
+                    grant,
+                } => {
+                    let req = crate::cspace::PrivacyPermMask::from_bits(perm_bits);
+                    if grant && !self.privacy_gate_cspace.check_privacy_perm(req) {
+                        self.shell.security_ui_mut().set_security_feedback(
+                            "CSpace 拒絕授權：請先於上方私隱矩陣開啟對應全域系統權限",
+                        );
+                    } else if let Some(p) = self.sandbox_mgr.find_by_window_mut(window_id) {
+                        let _ = p.cspace.set_privacy_perm(req, grant);
+                        self.shell.security_ui_mut().set_security_feedback(if grant {
+                            "已向沙盒行程 CSpace 授予影音／螢幕控制碼"
+                        } else {
+                            "已自沙盒行程 CSpace 撤銷影音／螢幕控制碼"
+                        });
+                    }
+                }
+                ShellSecurityAction::SetInstallGatekeeperMode(mode) => {
+                    self.privacy_gatekeeper_mode = mode.min(1);
+                    self.shell.security_ui_mut().set_security_feedback(if mode == 0 {
+                        "Gatekeeper：僅允許執行具官方簽章之 .lbp 套件"
+                    } else {
+                        "Gatekeeper：允許官方簽章及已驗證開發者套件"
+                    });
+                }
+                ShellSecurityAction::SetUsbLockdownOnSleep(on) => {
+                    self.privacy_usb_lockdown = on;
+                    self.shell.security_ui_mut().set_security_feedback(if on {
+                        "已啟用鎖定時新外接 USB/PCI DMA 配件封鎖保護"
+                    } else {
+                        "已允許鎖定狀態下連接外接配件"
+                    });
+                }
+                ShellSecurityAction::SetDiagnosticTelemetry(on) => {
+                    self.privacy_diag_telemetry = on;
+                    self.shell.security_ui_mut().set_security_feedback(if on {
+                        "已開啟匿名本機崩潰診斷記錄彙整"
+                    } else {
+                        "已關閉所有診斷遙測（零外傳私隱模式）"
+                    });
                 }
                 ShellSecurityAction::ToggleMdmDemoLock => {
                     self.apply_input_batch(&[abi::ipc_proto::InputEventMsg::KeyInput {
@@ -11722,6 +11848,10 @@ fn build_live_liberate_desktop_no_tick<H: ArchHal>(
             session_signed_out: false,
             user_profiles_cache: alloc::vec::Vec::new(),
             session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
+            privacy_gate_cspace: crate::cspace::CSpace::new_with_default_privacy_gate(0x7F00),
+            privacy_gatekeeper_mode: 0,
+            privacy_usb_lockdown: true,
+            privacy_diag_telemetry: false,
             parked_desktop_workspaces: alloc::vec::Vec::new(),
             recovery_wizard: None,
             recovery_screen_dims: (1024, 768),
@@ -11878,6 +12008,10 @@ pub fn start_custom_virtio_gpu_desktop(
             session_signed_out: false,
             user_profiles_cache: alloc::vec::Vec::new(),
             session_mgr: crate::session_mgr::SessionManager::new_with_boot_admin(),
+            privacy_gate_cspace: crate::cspace::CSpace::new_with_default_privacy_gate(0x7F00),
+            privacy_gatekeeper_mode: 0,
+            privacy_usb_lockdown: true,
+            privacy_diag_telemetry: false,
             parked_desktop_workspaces: alloc::vec::Vec::new(),
             recovery_wizard: None,
             recovery_screen_dims: (1024, 768),
